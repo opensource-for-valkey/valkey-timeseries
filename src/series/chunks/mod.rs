@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod capacity_tests;
+pub(crate) mod alp;
+pub(crate) mod block_adapter;
 mod chimp;
 mod chunk;
 mod gorilla;
