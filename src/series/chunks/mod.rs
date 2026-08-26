@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod capacity_tests;
-pub(crate) mod alp;
-pub(crate) mod block_adapter;
+mod alp;
+mod block;
 mod chimp;
 mod chunk;
 mod gorilla;
@@ -22,6 +22,8 @@ mod uncompressed;
 pub(crate) mod utils;
 mod xor_chunk;
 
+pub use alp::*;
+pub use block::*;
 pub use chimp::*;
 pub use chunk::*;
 pub use gorilla::*;
