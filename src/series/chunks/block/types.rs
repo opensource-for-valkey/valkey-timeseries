@@ -1,6 +1,42 @@
 use std::fmt::Debug;
 use thiserror::Error;
 
+/// Metadata describing a compressed timestamp block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimestampBlockMetadata {
+    pub total_count: usize,
+    pub compressed_size: usize,
+    pub min_timestamp: i64,
+    pub max_timestamp: i64,
+}
+
+/// Trait for a pluggable i64 timestamp compression codec.
+pub trait TimestampCodec: Send + Sync + Debug {
+    /// Iterator over the timestamps encoded in a compressed buffer.
+    type Iterator<'a>: Iterator<Item = i64> + 'a
+    where
+        Self: 'a;
+
+    fn codec_id(&self) -> &'static str;
+
+    /// Compresses monotonically increasing timestamps into `dst`.
+    fn compress(
+        &self,
+        timestamps: &[i64],
+        dst: &mut Vec<u8>,
+    ) -> Result<TimestampBlockMetadata, CodecError>;
+
+    /// Validates `src` and returns an iterator over its decompressed timestamps.
+    ///
+    /// Implementations must return an error if `src` could not have been
+    /// produced by [`TimestampCodec::compress`]. Once constructed, the
+    /// iterator yields only decoded timestamps and is therefore infallible.
+    fn iter<'a>(&'a self, src: &'a [u8]) -> Result<Self::Iterator<'a>, CodecError>;
+
+    /// Decompresses data directly into a pre-allocated destination slice.
+    fn decompress(&self, src: &[u8], dst_timestamps: &mut [i64]) -> Result<(), CodecError>;
+}
+
 #[derive(Error, Debug)]
 pub enum CodecError {
     #[error("I/O error encountered: {0}")]
@@ -42,19 +78,28 @@ pub trait DoubleCodec: Send + Sync + Debug {
     /// Useful for block serialization headers.
     fn codec_id(&self) -> &'static str;
 
+    /// Validates `src` and returns an iterator over its decompressed values.
+    ///
+    /// Implementations must return an error if `src` could not have been produced by
+    /// [`DoubleCodec::compress`]. Once constructed, the iterator yields only decoded
+    /// values and is therefore infallible.
+    ///
+    /// The iterator is the reason this is a GAT rather than a boxed trait object, and the
+    /// reason it exists alongside [`DoubleCodec::decompress`]: block-oriented does not
+    /// have to mean all-or-nothing. A format with independently decodable pages - pcodec,
+    /// for one - should decode a page at a time here, so that a reader who wants the first
+    /// few samples pays for the first few samples. Formats with no interior seek point
+    /// (ALP, whose value widths depend on per-vector exception lists) decode in one go and
+    /// hand back an owned iterator; that is a property of the format, and callers of this
+    /// trait must not assume it of every codec.
+    fn iter<'a>(&'a self, src: &'a [u8]) -> Result<Self::Iterator<'a>, CodecError>;
+
     /// Compresses a slice of `f64` data and its associated bitpacked validity mask.
     ///
     /// # Arguments
     /// * `data` - The array of raw doubles. Null slots must contain a safe placeholder (e.g., `0.0`).
     /// * `dst` - A mutable reference to a destination buffer to append the compressed bytes.
     fn compress(&self, data: &[f64], dst: &mut Vec<u8>) -> Result<BlockMetadata, CodecError>;
-
-    /// Validates `src` and returns an iterator over its decompressed values.
-    ///
-    /// Implementations must return an error if `src` could not have been
-    /// produced by [`DoubleCodec::compress`]. Once constructed, the iterator
-    /// yields only decoded values and is therefore infallible.
-    fn iter<'a>(&'a self, src: &'a [u8]) -> Result<Self::Iterator<'a>, CodecError>;
 
     /// Decompresses data directly into a pre-allocated memory slice.
     /// This avoids runtime allocations within the hot query path.

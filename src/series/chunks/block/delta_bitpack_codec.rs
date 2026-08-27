@@ -1,49 +1,13 @@
+use super::types::{CodecError, TimestampBlockMetadata, TimestampCodec};
+use get_size2::GetSize;
 use std::convert::TryInto;
 use std::fmt::Debug;
-
-use super::double_codec::CodecError;
-
-/// Metadata describing a compressed timestamp block.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TimestampBlockMetadata {
-    pub total_count: usize,
-    pub compressed_size: usize,
-    pub min_timestamp: i64,
-    pub max_timestamp: i64,
-}
-
-/// Trait for a pluggable i64 timestamp compression codec.
-pub trait TimestampCodec: Send + Sync + Debug {
-    /// Iterator over the timestamps encoded in a compressed buffer.
-    type Iterator<'a>: Iterator<Item = i64> + 'a
-    where
-        Self: 'a;
-
-    fn codec_id(&self) -> &'static str;
-
-    /// Compresses monotonically increasing timestamps into `dst`.
-    fn compress(
-        &self,
-        timestamps: &[i64],
-        dst: &mut Vec<u8>,
-    ) -> Result<TimestampBlockMetadata, CodecError>;
-
-    /// Validates `src` and returns an iterator over its decompressed timestamps.
-    ///
-    /// Implementations must return an error if `src` could not have been
-    /// produced by [`TimestampCodec::compress`]. Once constructed, the
-    /// iterator yields only decoded timestamps and is therefore infallible.
-    fn iter<'a>(&'a self, src: &'a [u8]) -> Result<Self::Iterator<'a>, CodecError>;
-
-    /// Decompresses data directly into a pre-allocated destination slice.
-    fn decompress(&self, src: &[u8], dst_timestamps: &mut [i64]) -> Result<(), CodecError>;
-}
 
 /// A timestamp block is an anchor timestamp followed by bit-packed unsigned gaps.
 ///
 /// Timestamps are assumed to be monotonically increasing. That makes each gap
 /// unsigned, so this codec needs neither delta-of-delta state nor ZigZag encoding.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, GetSize)]
 pub struct DeltaBitpackCodec;
 
 impl DeltaBitpackCodec {

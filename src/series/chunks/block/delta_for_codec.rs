@@ -3,7 +3,7 @@
 //! Gaps are cut into fixed runs of [`MINIBLOCK_VALUES`], and each run stores its own
 //! minimum gap and its own bit width. Subtracting the minimum is the frame of reference:
 //! it turns a constant cadence into a run of zeros (width 0, no payload at all) and, more
-//! importantly, keeps the cost of an outlier local. A single ingest outage widens the one
+//! importantly, localizes the cost of an outlier. A single ingest outage widens the one
 //! miniblock that contains it instead of every gap in the block, which is what a global
 //! width - see [`DeltaBitpackCodec`](super::timestamp_codec::DeltaBitpackCodec) - cannot
 //! avoid.
@@ -25,12 +25,12 @@
 //! cost, so this codec does not need timestamps to be monotonic. The block layer supplies
 //! them in ascending order anyway.
 
+use get_size2::GetSize;
 use std::convert::TryInto;
 
 use crate::common::encoding::{try_read_signed_varint, write_signed_varint};
 
-use super::double_codec::CodecError;
-use super::timestamp_codec::{TimestampBlockMetadata, TimestampCodec};
+use super::types::{CodecError, TimestampBlockMetadata, TimestampCodec};
 
 /// Gaps per independently sized miniblock.
 ///
@@ -44,7 +44,7 @@ pub const MINIBLOCK_VALUES: usize = 128;
 const HEADER_LEN: usize = 12;
 
 /// [`TimestampCodec`] storing per-miniblock frames of reference.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, GetSize)]
 pub struct DeltaForCodec;
 
 impl DeltaForCodec {
@@ -322,7 +322,8 @@ impl ExactSizeIterator for DeltaForIterator<'_> {}
 #[cfg(test)]
 mod tests {
     use super::{DeltaForCodec, HEADER_LEN, MINIBLOCK_VALUES};
-    use crate::series::chunks::block::timestamp_codec::{DeltaBitpackCodec, TimestampCodec};
+    use crate::series::chunks::block::delta_bitpack_codec::DeltaBitpackCodec;
+    use crate::series::chunks::block::types::TimestampCodec;
 
     fn encode(timestamps: &[i64]) -> Vec<u8> {
         let mut encoded = Vec::new();
