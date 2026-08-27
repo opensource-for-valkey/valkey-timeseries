@@ -1000,9 +1000,13 @@ where
 mod tests {
     use super::{BlockChunkAdapter, DeltaOp};
     use crate::common::Sample;
-    use crate::series::chunks::block::test_codecs::{RawDoubleCodec, RawTimestampCodec};
+    use crate::series::chunks::block::test_codecs::{
+        PagedDoubleCodec, RawDoubleCodec, RawTimestampCodec,
+    };
     use crate::series::chunks::block::double_codec::DoubleCodec;
     use crate::series::{DuplicatePolicy, SampleAddResult};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn double_codec_iterator_validates_and_decodes_its_buffer() {
@@ -1081,6 +1085,47 @@ mod tests {
         encoded.truncate(encoded.len() - 1);
 
         assert!(BlockChunkAdapter::<RawDoubleCodec, 2>::deserialize(&encoded).is_err());
+    }
+
+    #[test]
+    fn reading_a_prefix_does_not_decode_the_whole_value_column() {
+        const SAMPLES: usize = 1000;
+        const PAGE: usize = 16;
+
+        let decoded = Arc::new(AtomicUsize::new(0));
+        let mut adapter = BlockChunkAdapter::<PagedDoubleCodec, 8, RawTimestampCodec>::with_codecs(
+            PagedDoubleCodec::new(PAGE, Arc::clone(&decoded)),
+            RawTimestampCodec,
+        );
+        for index in 0..SAMPLES as i64 {
+            adapter
+                .add_sample(Sample::new(index * 10, index as f64))
+                .unwrap();
+        }
+        adapter.flush().unwrap();
+
+        // Encoding walked the column; the question is what a *read* costs from here.
+        decoded.store(0, Ordering::Relaxed);
+        let prefix = adapter.iter().unwrap().take(3).collect::<Vec<_>>();
+
+        assert_eq!(
+            prefix,
+            [
+                Sample::new(0, 0.0),
+                Sample::new(10, 1.0),
+                Sample::new(20, 2.0)
+            ]
+        );
+        assert!(
+            decoded.load(Ordering::Relaxed) <= 2 * PAGE,
+            "reading 3 samples decoded {} of {SAMPLES} values",
+            decoded.load(Ordering::Relaxed)
+        );
+
+        // And a full read still yields everything exactly once.
+        decoded.store(0, Ordering::Relaxed);
+        assert_eq!(adapter.iter().unwrap().count(), SAMPLES);
+        assert_eq!(decoded.load(Ordering::Relaxed), SAMPLES);
     }
 
     #[test]
