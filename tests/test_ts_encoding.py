@@ -52,6 +52,7 @@ class TestTsEncodingIntegration(ValkeyTimeSeriesTestCaseBase):
             ("COMPRESSED", "chimp", "compressed"),
             ("GORILLA", "gorilla", "compressed"),
             ("CHIMP", "chimp", "compressed"),
+            ("ALP", "alp", "compressed"),
         ]
 
         keys_by_encoding = {}

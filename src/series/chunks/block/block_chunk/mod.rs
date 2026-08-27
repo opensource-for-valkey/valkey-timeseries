@@ -15,11 +15,12 @@ use crate::common::{SAMPLE_SIZE, Sample, Timestamp};
 use crate::config::DEFAULT_CHUNK_SIZE_BYTES;
 use crate::error::{TsdbError, TsdbResult};
 use crate::series::DuplicatePolicy;
-use crate::series::chunks::chunk::ChunkOps;
+use crate::series::chunks::chunk::{ChunkOps, MAX_LOADED_CHUNK_BYTES};
 
 use super::delta_for_codec::DeltaForCodec;
 use super::types::{DoubleCodec, TimestampCodec};
 use get_size2::GetSize;
+use std::hash::{Hash, Hasher};
 
 /// Appends buffered before the block is re-encoded.
 ///
@@ -27,10 +28,41 @@ use get_size2::GetSize;
 /// much of the chunk is left sitting uncompressed between flushes.
 pub const DEFAULT_APPEND_BUFFER_SIZE: usize = 128;
 
-#[derive(Debug, Clone, PartialEq, GetSize)]
+#[derive(Debug, Clone, GetSize)]
 pub(crate) enum DeltaOp {
     Update(f64),
     Tombstone, // Represents a deleted sample
+}
+
+/// Compares the buffered value by bit pattern rather than by float equality.
+///
+/// A chunk is a store: it hands back the bits it was given, NaN payloads and the sign of
+/// zero included, and there are tests that hold it to that. Its identity has to draw the
+/// same distinctions, which float equality does not - it calls every NaN different and
+/// `-0.0` the same as `0.0`. Comparing the bits is also what makes the comparison
+/// reflexive, and so what lets this be [`Eq`] and agree with [`Hash`].
+impl PartialEq for DeltaOp {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (DeltaOp::Update(left), DeltaOp::Update(right)) => left.to_bits() == right.to_bits(),
+            (DeltaOp::Tombstone, DeltaOp::Tombstone) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for DeltaOp {}
+
+impl Hash for DeltaOp {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            DeltaOp::Update(value) => {
+                state.write_u8(0);
+                state.write_u64(value.to_bits());
+            }
+            DeltaOp::Tombstone => state.write_u8(1),
+        }
+    }
 }
 
 /// A chunk whose samples are stored as two independently compressed columns.
@@ -59,6 +91,59 @@ pub struct BlockChunk<
     shadowed_count: usize,
     buffer: Vec<(i64, DeltaOp)>,
     max_size: usize,
+}
+
+/// Two chunks are equal when they hold the same samples in the same tiers.
+///
+/// Both codecs take part: they are what the encoded bytes mean, so two chunks carrying
+/// identical bytes under differently configured codecs are not the same chunk. The values
+/// compare by bit pattern, for the reason [`DeltaOp`]'s own impl gives.
+impl<D, const APPEND_BUFFER_SIZE: usize, T> PartialEq for BlockChunk<D, APPEND_BUFFER_SIZE, T>
+where
+    D: PartialEq,
+    T: PartialEq,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.max_size == other.max_size
+            && self.compressed_len == other.compressed_len
+            && self.shadowed_count == other.shadowed_count
+            && self.compressed_first_timestamp == other.compressed_first_timestamp
+            && self.compressed_last_timestamp == other.compressed_last_timestamp
+            && self.compressed_last_value.map(f64::to_bits)
+                == other.compressed_last_value.map(f64::to_bits)
+            && self.encoded_timestamps == other.encoded_timestamps
+            && self.encoded_values == other.encoded_values
+            && self.buffer == other.buffer
+            && self.double_codec == other.double_codec
+            && self.timestamp_codec == other.timestamp_codec
+    }
+}
+
+impl<D, const APPEND_BUFFER_SIZE: usize, T> Eq for BlockChunk<D, APPEND_BUFFER_SIZE, T>
+where
+    D: Eq,
+    T: Eq,
+{
+}
+
+impl<D, const APPEND_BUFFER_SIZE: usize, T> Hash for BlockChunk<D, APPEND_BUFFER_SIZE, T>
+where
+    D: Hash,
+    T: Hash,
+{
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.max_size.hash(state);
+        self.compressed_len.hash(state);
+        self.shadowed_count.hash(state);
+        self.compressed_first_timestamp.hash(state);
+        self.compressed_last_timestamp.hash(state);
+        self.compressed_last_value.map(f64::to_bits).hash(state);
+        self.encoded_timestamps.hash(state);
+        self.encoded_values.hash(state);
+        self.buffer.hash(state);
+        self.double_codec.hash(state);
+        self.timestamp_codec.hash(state);
+    }
 }
 
 impl<D, const APPEND_BUFFER_SIZE: usize, T> Default for BlockChunk<D, APPEND_BUFFER_SIZE, T>
@@ -136,9 +221,10 @@ where
     ///
     /// This is what a byte budget should be measured against - unlike
     /// [`heap_size`](Self::heap_size) it ignores reserved-but-unused capacity, so an empty
-    /// chunk reports zero however large its append buffer was pre-sized.
+    /// chunk reports zero however large its append buffer was pre-sized. A pending write
+    /// costs what it costs uncompressed, which is the point of folding the buffer in.
     pub fn data_size(&self) -> usize {
-        self.encoded_len() + self.buffered_len()
+        self.encoded_len() + self.buffered_size()
     }
 
     /// Bytes the writes buffered since the last rebuild occupy, uncompressed.
@@ -855,6 +941,82 @@ where
         }
         self.remaining_capacity() / self.bytes_per_sample()
     }
+
+    /// Lowers the budget to `max`. A block chunk has no allocation cap tied to it.
+    pub(crate) fn clamp_max_size(&mut self, max: usize) {
+        self.max_size = max;
+    }
+
+    /// The XOR chunks' `check_write_limits`: at most [`MAX_LOADED_CHUNK_BYTES`] of encoded
+    /// columns plus buffer, and a non-negative first timestamp. O(1).
+    pub(crate) fn check_write_limits(&self) -> Result<(), String> {
+        let bytes = self.data_size();
+        if bytes > MAX_LOADED_CHUNK_BYTES {
+            return Err(format!(
+                "{bytes}-byte block exceeds the {MAX_LOADED_CHUNK_BYTES}-byte chunk limit"
+            ));
+        }
+        match self.first_timestamp_opt() {
+            Some(first) if first < 0 => Err(format!("negative first timestamp {first}")),
+            _ => Ok(()),
+        }
+    }
+
+    /// Decodes the block and requires the header to describe it: `compressed_len` samples with
+    /// non-negative, strictly increasing timestamps, the stored first/last timestamp and last
+    /// value, a strictly increasing buffer, and `shadowed_count` buffer entries landing on block
+    /// timestamps. Costs a decode of both columns, so the loader runs it only for a foreign
+    /// payload.
+    pub(crate) fn verify_stream(&self) -> Result<(), String> {
+        let decoded = self
+            .decode_compressed()
+            .map_err(|e| format!("undecodable block: {e}"))?;
+        if decoded.len() != self.compressed_len {
+            return Err(format!(
+                "block decodes {} samples, header says {}",
+                decoded.len(),
+                self.compressed_len
+            ));
+        }
+        check_ascending(decoded.iter().map(|s| s.timestamp))?;
+        let first = decoded.first().map(|s| s.timestamp);
+        let last = decoded.last();
+        if first != self.compressed_first_timestamp
+            || last.map(|s| s.timestamp) != self.compressed_last_timestamp
+            || last.map(|s| s.value.to_bits()) != self.compressed_last_value.map(f64::to_bits)
+        {
+            return Err("header disagrees with the encoded samples".to_owned());
+        }
+        check_ascending(self.buffer.iter().map(|(timestamp, _)| *timestamp))?;
+        let shadowed = self
+            .count_shadowed(&self.buffer)
+            .map_err(|e| format!("undecodable block: {e}"))?;
+        if shadowed != self.shadowed_count {
+            return Err(format!(
+                "{shadowed} buffered writes shadow the block, header says {}",
+                self.shadowed_count
+            ));
+        }
+        Ok(())
+    }
+}
+
+
+/// Requires non-negative, strictly increasing timestamps.
+fn check_ascending(timestamps: impl Iterator<Item = Timestamp>) -> Result<(), String> {
+    let mut prev: Option<Timestamp> = None;
+    for timestamp in timestamps {
+        if timestamp < 0 {
+            return Err(format!("negative timestamp {timestamp}"));
+        }
+        if let Some(p) = prev
+            && timestamp <= p
+        {
+            return Err(format!("timestamp {timestamp} does not follow {p}"));
+        }
+        prev = Some(timestamp);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

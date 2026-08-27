@@ -5,11 +5,136 @@ mod tests {
     use crate::common::{Sample, Timestamp};
     use crate::iterators::create_range_iterator;
     use crate::series::TimestampRange;
-    use crate::series::chunks::{ChunkEncoding, ChunkOps, GorillaChunk, TimeSeriesChunk};
+    use crate::series::chunks::{Chunk, ChunkEncoding, ChunkOps, GorillaChunk, TimeSeriesChunk};
     use crate::series::request_types::RangeOptions;
     use crate::series::{DuplicatePolicy, SampleAddResult, TimeSeries, TimeSeriesOptions};
     use crate::tests::generators::{DataGenerator, ValueWorkload};
     use std::time::Duration;
+
+    /// A series ingesting through every encoding the module can be configured with.
+    ///
+    /// The block encodings reach the series layer through a different shape than the XOR
+    /// ones - two compressed columns behind an append buffer, whose reads are fallible and
+    /// whose writes may defer - so the properties the layer above depends on are worth
+    /// pinning for all of them together: samples land, ranges read back, boundaries track
+    /// what was written, and the whole thing survives being written out and read in.
+    #[test]
+    fn every_encoding_ingests_queries_and_round_trips() {
+        const ENCODINGS: [ChunkEncoding; 4] = [
+            ChunkEncoding::Uncompressed,
+            ChunkEncoding::Gorilla,
+            ChunkEncoding::Chimp,
+            ChunkEncoding::Alp,
+        ];
+
+        // Enough samples, at a small enough chunk size, to spill past one chunk.
+        let samples = DataGenerator::builder()
+            .start(1000)
+            .interval(Duration::from_millis(1000))
+            .decimal_digits(3)
+            .samples(4000)
+            .seed(0x0a1b_2c3d)
+            .build()
+            .generate();
+
+        for encoding in ENCODINGS {
+            let mut series = TimeSeries::with_options(TimeSeriesOptions {
+                chunk_encoding: encoding,
+                chunk_size: Some(4096),
+                ..Default::default()
+            })
+            .unwrap();
+
+            let results = series.merge_samples(&samples, None).unwrap();
+            assert_eq!(results.len(), samples.len(), "{encoding}");
+            assert!(results.iter().all(SampleAddResult::is_ok), "{encoding}");
+
+            assert_eq!(series.total_samples, samples.len(), "{encoding}");
+            assert!(
+                series.chunks.len() > 1,
+                "{encoding}: expected more than one chunk"
+            );
+            assert_eq!(series.first_timestamp, samples[0].timestamp, "{encoding}");
+            assert_eq!(
+                series.last_sample.map(|sample| sample.timestamp),
+                Some(samples[samples.len() - 1].timestamp),
+                "{encoding}"
+            );
+
+            assert_eq!(series.get_range(0, i64::MAX), samples, "{encoding}");
+            let window = &samples[1500..=2500];
+            assert_eq!(
+                series.get_range(window[0].timestamp, window[window.len() - 1].timestamp),
+                window,
+                "{encoding}"
+            );
+
+            // Every chunk the series built reports the encoding it was asked for, and
+            // survives the wire format that carries it between nodes.
+            for chunk in &series.chunks {
+                assert_eq!(chunk.get_encoding(), encoding, "{encoding}");
+                let mut encoded = Vec::new();
+                Chunk::serialize(chunk, &mut encoded);
+                let decoded = TimeSeriesChunk::deserialize(&encoded).unwrap();
+                assert_eq!(decoded.get_encoding(), encoding, "{encoding}");
+                assert_eq!(
+                    decoded.iter().collect::<Vec<_>>(),
+                    chunk.iter().collect::<Vec<_>>(),
+                    "{encoding}"
+                );
+            }
+
+            // An out-of-order write landing inside an already-encoded region.
+            let target = samples[100];
+            assert!(
+                series
+                    .add(target.timestamp, 42.5, Some(DuplicatePolicy::KeepLast))
+                    .is_ok(),
+                "{encoding}"
+            );
+            assert_eq!(
+                series.get_range(target.timestamp, target.timestamp),
+                [Sample::new(target.timestamp, 42.5)],
+                "{encoding}"
+            );
+            assert_eq!(series.total_samples, samples.len(), "{encoding}");
+        }
+    }
+
+    /// `TS.RANGE key - +` over a series with enough chunks to leave the linear scan.
+    ///
+    /// Past [`LINEAR_SCAN_MAX`] chunks the bound search binary-searches, and a search for a
+    /// timestamp beyond the last chunk returns the insertion point - one past the end -
+    /// where the linear scan it replaces returns the last chunk. Every caller then slices
+    /// `chunks[start..=end]` with it, so the query used to panic, which in a module unwinds
+    /// into `extern "C"` and takes the server with it.
+    #[test]
+    fn an_open_ended_range_reads_a_series_of_many_chunks() {
+        let samples = (1..=4000)
+            .map(|index| Sample::new(index * 1000, index as f64))
+            .collect::<Vec<_>>();
+
+        // Uncompressed at the smallest legal budget: 6 samples a chunk, so the series holds
+        // far more than the 16 the linear scan covers.
+        let mut series = TimeSeries::with_options(TimeSeriesOptions {
+            chunk_encoding: ChunkEncoding::Uncompressed,
+            chunk_size: Some(96),
+            ..Default::default()
+        })
+        .unwrap();
+        series.merge_samples(&samples, None).unwrap();
+        assert!(
+            series.chunks.len() > 16,
+            "expected past the linear scan, got {} chunks",
+            series.chunks.len()
+        );
+
+        assert_eq!(series.get_range(0, i64::MAX), samples);
+        assert_eq!(series.get_range(i64::MIN, i64::MAX), samples);
+        // The same bound feeds deletion, which slices the chunk list the same way.
+        assert_eq!(series.remove_range(0, i64::MAX).unwrap(), samples.len());
+        assert!(series.is_empty());
+    }
 
     fn create_test_series() -> TimeSeries {
         let options = TimeSeriesOptions {

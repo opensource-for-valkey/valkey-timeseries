@@ -44,7 +44,7 @@ pub const MINIBLOCK_VALUES: usize = 128;
 const HEADER_LEN: usize = 12;
 
 /// [`TimestampCodec`] storing per-miniblock frames of reference.
-#[derive(Clone, Debug, Default, GetSize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, GetSize)]
 pub struct DeltaForCodec;
 
 impl DeltaForCodec {

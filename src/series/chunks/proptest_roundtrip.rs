@@ -11,11 +11,12 @@ use crate::common::Sample;
 use crate::series::chunks::{Chunk, ChunkEncoding, ChunkOps, TimeSeriesChunk};
 use proptest::prelude::*;
 
-/// All three encodings under test.
-const CHUNK_TYPES: [ChunkEncoding; 3] = [
+/// Every encoding under test.
+const CHUNK_TYPES: [ChunkEncoding; 4] = [
     ChunkEncoding::Uncompressed,
     ChunkEncoding::Gorilla,
     ChunkEncoding::Chimp,
+    ChunkEncoding::Alp,
 ];
 
 /// A chunk size comfortably larger than the sample runs we generate, so the
