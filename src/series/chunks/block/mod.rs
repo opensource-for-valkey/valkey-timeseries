@@ -1,4 +1,3 @@
-mod block_adapter;
 mod block_chunk;
 mod delta_bitpack_codec;
 mod delta_for_codec;
