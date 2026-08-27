@@ -1,7 +1,7 @@
 //! Exactly-reversible codecs used to exercise the block machinery on its own.
 //!
-//! They store raw little-endian bytes, so a failing test points at the chunk or the
-//! chunk rather than at a lossy or approximate compressor.
+//! They store raw little-endian bytes, so a failing test points at the chunk
+//! rather than at a lossy or approximate compressor.
 
 use super::types::{
     BlockMetadata, CodecError, DoubleCodec, TimestampBlockMetadata, TimestampCodec,
