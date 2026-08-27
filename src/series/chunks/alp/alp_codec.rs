@@ -8,12 +8,12 @@
 //! bit patterns) fall back to ALP_rd, which splits the bits instead. Either way the
 //! encoding is bit-exact: NaN payloads, `-0.0`, infinities and subnormals all survive.
 
-use entropack_alp::{Compressed, compress, decompress};
-
 use crate::series::chunks::block::{BlockMetadata, CodecError, DoubleCodec};
+use entropack_alp::{Compressed, compress, decompress};
+use get_size2::GetSize;
 
 /// [`DoubleCodec`] over [`entropack_alp`]'s ALPF wire format.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, GetSize)]
 pub struct AlpCodec;
 
 impl AlpCodec {
@@ -25,7 +25,7 @@ impl AlpCodec {
     ///
     /// ALP is a block format with no streaming decoder: a value's width depends on the
     /// vector's exponent and exception list, so there is nothing to seek to. Decoding is
-    /// therefore all-or-nothing, and both entry points below go through here.
+    /// all-or-nothing, and both entry points go through here.
     fn decode(src: &[u8]) -> Result<Vec<f64>, CodecError> {
         // An empty column is written as zero bytes rather than an empty ALPF stream, so
         // that a chunk that has never been flushed costs nothing to hold or to read.
@@ -40,12 +40,18 @@ impl AlpCodec {
 }
 
 impl DoubleCodec for AlpCodec {
-    /// ALP decodes a whole block at once, so iteration walks an owned buffer rather than
-    /// borrowing the compressed bytes.
+    /// ALP has no interior seek point - a value's width depends on its vector's exponent
+    /// and exception list - so iteration walks a buffer this codec decoded in one go
+    /// rather than borrowing the compressed bytes. Codecs with independently decodable
+    /// pages should stream instead; the block layer reads lazily either way.
     type Iterator<'a> = std::vec::IntoIter<f64>;
 
     fn codec_id(&self) -> &'static str {
         "ALP"
+    }
+
+    fn iter<'a>(&'a self, src: &'a [u8]) -> Result<Self::Iterator<'a>, CodecError> {
+        Ok(Self::decode(src)?.into_iter())
     }
 
     fn compress(&self, data: &[f64], dst: &mut Vec<u8>) -> Result<BlockMetadata, CodecError> {
@@ -68,10 +74,6 @@ impl DoubleCodec for AlpCodec {
             // timestamp, not a null slot in the value column.
             has_nulls: false,
         })
-    }
-
-    fn iter<'a>(&'a self, src: &'a [u8]) -> Result<Self::Iterator<'a>, CodecError> {
-        Ok(Self::decode(src)?.into_iter())
     }
 
     fn decompress(&self, src: &[u8], dst_data: &mut [f64]) -> Result<(), CodecError> {

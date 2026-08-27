@@ -13,8 +13,7 @@ use crate::series::chunks::chunk::MAX_CHUNK_SIZE;
 use crate::series::{DuplicatePolicy, SampleAddResult};
 
 use super::delta_for_codec::DeltaForCodec;
-use super::double_codec::DoubleCodec;
-use super::timestamp_codec::TimestampCodec;
+use super::types::{DoubleCodec, TimestampCodec};
 use get_size2::GetSize;
 use valkey_module::logging::log_warning;
 use valkey_module::{RedisModuleIO, ValkeyError, ValkeyResult, raw};
@@ -1003,7 +1002,7 @@ mod tests {
     use crate::series::chunks::block::test_codecs::{
         PagedDoubleCodec, RawDoubleCodec, RawTimestampCodec,
     };
-    use crate::series::chunks::block::double_codec::DoubleCodec;
+    use crate::series::chunks::block::types::DoubleCodec;
     use crate::series::{DuplicatePolicy, SampleAddResult};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
