@@ -1,20 +1,45 @@
 //! Adapter for codecs that compress complete blocks of samples rather than a stream.
 
-use crate::common::{Sample, Timestamp};
+use crate::common::encoding::{
+    try_read_byte_slice, try_read_f64_le, try_read_signed_varint, try_read_u8, try_read_uvarint,
+    write_byte_slice, write_f64_le, write_signed_varint, write_u8, write_uvarint,
+};
+use crate::common::rdb::{
+    RdbSerializable, rdb_load_len, rdb_load_u8, rdb_load_usize, rdb_save_u8, rdb_save_usize,
+};
+use crate::common::{SAMPLE_SIZE, Sample, Timestamp};
 use crate::error::{TsdbError, TsdbResult};
+use crate::series::chunks::chunk::MAX_CHUNK_SIZE;
 use crate::series::{DuplicatePolicy, SampleAddResult};
 
 use super::delta_for_codec::DeltaForCodec;
 use super::double_codec::DoubleCodec;
 use super::timestamp_codec::TimestampCodec;
+use get_size2::GetSize;
+use valkey_module::logging::log_warning;
+use valkey_module::{RedisModuleIO, ValkeyError, ValkeyResult, raw};
 
-#[derive(Debug, Clone, PartialEq)]
+/// Tag bytes for pending writes persisted alongside the encoded block.
+const PENDING_UPDATE: u8 = 1;
+const PENDING_TOMBSTONE: u8 = 2;
+
+/// NaN payload used as the sentinel for a `None` double in serialized payloads.
+const STALE_NAN: f64 = f64::from_bits(0x7ff0000000000002);
+
+/// Upper bound on pending writes declared by a serialized payload.
+///
+/// Interior deletes become tombstones without flushing, so the chunk's sample budget,
+/// rather than the append-buffer threshold, is the only safe bound.
+const MAX_PENDING_WRITES: usize = MAX_CHUNK_SIZE / SAMPLE_SIZE;
+
+#[derive(Debug, Clone, PartialEq, GetSize)]
 pub enum DeltaOp {
     Update(f64),
     Tombstone, // Represents a deleted sample
 }
+
 /// Buffers append-oriented writes for a block codec and rebuilds the encoded block on flush.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, GetSize)]
 pub(crate) struct BlockChunkAdapter<D, const APPEND_BUFFER_SIZE: usize, T = DeltaForCodec> {
     double_codec: D,
     timestamp_codec: T,
@@ -78,54 +103,6 @@ where
         }
     }
 
-    /// Rebuilds an adapter from previously encoded blocks and their pending writes.
-    ///
-    /// The encoded columns are decoded once to recover the derived state (sample count,
-    /// boundary timestamps, shadowed entries), which doubles as validation: anything that
-    /// the codecs cannot decode back into a strictly ascending block is rejected here
-    /// rather than surfacing as silent corruption on the first read.
-    pub(crate) fn from_parts(
-        double_codec: D,
-        timestamp_codec: T,
-        encoded_timestamps: Vec<u8>,
-        encoded_values: Vec<u8>,
-        buffer: Vec<(Timestamp, DeltaOp)>,
-    ) -> TsdbResult<Self> {
-        if !buffer.windows(2).all(|pair| pair[0].0 < pair[1].0) {
-            return Err(TsdbError::ChunkDecoding);
-        }
-
-        let mut adapter = Self::with_codecs(double_codec, timestamp_codec);
-        adapter.encoded_timestamps = encoded_timestamps;
-        adapter.encoded_values = encoded_values;
-
-        let timestamps = adapter
-            .timestamp_codec
-            .iter(&adapter.encoded_timestamps)
-            .map_err(|_| TsdbError::ChunkDecoding)?
-            .collect::<Vec<_>>();
-        let values = adapter
-            .double_codec
-            .iter(&adapter.encoded_values)
-            .map_err(|_| TsdbError::ChunkDecoding)?
-            .collect::<Vec<_>>();
-        if timestamps.len() != values.len() || !timestamps.windows(2).all(|pair| pair[0] < pair[1])
-        {
-            return Err(TsdbError::ChunkDecoding);
-        }
-
-        adapter.compressed_len = timestamps.len();
-        adapter.compressed_first_timestamp = timestamps.first().copied();
-        adapter.compressed_last_timestamp = timestamps.last().copied();
-        adapter.compressed_last_value = values.last().copied();
-        adapter.shadowed_count = buffer
-            .iter()
-            .filter(|(timestamp, _)| timestamps.binary_search(timestamp).is_ok())
-            .count();
-        adapter.buffer = buffer;
-        Ok(adapter)
-    }
-
     /// Number of samples a full read of this adapter yields.
     pub(crate) fn len(&self) -> usize {
         let buffered_updates = self
@@ -154,7 +131,7 @@ where
     /// [`heap_size`](Self::heap_size) it ignores reserved-but-unused capacity, so an empty
     /// adapter reports zero however large its append buffer was pre-sized.
     pub(crate) fn data_size(&self) -> usize {
-        self.encoded_len() + self.buffered_size()
+        self.encoded_len() + self.buffered_len()
     }
 
     /// Bytes the writes buffered since the last rebuild occupy, uncompressed.
@@ -180,6 +157,36 @@ where
     /// The writes buffered since the last rebuild, in ascending timestamp order.
     pub(crate) fn pending(&self) -> &[(Timestamp, DeltaOp)] {
         &self.buffer
+    }
+
+    /// Appends the encoded columns and pending writes to the wire payload.
+    pub(crate) fn serialize(&self, dest: &mut Vec<u8>) {
+        write_uvarint(dest, self.compressed_len as u64);
+        write_uvarint(dest, self.shadowed_count as u64);
+        write_byte_slice(dest, &self.encoded_timestamps);
+        write_byte_slice(dest, &self.encoded_values);
+
+        if self.compressed_len != 0 {
+            let first = self
+                .compressed_first_timestamp.unwrap_or(i64::MIN);
+            let last = self.compressed_last_timestamp.unwrap_or(i64::MIN);
+            let last_value = self.compressed_last_value.unwrap_or(STALE_NAN);
+            write_signed_varint(dest, last);
+            write_signed_varint(dest, first);
+            write_f64_le(dest, last_value);
+        }
+
+        write_uvarint(dest, self.buffer.len() as u64);
+        for (timestamp, operation) in &self.buffer {
+            write_signed_varint(dest, *timestamp);
+            match operation {
+                DeltaOp::Update(value) => {
+                    write_u8(dest, PENDING_UPDATE);
+                    write_f64_le(dest, *value);
+                }
+                DeltaOp::Tombstone => write_u8(dest, PENDING_TOMBSTONE),
+            }
+        }
     }
 
     pub(crate) fn first_timestamp(&self) -> Option<Timestamp> {
@@ -252,18 +259,28 @@ where
         Ok(self.iter()?.collect())
     }
 
-    pub(crate) fn iter(&self) -> TsdbResult<impl Iterator<Item = Sample> + '_> {
-        let values = self
-            .double_codec
-            .iter(&self.encoded_values)
-            .map_err(|_| TsdbError::ChunkDecoding)?;
+    fn compressed_iter(&self) -> TsdbResult<impl Iterator<Item = Sample> + '_> {
+        // Both columns stream. Nothing here decodes ahead of what the caller pulls, so a
+        // reader that wants the first few samples of a full chunk - a range query clipped
+        // to the head of the block, say - costs whatever granularity the codecs decode at
+        // rather than the whole column. Codecs that cannot seek internally decide that for
+        // themselves; see [`DoubleCodec::iter`].
         let timestamps = self
             .timestamp_codec
             .iter(&self.encoded_timestamps)
             .map_err(|_| TsdbError::ChunkDecoding)?;
-        let iter = values
-            .zip(timestamps)
-            .map(|(value, timestamp)| Sample { timestamp, value });
+        let values = self
+            .double_codec
+            .iter(&self.encoded_values)
+            .map_err(|_| TsdbError::ChunkDecoding)?;
+        Ok(timestamps.zip(values).map(|(timestamp, value)| Sample {
+            timestamp,
+            value,
+        }))
+    }
+
+    pub(crate) fn iter(&self) -> TsdbResult<impl Iterator<Item = Sample> + '_> {
+        let iter = self.compressed_iter()?;
         Ok(MergeSortIterator::new(iter, &self.buffer))
     }
 
@@ -296,39 +313,175 @@ where
     }
 
     /// Drops every sample in the inclusive range, returning how many were removed.
+    ///
+    /// Buffered writes inside the window are dropped outright. Block samples are tombstoned,
+    /// so reads skip them without paying for a rebuild - except where the window reaches the
+    /// block's first or last timestamp, which would leave
+    /// [`first_timestamp`](Self::first_timestamp) and [`last_timestamp`](Self::last_timestamp)
+    /// reporting a sample reads no longer yield, or where the tombstones would outgrow the
+    /// append buffer. Those rebuild the block immediately.
     pub(crate) fn remove_range(&mut self, start: Timestamp, end: Timestamp) -> TsdbResult<usize> {
         if start > end || self.is_empty() {
             return Ok(0);
         }
+
         if self.first_timestamp().is_some_and(|first| end < first)
             || self.last_timestamp().is_some_and(|last| start > last)
         {
             return Ok(0);
         }
 
-        let samples = self.samples()?;
-        let retained = samples
-            .iter()
-            .copied()
-            .filter(|sample| sample.timestamp < start || sample.timestamp > end)
-            .collect::<Vec<_>>();
-        let removed = samples.len() - retained.len();
-        if removed > 0 {
-            self.set_data(&retained)?;
+        let length = self.len();
+        let (pending, removed) = self.plan_removal(start, end)?;
+        if removed == 0 {
+            return Ok(0);
         }
+
+        if removed >= length {
+            // Nothing survives, so there is no block left to encode.
+            self.clear();
+            return Ok(removed);
+        }
+
+        let rebuild = self
+            .compressed_first_timestamp
+            .is_some_and(|first| first >= start && first <= end)
+            || self
+                .compressed_last_timestamp
+                .is_some_and(|last| last >= start && last <= end)
+            || pending.len() > APPEND_BUFFER_SIZE;
+
+        if rebuild {
+            self.recompress_with(&pending)?;
+        } else {
+            self.shadowed_count = self.count_shadowed(&pending)?;
+            self.buffer = pending;
+        }
+
         Ok(removed)
     }
 
-    /// Discards every sample, keeping the configured codecs.
-    pub(crate) fn clear(&mut self) {
+    /// Works out the buffer that removing `[start, end]` leaves behind, and how many samples
+    /// that drops from a read.
+    ///
+    /// The append buffer and the block's timestamps are both ascending, so the two merge in
+    /// a single pass. A covered block sample becomes a tombstone unless a buffered entry
+    /// already stands in for it; either way the pair counts once, never twice.
+    fn plan_removal(
+        &self,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> TsdbResult<(Vec<(Timestamp, DeltaOp)>, usize)> {
+        let covered = self.compressed_in_range(start, end)?;
+        let mut pending = Vec::with_capacity(self.buffer.len() + covered.len());
+        let mut block = covered.iter().copied().peekable();
+        let mut removed = 0usize;
+
+        for (timestamp, operation) in &self.buffer {
+            while block.peek().is_some_and(|candidate| *candidate < *timestamp) {
+                pending.push((block.next().expect("peeked above"), DeltaOp::Tombstone));
+                removed += 1;
+            }
+
+            let shadows_block = block.peek() == Some(timestamp);
+            if shadows_block {
+                block.next();
+            }
+
+            if *timestamp < start || *timestamp > end {
+                pending.push((*timestamp, operation.clone()));
+                continue;
+            }
+
+            match operation {
+                // The buffered write is the sample a read yields here, so it counts once
+                // whether or not the block holds one underneath. What is underneath still
+                // needs a tombstone to stay hidden once the write is gone.
+                DeltaOp::Update(_) => {
+                    removed += 1;
+                    if shadows_block {
+                        pending.push((*timestamp, DeltaOp::Tombstone));
+                    }
+                }
+                // Already deleted: it does not count again, and the tombstone has to stay or
+                // the block sample under it would reappear.
+                DeltaOp::Tombstone => pending.push((*timestamp, DeltaOp::Tombstone)),
+            }
+        }
+
+        for candidate in block {
+            pending.push((candidate, DeltaOp::Tombstone));
+            removed += 1;
+        }
+
+        Ok((pending, removed))
+    }
+
+    /// The block's timestamps that fall inside the inclusive window, ascending.
+    fn compressed_in_range(&self, start: Timestamp, end: Timestamp) -> TsdbResult<Vec<Timestamp>> {
+        if self.compressed_len == 0
+            || self
+                .compressed_first_timestamp
+                .is_some_and(|first| end < first)
+            || self
+                .compressed_last_timestamp
+                .is_some_and(|last| start > last)
+        {
+            return Ok(Vec::new());
+        }
+
+        Ok(self
+            .timestamp_codec
+            .iter(&self.encoded_timestamps)
+            .map_err(|_| TsdbError::ChunkDecoding)?
+            .skip_while(|timestamp| *timestamp < start)
+            .take_while(|timestamp| *timestamp <= end)
+            .collect())
+    }
+
+    /// Counts `buffer` entries that sit on top of a sample the block already holds.
+    fn count_shadowed(&self, buffer: &[(Timestamp, DeltaOp)]) -> TsdbResult<usize> {
+        if self.compressed_len == 0 || buffer.is_empty() {
+            return Ok(0);
+        }
+
+        let mut buffered = buffer.iter().map(|(timestamp, _)| *timestamp).peekable();
+        let mut shadowed = 0;
+        for timestamp in self
+            .timestamp_codec
+            .iter(&self.encoded_timestamps)
+            .map_err(|_| TsdbError::ChunkDecoding)?
+        {
+            while buffered.peek().is_some_and(|candidate| *candidate < timestamp) {
+                buffered.next();
+            }
+            match buffered.peek() {
+                Some(candidate) if *candidate == timestamp => {
+                    buffered.next();
+                    shadowed += 1;
+                }
+                None => break,
+                _ => {}
+            }
+        }
+
+        Ok(shadowed)
+    }
+
+    fn clear_compressed(&mut self) {
         self.encoded_timestamps.clear();
         self.encoded_values.clear();
-        self.buffer.clear();
         self.compressed_len = 0;
         self.compressed_first_timestamp = None;
         self.compressed_last_timestamp = None;
         self.compressed_last_value = None;
         self.shadowed_count = 0;
+    }
+
+    /// Discards every sample, keeping the configured codecs.
+    pub(crate) fn clear(&mut self) {
+        self.buffer.clear();
+        self.clear_compressed();
     }
 
     /// Releases the capacity the encoded blocks and the append buffer are not using.
@@ -405,44 +558,22 @@ where
     /// [`first_timestamp`](Self::first_timestamp) and [`last_timestamp`](Self::last_timestamp)
     /// reporting a sample that no longer exists. Those rebuild immediately.
     pub(crate) fn delete_sample(&mut self, timestamp: Timestamp) -> TsdbResult<bool> {
-        match self.buffer.binary_search_by_key(&timestamp, |item| item.0) {
-            Ok(index) => match self.buffer[index].1 {
-                DeltaOp::Update(_) => {
-                    // Updates are only ever buffered past the compressed block, so there is
-                    // no older sample for this timestamp that the removal would expose.
-                    self.buffer.remove(index);
-                    Ok(true)
-                }
-                DeltaOp::Tombstone => Ok(false),
-            },
-            Err(index) => {
-                if !self.compressed_contains(timestamp)? {
-                    return Ok(false);
-                }
-                if self.compressed_first_timestamp == Some(timestamp)
-                    || self.compressed_last_timestamp == Some(timestamp)
-                {
-                    let mut pending = self.buffer.clone();
-                    pending.insert(index, (timestamp, DeltaOp::Tombstone));
-                    self.recompress_with(&pending)?;
-                } else {
-                    self.buffer.insert(index, (timestamp, DeltaOp::Tombstone));
-                    self.shadowed_count += 1;
-                }
-                Ok(true)
-            }
-        }
+        let count = self.remove_range(timestamp, timestamp)?; 
+        Ok(count > 0)
+    }
+
+    fn is_in_compressed_range(&self, timestamp: Timestamp) -> bool {
+        self.compressed_len > 0
+            && self
+                .compressed_first_timestamp
+                .is_some_and(|first| timestamp >= first)
+            && self
+                .compressed_last_timestamp
+                .is_some_and(|last| timestamp <= last)
     }
 
     fn compressed_contains(&self, timestamp: Timestamp) -> TsdbResult<bool> {
-        if self.compressed_len == 0
-            || self
-                .compressed_first_timestamp
-                .is_some_and(|first| timestamp < first)
-            || self
-                .compressed_last_timestamp
-                .is_some_and(|last| timestamp > last)
-        {
+        if !self.is_in_compressed_range(timestamp) {
             return Ok(false);
         }
 
@@ -469,15 +600,16 @@ where
         if self.buffer.is_empty() {
             return Ok(());
         }
-        let pending = self.buffer.clone();
-        self.recompress_with(&pending)
+        let pending = std::mem::take(&mut self.buffer);
+        if let Err(err) = self.recompress_with(&pending) {
+            self.buffer = pending;
+            return Err(err);
+        }
+        self.shadowed_count = 0;
+        Ok(())
     }
 
     fn recompress_with(&mut self, pending: &[(Timestamp, DeltaOp)]) -> TsdbResult<()> {
-        if !pending.is_sorted_by_key(|sample| sample.0) {
-            return Err(TsdbError::ChunkEncoding);
-        }
-
         let mut compressed_timestamps = self
             .timestamp_codec
             .iter(&self.encoded_timestamps)
@@ -569,28 +701,8 @@ where
         if self.compressed_len == 0 {
             return Ok(Vec::new());
         }
-
-        let timestamps = self
-            .timestamp_codec
-            .iter(&self.encoded_timestamps)
-            .map_err(|_| TsdbError::ChunkDecoding)?
-            .collect::<Vec<_>>();
-        let values = self
-            .double_codec
-            .iter(&self.encoded_values)
-            .map_err(|_| TsdbError::ChunkDecoding)?
-            .collect::<Vec<_>>();
-        if timestamps.len() != self.compressed_len
-            || values.len() != self.compressed_len
-            || !timestamps.windows(2).all(|pair| pair[0] < pair[1])
-        {
-            return Err(TsdbError::ChunkDecoding);
-        }
-        Ok(timestamps
-            .into_iter()
-            .zip(values)
-            .map(|(timestamp, value)| Sample { timestamp, value })
-            .collect())
+        let values = self.compressed_iter()?.collect::<Vec<_>>();
+        Ok(values)
     }
 
     fn commit_encoded(
@@ -623,9 +735,6 @@ where
 {
     match (timestamps.next(), values.next()) {
         (Some(timestamp), Some(value)) => {
-            if previous_timestamp.is_some_and(|previous| timestamp <= previous) {
-                return Err(TsdbError::ChunkDecoding);
-            }
             *previous_timestamp = Some(timestamp);
             *decoded_count = decoded_count
                 .checked_add(1)
@@ -700,12 +809,199 @@ impl<'a, I: Iterator<Item = Sample> + 'a> Iterator for MergeSortIterator<'a, I> 
     }
 }
 
+impl<D, const APPEND_BUFFER_SIZE: usize, T> BlockChunkAdapter<D, APPEND_BUFFER_SIZE, T>
+where
+    D: DoubleCodec + Default,
+    T: TimestampCodec + Default,
+{
+    /// Decodes an adapter written by [`serialize`](Self::serialize).
+    pub(crate) fn deserialize(buf: &[u8]) -> TsdbResult<Self> {
+        let mut buf = buf;
+
+        let compressed_len =
+            try_read_uvarint(&mut buf).map_err(|_| TsdbError::ChunkDecoding)? as usize;
+        let shadowed_count =
+            try_read_uvarint(&mut buf).map_err(|_| TsdbError::ChunkDecoding)? as usize;
+
+        let encoded_timestamps = try_read_byte_slice(&mut buf)
+            .map_err(|_| TsdbError::ChunkDecoding)?
+            .to_vec();
+        let encoded_values = try_read_byte_slice(&mut buf)
+            .map_err(|_| TsdbError::ChunkDecoding)?
+            .to_vec();
+
+        let (compressed_last_timestamp, compressed_first_timestamp, compressed_last_value) =
+            if compressed_len == 0 {
+                (None, None, None)
+            } else {
+                let last =
+                    try_read_signed_varint(&mut buf).map_err(|_| TsdbError::ChunkDecoding)?;
+                let first =
+                    try_read_signed_varint(&mut buf).map_err(|_| TsdbError::ChunkDecoding)?;
+                let value = try_read_f64_le(&mut buf).map_err(|_| TsdbError::ChunkDecoding)?;
+                let last = if last == i64::MIN { None } else { Some(last) };
+                let first = if first == i64::MIN { None } else { Some(first) };
+                let value = if value.to_bits() == STALE_NAN.to_bits() {
+                    None
+                } else {
+                    Some(value)
+                };
+                (last, first, value)
+            };
+
+        let count = try_read_uvarint(&mut buf).map_err(|_| TsdbError::ChunkDecoding)? as usize;
+        if count > MAX_PENDING_WRITES
+            || shadowed_count > count
+            || shadowed_count > compressed_len
+        {
+            return Err(TsdbError::ChunkDecoding);
+        }
+
+        let mut buffer = Vec::with_capacity(count);
+        for _ in 0..count {
+            let timestamp =
+                try_read_signed_varint(&mut buf).map_err(|_| TsdbError::ChunkDecoding)?;
+            let operation = match try_read_u8(&mut buf).map_err(|_| TsdbError::ChunkDecoding)? {
+                PENDING_UPDATE => DeltaOp::Update(
+                    try_read_f64_le(&mut buf).map_err(|_| TsdbError::ChunkDecoding)?,
+                ),
+                PENDING_TOMBSTONE => DeltaOp::Tombstone,
+                _ => return Err(TsdbError::ChunkDecoding),
+            };
+            buffer.push((timestamp, operation));
+        }
+
+        if count != buffer.len() {
+            log_warning("BlockBuffer::deserialize(): Buffer length does not match count");
+            return Err(TsdbError::ChunkDecoding);
+        }
+
+        let mut adapter = Self::with_codecs(D::default(), T::default());
+        adapter.compressed_len = compressed_len;
+        adapter.compressed_last_timestamp = compressed_last_timestamp;
+        adapter.compressed_first_timestamp = compressed_first_timestamp;
+        adapter.compressed_last_value = compressed_last_value;
+        adapter.encoded_timestamps = encoded_timestamps;
+        adapter.encoded_values = encoded_values;
+        adapter.buffer = buffer;
+        adapter.shadowed_count = shadowed_count;
+
+        Ok(adapter)
+    }
+}
+
+fn rdb_save_optional_timestamp(rdb: *mut RedisModuleIO, value: Option<Timestamp>) {
+    let v = value.unwrap_or(i64::MIN);
+    raw::save_signed(rdb, v);
+}
+
+fn rdb_load_optional_timestamp(rdb: *mut RedisModuleIO) -> ValkeyResult<Option<Timestamp>> {
+    let v = raw::load_signed(rdb)?;
+    if v == i64::MIN {
+        Ok(None)
+    } else {
+        Ok(Some(v))
+    }
+}
+
+impl<D, const APPEND_BUFFER_SIZE: usize, T> RdbSerializable
+    for BlockChunkAdapter<D, APPEND_BUFFER_SIZE, T>
+where
+    D: DoubleCodec + Default,
+    T: TimestampCodec + Default,
+{
+    fn rdb_save(&self, rdb: *mut RedisModuleIO) {
+        rdb_save_usize(rdb, self.compressed_len);
+        rdb_save_usize(rdb, self.shadowed_count);
+        raw::save_slice(rdb, &self.encoded_timestamps);
+        raw::save_slice(rdb, &self.encoded_values);
+
+        if self.compressed_len != 0 {
+            rdb_save_optional_timestamp(rdb, self.compressed_first_timestamp);
+            rdb_save_optional_timestamp(rdb, self.compressed_last_timestamp);
+            raw::save_double(
+                rdb,
+                self.compressed_last_value
+                    .expect("non-empty compressed block has a last value"),
+            );
+        }
+
+        rdb_save_usize(rdb, self.buffer.len());
+        for (timestamp, operation) in &self.buffer {
+            raw::save_signed(rdb, *timestamp);
+            match operation {
+                DeltaOp::Update(value) => {
+                    rdb_save_u8(rdb, PENDING_UPDATE);
+                    raw::save_double(rdb, *value);
+                }
+                DeltaOp::Tombstone => rdb_save_u8(rdb, PENDING_TOMBSTONE),
+            }
+        }
+    }
+
+    fn rdb_load(rdb: *mut RedisModuleIO) -> ValkeyResult<Self> {
+        let compressed_len = rdb_load_usize(rdb)?;
+        let shadowed_count = rdb_load_usize(rdb)?;
+        let encoded_timestamps = raw::load_string_buffer(rdb)?.as_ref().to_vec();
+        let encoded_values = raw::load_string_buffer(rdb)?.as_ref().to_vec();
+
+        let (compressed_first_timestamp, compressed_last_timestamp, compressed_last_value) =
+            if compressed_len == 0 {
+                (None, None, None)
+            } else {
+                let first = rdb_load_optional_timestamp(rdb)?;
+                let last = rdb_load_optional_timestamp(rdb)?;
+            let value = raw::load_double(rdb)?;
+            (first, last, Some(value))
+            };
+
+        let count = rdb_load_len(rdb, MAX_PENDING_WRITES)?;
+        if shadowed_count > count || shadowed_count > compressed_len {
+            return Err(ValkeyError::String(
+                "TSDB: BlockAdapter shadowed count is invalid".to_owned(),
+            ));
+        }
+        let mut buffer = Vec::with_capacity(count);
+        for _ in 0..count {
+            let timestamp = raw::load_signed(rdb)?;
+            let operation = match rdb_load_u8(rdb)? {
+                PENDING_UPDATE => DeltaOp::Update(raw::load_double(rdb)?),
+                PENDING_TOMBSTONE => DeltaOp::Tombstone,
+                tag => {
+                    return Err(ValkeyError::String(format!(
+                        "TSDB: invalid pending write tag in block chunk: {tag}"
+                    )));
+                }
+            };
+            buffer.push((timestamp, operation));
+        }
+
+        if count != buffer.len() {
+            let message = "TSDB: BlockAdapter pending write count does not match loaded buffer".to_owned();
+            log_warning(&message);
+            return Err(ValkeyError::String(message));
+        }
+
+        let mut adapter = Self::with_codecs(D::default(), T::default());
+        adapter.compressed_len = compressed_len;
+        adapter.compressed_last_timestamp = compressed_last_timestamp;
+        adapter.compressed_first_timestamp = compressed_first_timestamp;
+        adapter.compressed_last_value = compressed_last_value;
+        adapter.encoded_timestamps = encoded_timestamps;
+        adapter.encoded_values = encoded_values;
+        adapter.buffer = buffer;
+        adapter.shadowed_count = shadowed_count;
+
+        Ok(adapter)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BlockChunkAdapter, DeltaOp};
     use crate::common::Sample;
-    use crate::series::chunks::block::double_codec::DoubleCodec;
     use crate::series::chunks::block::test_codecs::{RawDoubleCodec, RawTimestampCodec};
+    use crate::series::chunks::block::double_codec::DoubleCodec;
     use crate::series::{DuplicatePolicy, SampleAddResult};
 
     #[test]
@@ -722,6 +1018,69 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(decoded, values.map(f64::to_bits));
         assert!(codec.iter(&encoded[..encoded.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn serialization_round_trips_compressed_metadata_and_pending_writes() {
+        let compressed_last_value = f64::from_bits(0x7ff8_0000_0000_0042);
+        let mut adapter = BlockChunkAdapter::<RawDoubleCodec, 4>::new();
+        for sample in [
+            Sample::new(10, 1.0),
+            Sample::new(20, f64::NEG_INFINITY),
+            Sample::new(30, -0.0),
+            Sample::new(40, compressed_last_value),
+        ] {
+            adapter.add_sample(sample).unwrap();
+        }
+        // This remains pending, so the round trip covers both storage tiers.
+        adapter.add_sample(Sample::new(50, f64::MIN_POSITIVE)).unwrap();
+        assert!(adapter.delete_sample(20).unwrap());
+        assert_eq!(adapter.shadowed_count, 1);
+
+        let mut encoded = Vec::new();
+        adapter.serialize(&mut encoded);
+        let decoded = BlockChunkAdapter::<RawDoubleCodec, 4>::deserialize(&encoded).unwrap();
+
+        assert_eq!(decoded.compressed_len, adapter.compressed_len);
+        assert_eq!(
+            decoded.compressed_first_timestamp,
+            adapter.compressed_first_timestamp
+        );
+        assert_eq!(
+            decoded.compressed_last_timestamp,
+            adapter.compressed_last_timestamp
+        );
+        assert_eq!(
+            decoded.compressed_last_value.map(f64::to_bits),
+            adapter.compressed_last_value.map(f64::to_bits)
+        );
+        assert_eq!(decoded.shadowed_count, adapter.shadowed_count);
+        assert_eq!(decoded.pending(), adapter.pending());
+        assert_eq!(
+            decoded
+                .iter()
+                .unwrap()
+                .map(|sample| (sample.timestamp, sample.value.to_bits()))
+                .collect::<Vec<_>>(),
+            adapter
+                .iter()
+                .unwrap()
+                .map(|sample| (sample.timestamp, sample.value.to_bits()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn deserialization_rejects_a_truncated_payload() {
+        let mut adapter = BlockChunkAdapter::<RawDoubleCodec, 2>::new();
+        adapter.add_sample(Sample::new(10, 1.0)).unwrap();
+        adapter.add_sample(Sample::new(20, 2.0)).unwrap();
+
+        let mut encoded = Vec::new();
+        adapter.serialize(&mut encoded);
+        encoded.truncate(encoded.len() - 1);
+
+        assert!(BlockChunkAdapter::<RawDoubleCodec, 2>::deserialize(&encoded).is_err());
     }
 
     #[test]
@@ -788,6 +1147,23 @@ mod tests {
             adapter.samples().unwrap(),
             [Sample::new(20, 2.0), Sample::new(30, 3.0)]
         );
+    }
+
+    #[test]
+    fn remove_range_recompresses_compressed_and_buffered_samples() {
+        let mut adapter = BlockChunkAdapter::<RawDoubleCodec, 2>::new();
+        adapter.add_sample(Sample::new(10, 1.0)).unwrap();
+        adapter.add_sample(Sample::new(20, 2.0)).unwrap();
+        adapter.add_sample(Sample::new(30, 3.0)).unwrap();
+
+        // 10 and 20 are encoded; 30 is still an append-buffer entry.
+        assert_eq!(adapter.compressed_len, 2);
+        assert_eq!(adapter.buffered_len(), 1);
+
+        assert_eq!(adapter.remove_range(10, 20).unwrap(), 2);
+        assert_eq!(adapter.buffered_len(), 0);
+        assert_eq!(adapter.compressed_len, 1);
+        assert_eq!(adapter.samples().unwrap(), [Sample::new(30, 3.0)]);
     }
 
     #[test]

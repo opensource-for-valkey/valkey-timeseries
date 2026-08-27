@@ -6,32 +6,25 @@
 //! it in the chunk contract the series layer expects: byte-budgeted capacity, splitting,
 //! and persistence.
 
-use super::block_adapter::{BlockChunkAdapter, DeltaOp};
+use super::block_adapter::BlockChunkAdapter;
 use super::delta_for_codec::DeltaForCodec;
 use super::double_codec::DoubleCodec;
 use super::timestamp_codec::TimestampCodec;
-use crate::common::encoding::{
-    try_read_byte_slice, try_read_f64_le, try_read_signed_varint, try_read_u8, try_read_uvarint,
-    write_byte_slice, write_f64_le, write_signed_varint, write_u8, write_uvarint,
-};
-use crate::common::rdb::{rdb_load_len, rdb_load_u8, rdb_load_usize, rdb_save_u8, rdb_save_usize};
+use crate::common::encoding::{try_read_uvarint, write_uvarint};
+use crate::common::rdb::{RdbSerializable, rdb_load_usize, rdb_save_usize};
 use crate::common::{SAMPLE_SIZE, Sample, Timestamp};
 use crate::config::DEFAULT_CHUNK_SIZE_BYTES;
 use crate::error::{TsdbError, TsdbResult};
-use crate::series::chunks::chunk::{Chunk, ChunkOps, MAX_CHUNK_SIZE, MIN_SAMPLES_FOR_BPS_ESTIMATE};
+use crate::series::chunks::chunk::{Chunk, ChunkOps, MIN_SAMPLES_FOR_BPS_ESTIMATE};
 use crate::series::{DuplicatePolicy, SampleAddResult};
 use valkey_module::digest::Digest;
-use valkey_module::{RedisModuleIO, ValkeyError, ValkeyResult, raw};
+use valkey_module::{RedisModuleIO, ValkeyResult};
 
 /// Appends buffered before the block is re-encoded.
 ///
 /// Every flush re-encodes the whole block, so this trades write amplification against how
 /// much of the chunk is left sitting uncompressed between flushes.
 pub const DEFAULT_APPEND_BUFFER_SIZE: usize = 128;
-
-/// Tag bytes for the pending writes carried alongside the encoded block.
-const PENDING_UPDATE: u8 = 1;
-const PENDING_TOMBSTONE: u8 = 2;
 
 /// A chunk whose samples are stored as two independently compressed columns.
 ///
@@ -165,50 +158,7 @@ where
         }
         Ok(())
     }
-
-    fn serialize_pending(&self, dest: &mut Vec<u8>) {
-        let pending = self.adapter.pending();
-        write_uvarint(dest, pending.len() as u64);
-        for (timestamp, operation) in pending {
-            write_signed_varint(dest, *timestamp);
-            match operation {
-                DeltaOp::Update(value) => {
-                    write_u8(dest, PENDING_UPDATE);
-                    write_f64_le(dest, *value);
-                }
-                DeltaOp::Tombstone => write_u8(dest, PENDING_TOMBSTONE),
-            }
-        }
-    }
-
-    fn deserialize_pending(buf: &mut &[u8]) -> TsdbResult<Vec<(Timestamp, DeltaOp)>> {
-        let count = try_read_uvarint(buf).map_err(|_| TsdbError::ChunkDecoding)? as usize;
-        if count > MAX_PENDING_WRITES {
-            return Err(TsdbError::ChunkDecoding);
-        }
-
-        let mut pending = Vec::with_capacity(count);
-        for _ in 0..count {
-            let timestamp = try_read_signed_varint(buf).map_err(|_| TsdbError::ChunkDecoding)?;
-            let operation = match try_read_u8(buf).map_err(|_| TsdbError::ChunkDecoding)? {
-                PENDING_UPDATE => {
-                    DeltaOp::Update(try_read_f64_le(buf).map_err(|_| TsdbError::ChunkDecoding)?)
-                }
-                PENDING_TOMBSTONE => DeltaOp::Tombstone,
-                _ => return Err(TsdbError::ChunkDecoding),
-            };
-            pending.push((timestamp, operation));
-        }
-        Ok(pending)
-    }
 }
-
-/// Upper bound on the pending writes a serialized chunk may declare.
-///
-/// The buffer flushes at `APPEND_BUFFER_SIZE` appends, but interior deletes tombstone
-/// without flushing, so the live bound is the chunk's own sample budget rather than the
-/// append threshold. This only exists to keep a corrupt length from driving an allocation.
-const MAX_PENDING_WRITES: usize = MAX_CHUNK_SIZE / SAMPLE_SIZE;
 
 impl<D, const APPEND_BUFFER_SIZE: usize, T> ChunkOps for BlockChunk<D, APPEND_BUFFER_SIZE, T>
 where
@@ -320,80 +270,24 @@ where
 
     fn save_rdb(&self, rdb: *mut RedisModuleIO) {
         rdb_save_usize(rdb, self.max_size);
-        raw::save_slice(rdb, self.adapter.encoded_timestamps());
-        raw::save_slice(rdb, self.adapter.encoded_values());
-
-        let pending = self.adapter.pending();
-        rdb_save_usize(rdb, pending.len());
-        for (timestamp, operation) in pending {
-            raw::save_signed(rdb, *timestamp);
-            match operation {
-                DeltaOp::Update(value) => {
-                    rdb_save_u8(rdb, PENDING_UPDATE);
-                    raw::save_double(rdb, *value);
-                }
-                DeltaOp::Tombstone => rdb_save_u8(rdb, PENDING_TOMBSTONE),
-            }
-        }
+        self.adapter.rdb_save(rdb);
     }
 
     fn load_rdb(rdb: *mut RedisModuleIO, _enc_ver: i32) -> ValkeyResult<Self> {
         let max_size = rdb_load_usize(rdb)?;
-        let encoded_timestamps = raw::load_string_buffer(rdb)?.as_ref().to_vec();
-        let encoded_values = raw::load_string_buffer(rdb)?.as_ref().to_vec();
-
-        let count = rdb_load_len(rdb, MAX_PENDING_WRITES)?;
-        let mut pending = Vec::with_capacity(count);
-        for _ in 0..count {
-            let timestamp = raw::load_signed(rdb)?;
-            let operation = match rdb_load_u8(rdb)? {
-                PENDING_UPDATE => DeltaOp::Update(raw::load_double(rdb)?),
-                PENDING_TOMBSTONE => DeltaOp::Tombstone,
-                tag => {
-                    return Err(ValkeyError::String(format!(
-                        "TSDB: invalid pending write tag in block chunk: {tag}"
-                    )));
-                }
-            };
-            pending.push((timestamp, operation));
-        }
-
-        let adapter = BlockChunkAdapter::from_parts(
-            D::default(),
-            T::default(),
-            encoded_timestamps,
-            encoded_values,
-            pending,
-        )
-        .map_err(|e| ValkeyError::String(format!("TSDB: cannot load block chunk: {e}")))?;
+        let adapter = BlockChunkAdapter::rdb_load(rdb)?;
         Ok(Self { adapter, max_size })
     }
 
     fn serialize(&self, dest: &mut Vec<u8>) {
         write_uvarint(dest, self.max_size as u64);
-        write_byte_slice(dest, self.adapter.encoded_timestamps());
-        write_byte_slice(dest, self.adapter.encoded_values());
-        self.serialize_pending(dest);
+        self.adapter.serialize(dest);
     }
 
     fn deserialize(buf: &[u8]) -> TsdbResult<Self> {
         let mut buf = buf;
         let max_size = try_read_uvarint(&mut buf).map_err(|_| TsdbError::ChunkDecoding)? as usize;
-        let encoded_timestamps = try_read_byte_slice(&mut buf)
-            .map_err(|_| TsdbError::ChunkDecoding)?
-            .to_vec();
-        let encoded_values = try_read_byte_slice(&mut buf)
-            .map_err(|_| TsdbError::ChunkDecoding)?
-            .to_vec();
-        let pending = Self::deserialize_pending(&mut buf)?;
-
-        let adapter = BlockChunkAdapter::from_parts(
-            D::default(),
-            T::default(),
-            encoded_timestamps,
-            encoded_values,
-            pending,
-        )?;
+        let adapter = BlockChunkAdapter::deserialize(buf)?;
         Ok(Self { adapter, max_size })
     }
 
@@ -415,8 +309,8 @@ where
 mod tests {
     use super::BlockChunk;
     use crate::common::Sample;
-    use crate::series::chunks::block::test_codecs::RawDoubleCodec;
     use crate::series::chunks::block::timestamp_codec::DeltaBitpackCodec;
+    use crate::series::chunks::block::test_codecs::RawDoubleCodec;
     use crate::series::chunks::chunk::{Chunk, ChunkOps};
     use crate::series::{DuplicatePolicy, SampleAddResult};
 
