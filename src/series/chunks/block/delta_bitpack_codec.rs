@@ -7,7 +7,7 @@ use std::fmt::Debug;
 ///
 /// Timestamps are assumed to be monotonically increasing. That makes each gap
 /// unsigned, so this codec needs neither delta-of-delta state nor ZigZag encoding.
-#[derive(Clone, Debug, Default, GetSize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, GetSize)]
 pub struct DeltaBitpackCodec;
 
 impl DeltaBitpackCodec {

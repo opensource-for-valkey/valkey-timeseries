@@ -6,6 +6,14 @@ pub enum SampleIter<'a> {
     Slice(std::slice::Iter<'a, Sample>),
     Gorilla(GorillaChunkIterator<'a>),
     Chimp(ChimpChunkIterator<'a>),
+    /// A chunk whose iterator type cannot be named here.
+    ///
+    /// A [`BlockChunk`](crate::series::chunks::BlockChunk) composes an iterator out of its
+    /// two column codecs, so the type depends on both - and they are type parameters this
+    /// enum does not carry. Boxing keeps the read lazy, which is the whole point of the
+    /// block layer's paged decode, for a virtual call per sample on a path that was
+    /// already doing codec work per sample.
+    Boxed(Box<dyn Iterator<Item = Sample> + 'a>),
     #[default]
     Empty,
 }
@@ -25,6 +33,7 @@ impl Iterator for SampleIter<'_> {
             SampleIter::Slice(slice) => slice.next().copied(),
             SampleIter::Gorilla(iter) => iter.next(),
             SampleIter::Chimp(iter) => iter.next(),
+            SampleIter::Boxed(iter) => iter.next(),
             SampleIter::Empty => None,
         }
     }
@@ -34,6 +43,7 @@ impl Iterator for SampleIter<'_> {
             SampleIter::Slice(slice) => slice.size_hint(),
             SampleIter::Gorilla(iter) => iter.size_hint(),
             SampleIter::Chimp(iter) => iter.size_hint(),
+            SampleIter::Boxed(iter) => iter.size_hint(),
             SampleIter::Empty => (0, Some(0)),
         }
     }
@@ -49,6 +59,7 @@ impl Iterator for SampleIter<'_> {
             SampleIter::Slice(slice) => slice.copied().fold(init, f),
             SampleIter::Gorilla(iter) => iter.fold(init, f),
             SampleIter::Chimp(iter) => iter.fold(init, f),
+            SampleIter::Boxed(iter) => iter.fold(init, f),
             SampleIter::Empty => init,
         }
     }

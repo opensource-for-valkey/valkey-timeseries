@@ -86,10 +86,11 @@ const ALL_BUCKET_TIMESTAMPS: [BucketTimestamp; 3] = [
     BucketTimestamp::Mid,
 ];
 
-const ALL_CHUNK_ENCODINGS: [ChunkEncoding; 3] = [
+const ALL_CHUNK_ENCODINGS: [ChunkEncoding; 4] = [
     ChunkEncoding::Uncompressed,
     ChunkEncoding::Gorilla,
     ChunkEncoding::Chimp,
+    ChunkEncoding::Alp,
 ];
 
 // ---------------------------------------------------------------------------
@@ -229,6 +230,7 @@ fn test_compression_and_bucket_timestamp_wire_numbers_are_pinned() {
         (ChunkEncoding::Uncompressed, 1),
         (ChunkEncoding::Gorilla, 2),
         (ChunkEncoding::Chimp, 3),
+        (ChunkEncoding::Alp, 4),
     ] {
         let wire: FanoutChunkEncoding = local.into();
         assert_eq!(wire as i32, number, "{local:?} must encode as {number}");

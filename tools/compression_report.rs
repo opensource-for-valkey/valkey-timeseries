@@ -63,11 +63,12 @@ fn encode_matrix_chunk_sizes(key: &DatasetKey) -> Vec<usize> {
     }
 }
 
-fn encodings() -> [ChunkEncoding; 3] {
+fn encodings() -> [ChunkEncoding; 4] {
     [
         ChunkEncoding::Uncompressed,
         ChunkEncoding::Gorilla,
         ChunkEncoding::Chimp,
+        ChunkEncoding::Alp,
     ]
 }
 

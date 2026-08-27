@@ -1,6 +1,6 @@
 # Chunk Encoding Guide
 
-This document describes the three time-series chunk encodings available in
+This document describes the four time-series chunk encodings available in
 valkey-timeseries, their algorithms, performance characteristics, and a selection
 rubric for choosing the right encoding based on your data.
 
@@ -29,10 +29,17 @@ builds is not supported.
 | **Uncompressed** | 1 | — | None (16 B/sample) | High-throughput ingest, heavy backfill, very short series |
 | **Gorilla** | 2 | Facebook Gorilla (2015) | XOR + delta-of-delta | Repetitive data (constants, flags, discrete sets, integer counters); fastest encode |
 | **Chimp** | 3 (default) | Chimp + ELF| ELF erasure + Chimp XOR | Decimal-quantized data, unknown workloads; fastest decode |
+| **ALP** | 4 | ALP (SIGMOD 2024) | Columnar: decimal factoring + bit-packing | Decimal-quantized data in **large** chunks; column scans |
+
+The first three are *streaming* encodings: each sample compresses against the one
+before it, and a chunk is a single bitstream. ALP is a *columnar* encoding —
+timestamps and values are compressed as two separate blocks, and writes buffer
+until a block rebuild. That difference is what its entries below are about; see
+[Streaming vs columnar](#streaming-vs-columnar).
 
 The default encoding is **Chimp**, but it can be changed at runtime via the
-`ts-encoding` Valkey config parameter (`CHIMP`, `GORILLA`, or `UNCOMPRESSED`).
-The alias `COMPRESSED` maps to the current default (Chimp).
+`ts-encoding` Valkey config parameter (`CHIMP`, `GORILLA`, `ALP`, or
+`UNCOMPRESSED`). The alias `COMPRESSED` maps to the current default (Chimp).
 
 The default chunk size is **4,096 bytes** (configurable via `ts-chunk-size`,
 range 64 B – 1 MiB, must be a multiple of 8).
@@ -342,6 +349,93 @@ escapes each cost one bit more than they did (38 and 70, from 37 and 69). Becaus
 
 ---
 
+### 4. ALP
+
+**Algorithm:** ALP (Adaptive Lossless floating-Point, Afroozeh/Kuffo/Boncz,
+SIGMOD 2024), applied to the value column, with miniblock frame-of-reference
+over the timestamp column.
+
+**Value encoding — decimal factoring:** ALP recognizes that a real measurement is
+usually a decimal with a handful of significant digits. It finds a shared decimal
+exponent `e` for a vector of values and stores each as the integer `i` where
+`value == i * 10^-e`, bit-packed to the width the vector actually needs. Values
+that do not factor cleanly are patched in as exceptions. A vector of full-mantissa
+noise falls back to **ALP_rd**, which splits the bit pattern instead of factoring
+it.
+
+Like Chimp's ELF layer, this targets the IEEE 754 artifacts in quantized data —
+but it removes them by not storing a float at all, rather than by erasing bits
+from one. The encoding is bit-exact either way: NaN payloads, `-0.0`, infinities
+and subnormals all round-trip.
+
+**Timestamp encoding — miniblock frame of reference:** deltas are grouped into
+miniblocks and each miniblock is stored against its own minimum, at the bit width
+that miniblock needs. A steady cadence collapses to near-nothing; a single outage
+widens only the miniblock that contains it, not the whole column.
+
+**Key characteristics:**
+- **Block-oriented, not streaming.** Neither codec can encode a sample in place, so
+  the chunk buffers appends and rebuilds both columns on flush. A write past the
+  last timestamp is a buffer insert; a write *into* the encoded region either waits
+  in the buffer (under `KeepLast`, the default) or rebuilds the block
+- **Two independent columns.** A range scan that only needs timestamps decodes only
+  the timestamp block
+- **Fixed cost per block and per 1,024-value vector**, which is the whole story of
+  when to use it
+
+**Strengths:**
+- Ratio climbs steeply with chunk size, because the per-block and per-vector
+  overhead amortizes. On 3-decimal data at a 1 s cadence, measured against raw
+  samples: ~1.3× at 1 KiB, ~8× at the 4 KiB default, ~11.5× at 64 KiB
+- Values and timestamps compress independently, so neither column's shape drags the
+  other down
+
+**Weaknesses:**
+- **Needs a large chunk to pay for itself.** Below roughly 1 KiB the fixed cost
+  swamps the gain and the streaming encodings win outright
+- No interior seek point: a value's width depends on its vector's exponent and
+  exception list, so the value column decodes all-or-nothing rather than
+  incrementally. (The timestamp column does not have this property, and reads that
+  only need timestamps exploit that)
+- An out-of-order write that the duplicate policy cannot settle on its own re-encodes
+  both columns, where the append buffer would otherwise have absorbed it
+
+**When to use:**
+- Decimal-quantized data **and** a chunk budget of 16 KiB or more — this is where
+  ALP's amortization has room to work
+- Workloads dominated by large scans rather than point reads
+
+> **Not yet measured against the others.** ALP is absent from the rubric tables
+> and the summary figures below: those come from
+> `benches/baselines/compression_baseline.csv`, which has not been regenerated
+> since ALP was added. The ratios quoted above come from the encoding's own tests
+> (`src/series/chunks/alp/alp_chunk.rs`) on a different generator configuration
+> and are **not** comparable to the per-workload numbers in the tables. Run
+> `tools/compression_report.sh --save-baseline` to produce comparable rows, then
+> update the tables and this note.
+
+---
+
+### Streaming vs columnar
+
+The three XOR-family encodings and ALP differ in more than their compressors, and
+the difference shows up in operational behavior:
+
+| | Uncompressed / Gorilla / Chimp | ALP |
+|---|---|---|
+| Layout | one bitstream per chunk | two independent column blocks |
+| Append | encode in place | buffer, then rebuild on flush |
+| Out-of-order write | decode + re-encode the chunk | buffer it, or rebuild both columns |
+| Reported size | bytes written | encoded columns + the uncompressed append buffer |
+| Ratio vs chunk size | roughly flat | climbs steeply |
+
+The practical consequence is that **ALP's ratio is a function of the chunk budget
+in a way the others' are not.** Comparing encodings at a single chunk size will
+mislead you about ALP in both directions: it looks bad at 1 KiB and good at 64 KiB
+for reasons that have nothing to do with your data.
+
+---
+
 ## Selection Rubric
 
 ### Rule 0: quantization dominates everything else
@@ -466,11 +560,11 @@ unless the data-type table above points elsewhere.
 
 ## Configuration
 
-| Parameter | Valkey Config | Default |
-|---|---|---|
-| Encoding | `ts-encoding` | `CHIMP` |
-| Chunk size | `ts-chunk-size` | `4096` (4 KiB) |
-| Duplicate policy | `ts-duplicate-policy` | `BLOCK` |
+| Parameter | Valkey Config | Default | Accepted values |
+|---|---|---|---|
+| Encoding | `ts-encoding` | `CHIMP` | `UNCOMPRESSED`, `GORILLA`, `CHIMP`, `ALP`, `COMPRESSED` |
+| Chunk size | `ts-chunk-size` | `4096` (4 KiB) | 64 B – 1 MiB, multiple of 8 |
+| Duplicate policy | `ts-duplicate-policy` | `BLOCK` | `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`, `SUM` |
 
 Per-series override: `TS.CREATE` and `TS.ALTER` accept `ENCODING` and
 `CHUNK_SIZE` arguments to override the global defaults for individual
@@ -586,6 +680,10 @@ collection agents report at".
   Compression for Time Series Databases." *PVLDB*, 2022.
 - **ELF:** Li, R., et al. "ELF: Erasing-based Lossless Floating-Point
   Compression." *PVLDB*, 2023.
+- **ALP:** Afroozeh, A., Kuffo, L., Boncz, P. "ALP: Adaptive Lossless
+  floating-Point Compression." *SIGMOD*, 2024.
 - Implementation credits in source: `src/series/chunks/gorilla/` (ported from
   SINTEF/rusty-chunkenc), `src/series/chunks/chimp/` (ported from
-  gr.aueb.delorean.chimp + org.urbcomp.startdb.compress.elf).
+  gr.aueb.delorean.chimp + org.urbcomp.startdb.compress.elf),
+  `src/series/chunks/alp/` (value codec from the `entropack-alp` crate; timestamp
+  codec and chunk layer in `src/series/chunks/block/`).
