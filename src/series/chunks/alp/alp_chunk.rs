@@ -115,15 +115,15 @@ mod tests {
         let (mut chunk, samples) = filled(200);
         let target = samples[50];
 
-        assert_eq!(
-            chunk
+        assert!(
+            !chunk
                 .upsert_sample(
                     Sample::new(target.timestamp, 42.5),
                     DuplicatePolicy::KeepLast
                 )
-                .unwrap(),
-            samples.len()
+                .unwrap()
         );
+        assert_eq!(chunk.len(), samples.len());
         assert_eq!(
             chunk.get_range(target.timestamp, target.timestamp).unwrap(),
             [Sample::new(target.timestamp, 42.5)]

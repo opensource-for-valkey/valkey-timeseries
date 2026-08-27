@@ -14,7 +14,9 @@
 use super::BlockChunk;
 use crate::common::rdb::RdbSerializable;
 use crate::common::{SAMPLE_SIZE, Sample, Timestamp};
+use crate::common::logging::log_warning;
 use crate::error::TsdbResult;
+use crate::iterators::SampleIter;
 use crate::series::chunks::block::types::{DoubleCodec, TimestampCodec};
 use crate::series::chunks::chunk::{Chunk, ChunkOps, MIN_SAMPLES_FOR_BPS_ESTIMATE};
 use crate::series::{DuplicatePolicy, SampleAddResult};
@@ -41,6 +43,10 @@ where
     D: DoubleCodec,
     T: TimestampCodec,
 {
+    fn range_iter(&self, start: Timestamp, end: Timestamp) -> SampleIter<'_> {
+        SampleIter::Boxed(block_iter(BlockChunk::range_iter(self, start, end)))
+    }
+
     fn first_timestamp(&self) -> Timestamp {
         self.first_timestamp_opt().unwrap_or(0)
     }
@@ -82,10 +88,11 @@ where
         BlockChunk::get_range(self, start, end)
     }
 
-    fn upsert_sample(&mut self, sample: Sample, dp_policy: DuplicatePolicy) -> TsdbResult<usize> {
+    fn upsert_sample(&mut self, sample: Sample, dp_policy: DuplicatePolicy) -> TsdbResult<bool> {
+        let before = self.len();
         self.upsert_sample_inner(sample, dp_policy)?;
         self.flush_if_buffer_is_costly()?;
-        Ok(self.len())
+        Ok(self.len() > before)
     }
 
     fn merge_samples(
@@ -122,6 +129,24 @@ where
 
     fn set_data(&mut self, samples: &[Sample]) -> TsdbResult<()> {
         BlockChunk::set_data(self, samples)
+    }
+}
+
+/// Adapts the chunk's fallible iterator to the read paths, which hand back an iterator
+/// rather than a result.
+///
+/// Only a corrupt payload gets here - the block codecs validate their buffer up front, and
+/// everything past that point decodes infallibly. There is nothing useful to return but an
+/// empty read, so the failure goes to the log rather than passing silently.
+fn block_iter<'a>(
+    decoded: TsdbResult<impl Iterator<Item = Sample> + 'a>,
+) -> Box<dyn Iterator<Item = Sample> + 'a> {
+    match decoded {
+        Ok(iter) => Box::new(iter),
+        Err(_) => {
+            log_warning("TSDB: could not decode a block chunk; reading it as empty");
+            Box::new(std::iter::empty())
+        }
     }
 }
 
@@ -256,22 +281,22 @@ mod chunk_tests {
     }
 
     #[test]
-    fn upsert_reports_the_resulting_sample_count() {
+    fn upsert_reports_whether_the_chunk_grew() {
         let mut chunk = filled(5);
 
         // Overwriting an existing timestamp leaves the count alone; a new one raises it.
-        assert_eq!(
-            chunk
+        assert!(
+            !chunk
                 .upsert_sample(Sample::new(30, 99.0), DuplicatePolicy::KeepLast)
-                .unwrap(),
-            5
+                .unwrap()
         );
-        assert_eq!(
+        assert_eq!(chunk.len(), 5);
+        assert!(
             chunk
                 .upsert_sample(Sample::new(35, 7.0), DuplicatePolicy::KeepLast)
-                .unwrap(),
-            6
+                .unwrap()
         );
+        assert_eq!(chunk.len(), 6);
 
         assert_eq!(chunk.len(), 6);
         assert_eq!(

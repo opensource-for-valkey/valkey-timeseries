@@ -13,7 +13,7 @@ use entropack_alp::{Compressed, compress, decompress};
 use get_size2::GetSize;
 
 /// [`DoubleCodec`] over [`entropack_alp`]'s ALPF wire format.
-#[derive(Clone, Debug, Default, GetSize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, GetSize)]
 pub struct AlpCodec;
 
 impl AlpCodec {

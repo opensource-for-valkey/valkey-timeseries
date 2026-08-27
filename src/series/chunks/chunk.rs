@@ -40,6 +40,7 @@ pub enum ChunkEncoding {
     Gorilla = 2,
     #[default]
     Chimp = 3,
+    Alp = 4,
 }
 
 impl ChunkEncoding {
@@ -48,6 +49,7 @@ impl ChunkEncoding {
             ChunkEncoding::Uncompressed => "uncompressed",
             ChunkEncoding::Gorilla => "gorilla",
             ChunkEncoding::Chimp => "chimp",
+            ChunkEncoding::Alp => "alp",
         }
     }
 
@@ -69,6 +71,7 @@ impl TryFrom<u8> for ChunkEncoding {
             1 => Ok(ChunkEncoding::Uncompressed),
             2 => Ok(ChunkEncoding::Gorilla),
             3 => Ok(ChunkEncoding::Chimp),
+            4 => Ok(ChunkEncoding::Alp),
             _ => Err(ValkeyError::Str(error_consts::INVALID_CHUNK_ENCODING)),
         }
     }
@@ -100,6 +103,7 @@ fn parse_encoding(encoding: &str) -> Option<ChunkEncoding> {
         "uncompressed" => Some(ChunkEncoding::Uncompressed),
         "gorilla" => Some(ChunkEncoding::Gorilla),
         "chimp" => Some(ChunkEncoding::Chimp),
+        "alp" => Some(ChunkEncoding::Alp),
         _ => None
     )
 }
@@ -266,6 +270,7 @@ mod tests {
             ChunkEncoding::Uncompressed,
             ChunkEncoding::Gorilla,
             ChunkEncoding::Chimp,
+            ChunkEncoding::Alp,
         ];
 
         for &enc in &encodings {
@@ -277,8 +282,8 @@ mod tests {
 
     #[test]
     fn chunk_encoding_invalid_u8_returns_err() {
-        // The defined discriminants are contiguous over 1..=3; everything else is invalid.
-        for invalid in [0u8, 4u8, 5u8, 255u8] {
+        // The defined discriminants are contiguous over 1..=4; everything else is invalid.
+        for invalid in [0u8, 5u8, 6u8, 255u8] {
             assert!(
                 ChunkEncoding::try_from(invalid).is_err(),
                 "byte {invalid} should not decode to an encoding"

@@ -23,11 +23,12 @@ const SCAN_WORKLOADS: &[ValueWorkload] = &[
     ValueWorkload::Discrete,
 ];
 
-fn encodings() -> [ChunkEncoding; 3] {
+fn encodings() -> [ChunkEncoding; 4] {
     [
         ChunkEncoding::Uncompressed,
         ChunkEncoding::Gorilla,
         ChunkEncoding::Chimp,
+        ChunkEncoding::Alp,
     ]
 }
 

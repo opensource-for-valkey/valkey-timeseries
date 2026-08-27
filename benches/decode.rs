@@ -9,11 +9,12 @@ use support::{
     build_chunk, chunk_size_id,
 };
 
-fn encodings() -> [ChunkEncoding; 3] {
+fn encodings() -> [ChunkEncoding; 4] {
     [
         ChunkEncoding::Uncompressed,
         ChunkEncoding::Gorilla,
         ChunkEncoding::Chimp,
+        ChunkEncoding::Alp,
     ]
 }
 

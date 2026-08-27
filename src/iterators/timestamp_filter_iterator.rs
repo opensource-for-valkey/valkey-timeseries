@@ -487,7 +487,7 @@ mod tests {
             match &mut forged {
                 TimeSeriesChunk::Gorilla(c) => c.encoder.num_samples = 1 << 60,
                 TimeSeriesChunk::Chimp(c) => *c.encoder.header_mut_for_test().0 = 1 << 60,
-                TimeSeriesChunk::Uncompressed(_) => unreachable!(),
+                _ => unreachable!(),
             }
             let tail = TimeSeriesChunk::Uncompressed(UncompressedChunk::from_vec(vec![
                 s(30_000, 2.0),
