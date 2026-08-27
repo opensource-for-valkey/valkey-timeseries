@@ -8,8 +8,7 @@
 
 use super::block_adapter::BlockChunkAdapter;
 use super::delta_for_codec::DeltaForCodec;
-use super::double_codec::DoubleCodec;
-use super::timestamp_codec::TimestampCodec;
+use super::types::{DoubleCodec, TimestampCodec};
 use crate::common::encoding::{try_read_uvarint, write_uvarint};
 use crate::common::rdb::{RdbSerializable, rdb_load_usize, rdb_save_usize};
 use crate::common::{SAMPLE_SIZE, Sample, Timestamp};
@@ -309,7 +308,7 @@ where
 mod tests {
     use super::BlockChunk;
     use crate::common::Sample;
-    use crate::series::chunks::block::timestamp_codec::DeltaBitpackCodec;
+    use crate::series::chunks::block::delta_bitpack_codec::DeltaBitpackCodec;
     use crate::series::chunks::block::test_codecs::RawDoubleCodec;
     use crate::series::chunks::chunk::{Chunk, ChunkOps};
     use crate::series::{DuplicatePolicy, SampleAddResult};

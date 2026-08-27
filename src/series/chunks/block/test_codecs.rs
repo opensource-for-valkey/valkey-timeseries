@@ -3,8 +3,9 @@
 //! They store raw little-endian bytes, so a failing test points at the adapter or the
 //! chunk rather than at a lossy or approximate compressor.
 
-use super::double_codec::{BlockMetadata, CodecError, DoubleCodec};
-use super::timestamp_codec::{TimestampBlockMetadata, TimestampCodec};
+use super::types::{
+    BlockMetadata, CodecError, DoubleCodec, TimestampBlockMetadata, TimestampCodec,
+};
 use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
