@@ -224,3 +224,60 @@ impl DoubleCodec for PagedDoubleCodec {
         RawDoubleCodec.decompress(src, dst)
     }
 }
+
+/// A timestamp codec that counts how many timestamps a read decoded.
+///
+/// The payload is [`RawTimestampCodec`]'s; the counter is what lets a test show that a
+/// batch of plain appends never looks at the encoded column at all.
+#[derive(Clone, Debug)]
+pub(crate) struct CountingTimestampCodec {
+    decoded: Arc<AtomicUsize>,
+}
+
+impl CountingTimestampCodec {
+    pub(crate) fn new(decoded: Arc<AtomicUsize>) -> Self {
+        Self { decoded }
+    }
+}
+
+pub(crate) struct CountingTimestampIterator<'a> {
+    inner: RawTimestampIterator<'a>,
+    decoded: &'a AtomicUsize,
+}
+
+impl Iterator for CountingTimestampIterator<'_> {
+    type Item = i64;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let timestamp = self.inner.next()?;
+        self.decoded.fetch_add(1, Ordering::Relaxed);
+        Some(timestamp)
+    }
+}
+
+impl TimestampCodec for CountingTimestampCodec {
+    type Iterator<'a> = CountingTimestampIterator<'a>;
+
+    fn codec_id(&self) -> &'static str {
+        "COUNTING"
+    }
+
+    fn compress(
+        &self,
+        timestamps: &[i64],
+        dst: &mut Vec<u8>,
+    ) -> Result<TimestampBlockMetadata, CodecError> {
+        RawTimestampCodec.compress(timestamps, dst)
+    }
+
+    fn iter<'a>(&'a self, src: &'a [u8]) -> Result<Self::Iterator<'a>, CodecError> {
+        Ok(CountingTimestampIterator {
+            inner: RawTimestampCodec.iter(src)?,
+            decoded: &self.decoded,
+        })
+    }
+
+    fn decompress(&self, src: &[u8], dst: &mut [i64]) -> Result<(), CodecError> {
+        RawTimestampCodec.decompress(src, dst)
+    }
+}
