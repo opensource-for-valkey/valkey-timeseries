@@ -8,6 +8,7 @@ mod gorilla;
 #[cfg(test)]
 mod load_validation_tests;
 mod merge;
+mod pco;
 #[cfg(test)]
 mod proptest_roundtrip;
 mod range_iter;
@@ -29,6 +30,7 @@ pub use chunk::*;
 pub use gorilla::*;
 pub(crate) use merge::*;
 pub use range_iter::*;
+pub use pco::*;
 pub use serialization::*;
 pub use timeseries_chunk::*;
 pub use uncompressed::*;

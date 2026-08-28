@@ -124,6 +124,7 @@ enum CompressionType {
   COMPRESSION_TYPE_GORILLA = 2;
   COMPRESSION_TYPE_CHIMP = 3;
   COMPRESSION_TYPE_ALP = 4;
+  COMPRESSION_TYPE_PCO = 5;
 }
 
 message SampleData {

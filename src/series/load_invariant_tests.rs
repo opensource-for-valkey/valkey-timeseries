@@ -79,6 +79,7 @@ fn assert_loadable(ts: &TimeSeries) {
             TimeSeriesChunk::Gorilla(c) => c.check_header().and_then(|_| c.verify_stream()),
             TimeSeriesChunk::Chimp(c) => c.check_header().and_then(|_| c.verify_stream()),
             TimeSeriesChunk::Alp(c) => c.verify_stream(),
+            TimeSeriesChunk::Pco(c) => c.verify_stream(),
         };
         if let Err(e) = checked {
             panic!("chunk {i} of {} rejected: {e}", ts.chunks.len());
@@ -101,7 +102,7 @@ fn assert_reload_then_append_verifies(i: usize, chunk: &TimeSeriesChunk) {
         .unwrap_or_else(|e| panic!("chunk {i}: does not load back: {e}"));
     assert!(loaded == *chunk, "chunk {i}: changed by a save and load");
     match &mut loaded {
-        TimeSeriesChunk::Uncompressed(_) | TimeSeriesChunk::Alp(_) => {}
+        TimeSeriesChunk::Uncompressed(_) | TimeSeriesChunk::Alp(_) | TimeSeriesChunk::Pco(_) => {}
         TimeSeriesChunk::Gorilla(c) => append_and_verify(i, c),
         TimeSeriesChunk::Chimp(c) => append_and_verify(i, c),
     }
@@ -410,6 +411,7 @@ fn set_budget(chunk: &mut TimeSeriesChunk, max_size: usize) {
         TimeSeriesChunk::Gorilla(c) => c.max_size = max_size,
         TimeSeriesChunk::Chimp(c) => c.max_size = max_size,
         TimeSeriesChunk::Alp(c) => c.clamp_max_size(max_size),
+        TimeSeriesChunk::Pco(c) => c.clamp_max_size(max_size),
     }
 }
 

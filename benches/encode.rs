@@ -18,12 +18,13 @@ fn bench_chunk_sizes(key: support::DatasetKey) -> Vec<usize> {
     }
 }
 
-fn encodings() -> [ChunkEncoding; 4] {
+fn encodings() -> [ChunkEncoding; 5] {
     [
         ChunkEncoding::Uncompressed,
         ChunkEncoding::Gorilla,
         ChunkEncoding::Chimp,
         ChunkEncoding::Alp,
+        ChunkEncoding::Pco,
     ]
 }
 

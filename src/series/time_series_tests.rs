@@ -20,11 +20,12 @@ mod tests {
     /// what was written, and the whole thing survives being written out and read in.
     #[test]
     fn every_encoding_ingests_queries_and_round_trips() {
-        const ENCODINGS: [ChunkEncoding; 4] = [
+        const ENCODINGS: [ChunkEncoding; 5] = [
             ChunkEncoding::Uncompressed,
             ChunkEncoding::Gorilla,
             ChunkEncoding::Chimp,
             ChunkEncoding::Alp,
+            ChunkEncoding::Pco,
         ];
 
         // Enough samples, at a small enough chunk size, to spill past one chunk.
