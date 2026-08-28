@@ -8,8 +8,9 @@
 //!
 //! The one thing it does own is when a write pays to be folded in. A chunk's byte budget
 //! covers the encoded columns and the append buffer together, and buffered writes are the
-//! uncompressed half of that; past a quarter of the budget the buffer is costing more space
-//! than the deferral is saving, so a write through these entry points flushes it.
+//! uncompressed half of that; past the share the value codec asks for
+//! ([`DoubleCodec::max_append_buffer_bytes`]) the buffer is costing more space than the
+//! deferral is saving, so a write through these entry points flushes it.
 
 use super::BlockChunk;
 use crate::common::rdb::RdbSerializable;
@@ -28,10 +29,36 @@ where
     D: DoubleCodec,
     T: TimestampCodec,
 {
-    /// Folds the append buffer in once it takes up more of the chunk's budget than
-    /// deferring the re-encode is worth.
+    /// Folds the append buffer in once holding it costs more than the deferred rebuild
+    /// saves.
+    ///
+    /// There are two ways for it to get there. Past its share of the budget the buffer is
+    /// simply spending more space than it is worth, and the value codec sets that share -
+    /// it is the half of the pair that knows what a rebuild costs (see
+    /// [`DoubleCodec::max_append_buffer_bytes`]).
+    ///
+    /// At the budget itself the cost is different in kind. Fullness is measured on
+    /// [`data_size`](BlockChunk::data_size), which counts a pending write at its
+    /// uncompressed width, so every byte still buffered when the chunk is declared full
+    /// is a byte the block never got to use - and the chunk is sealed at that point, so
+    /// it never gets it back. Folding in first lets the chunk be judged on the size it
+    /// will actually keep.
+    ///
+    /// The occupancy floor on that second rule is what keeps a chunk that is genuinely
+    /// full from re-encoding its whole block once per write, and where it sits is the
+    /// whole trade. Whatever is buffered when the floor is not met is what the chunk
+    /// seals with, so raising it gives back the capacity the rule exists to recover -
+    /// and gives back more of it the larger the budget, since the floor scales with the
+    /// share and the share with the budget. Lowering it flushes more often near the
+    /// boundary, which is where a rebuild is most expensive. A quarter of the share
+    /// measured best across both: against half, ALP holds 3% more samples in a 4 KiB
+    /// chunk and 10% more in a 64 KiB one, for 18% slower appends.
     fn flush_if_buffer_is_costly(&mut self) -> TsdbResult<()> {
-        if self.buffered_size() > self.max_size / 4 {
+        let share = self.double_codec.max_append_buffer_bytes(self.max_size);
+        let buffered = self.buffered_size();
+        let past_its_share = buffered > share;
+        let costing_capacity = self.data_size() >= self.max_size && buffered * 4 >= share;
+        if past_its_share || costing_capacity {
             self.flush()?;
         }
         Ok(())

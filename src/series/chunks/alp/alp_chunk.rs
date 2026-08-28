@@ -15,11 +15,17 @@ use crate::series::chunks::block::BlockChunk;
 ///
 /// A pending write is one uncompressed entry, roughly the size of the sample it stands
 /// for, and it counts against the chunk's byte budget until it is folded in - so the
-/// buffer trades effective chunk capacity for rebuilds avoided. 64 is a middle setting at
-/// the 4 KiB default chunk size; [`BlockChunk`] independently caps the buffer at a
-/// fraction of the byte budget, so a small chunk flushes early rather than filling up
-/// with pending writes.
-pub const ALP_APPEND_BUFFER_SIZE: usize = 64;
+/// buffer trades effective chunk capacity for rebuilds avoided. That trade is priced in
+/// bytes and [`AlpCodec`]'s `max_append_buffer_bytes` is where ALP prices it; this count
+/// is the second, coarser bound.
+///
+/// The two answer to different things, which is why both are worth having. The byte share
+/// is proportional, so it says the same thing at every chunk size; this count is absolute,
+/// so it says more the larger the budget. At the 4 KiB default the share binds first, at
+/// 85 entries, and this bound never fires. At 64 KiB the share alone would allow 1365
+/// entries - a sixth of the budget sitting uncompressed, and measurably more than the
+/// fold-before-full rule can recover - so this is what stops it there instead.
+pub const ALP_APPEND_BUFFER_SIZE: usize = 128;
 
 /// A chunk that compresses its values with [`AlpCodec`].
 ///
@@ -191,6 +197,38 @@ mod tests {
                 .map(|sample| sample.value.to_bits())
                 .collect::<Vec<_>>(),
             values.map(f64::to_bits)
+        );
+    }
+
+    /// Sealing a chunk has to leave nothing uncompressed behind.
+    ///
+    /// The append buffer earns its keep only while another write might still join it and
+    /// share the rebuild. Once the series moves on, an unfolded buffer is pure cost - it
+    /// is charged to the chunk's byte budget at its uncompressed width and buys nothing -
+    /// so `optimize` is what the series calls when it leaves a chunk behind.
+    #[test]
+    fn sealing_folds_the_buffer_in_and_shrinks_the_chunk() {
+        let mut chunk = AlpChunk::with_max_size(DEFAULT_CHUNK_SIZE_BYTES);
+        for sample in generate_samples(20_000) {
+            if chunk.is_full() {
+                break;
+            }
+            chunk.add_sample(&sample).unwrap();
+        }
+        let held = chunk.len();
+        let unsealed = chunk.data_size();
+
+        chunk.optimize().unwrap();
+
+        let sealed = chunk.data_size();
+        println!(
+            "ALP @ {DEFAULT_CHUNK_SIZE_BYTES}B: {held} samples, {unsealed} B unsealed ->              {sealed} B sealed ({:.3} B/sample at rest)",
+            sealed as f64 / held as f64
+        );
+        assert_eq!(chunk.len(), held, "sealing must not lose samples");
+        assert!(
+            sealed < unsealed,
+            "sealing left {sealed} B where the unsealed chunk held {unsealed} B"
         );
     }
 
