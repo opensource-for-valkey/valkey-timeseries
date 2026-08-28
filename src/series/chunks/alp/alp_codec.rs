@@ -12,6 +12,25 @@ use crate::series::chunks::block::{BlockMetadata, CodecError, DoubleCodec};
 use entropack_alp::{Compressed, compress, decompress};
 use get_size2::GetSize;
 
+/// The share of a chunk's byte budget an ALP chunk lets its append buffer hold, as a
+/// divisor: the buffer is folded in once it passes `chunk_budget / DIVISOR`.
+///
+/// ALP re-encodes a block by padding every vector out to 1024 values and searching those
+/// slots for outliers worth demoting to exceptions. The padding is what makes the cost
+/// flat rather than proportional: a block of 40 samples pays that search over ~984 padded
+/// slots and a block of 400 pays it over ~624, and either way the bill is hundreds of
+/// microseconds - far more than the block's own length would suggest. What the append
+/// path pays is therefore the number of rebuilds, not their size, so a buffered write is
+/// worth more to ALP than to a codec whose rebuild scales with the block it re-encodes.
+///
+/// Half is where that trade measured best. Against a quarter it is 1.5x faster on
+/// per-sample appends into a 4 KiB chunk, and it costs no capacity: the samples waiting
+/// in the buffer are uncompressed, but a chunk folds them in before declaring itself full
+/// (see `flush_if_buffer_is_costly`), so what the budget is spent on is still compressed
+/// bytes. Going further to the whole budget buys another 1.8x and gives back a fifth of
+/// the chunk's capacity - past half, the buffer outgrows what that fold can recover.
+const ALP_APPEND_BUFFER_BUDGET_DIVISOR: usize = 2;
+
 /// [`DoubleCodec`] over [`entropack_alp`]'s ALPF wire format.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, GetSize)]
 pub struct AlpCodec;
@@ -58,9 +77,7 @@ impl DoubleCodec for AlpCodec {
         if data.is_empty() {
             return Ok(BlockMetadata {
                 total_count: 0,
-                valid_count: 0,
                 compressed_size: 0,
-                has_nulls: false,
             });
         }
 
@@ -68,11 +85,7 @@ impl DoubleCodec for AlpCodec {
         dst.extend_from_slice(&encoded);
         Ok(BlockMetadata {
             total_count: data.len(),
-            valid_count: data.len(),
             compressed_size: encoded.len(),
-            // The block layer stores no validity mask: an absent sample is an absent
-            // timestamp, not a null slot in the value column.
-            has_nulls: false,
         })
     }
 
@@ -87,6 +100,12 @@ impl DoubleCodec for AlpCodec {
         dst_data.copy_from_slice(&values);
         Ok(())
     }
+
+    /// See [`ALP_APPEND_BUFFER_BUDGET_DIVISOR`] for why ALP wants a larger buffer than
+    /// the default.
+    fn max_append_buffer_bytes(&self, chunk_budget: usize) -> usize {
+        chunk_budget / ALP_APPEND_BUFFER_BUDGET_DIVISOR
+    }
 }
 
 #[cfg(test)]
@@ -100,9 +119,7 @@ mod tests {
         let metadata = codec.compress(values, &mut encoded).unwrap();
 
         assert_eq!(metadata.total_count, values.len());
-        assert_eq!(metadata.valid_count, values.len());
         assert_eq!(metadata.compressed_size, encoded.len());
-        assert!(!metadata.has_nulls);
 
         let mut decompressed = vec![0.0; values.len()];
         codec.decompress(&encoded, &mut decompressed).unwrap();

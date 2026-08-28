@@ -6,8 +6,6 @@ use thiserror::Error;
 pub struct TimestampBlockMetadata {
     pub total_count: usize,
     pub compressed_size: usize,
-    pub min_timestamp: i64,
-    pub max_timestamp: i64,
 }
 
 /// Trait for a pluggable i64 timestamp compression codec.
@@ -58,12 +56,8 @@ pub enum CodecError {
 pub struct BlockMetadata {
     /// Number of floating point values (including nulls) represented in this block.
     pub total_count: usize,
-    /// Number of valid (non-null) samples in this block.
-    pub valid_count: usize,
     /// Length of the compressed binary byte payload.
     pub compressed_size: usize,
-    /// Indicates if this block contains any null values at all (optimizes query paths).
-    pub has_nulls: bool,
 }
 
 /// A highly optimized trait for pluggable f64 time-series column codecs.
@@ -108,4 +102,22 @@ pub trait DoubleCodec: Send + Sync + Debug {
     /// * `src` - The raw compressed byte block slice.
     /// * `dst_data` - Target pre-allocated memory slice for the values.
     fn decompress(&self, src: &[u8], dst_data: &mut [f64]) -> Result<(), CodecError>;
+
+    /// How much of a chunk's byte budget the append buffer may hold before a write folds
+    /// it into the block.
+    ///
+    /// Buffering trades space for rebuilds avoided, and the two are charged to the same
+    /// account: a pending write sits uncompressed and counts against the same budget as
+    /// the encoded columns, so every byte the buffer holds is a byte the block cannot
+    /// use. Where the boundary belongs is a property of the codec, not of the chunk. A
+    /// rebuild that costs about what the block is long wants the boundary early - the
+    /// deferral saves little and the space is better spent on capacity. A codec that pays
+    /// a large fixed cost per rebuild wants it later, and buys the deferral with chunk
+    /// capacity.
+    ///
+    /// The default is a quarter of the budget, which suits a codec whose rebuild scales
+    /// with the block it re-encodes.
+    fn max_append_buffer_bytes(&self, chunk_budget: usize) -> usize {
+        chunk_budget / 4
+    }
 }
