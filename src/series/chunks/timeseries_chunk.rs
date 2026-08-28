@@ -5,6 +5,7 @@ use crate::error_consts;
 use crate::iterators::SampleIter;
 use crate::series::chunks::alp::AlpChunk;
 use crate::series::chunks::chimp::ChimpChunk;
+use crate::series::chunks::pco::PcoChunk;
 use crate::series::{
     DuplicatePolicy, SPLIT_SLACK_DIVISOR, SampleAddResult,
     chunks::{Chunk, ChunkEncoding, ChunkOps, GorillaChunk, UncompressedChunk},
@@ -23,6 +24,7 @@ pub enum TimeSeriesChunk {
     Gorilla(GorillaChunk),
     Chimp(ChimpChunk),
     Alp(AlpChunk),
+    Pco(PcoChunk),
 }
 
 impl TimeSeriesChunk {
@@ -49,6 +51,7 @@ impl TimeSeriesChunk {
             }
             ChunkEncoding::Chimp => Chimp(ChimpChunk::with_max_size(chunk_size)),
             ChunkEncoding::Alp => Alp(AlpChunk::with_max_size(chunk_size)),
+            ChunkEncoding::Pco => Pco(PcoChunk::with_max_size(chunk_size)),
         }
     }
 
@@ -58,6 +61,7 @@ impl TimeSeriesChunk {
             TimeSeriesChunk::Gorilla(_) => ChunkEncoding::Gorilla,
             TimeSeriesChunk::Chimp(_) => ChunkEncoding::Chimp,
             TimeSeriesChunk::Alp(_) => ChunkEncoding::Alp,
+            TimeSeriesChunk::Pco(_) => ChunkEncoding::Pco,
         }
     }
 
@@ -234,6 +238,7 @@ impl TimeSeriesChunk {
             TimeSeriesChunk::Gorilla(chunk) => chunk.verify_stream(),
             TimeSeriesChunk::Chimp(chunk) => chunk.verify_stream(),
             TimeSeriesChunk::Alp(chunk) => chunk.verify_stream(),
+            TimeSeriesChunk::Pco(chunk) => chunk.verify_stream(),
         }
     }
 
@@ -245,6 +250,7 @@ impl TimeSeriesChunk {
             TimeSeriesChunk::Gorilla(chunk) => chunk.check_write_limits(),
             TimeSeriesChunk::Chimp(chunk) => chunk.check_write_limits(),
             TimeSeriesChunk::Alp(chunk) => chunk.check_write_limits(),
+            TimeSeriesChunk::Pco(chunk) => chunk.check_write_limits(),
         }
     }
 
@@ -259,6 +265,7 @@ impl TimeSeriesChunk {
             TimeSeriesChunk::Gorilla(chunk) => chunk.clamp_max_size(max),
             TimeSeriesChunk::Chimp(chunk) => chunk.clamp_max_size(max),
             TimeSeriesChunk::Alp(chunk) => chunk.clamp_max_size(max),
+            TimeSeriesChunk::Pco(chunk) => chunk.clamp_max_size(max),
         }
         true
     }
@@ -278,6 +285,7 @@ impl Chunk for TimeSeriesChunk {
             Gorilla(chunk) => Ok(Gorilla(chunk.split()?)),
             Chimp(chunk) => Ok(Chimp(chunk.split()?)),
             Alp(chunk) => Ok(Alp(chunk.split()?)),
+            Pco(chunk) => Ok(Pco(chunk.split()?)),
         }
     }
 
@@ -289,6 +297,7 @@ impl Chunk for TimeSeriesChunk {
             Gorilla(chunk) => chunk.save_rdb(rdb),
             Chimp(chunk) => chunk.save_rdb(rdb),
             Alp(chunk) => chunk.save_rdb(rdb),
+            Pco(chunk) => chunk.save_rdb(rdb),
         }
     }
 
@@ -301,6 +310,7 @@ impl Chunk for TimeSeriesChunk {
             ChunkEncoding::Gorilla => Gorilla(GorillaChunk::load_rdb(rdb, enc_ver)?),
             ChunkEncoding::Chimp => Chimp(ChimpChunk::load_rdb(rdb, enc_ver)?),
             ChunkEncoding::Alp => Alp(AlpChunk::load_rdb(rdb, enc_ver)?),
+            ChunkEncoding::Pco => Pco(PcoChunk::load_rdb(rdb, enc_ver)?),
         };
         Ok(chunk)
     }
@@ -322,6 +332,10 @@ impl Chunk for TimeSeriesChunk {
             }
             Alp(chunk) => {
                 dest.push(ChunkEncoding::Alp as u8);
+                chunk.serialize(dest)
+            }
+            Pco(chunk) => {
+                dest.push(ChunkEncoding::Pco as u8);
                 chunk.serialize(dest)
             }
         }
@@ -353,6 +367,10 @@ impl Chunk for TimeSeriesChunk {
                 let chunk = AlpChunk::deserialize(&buf[1..])?;
                 Ok(Alp(chunk))
             }
+            ChunkEncoding::Pco => {
+                let chunk = PcoChunk::deserialize(&buf[1..])?;
+                Ok(Pco(chunk))
+            }
         }
     }
 
@@ -363,6 +381,7 @@ impl Chunk for TimeSeriesChunk {
             Gorilla(chunk) => chunk.debug_digest(dig),
             Chimp(chunk) => chunk.debug_digest(dig),
             Alp(chunk) => chunk.debug_digest(dig),
+            Pco(chunk) => chunk.debug_digest(dig),
         }
     }
 }

@@ -299,6 +299,7 @@ pub enum CompressionType {
     Gorilla = 2,
     Chimp = 3,
     Alp = 4,
+    Pco = 5,
 }
 impl CompressionType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -312,6 +313,7 @@ impl CompressionType {
             Self::Gorilla => "COMPRESSION_TYPE_GORILLA",
             Self::Chimp => "COMPRESSION_TYPE_CHIMP",
             Self::Alp => "COMPRESSION_TYPE_ALP",
+            Self::Pco => "COMPRESSION_TYPE_PCO",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -322,6 +324,7 @@ impl CompressionType {
             "COMPRESSION_TYPE_GORILLA" => Some(Self::Gorilla),
             "COMPRESSION_TYPE_CHIMP" => Some(Self::Chimp),
             "COMPRESSION_TYPE_ALP" => Some(Self::Alp),
+            "COMPRESSION_TYPE_PCO" => Some(Self::Pco),
             _ => None,
         }
     }
