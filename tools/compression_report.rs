@@ -8,7 +8,7 @@ use get_size2::GetSize;
 use valkey_timeseries::series::chunks::{ChunkEncoding, ChunkOps};
 use valkey_timeseries::tests::chunk_utils::{
     CHUNK_SIZE_1K, CHUNK_SIZE_4K, CHUNK_SIZE_64K, build_chunk_until_full, chunk_size_id,
-    encoded_size, filled_prefix_len,
+    encoded_size, filled_prefix_len, parse_chunk_size,
 };
 use valkey_timeseries::tests::generators::{
     DATASET_SAMPLES, DatasetKey, DatasetRegistry, TimestampModel, ValueWorkload,
@@ -16,6 +16,10 @@ use valkey_timeseries::tests::generators::{
 };
 
 // -------- Report structures --------
+
+/// Marks a figure the generator truncated: the dataset ran out before the chunk
+/// reported full, so the encoding would really hold more.
+const DATASET_LIMITED_MARK: &str = "\u{2020}";
 
 #[derive(Debug, Clone)]
 struct RowKey {
@@ -43,6 +47,10 @@ struct RowVals {
     data_size: usize,
     size: usize,
     bytes_per_sample: f64,
+    /// The dataset ran out before the chunk reported full, so `len` and
+    /// `bytes_per_sample` understate what this encoding really holds at this
+    /// budget. Highly compressible workloads hit this first.
+    dataset_limited: bool,
 }
 
 impl RowVals {
@@ -54,7 +62,15 @@ impl RowVals {
     }
 }
 
-fn encode_matrix_chunk_sizes(key: &DatasetKey) -> Vec<usize> {
+/// The chunk sizes measured for a dataset key.
+///
+/// By default only the wide-spread workloads get the full sweep, keeping the
+/// baseline matrix small; `--chunk-sizes` overrides that and measures every
+/// dataset at every listed size.
+fn encode_matrix_chunk_sizes(key: &DatasetKey, override_sizes: Option<&[usize]>) -> Vec<usize> {
+    if let Some(sizes) = override_sizes {
+        return sizes.to_vec();
+    }
     match key.workload {
         ValueWorkload::Drift | ValueWorkload::Noisy => {
             vec![CHUNK_SIZE_1K, CHUNK_SIZE_4K, CHUNK_SIZE_64K]
@@ -63,12 +79,13 @@ fn encode_matrix_chunk_sizes(key: &DatasetKey) -> Vec<usize> {
     }
 }
 
-fn encodings() -> [ChunkEncoding; 4] {
+fn encodings() -> [ChunkEncoding; 5] {
     [
         ChunkEncoding::Uncompressed,
         ChunkEncoding::Gorilla,
         ChunkEncoding::Chimp,
         ChunkEncoding::Alp,
+        ChunkEncoding::Pco,
     ]
 }
 
@@ -117,14 +134,14 @@ fn write_csv(
     let mut w = BufWriter::new(file);
     writeln!(
         w,
-        "encoding,workload,ts_model,chunk_size,len,data_size,size,bytes_per_sample,ratio,capacity_4k"
+        "encoding,workload,ts_model,chunk_size,len,data_size,size,bytes_per_sample,ratio,capacity_4k,dataset_limited"
     )?;
     for (k, v) in rows {
         let cap_key = (k.encoding.name().to_string(), k.workload);
         let cap = capacity4k.get(&cap_key).cloned().unwrap_or_default();
         writeln!(
             w,
-            "{},{},{},{},{},{},{},{:.6},{:.6},{}",
+            "{},{},{},{},{},{},{},{:.6},{:.6},{},{}",
             k.encoding.name(),
             k.workload.id(),
             k.timestamp_model.id(),
@@ -134,7 +151,8 @@ fn write_csv(
             v.size,
             v.bytes_per_sample,
             v.ratio(),
-            cap
+            cap,
+            v.dataset_limited
         )?;
     }
     Ok(())
@@ -146,24 +164,34 @@ fn write_markdown(path: &Path, rows: &[(RowKey, RowVals)]) -> std::io::Result<()
     let mut w = BufWriter::new(file);
     writeln!(
         w,
-        "| encoding | workload | ts_model | chunk | len | data_size | size | bytes/sample | ratio |"
+        "| encoding | workload | ts_model | chunk | samples/chunk | data_size | size | bytes/sample | ratio |"
     )?;
     writeln!(w, "|---|---|---|---|---:|---:|---:|---:|---:|")?;
     for (k, v) in rows {
         writeln!(
             w,
-            "| {} | {} | {} | {} | {} | {} | {} | {:.6} | {:.6} |",
+            "| {} | {} | {} | {} | {}{} | {} | {} | {:.6} | {:.6} |",
             k.encoding.name(),
             k.workload.id(),
             k.timestamp_model.id(),
             chunk_size_id(k.chunk_size),
             v.len,
+            if v.dataset_limited {
+                DATASET_LIMITED_MARK
+            } else {
+                ""
+            },
             v.data_size,
             v.size,
             v.bytes_per_sample,
             v.ratio(),
         )?;
     }
+    writeln!(w)?;
+    writeln!(
+        w,
+        "{DATASET_LIMITED_MARK} the dataset ran out before the chunk filled."
+    )?;
     Ok(())
 }
 
@@ -182,7 +210,7 @@ impl PivotMetric {
         match s {
             "ratio" => Some(Self::Ratio),
             "bytes-per-sample" | "bps" => Some(Self::BytesPerSample),
-            "capacity" | "len" => Some(Self::Capacity),
+            "capacity" | "len" | "samples-per-chunk" | "spc" => Some(Self::Capacity),
             _ => None,
         }
     }
@@ -191,7 +219,7 @@ impl PivotMetric {
         match self {
             Self::Ratio => "ratio",
             Self::BytesPerSample => "bytes-per-sample",
-            Self::Capacity => "capacity",
+            Self::Capacity => "samples-per-chunk",
         }
     }
 
@@ -400,6 +428,162 @@ fn write_pivot_csv(
     Ok(())
 }
 
+// -------- Summary (rows: encoding x chunk size, aggregated over datasets) --------
+
+/// One aggregated row: an encoding at one chunk budget, summarised over every
+/// dataset measured at that budget.
+#[derive(Debug, Clone)]
+struct SummaryRow {
+    encoding: ChunkEncoding,
+    chunk_size: usize,
+    /// Median over the datasets, which is what a mixed corpus actually sees.
+    /// The mean is useless here: a single constant workload compresses three
+    /// orders of magnitude harder than the rest and swamps it.
+    bytes_per_sample: f64,
+    ratio: f64,
+    samples: f64,
+    ratio_min: f64,
+    ratio_max: f64,
+    /// Datasets that filled the chunk, and so contributed to the medians.
+    datasets: usize,
+    /// Datasets excluded because the generator ran out first.
+    excluded: usize,
+}
+
+/// Median of an unsorted sample, averaging the two middle values on even counts.
+fn median(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return f64::NAN;
+    }
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        (values[mid - 1] + values[mid]) / 2.0
+    } else {
+        values[mid]
+    }
+}
+
+/// Aggregate the measured rows into one row per (encoding, chunk size).
+///
+/// Dataset-limited rows are dropped rather than averaged in: their chunk never
+/// filled, so they measure the generator's length, not the encoding.
+fn summarize(rows: &[(RowKey, RowVals)]) -> Vec<SummaryRow> {
+    let mut chunk_sizes: Vec<usize> = rows.iter().map(|(k, _)| k.chunk_size).collect();
+    chunk_sizes.sort_unstable();
+    chunk_sizes.dedup();
+
+    let mut out = Vec::new();
+    for encoding in encodings() {
+        for &chunk_size in &chunk_sizes {
+            let matching: Vec<&RowVals> = rows
+                .iter()
+                .filter(|(k, _)| k.encoding == encoding && k.chunk_size == chunk_size)
+                .map(|(_, v)| v)
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            let usable: Vec<&&RowVals> = matching.iter().filter(|v| !v.dataset_limited).collect();
+            if usable.is_empty() {
+                continue;
+            }
+            let mut bps: Vec<f64> = usable.iter().map(|v| v.bytes_per_sample).collect();
+            let mut ratios: Vec<f64> = usable.iter().map(|v| v.ratio()).collect();
+            let mut samples: Vec<f64> = usable.iter().map(|v| v.len as f64).collect();
+            out.push(SummaryRow {
+                encoding,
+                chunk_size,
+                bytes_per_sample: median(&mut bps),
+                ratio: median(&mut ratios),
+                samples: median(&mut samples),
+                ratio_min: ratios.iter().copied().fold(f64::INFINITY, f64::min),
+                ratio_max: ratios.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                datasets: usable.len(),
+                excluded: matching.len() - usable.len(),
+            });
+        }
+    }
+    out
+}
+
+fn summary_table(rows: &[SummaryRow]) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "| encoding | chunk | bytes/sample | ratio | samples/chunk | ratio range | datasets |\n",
+    );
+    out.push_str("|---|---|---:|---:|---:|---:|---:|\n");
+    for r in rows {
+        let excluded = if r.excluded > 0 {
+            format!(" ({} {})", r.excluded, DATASET_LIMITED_MARK)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "| {} | {} | {:.2} | {:.2} | {:.0} | {:.2}–{:.2} | {}{} |\n",
+            r.encoding.name(),
+            chunk_size_id(r.chunk_size),
+            r.bytes_per_sample,
+            r.ratio,
+            r.samples,
+            r.ratio_min,
+            r.ratio_max,
+            r.datasets,
+            excluded,
+        ));
+    }
+    out
+}
+
+fn write_summary_markdown(path: &Path, rows: &[SummaryRow]) -> std::io::Result<()> {
+    ensure_dir(path)?;
+    let file = File::create(path)?;
+    let mut w = BufWriter::new(file);
+    writeln!(w, "# Compression summary")?;
+    writeln!(w)?;
+    writeln!(
+        w,
+        "Median over the datasets measured at each chunk budget. A sample is 16 bytes \
+         uncompressed, so ratio is `16 / bytes-per-sample` and samples/chunk tracks \
+         `chunk_size / bytes-per-sample`."
+    )?;
+    writeln!(w)?;
+    write!(w, "{}", summary_table(rows))?;
+    writeln!(w)?;
+    writeln!(
+        w,
+        "{DATASET_LIMITED_MARK} datasets excluded from the medians because the generator ran out \
+         before the chunk filled — those encodings hold more than the run could show."
+    )?;
+    Ok(())
+}
+
+fn write_summary_csv(path: &Path, rows: &[SummaryRow]) -> std::io::Result<()> {
+    ensure_dir(path)?;
+    let file = File::create(path)?;
+    let mut w = BufWriter::new(file);
+    writeln!(
+        w,
+        "encoding,chunk_size,bytes_per_sample,ratio,samples_per_chunk,ratio_min,ratio_max,datasets,dataset_limited"
+    )?;
+    for r in rows {
+        writeln!(
+            w,
+            "{},{},{:.6},{:.6},{:.1},{:.6},{:.6},{},{}",
+            r.encoding.name(),
+            chunk_size_id(r.chunk_size),
+            r.bytes_per_sample,
+            r.ratio,
+            r.samples,
+            r.ratio_min,
+            r.ratio_max,
+            r.datasets,
+            r.excluded,
+        )?;
+    }
+    Ok(())
+}
+
 // -------- Main --------
 
 fn main() {
@@ -408,11 +592,26 @@ fn main() {
     let mut check = false;
     let mut baseline_path: Option<PathBuf> = None;
     let mut pivot_metric: Option<PivotMetric> = None;
+    let mut chunk_sizes: Option<Vec<usize>> = None;
+    let mut summary = false;
     let mut args = env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--check" => check = true,
+            "--summary" => summary = true,
             "--baseline" => baseline_path = args.next().map(PathBuf::from),
+            "--chunk-sizes" => {
+                let Some(list) = args.next() else {
+                    eprintln!("--chunk-sizes requires a comma-separated list, e.g. 1k,4k,8k,16k");
+                    std::process::exit(1);
+                };
+                let parsed: Option<Vec<usize>> = list.split(',').map(parse_chunk_size).collect();
+                let Some(parsed) = parsed.filter(|sizes| !sizes.is_empty()) else {
+                    eprintln!("Unparseable --chunk-sizes list '{list}'");
+                    std::process::exit(1);
+                };
+                chunk_sizes = Some(parsed);
+            }
             "--by-workload" => {
                 // Optional metric argument; defaults to the compression ratio.
                 let metric = match args.peek().map(String::as_str) {
@@ -420,7 +619,7 @@ fn main() {
                         let parsed = PivotMetric::parse(next);
                         if parsed.is_none() {
                             eprintln!(
-                                "Unknown --by-workload metric '{next}' (expected ratio, bytes-per-sample, or capacity)"
+                                "Unknown --by-workload metric '{next}' (expected ratio, bytes-per-sample, or samples-per-chunk)"
                             );
                             std::process::exit(1);
                         }
@@ -457,7 +656,7 @@ fn main() {
                 .entry(cap_key)
                 .or_insert_with(|| filled_prefix_len(data, encoding, CHUNK_SIZE_4K));
 
-            for chunk_size in encode_matrix_chunk_sizes(&key) {
+            for chunk_size in encode_matrix_chunk_sizes(&key, chunk_sizes.as_deref()) {
                 // Reuse the chunk constructed during the prefix search instead of rebuilding it
                 let (chunk, _needed) = build_chunk_until_full(encoding, chunk_size, data);
 
@@ -477,6 +676,9 @@ fn main() {
                     data_size,
                     size: footprint,
                     bytes_per_sample: bps,
+                    // The loop above stops on `is_full()` or on running out of
+                    // samples; only the latter leaves the chunk short.
+                    dataset_limited: !chunk.is_full(),
                 };
                 let key_row = RowKey {
                     encoding,
@@ -501,6 +703,22 @@ fn main() {
     if let Err(e) = write_markdown(&out_md, &rows) {
         eprintln!("Failed to write Markdown: {e}");
     }
+
+    let summary_paths = summary.then(|| {
+        let summary_rows = summarize(&rows);
+        let out_csv = PathBuf::from("target/bench-reports/compression_summary.csv");
+        let out_md = PathBuf::from("target/bench-reports/compression_summary.md");
+        if let Err(e) = write_summary_csv(&out_csv, &summary_rows) {
+            eprintln!("Failed to write summary CSV: {e}");
+        }
+        if let Err(e) = write_summary_markdown(&out_md, &summary_rows) {
+            eprintln!("Failed to write summary Markdown: {e}");
+        }
+        // Small enough to read in the terminal, and it is the table people want.
+        print!("\n{}", summary_table(&summary_rows));
+        println!();
+        (out_csv, out_md)
+    });
 
     let pivot_paths = pivot_metric.map(|metric| {
         let out_csv = PathBuf::from(format!(
@@ -558,6 +776,13 @@ fn main() {
         out_md.display(),
         rows.len()
     );
+    if let Some((summary_csv, summary_md)) = summary_paths {
+        println!(
+            "Summary written to {} and {}",
+            summary_csv.display(),
+            summary_md.display()
+        );
+    }
     if let Some((pivot_csv, pivot_md)) = pivot_paths {
         println!(
             "By-workload report written to {} and {}",
