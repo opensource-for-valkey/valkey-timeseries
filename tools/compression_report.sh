@@ -10,7 +10,10 @@
 #   tools/compression_report.sh --baseline p.csv --check
 #   tools/compression_report.sh --by-workload      # extra pivot: rows workload/ts_model,
 #                                                  # columns encoding, cells = ratio
-#   tools/compression_report.sh --by-workload capacity      # or bytes-per-sample
+#   tools/compression_report.sh --by-workload samples-per-chunk   # or bytes-per-sample
+#   tools/compression_report.sh --summary          # bytes/sample, ratio and samples/chunk
+#                                                  # per encoding x chunk size, on stdout
+#   tools/compression_report.sh --chunk-sizes 1k,4k,8k,16k        # sweep these budgets
 #
 # The `test-utils` feature exposes src/tests (data generators, chunk helpers) to
 # the binary; `enable-system-alloc` is required by every target that links the
@@ -28,9 +31,11 @@ BASELINE="benches/baselines/compression_baseline.csv"
 CHECK=false
 SAVE_BASELINE=false
 BY_WORKLOAD=""
+SUMMARY=false
+CHUNK_SIZES=""
 
 usage() {
-    sed -n '3,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '3,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -40,6 +45,17 @@ while [ $# -gt 0 ]; do
             ;;
         --save-baseline)
             SAVE_BASELINE=true
+            ;;
+        --summary)
+            SUMMARY=true
+            ;;
+        --chunk-sizes)
+            if [ $# -lt 2 ]; then
+                echo "error: --chunk-sizes requires a comma-separated list, e.g. 1k,4k,8k,16k" >&2
+                exit 1
+            fi
+            CHUNK_SIZES="$2"
+            shift
             ;;
         --baseline)
             if [ $# -lt 2 ]; then
@@ -88,6 +104,19 @@ fi
 if [ -n "$BY_WORKLOAD" ]; then
     REPORT_ARGS+=(--by-workload "$BY_WORKLOAD")
 fi
+# The binary names its output files after the canonical metric id, not the alias
+# that was typed, so resolve aliases here too or the paths echoed below are wrong.
+case "$BY_WORKLOAD" in
+    capacity|len|spc) BY_WORKLOAD_ID="samples-per-chunk" ;;
+    bps) BY_WORKLOAD_ID="bytes-per-sample" ;;
+    *) BY_WORKLOAD_ID="$BY_WORKLOAD" ;;
+esac
+if [ "$SUMMARY" = true ]; then
+    REPORT_ARGS+=(--summary)
+fi
+if [ -n "$CHUNK_SIZES" ]; then
+    REPORT_ARGS+=(--chunk-sizes "$CHUNK_SIZES")
+fi
 
 echo "Running compression report (release, features: $FEATURES)..."
 cargo run --release --features "$FEATURES" --bin compression_report -- "${REPORT_ARGS[@]}"
@@ -100,7 +129,11 @@ fi
 
 echo "Report: $REPO_ROOT/$CSV"
 echo "        $REPO_ROOT/$MD"
+if [ "$SUMMARY" = true ]; then
+    echo "        $REPO_ROOT/target/bench-reports/compression_summary.csv"
+    echo "        $REPO_ROOT/target/bench-reports/compression_summary.md"
+fi
 if [ -n "$BY_WORKLOAD" ]; then
-    echo "        $REPO_ROOT/target/bench-reports/compression_by_workload_$BY_WORKLOAD.csv"
-    echo "        $REPO_ROOT/target/bench-reports/compression_by_workload_$BY_WORKLOAD.md"
+    echo "        $REPO_ROOT/target/bench-reports/compression_by_workload_$BY_WORKLOAD_ID.csv"
+    echo "        $REPO_ROOT/target/bench-reports/compression_by_workload_$BY_WORKLOAD_ID.md"
 fi

@@ -7,14 +7,30 @@ use crate::series::chunks::{ChunkEncoding, ChunkOps, TimeSeriesChunk};
 
 pub const CHUNK_SIZE_1K: usize = 1024;
 pub const CHUNK_SIZE_4K: usize = DEFAULT_CHUNK_SIZE_BYTES;
+pub const CHUNK_SIZE_8K: usize = 8 * 1024;
+pub const CHUNK_SIZE_16K: usize = 16 * 1024;
 pub const CHUNK_SIZE_64K: usize = 64 * 1024;
 
 pub fn chunk_size_id(chunk_size: usize) -> &'static str {
     match chunk_size {
         CHUNK_SIZE_1K => "1k",
         CHUNK_SIZE_4K => "4k",
+        CHUNK_SIZE_8K => "8k",
+        CHUNK_SIZE_16K => "16k",
         CHUNK_SIZE_64K => "64k",
         _ => "custom",
+    }
+}
+
+/// Parse a chunk-size id (`1k`, `4k`, `8k`, `16k`, `64k`, or a raw byte count).
+pub fn parse_chunk_size(text: &str) -> Option<usize> {
+    match text.trim() {
+        "1k" => Some(CHUNK_SIZE_1K),
+        "4k" => Some(CHUNK_SIZE_4K),
+        "8k" => Some(CHUNK_SIZE_8K),
+        "16k" => Some(CHUNK_SIZE_16K),
+        "64k" => Some(CHUNK_SIZE_64K),
+        other => other.parse::<usize>().ok(),
     }
 }
 
