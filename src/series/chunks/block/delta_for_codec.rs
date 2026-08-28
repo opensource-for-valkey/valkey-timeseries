@@ -69,8 +69,6 @@ impl TimestampCodec for DeltaForCodec {
             return Ok(TimestampBlockMetadata {
                 total_count: 0,
                 compressed_size: 0,
-                min_timestamp: 0,
-                max_timestamp: 0,
             });
         }
 
@@ -105,10 +103,6 @@ impl TimestampCodec for DeltaForCodec {
         Ok(TimestampBlockMetadata {
             total_count: timestamps.len(),
             compressed_size: dst.len() - start,
-            // Not `first`/`last`: this codec does not require ascending input, so the
-            // bounds have to be measured rather than assumed.
-            min_timestamp: *timestamps.iter().min().expect("checked non-empty"),
-            max_timestamp: *timestamps.iter().max().expect("checked non-empty"),
         })
     }
 
@@ -333,10 +327,6 @@ mod tests {
 
         assert_eq!(metadata.total_count, timestamps.len());
         assert_eq!(metadata.compressed_size, encoded.len());
-        if !timestamps.is_empty() {
-            assert_eq!(metadata.min_timestamp, *timestamps.iter().min().unwrap());
-            assert_eq!(metadata.max_timestamp, *timestamps.iter().max().unwrap());
-        }
         encoded
     }
 

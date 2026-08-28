@@ -37,14 +37,12 @@ impl TimestampCodec for DeltaBitpackCodec {
             return Ok(TimestampBlockMetadata {
                 total_count: 0,
                 compressed_size: 0,
-                min_timestamp: 0,
-                max_timestamp: 0,
             });
         }
 
         let start = dst.len();
         let first = timestamps[0];
-        let last = *timestamps.last().unwrap();
+
         let max_gap = timestamps
             .windows(2)
             .map(|pair| pair[1].wrapping_sub(pair[0]) as u64)
@@ -79,8 +77,6 @@ impl TimestampCodec for DeltaBitpackCodec {
         Ok(TimestampBlockMetadata {
             total_count: timestamps.len(),
             compressed_size: dst.len() - start,
-            min_timestamp: first,
-            max_timestamp: last,
         })
     }
 

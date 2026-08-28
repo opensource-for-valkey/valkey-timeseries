@@ -54,9 +54,7 @@ impl DoubleCodec for RawDoubleCodec {
         }
         Ok(BlockMetadata {
             total_count: values.len(),
-            valid_count: values.len(),
             compressed_size: dst.len() - start,
-            has_nulls: false,
         })
     }
 
@@ -111,8 +109,6 @@ impl TimestampCodec for RawTimestampCodec {
         Ok(TimestampBlockMetadata {
             total_count: timestamps.len(),
             compressed_size: dst.len() - start,
-            min_timestamp: timestamps.first().copied().unwrap_or_default(),
-            max_timestamp: timestamps.last().copied().unwrap_or_default(),
         })
     }
 
