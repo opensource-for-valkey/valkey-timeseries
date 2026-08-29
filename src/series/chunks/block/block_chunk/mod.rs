@@ -20,6 +20,7 @@ use crate::series::chunks::chunk::{ChunkOps, MAX_LOADED_CHUNK_BYTES};
 use super::delta_for_codec::DeltaForCodec;
 use super::types::{DoubleCodec, TimestampCodec};
 use get_size2::GetSize;
+use itertools::Either;
 use std::hash::{Hash, Hasher};
 
 /// Appends buffered before the block is re-encoded.
@@ -79,6 +80,7 @@ pub struct BlockChunk<
     timestamp_codec: T,
     encoded_values: Vec<u8>,
     encoded_timestamps: Vec<u8>,
+    /// Number of samples the encoded columns hold, not counting buffered writes.
     compressed_len: usize,
     compressed_first_timestamp: Option<Timestamp>,
     compressed_last_timestamp: Option<Timestamp>,
@@ -90,6 +92,7 @@ pub struct BlockChunk<
     /// [`len`](Self::len) equal to the number of samples [`iter`](Self::iter) yields.
     shadowed_count: usize,
     buffer: Vec<(i64, DeltaOp)>,
+    /// Maximum number of bytes the chunk is allowed to occupy
     max_size: usize,
 }
 
@@ -341,8 +344,7 @@ where
 
     pub(crate) fn get_range(&self, start: Timestamp, end: Timestamp) -> TsdbResult<Vec<Sample>> {
         Ok(self
-            .iter()?
-            .filter(|sample| sample.timestamp >= start && sample.timestamp <= end)
+            .range_iter(start, end)?
             .collect())
     }
 
@@ -424,9 +426,9 @@ where
         start: Timestamp,
         end: Timestamp,
     ) -> TsdbResult<(Vec<(Timestamp, DeltaOp)>, usize)> {
-        let covered = self.compressed_in_range(start, end)?;
-        let mut pending = Vec::with_capacity(self.buffer.len() + covered.len());
-        let mut block = covered.iter().copied().peekable();
+        let covered = self.compressed_timestamps_in_range(start, end)?;
+        let mut pending = Vec::with_capacity(self.buffer.len());
+        let mut block = covered.peekable();
         let mut removed = 0usize;
 
         for (timestamp, operation) in &self.buffer {
@@ -438,7 +440,7 @@ where
                 removed += 1;
             }
 
-            let shadows_block = block.peek() == Some(timestamp);
+            let shadows_block = block.peek() == Some(&timestamp);
             if shadows_block {
                 block.next();
             }
@@ -473,8 +475,12 @@ where
     }
 
     /// The block's timestamps that fall inside the inclusive window, ascending.
-    fn compressed_in_range(&self, start: Timestamp, end: Timestamp) -> TsdbResult<Vec<Timestamp>> {
-        if self.compressed_len == 0
+    fn compressed_timestamps_in_range(
+        &self,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> TsdbResult<impl Iterator<Item = Timestamp> + '_> {
+        let block: Either<_, _> = if self.compressed_len == 0
             || self
                 .compressed_first_timestamp
                 .is_some_and(|first| end < first)
@@ -482,16 +488,17 @@ where
                 .compressed_last_timestamp
                 .is_some_and(|last| start > last)
         {
-            return Ok(Vec::new());
-        }
-
-        Ok(self
-            .timestamp_codec
-            .iter(&self.encoded_timestamps)
-            .map_err(|_| TsdbError::ChunkDecoding)?
-            .skip_while(|timestamp| *timestamp < start)
-            .take_while(|timestamp| *timestamp <= end)
-            .collect())
+            Either::Left(std::iter::empty())
+        } else {
+            Either::Right(
+                self.timestamp_codec
+                    .iter(&self.encoded_timestamps)
+                    .map_err(|_| TsdbError::ChunkDecoding)?
+                    .skip_while(move |timestamp| *timestamp < start)
+                    .take_while(move |timestamp| *timestamp <= end),
+            )
+        };
+        Ok(block)
     }
 
     /// Counts `buffer` entries that sit on top of a sample the block already holds.
