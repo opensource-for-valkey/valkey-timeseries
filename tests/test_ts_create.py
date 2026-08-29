@@ -70,6 +70,8 @@ class TestTimeSeriesBasic(ValkeyTimeSeriesTestCaseBase):
             ("COMPRESSED", "chimp", "compressed"),
             ("GORILLA", "gorilla", "compressed"),
             ("CHIMP", "chimp", "compressed"),
+            ("ALP", "alp", "compressed"),
+            ("PCO", "pco", "compressed"),
         ]
 
         for i, (encoding, expected_name, expected_chunk_type) in enumerate(cases):
