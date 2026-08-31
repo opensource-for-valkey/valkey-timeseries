@@ -1,6 +1,5 @@
 #[cfg(test)]
 mod capacity_tests;
-mod alp;
 mod block;
 mod chimp;
 mod chunk;
@@ -25,7 +24,6 @@ mod uncompressed;
 pub(crate) mod utils;
 mod xor_chunk;
 
-pub use alp::*;
 pub use block::*;
 pub use chimp::*;
 pub use chunk::*;

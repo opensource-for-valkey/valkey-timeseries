@@ -358,11 +358,6 @@ class TestTimeseriesSaveRestore(ValkeyTimeSeriesTestCaseBase):
         client = self.server.get_new_client()
         self._roundtrip_encoding(client, 'PCO', 'pco', 'compressed')
 
-    def test_save_restore_alp_encoding(self):
-        """RDB round-trip preserves data and encoding for ALP chunks."""
-        client = self.server.get_new_client()
-        self._roundtrip_encoding(client, 'ALP', 'alp', 'compressed')
-
     def test_save_restore_all_encodings_digest_match(self):
         """Every chunk encoding covered here produces identical per-key digests
         after a single bgsave/restart cycle.  This catches any encoding-specific
@@ -374,7 +369,6 @@ class TestTimeseriesSaveRestore(ValkeyTimeSeriesTestCaseBase):
             ('UNCOMPRESSED', 'uncompressed', 'uncompressed'),
             ('GORILLA',      'gorilla',      'compressed'),
             ('CHIMP',        'chimp',        'compressed'),
-            ('ALP',          'alp',          'compressed'),
             ('PCO',          'pco',          'compressed'),
         ]
 

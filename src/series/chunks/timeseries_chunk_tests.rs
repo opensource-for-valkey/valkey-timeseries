@@ -22,11 +22,10 @@ mod tests {
         (f1 - f2).abs() < f64::EPSILON
     }
 
-    const CHUNK_TYPES: [ChunkEncoding; 5] = [
+    const CHUNK_TYPES: [ChunkEncoding; 4] = [
         ChunkEncoding::Uncompressed,
         ChunkEncoding::Gorilla,
         ChunkEncoding::Chimp,
-        ChunkEncoding::Alp,
         ChunkEncoding::Pco,
     ];
 
@@ -434,7 +433,7 @@ mod tests {
             // stays visible until it is fixed.
             let at_20 = stored.iter().filter(|s| s.timestamp == 20).count();
             let (expected_at_20, expected_len) = match chunk_type {
-                ChunkEncoding::Alp | ChunkEncoding::Pco => (1, 3),
+                ChunkEncoding::Pco => (1, 3),
                 _ => (2, 4),
             };
             assert_eq!(
@@ -1562,9 +1561,6 @@ mod tests {
                 TimeSeriesChunk::Uncompressed(c) => c.samples.len() * size_of::<Sample>(),
                 TimeSeriesChunk::Gorilla(c) => c.encoder.buf().len(),
                 TimeSeriesChunk::Chimp(c) => c.encoder.bytes().len(),
-                TimeSeriesChunk::Alp(c) => {
-                    c.encoded_timestamps().len() + c.encoded_values().len() + c.buffered_size()
-                }
                 TimeSeriesChunk::Pco(c) => {
                     c.encoded_timestamps().len() + c.encoded_values().len() + c.buffered_size()
                 }
