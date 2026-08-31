@@ -92,11 +92,11 @@ impl DoubleCodec for PcoCodec {
         Ok(())
     }
 
-    /// Pcodec is a block format like ALP: a rebuild re-encodes the whole column, and the
-    /// bulk encode is the most expensive of the four encodings per sample. It wants the
-    /// same larger share for the same reason - what an append pays is the number of
-    /// rebuilds - and, as for ALP, the space comes back when the chunk folds its buffer in
-    /// before declaring itself full.
+    /// Pcodec is a block format: a rebuild re-encodes the whole column, and its bulk
+    /// encode is the most expensive of the four encodings per sample. That is why it
+    /// takes a larger share of the budget than a streaming codec would - what an append
+    /// pays is the number of rebuilds - and the space comes back when the chunk folds its
+    /// buffer in before declaring itself full.
     fn max_append_buffer_bytes(&self, chunk_budget: usize) -> usize {
         chunk_budget / 2
     }

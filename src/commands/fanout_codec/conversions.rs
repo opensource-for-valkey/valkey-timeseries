@@ -91,7 +91,6 @@ map_enum! {
         Uncompressed <=> Uncompressed,
         Gorilla <=> Gorilla,
         Chimp <=> Chimp,
-        Alp <=> Alp,
         Pco <=> Pco,
     }
 }
