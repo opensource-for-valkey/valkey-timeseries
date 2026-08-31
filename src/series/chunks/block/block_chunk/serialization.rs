@@ -15,7 +15,8 @@ use crate::common::encoding::{
     write_byte_slice, write_f64_le, write_signed_varint, write_u8, write_uvarint,
 };
 use crate::common::rdb::{
-    RdbSerializable, rdb_load_len, rdb_load_u8, rdb_load_usize, rdb_save_u8, rdb_save_usize,
+    RdbSerializable, rdb_load_len, rdb_load_string, rdb_load_u8, rdb_load_usize, rdb_save_string,
+    rdb_save_u8, rdb_save_usize,
 };
 use crate::common::{SAMPLE_SIZE, Timestamp};
 use crate::error::{TsdbError, TsdbResult};
@@ -47,7 +48,11 @@ where
         write_uvarint(dest, self.max_size as u64);
         write_uvarint(dest, self.compressed_len as u64);
         write_uvarint(dest, self.shadowed_count as u64);
+
+        write_byte_slice(dest, self.timestamp_codec.id().as_bytes());
         write_byte_slice(dest, &self.encoded_timestamps);
+
+        write_byte_slice(dest, self.double_codec.id().as_bytes());
         write_byte_slice(dest, &self.encoded_values);
 
         if self.compressed_len != 0 {
@@ -82,15 +87,30 @@ where
     pub(crate) fn deserialize(buf: &[u8]) -> TsdbResult<Self> {
         let mut buf = buf;
 
+        let double_codec = D::default();
+        let timestamp_codec = T::default();
+
         let max_size = try_read_uvarint(&mut buf).map_err(|_| TsdbError::ChunkDecoding)? as usize;
         let compressed_len =
             try_read_uvarint(&mut buf).map_err(|_| TsdbError::ChunkDecoding)? as usize;
         let shadowed_count =
             try_read_uvarint(&mut buf).map_err(|_| TsdbError::ChunkDecoding)? as usize;
 
+        let timestamp_codec_id =
+            try_read_byte_slice(&mut buf).map_err(|_| TsdbError::ChunkDecoding)?;
+
+        if timestamp_codec_id != timestamp_codec.id().as_bytes() {
+            return Err(TsdbError::ChunkDecoding);
+        }
         let encoded_timestamps = try_read_byte_slice(&mut buf)
             .map_err(|_| TsdbError::ChunkDecoding)?
             .to_vec();
+
+        let double_codec_id =
+            try_read_byte_slice(&mut buf).map_err(|_| TsdbError::ChunkDecoding)?;
+        if double_codec_id != double_codec.id().as_bytes() {
+            return Err(TsdbError::ChunkDecoding);
+        }
         let encoded_values = try_read_byte_slice(&mut buf)
             .map_err(|_| TsdbError::ChunkDecoding)?
             .to_vec();
@@ -138,7 +158,7 @@ where
             return Err(TsdbError::ChunkDecoding);
         }
 
-        let mut chunk = Self::with_codecs(D::default(), T::default(), max_size);
+        let mut chunk = Self::with_codecs(double_codec, timestamp_codec, max_size);
         chunk.compressed_len = compressed_len;
         chunk.compressed_last_timestamp = compressed_last_timestamp;
         chunk.compressed_first_timestamp = compressed_first_timestamp;
@@ -171,7 +191,11 @@ where
         rdb_save_usize(rdb, self.max_size);
         rdb_save_usize(rdb, self.compressed_len);
         rdb_save_usize(rdb, self.shadowed_count);
+
+        rdb_save_string(rdb, self.timestamp_codec.id());
         raw::save_slice(rdb, &self.encoded_timestamps);
+
+        rdb_save_string(rdb, self.double_codec.id());
         raw::save_slice(rdb, &self.encoded_values);
 
         if self.compressed_len != 0 {
@@ -198,10 +222,29 @@ where
     }
 
     fn rdb_load(rdb: *mut RedisModuleIO) -> ValkeyResult<Self> {
+        let double_codec = D::default();
+        let timestamp_codec = T::default();
+
         let max_size = rdb_load_usize(rdb)?;
         let compressed_len = rdb_load_usize(rdb)?;
         let shadowed_count = rdb_load_usize(rdb)?;
+
+        let timestamp_codec_id = rdb_load_string(rdb)?;
+        if timestamp_codec_id != timestamp_codec.id() {
+            return Err(ValkeyError::String(format!(
+                "TSDB: BlockChunk timestamp codec mismatch: expected {}, found {timestamp_codec_id}",
+                timestamp_codec.id()
+            )));
+        }
         let encoded_timestamps = raw::load_string_buffer(rdb)?.as_ref().to_vec();
+
+        let double_codec_id = rdb_load_string(rdb)?;
+        if double_codec_id != double_codec.id() {
+            return Err(ValkeyError::String(format!(
+                "TSDB: BlockChunk double codec mismatch: expected {}, found {double_codec_id}",
+                double_codec.id(),
+            )));
+        }
         let encoded_values = raw::load_string_buffer(rdb)?.as_ref().to_vec();
 
         let (compressed_first_timestamp, compressed_last_timestamp, compressed_last_value) =
@@ -242,7 +285,7 @@ where
             return Err(ValkeyError::String(message));
         }
 
-        let mut chunk = Self::with_codecs(D::default(), T::default(), max_size);
+        let mut chunk = Self::with_codecs(double_codec, timestamp_codec, max_size);
         chunk.compressed_len = compressed_len;
         chunk.compressed_last_timestamp = compressed_last_timestamp;
         chunk.compressed_first_timestamp = compressed_first_timestamp;
