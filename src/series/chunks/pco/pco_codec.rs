@@ -60,7 +60,7 @@ impl PcoCodec {
 impl DoubleCodec for PcoCodec {
     type Iterator<'a> = StreamState<'a, f64>;
 
-    fn codec_id(&self) -> &'static str {
+    fn id(&self) -> &'static str {
         "PCO"
     }
 
@@ -167,7 +167,7 @@ impl PcoTimestampCodec {
 impl TimestampCodec for PcoTimestampCodec {
     type Iterator<'a> = StreamState<'a, i64>;
 
-    fn codec_id(&self) -> &'static str {
+    fn id(&self) -> &'static str {
         "PCO"
     }
 
