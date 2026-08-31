@@ -1,7 +1,8 @@
-//! [`PcoChunk`]: a [`BlockChunk`] that stores values with pcodec and timestamps
-//! with miniblock frames of reference.
+//! [`PcoChunk`]: a [`BlockChunk`] that stores values and timestamps with pcodec.
 //!
-//! Pcodec chooses a lossless numerical encoding for each flushed value column.
+//! Pcodec chooses a lossless numerical encoding for each flushed value column, while
+//! timestamps use an explicit second-order consecutive delta because time-series
+//! timestamps are normally monotonic and approximately regular.
 //! Like ALP, it is a block codec, so pending appends remain uncompressed until a
 //! flush rebuilds both columns.
 
