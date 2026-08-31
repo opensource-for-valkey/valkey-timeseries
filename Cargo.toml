@@ -138,6 +138,10 @@ harness = false
 name = "join"
 harness = false
 
+[[bench]]
+name = "timestamp_codec"
+harness = false
+
 [[bin]]
 name = "compression_report"
 path = "tools/compression_report.rs"
