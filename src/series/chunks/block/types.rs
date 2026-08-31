@@ -45,8 +45,6 @@ pub enum CodecError {
         "Vector length mismatch: data slice length ({data_len}) must match bitmap bits ({bitmap_bits})"
     )]
     LengthMismatch { data_len: usize, bitmap_bits: usize },
-    #[error("Invalid block size: {0}. ALP requires vector chunks to be multiples of 1,024.")]
-    InvalidBlockSize(usize),
     #[error("Provider specific compression error: {0}")]
     ProviderError(String),
 }
@@ -68,7 +66,7 @@ pub trait DoubleCodec: Send + Sync + Debug {
     where
         Self: 'a;
 
-    /// Returns the unique identifying tag for this codec (e.g., "ALP", "PCO").
+    /// Returns the unique identifying tag for this codec (e.g., "PCO").
     /// Useful for block serialization headers.
     fn codec_id(&self) -> &'static str;
 
@@ -82,10 +80,10 @@ pub trait DoubleCodec: Send + Sync + Debug {
     /// reason it exists alongside [`DoubleCodec::decompress`]: block-oriented does not
     /// have to mean all-or-nothing. A format with independently decodable pages - pcodec,
     /// for one - should decode a page at a time here, so that a reader who wants the first
-    /// few samples pays for the first few samples. Formats with no interior seek point
-    /// (ALP, whose value widths depend on per-vector exception lists) decode in one go and
-    /// hand back an owned iterator; that is a property of the format, and callers of this
-    /// trait must not assume it of every codec.
+    /// few samples pays for the first few samples. A format with no interior seek point -
+    /// one whose value widths depend on per-block state - has to decode in one go and hand
+    /// back an owned iterator; that is a property of the format, and callers of this trait
+    /// must not assume it of every codec.
     fn iter<'a>(&'a self, src: &'a [u8]) -> Result<Self::Iterator<'a>, CodecError>;
 
     /// Compresses a slice of `f64` data and its associated bitpacked validity mask.

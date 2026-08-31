@@ -7,8 +7,8 @@
 //! flush rebuilds both columns.
 
 use super::PcoCodec;
-use crate::series::chunks::block::DeltaForCodec;
 use crate::series::chunks::block::BlockChunk;
+use crate::series::chunks::block::DeltaForCodec;
 
 /// Appends buffered before a PCO chunk rebuilds its columns.
 pub const PCO_APPEND_BUFFER_SIZE: usize = 64;

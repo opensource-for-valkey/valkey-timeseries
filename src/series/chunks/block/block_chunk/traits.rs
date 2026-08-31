@@ -51,8 +51,8 @@ where
     /// and gives back more of it the larger the budget, since the floor scales with the
     /// share and the share with the budget. Lowering it flushes more often near the
     /// boundary, which is where a rebuild is most expensive. A quarter of the share
-    /// measured best across both: against half, ALP holds 3% more samples in a 4 KiB
-    /// chunk and 10% more in a 64 KiB one, for 18% slower appends.
+    /// measured best across both: against half, a block chunk holds 3% more samples in a
+    /// 4 KiB chunk and 10% more in a 64 KiB one, for 18% slower appends.
     fn flush_if_buffer_is_costly(&mut self) -> TsdbResult<()> {
         let share = self.double_codec.max_append_buffer_bytes(self.max_size);
         let buffered = self.buffered_size();

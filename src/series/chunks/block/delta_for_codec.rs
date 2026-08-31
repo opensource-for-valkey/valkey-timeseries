@@ -113,7 +113,7 @@ impl TimestampCodec for DeltaForCodec {
     }
 
     fn decompress(&self, src: &[u8], dst_timestamps: &mut [i64]) -> Result<(), CodecError> {
-        let mut timestamps = self.iter(src)?;
+        let timestamps = self.iter(src)?;
         let count = timestamps.len();
         if dst_timestamps.len() < count {
             return Err(CodecError::LengthMismatch {

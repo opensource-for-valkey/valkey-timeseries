@@ -79,12 +79,11 @@ fn encode_matrix_chunk_sizes(key: &DatasetKey, override_sizes: Option<&[usize]>)
     }
 }
 
-fn encodings() -> [ChunkEncoding; 5] {
+fn encodings() -> [ChunkEncoding; 4] {
     [
         ChunkEncoding::Uncompressed,
         ChunkEncoding::Gorilla,
         ChunkEncoding::Chimp,
-        ChunkEncoding::Alp,
         ChunkEncoding::Pco,
     ]
 }

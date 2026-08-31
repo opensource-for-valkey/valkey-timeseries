@@ -343,9 +343,7 @@ where
     }
 
     pub(crate) fn get_range(&self, start: Timestamp, end: Timestamp) -> TsdbResult<Vec<Sample>> {
-        Ok(self
-            .range_iter(start, end)?
-            .collect())
+        Ok(self.range_iter(start, end)?.collect())
     }
 
     /// Replaces the chunk's contents with `samples`, which must be strictly ascending.
@@ -440,7 +438,7 @@ where
                 removed += 1;
             }
 
-            let shadows_block = block.peek() == Some(&timestamp);
+            let shadows_block = block.peek() == Some(timestamp);
             if shadows_block {
                 block.next();
             }
