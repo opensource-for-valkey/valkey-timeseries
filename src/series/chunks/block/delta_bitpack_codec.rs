@@ -24,7 +24,7 @@ impl DeltaBitpackCodec {
 impl TimestampCodec for DeltaBitpackCodec {
     type Iterator<'a> = DeltaBitpackIterator<'a>;
 
-    fn codec_id(&self) -> &'static str {
+    fn id(&self) -> &'static str {
         "DELTA_BITPACK"
     }
 

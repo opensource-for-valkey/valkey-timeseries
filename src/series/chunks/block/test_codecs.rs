@@ -34,7 +34,7 @@ impl ExactSizeIterator for RawDoubleIterator<'_> {}
 impl DoubleCodec for RawDoubleCodec {
     type Iterator<'a> = RawDoubleIterator<'a>;
 
-    fn codec_id(&self) -> &'static str {
+    fn id(&self) -> &'static str {
         "RAW"
     }
 
@@ -93,7 +93,7 @@ impl ExactSizeIterator for RawTimestampIterator<'_> {}
 impl TimestampCodec for RawTimestampCodec {
     type Iterator<'a> = RawTimestampIterator<'a>;
 
-    fn codec_id(&self) -> &'static str {
+    fn id(&self) -> &'static str {
         "RAW"
     }
 
@@ -194,7 +194,7 @@ impl Iterator for PagedDoubleIterator<'_> {
 impl DoubleCodec for PagedDoubleCodec {
     type Iterator<'a> = PagedDoubleIterator<'a>;
 
-    fn codec_id(&self) -> &'static str {
+    fn id(&self) -> &'static str {
         "PAGED"
     }
 
@@ -254,7 +254,7 @@ impl Iterator for CountingTimestampIterator<'_> {
 impl TimestampCodec for CountingTimestampCodec {
     type Iterator<'a> = CountingTimestampIterator<'a>;
 
-    fn codec_id(&self) -> &'static str {
+    fn id(&self) -> &'static str {
         "COUNTING"
     }
 
