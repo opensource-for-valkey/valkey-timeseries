@@ -56,7 +56,7 @@ impl DeltaForCodec {
 impl TimestampCodec for DeltaForCodec {
     type Iterator<'a> = DeltaForIterator<'a>;
 
-    fn codec_id(&self) -> &'static str {
+    fn id(&self) -> &'static str {
         "DELTA_FOR"
     }
 

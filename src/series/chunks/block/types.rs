@@ -15,7 +15,7 @@ pub trait TimestampCodec: Send + Sync + Debug {
     where
         Self: 'a;
 
-    fn codec_id(&self) -> &'static str;
+    fn id(&self) -> &'static str;
 
     /// Compresses monotonically increasing timestamps into `dst`.
     fn compress(
@@ -68,7 +68,7 @@ pub trait DoubleCodec: Send + Sync + Debug {
 
     /// Returns the unique identifying tag for this codec (e.g., "PCO").
     /// Useful for block serialization headers.
-    fn codec_id(&self) -> &'static str;
+    fn id(&self) -> &'static str;
 
     /// Validates `src` and returns an iterator over its decompressed values.
     ///
