@@ -376,6 +376,13 @@ block. A chunk is written column-by-column on rebuild, not sample-by-sample.
   18%, versus Chimp's 0.50 and Gorilla's 0.32 among the streaming pair
 - Lazy page decode: readers that want few samples pay for few batches
 
+**Example — hourly Ethereum closing prices:** On 77,458 timestamped closes from
+2017-08-17 through 2026-06-23, encoded in 4 KiB chunks (the default
+chunk budget), PCO wrote 154,451 bytes: 1.994 B/sample, an **8.02×** ratio and
+**87.54%** space saving versus the 1,239,328-byte uncompressed representation.
+For the same data, Chimp wrote 236,475 bytes (5.24×; 80.92% saved) and Gorilla
+528,187 bytes (2.35×; 57.38% saved).
+
 **Weaknesses:**
 - **Slowest encoder by far.** The value
   column's search is the most expensive bulk encode of the four encodings
