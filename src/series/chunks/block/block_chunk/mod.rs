@@ -555,6 +555,16 @@ where
     }
 
     fn add_with_policy(&mut self, mut sample: Sample, policy: DuplicatePolicy) -> TsdbResult<()> {
+        // A pending update is the value a reader observes at this timestamp. Resolve a
+        // later duplicate against it before considering the compressed block underneath;
+        // the latter may be stale or may not have a sample at this timestamp at all.
+        if matches!(
+            self.buffer.binary_search_by_key(&sample.timestamp, |item| item.0),
+            Ok(index) if matches!(self.buffer[index].1, DeltaOp::Update(_))
+        ) {
+            return self.buffer_write(sample, policy);
+        }
+
         // Nothing is encoded at this timestamp to resolve against, or the policy resolves
         // without looking at it. Either way the write can wait in the append buffer.
         if !self.is_in_compressed_range(sample.timestamp)
@@ -1270,6 +1280,21 @@ mod tests {
         assert_eq!(chunk.last_timestamp(), 40);
         assert_eq!(chunk.last_value(), 99.0);
         assert_eq!(chunk.len(), SERIES.len());
+    }
+
+    #[test]
+    fn an_update_resolves_against_the_buffered_value_not_the_compressed_value() {
+        let mut chunk = flushed(&SERIES);
+
+        chunk
+            .upsert_sample_inner(Sample::new(20, 100.0), DuplicatePolicy::KeepLast)
+            .unwrap();
+        chunk
+            .upsert_sample_inner(Sample::new(20, 3.0), DuplicatePolicy::Sum)
+            .unwrap();
+
+        assert_eq!(chunk.buffered_len(), 1);
+        assert_eq!(chunk.get_range(20, 20).unwrap(), [Sample::new(20, 103.0)]);
     }
 
     #[test]
