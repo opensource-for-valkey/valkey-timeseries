@@ -5,9 +5,9 @@
 //! pending writes one by one. Neither re-encodes anything - a chunk is saved as it sits, so
 //! a save costs no compression work and a load hands back the same two tiers.
 //!
-//! What a payload cannot be trusted about is its own consistency, so a load re-checks the
-//! bounds the writer maintained rather than assuming them: the pending-write count against
-//! [`MAX_PENDING_WRITES`], and the shadow count against what could possibly be shadowed.
+//! What a payload cannot be trusted about is its envelope, so a load verifies its structural
+//! invariants without decoding its columns: bounded counts, present and ordered metadata, and
+//! ordered pending writes. Column codecs validate their bytes when a reader first opens them.
 
 use super::{BlockChunk, DeltaOp};
 use crate::common::encoding::{
@@ -22,7 +22,6 @@ use crate::common::{SAMPLE_SIZE, Timestamp};
 use crate::error::{TsdbError, TsdbResult};
 use crate::series::chunks::block::types::{DoubleCodec, TimestampCodec};
 use crate::series::chunks::chunk::MAX_CHUNK_SIZE;
-use valkey_module::logging::log_warning;
 use valkey_module::{RedisModuleIO, ValkeyError, ValkeyResult, raw};
 
 /// Tag bytes for pending writes persisted alongside the encoded block.
@@ -43,6 +42,56 @@ where
     D: DoubleCodec,
     T: TimestampCodec,
 {
+    /// Checks the persisted envelope without decoding the compressed columns.
+    ///
+    /// A complete decode would prove that catalog metadata exactly matches the columns, but
+    /// would put a chunk-sized latency spike on every load. The persisted metadata is written
+    /// atomically by this module, so loading verifies the inexpensive structural conditions
+    /// here and leaves codec-byte validation to the first operation that reads a column.
+    fn validate_loaded_state(&self) -> TsdbResult<()> {
+        if self.buffer.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return Err(TsdbError::ChunkDecoding);
+        }
+        if self.compressed_len > MAX_PENDING_WRITES
+            || self.shadowed_count > self.buffer.len()
+            || self.shadowed_count > self.compressed_len
+        {
+            return Err(TsdbError::ChunkDecoding);
+        }
+
+        if self.compressed_len == 0 {
+            if !self.encoded_timestamps.is_empty()
+                || !self.encoded_values.is_empty()
+                || self.compressed_first_timestamp.is_some()
+                || self.compressed_last_timestamp.is_some()
+                || self.compressed_last_value.is_some()
+                || self.shadowed_count != 0
+            {
+                return Err(TsdbError::ChunkDecoding);
+            }
+            return Ok(());
+        }
+
+        let (Some(first), Some(last), Some(_)) = (
+            self.compressed_first_timestamp,
+            self.compressed_last_timestamp,
+            self.compressed_last_value,
+        ) else {
+            return Err(TsdbError::ChunkDecoding);
+        };
+        if self.encoded_timestamps.is_empty()
+            || self.encoded_values.is_empty()
+            || first > last
+            || self.buffer.iter().any(|(timestamp, operation)| {
+                matches!(operation, DeltaOp::Tombstone) && (*timestamp < first || *timestamp > last)
+            })
+        {
+            return Err(TsdbError::ChunkDecoding);
+        }
+
+        Ok(())
+    }
+
     /// Appends the encoded columns and pending writes to the wire payload.
     pub(crate) fn serialize(&self, dest: &mut Vec<u8>) {
         write_uvarint(dest, self.max_size as u64);
@@ -153,8 +202,7 @@ where
             buffer.push((timestamp, operation));
         }
 
-        if count != buffer.len() {
-            log_warning("BlockBuffer::deserialize(): Buffer length does not match count");
+        if !buf.is_empty() {
             return Err(TsdbError::ChunkDecoding);
         }
 
@@ -168,6 +216,7 @@ where
         chunk.buffer = buffer;
         chunk.shadowed_count = shadowed_count;
 
+        chunk.validate_loaded_state()?;
         Ok(chunk)
     }
 }
@@ -278,13 +327,6 @@ where
             buffer.push((timestamp, operation));
         }
 
-        if count != buffer.len() {
-            let message =
-                "TSDB: BlockChunk pending write count does not match loaded buffer".to_owned();
-            log_warning(&message);
-            return Err(ValkeyError::String(message));
-        }
-
         let mut chunk = Self::with_codecs(double_codec, timestamp_codec, max_size);
         chunk.compressed_len = compressed_len;
         chunk.compressed_last_timestamp = compressed_last_timestamp;
@@ -295,17 +337,23 @@ where
         chunk.buffer = buffer;
         chunk.shadowed_count = shadowed_count;
 
+        chunk
+            .validate_loaded_state()
+            .map_err(|_| ValkeyError::String("TSDB: invalid block chunk payload".to_owned()))?;
         Ok(chunk)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::BlockChunk;
     use super::super::test_support::{SERIES, flushed};
+    use super::super::{BlockChunk, DeltaOp};
     use crate::common::Sample;
+    use crate::config::DEFAULT_CHUNK_SIZE_BYTES;
     use crate::series::DuplicatePolicy;
-    use crate::series::chunks::block::test_codecs::RawDoubleCodec;
+    use crate::series::chunks::block::test_codecs::{CountingTimestampCodec, RawDoubleCodec};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn serialization_round_trips_compressed_metadata_and_pending_writes() {
@@ -370,6 +418,69 @@ mod tests {
         encoded.truncate(encoded.len() - 1);
 
         assert!(BlockChunk::<RawDoubleCodec, 2>::deserialize(&encoded).is_err());
+    }
+
+    #[test]
+    fn deserialization_rejects_unordered_pending_writes() {
+        let mut chunk = flushed(&SERIES);
+        chunk.buffer = vec![(50, DeltaOp::Update(5.0)), (40, DeltaOp::Update(4.0))];
+
+        let mut encoded = Vec::new();
+        chunk.serialize(&mut encoded);
+
+        assert!(BlockChunk::<RawDoubleCodec, 16>::deserialize(&encoded).is_err());
+    }
+
+    #[test]
+    fn deserialization_rejects_a_shadow_count_larger_than_the_pending_buffer() {
+        let mut chunk = flushed(&SERIES);
+        chunk
+            .upsert_sample_inner(Sample::new(20, 99.0), DuplicatePolicy::KeepLast)
+            .unwrap();
+        chunk.shadowed_count = 2;
+
+        let mut encoded = Vec::new();
+        chunk.serialize(&mut encoded);
+
+        assert!(BlockChunk::<RawDoubleCodec, 16>::deserialize(&encoded).is_err());
+    }
+
+    #[test]
+    fn deserialization_rejects_a_tombstone_without_a_compressed_sample() {
+        let mut chunk = flushed(&SERIES);
+        chunk.buffer = vec![(50, DeltaOp::Tombstone)];
+
+        let mut encoded = Vec::new();
+        chunk.serialize(&mut encoded);
+
+        assert!(BlockChunk::<RawDoubleCodec, 16>::deserialize(&encoded).is_err());
+    }
+
+    #[test]
+    fn deserialization_rejects_inverted_cached_timestamp_bounds() {
+        let mut chunk = flushed(&SERIES);
+        chunk.compressed_first_timestamp = Some(999);
+
+        let mut encoded = Vec::new();
+        chunk.serialize(&mut encoded);
+
+        assert!(BlockChunk::<RawDoubleCodec, 16>::deserialize(&encoded).is_err());
+    }
+
+    #[test]
+    fn load_validation_does_not_decode_compressed_columns() {
+        let decoded = Arc::new(AtomicUsize::new(0));
+        let mut chunk = BlockChunk::<RawDoubleCodec, 16, CountingTimestampCodec>::with_codecs(
+            RawDoubleCodec,
+            CountingTimestampCodec::new(Arc::clone(&decoded)),
+            DEFAULT_CHUNK_SIZE_BYTES,
+        );
+        chunk.set_data(&SERIES).unwrap();
+        decoded.store(0, Ordering::Relaxed);
+
+        chunk.validate_loaded_state().unwrap();
+
+        assert_eq!(decoded.load(Ordering::Relaxed), 0);
     }
 
     #[test]
