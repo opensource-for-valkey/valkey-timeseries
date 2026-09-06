@@ -348,20 +348,45 @@ where
 
     /// Replaces the chunk's contents with `samples`, which must be strictly ascending.
     pub(crate) fn set_data(&mut self, samples: &[Sample]) -> TsdbResult<()> {
-        if !samples.iter().is_sorted_by_key(|sample| sample.timestamp) {
+        if samples
+            .windows(2)
+            .any(|pair| pair[0].timestamp >= pair[1].timestamp)
+        {
             return Err(TsdbError::ChunkEncoding);
         }
 
-        self.clear();
         if samples.is_empty() {
+            self.clear();
             return Ok(());
         }
 
-        let pending = samples
-            .iter()
-            .map(|sample| (sample.timestamp, DeltaOp::Update(sample.value)))
-            .collect::<Vec<_>>();
-        self.recompress_with(&pending)
+        // Build a complete replacement before changing the current chunk. Compression can
+        // fail, and a rejected replacement must leave the prior samples available.
+        let mut timestamps = Vec::with_capacity(samples.len());
+        let mut values = Vec::with_capacity(samples.len());
+        for sample in samples {
+            timestamps.push(sample.timestamp);
+            values.push(sample.value);
+        }
+
+        let mut encoded_timestamps = Vec::new();
+        let timestamp_metadata = self
+            .timestamp_codec
+            .compress(&timestamps, &mut encoded_timestamps)
+            .map_err(|_| TsdbError::ChunkEncoding)?;
+        let mut encoded_values = Vec::new();
+        let value_metadata = self
+            .double_codec
+            .compress(&values, &mut encoded_values)
+            .map_err(|_| TsdbError::ChunkEncoding)?;
+        if timestamp_metadata.total_count != samples.len()
+            || value_metadata.total_count != samples.len()
+        {
+            return Err(TsdbError::ChunkEncoding);
+        }
+
+        self.commit_encoded(encoded_timestamps, encoded_values, &timestamps, &values);
+        Ok(())
     }
 
     /// Drops every sample in the inclusive range, returning how many were removed.

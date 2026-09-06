@@ -226,7 +226,7 @@ mod chunk_tests {
     use super::BlockChunk;
     use crate::common::{Sample, Timestamp};
     use crate::series::chunks::block::delta_bitpack_codec::DeltaBitpackCodec;
-    use crate::series::chunks::block::test_codecs::RawDoubleCodec;
+    use crate::series::chunks::block::test_codecs::{FailingDoubleCodec, RawDoubleCodec};
     use crate::series::chunks::chunk::{Chunk, ChunkOps};
     use crate::series::{DuplicatePolicy, SampleAddResult};
 
@@ -403,12 +403,33 @@ mod chunk_tests {
         chunk.set_data(&samples(3)).unwrap();
         assert_eq!(chunk.iter().unwrap().collect::<Vec<_>>(), samples(3));
 
-        // Unordered input is rejected before anything is overwritten.
+        // Unordered or duplicate input is rejected before anything is overwritten.
         assert!(
             chunk
                 .set_data(&[Sample::new(20, 1.0), Sample::new(10, 2.0)])
                 .is_err()
         );
+        assert_eq!(chunk.iter().unwrap().collect::<Vec<_>>(), samples(3));
+
+        assert!(
+            chunk
+                .set_data(&[Sample::new(10, 1.0), Sample::new(10, 2.0)])
+                .is_err()
+        );
+        assert_eq!(chunk.iter().unwrap().collect::<Vec<_>>(), samples(3));
+    }
+
+    #[test]
+    fn set_data_preserves_existing_samples_when_compression_fails() {
+        let mut chunk = BlockChunk::<FailingDoubleCodec, 4>::new();
+        chunk.set_data(&samples(3)).unwrap();
+
+        assert!(
+            chunk
+                .set_data(&[Sample::new(10, 1.0), Sample::new(20, -999.0)])
+                .is_err()
+        );
+        assert_eq!(chunk.iter().unwrap().collect::<Vec<_>>(), samples(3));
     }
 
     #[test]

@@ -69,6 +69,35 @@ impl DoubleCodec for RawDoubleCodec {
     }
 }
 
+/// A raw value codec that rejects a sentinel value, used to test transactional writes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FailingDoubleCodec;
+
+impl DoubleCodec for FailingDoubleCodec {
+    type Iterator<'a> = RawDoubleIterator<'a>;
+
+    fn id(&self) -> &'static str {
+        "FAILING_RAW"
+    }
+
+    fn iter<'a>(&'a self, src: &'a [u8]) -> Result<Self::Iterator<'a>, CodecError> {
+        RawDoubleCodec.iter(src)
+    }
+
+    fn compress(&self, values: &[f64], dst: &mut Vec<u8>) -> Result<BlockMetadata, CodecError> {
+        if values.contains(&-999.0) {
+            return Err(CodecError::ProviderError(
+                "test compression failure".to_owned(),
+            ));
+        }
+        RawDoubleCodec.compress(values, dst)
+    }
+
+    fn decompress(&self, src: &[u8], dst: &mut [f64]) -> Result<(), CodecError> {
+        RawDoubleCodec.decompress(src, dst)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RawTimestampCodec;
 
