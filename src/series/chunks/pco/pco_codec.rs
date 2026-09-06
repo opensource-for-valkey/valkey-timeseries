@@ -87,9 +87,26 @@ impl DoubleCodec for PcoCodec {
     }
 
     fn decompress(&self, src: &[u8], dst_data: &mut [f64]) -> Result<(), CodecError> {
-        simple_decompress_into(src, dst_data)
+        if src.is_empty() {
+            return Ok(());
+        }
+
+        let progress = simple_decompress_into(src, dst_data)
             .map_err(|error| CodecError::ProviderError(error.to_string()))?;
-        Ok(())
+        if progress.finished {
+            return Ok(());
+        }
+
+        // `dst_data` was too short to hold every value: `simple_decompress_into` does not
+        // treat that as an error, it just leaves `progress.finished` false. Fall back to a
+        // full decode to report the count `dst_data` needed to hold, mirroring the other
+        // codecs' `LengthMismatch`. This path only runs when the caller already misused the
+        // API, so paying for a second decode here is fine.
+        let total = Self::decode(src)?.len();
+        Err(CodecError::LengthMismatch {
+            data_len: dst_data.len(),
+            bitmap_bits: total,
+        })
     }
 
     /// Pcodec is a block format: a rebuild re-encodes the whole column, and its bulk
@@ -197,9 +214,23 @@ impl TimestampCodec for PcoTimestampCodec {
     }
 
     fn decompress(&self, src: &[u8], dst_data: &mut [i64]) -> Result<(), CodecError> {
-        simple_decompress_into(src, dst_data)
+        if src.is_empty() {
+            return Ok(());
+        }
+
+        let progress = simple_decompress_into(src, dst_data)
             .map_err(|error| CodecError::ProviderError(error.to_string()))?;
-        Ok(())
+        if progress.finished {
+            return Ok(());
+        }
+
+        // See the value-column `decompress` above: `dst_data` was too short, and a full
+        // decode is the only way to report how short.
+        let total = Self::decode(src)?.len();
+        Err(CodecError::LengthMismatch {
+            data_len: dst_data.len(),
+            bitmap_bits: total,
+        })
     }
 }
 
@@ -301,6 +332,36 @@ mod tests {
         assert!(codec.iter(&truncated).is_err());
     }
 
+    #[test]
+    fn decompress_rejects_a_short_destination_and_accepts_an_oversized_one() {
+        let codec = PcoCodec;
+        let mut encoded = Vec::new();
+        codec.compress(&[1.0, 2.0, 3.0], &mut encoded).unwrap();
+
+        assert!(codec.decompress(&encoded, &mut [0.0; 2]).is_err());
+
+        let mut exact = [0.0; 3];
+        codec.decompress(&encoded, &mut exact).unwrap();
+        assert_eq!(exact, [1.0, 2.0, 3.0]);
+
+        let mut oversized = [f64::NAN; 5];
+        codec.decompress(&encoded, &mut oversized).unwrap();
+        assert_eq!(&oversized[..3], &[1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn decompress_of_empty_input_matches_iter_and_writes_nothing() {
+        let codec = PcoCodec;
+        let mut encoded = Vec::new();
+        codec.compress(&[], &mut encoded).unwrap();
+        assert!(encoded.is_empty());
+
+        let mut dst = [f64::NAN; 2];
+        codec.decompress(&encoded, &mut dst).unwrap();
+        assert!(dst.iter().all(|value| value.is_nan()));
+        assert!(codec.iter(&encoded).unwrap().next().is_none());
+    }
+
     /// Timestamps step down to their own level, and do it far sooner than values - a
     /// jittered series fills a 1k chunk well under the value column's threshold.
     #[test]
@@ -365,6 +426,36 @@ mod tests {
             codec.iter(&encoded).unwrap().collect::<Vec<_>>(),
             timestamps
         );
+    }
+
+    #[test]
+    fn timestamps_decompress_rejects_a_short_destination_and_accepts_an_oversized_one() {
+        let codec = PcoTimestampCodec;
+        let mut encoded = Vec::new();
+        codec.compress(&[10, 20, 30], &mut encoded).unwrap();
+
+        assert!(codec.decompress(&encoded, &mut [0; 2]).is_err());
+
+        let mut exact = [0; 3];
+        codec.decompress(&encoded, &mut exact).unwrap();
+        assert_eq!(exact, [10, 20, 30]);
+
+        let mut oversized = [-1; 5];
+        codec.decompress(&encoded, &mut oversized).unwrap();
+        assert_eq!(&oversized[..3], &[10, 20, 30]);
+    }
+
+    #[test]
+    fn timestamps_decompress_of_empty_input_matches_iter_and_writes_nothing() {
+        let codec = PcoTimestampCodec;
+        let mut encoded = Vec::new();
+        codec.compress(&[], &mut encoded).unwrap();
+        assert!(encoded.is_empty());
+
+        let mut dst = [-1; 2];
+        codec.decompress(&encoded, &mut dst).unwrap();
+        assert_eq!(dst, [-1, -1]);
+        assert!(codec.iter(&encoded).unwrap().next().is_none());
     }
 
     #[test]
