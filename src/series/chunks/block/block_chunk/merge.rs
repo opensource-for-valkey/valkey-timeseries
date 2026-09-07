@@ -9,8 +9,9 @@
 //! Where the batch ends up is a second question, and the duplicate policy answers it.
 //! `KeepLast` takes the incoming value outright, so the writes can simply be left standing
 //! over the block in the append buffer and the encoded columns never touched. Every other
-//! policy has to read what is stored, so the batch is folded back in and the block
-//! re-encoded - once for the batch, not once per sample.
+//! policy has to read what is stored, and reading it is the same walk that rebuilds the
+//! block: the batch is resolved and the replacement columns produced together, so the
+//! block is decoded once for the batch rather than once to resolve and again to re-encode.
 
 use super::{BlockChunk, DeltaOp, insert_sample};
 use crate::common::{Sample, Timestamp};
@@ -68,8 +69,7 @@ where
             let block = self
                 .timestamp_codec
                 .iter(&self.encoded_timestamps)
-                .map_err(|_| TsdbError::ChunkDecoding)?
-                .map(|timestamp| (timestamp, None));
+                .map_err(|_| TsdbError::ChunkDecoding)?;
             merge_pending(
                 &mut pending,
                 block,
@@ -87,34 +87,31 @@ where
 
     /// Applies a batch that has to resolve against the block's values, folding it back in.
     ///
-    /// Both columns are walked once for the batch and re-encoded once at the end, rather
-    /// than once per sample.
+    /// Resolving the batch and building the columns that replace the block are one walk,
+    /// so both columns are decoded once for the whole batch - not once to resolve and
+    /// again to re-encode, and not once per sample.
     fn merge_into_block(
         &mut self,
         sorted: &[(usize, Sample)],
         policy: DuplicatePolicy,
         results: &mut [SampleAddResult],
     ) -> TsdbResult<()> {
-        let mut pending = self.buffer.clone();
-        {
-            let block = self
-                .compressed_iter()?
-                .map(|sample| (sample.timestamp, Some(sample.value)));
-            merge_pending(
-                &mut pending,
-                block,
-                self.block_horizon(),
-                sorted,
-                policy,
-                results,
-            )?;
+        let mut rejections = std::iter::repeat_with(|| None)
+            .take(results.len())
+            .collect::<Vec<_>>();
+        let rebuild = self.plan_rebuild(&self.buffer, sorted, policy, &mut rejections)?;
+
+        for (input_index, sample) in sorted {
+            results[*input_index] = match rejections[*input_index] {
+                None => SampleAddResult::Ok(*sample),
+                Some(_) => SampleAddResult::Duplicate,
+            };
         }
 
-        // A batch the policy rejected outright leaves `pending` equal to the buffer it was
-        // cloned from, and re-encoding the block to write back what it already holds is
-        // pure cost.
+        // A batch the policy rejected outright leaves the block exactly as it stands, and
+        // encoding those columns to write back what it already holds is pure cost.
         if results.iter().any(SampleAddResult::is_ok) {
-            self.recompress_with(&pending)?;
+            self.encode_rebuild(rebuild)?;
         }
         Ok(())
     }
@@ -150,12 +147,12 @@ pub(super) fn resolves_without_block_value(policy: DuplicatePolicy, value: f64) 
     policy == DuplicatePolicy::KeepLast && !value.is_nan()
 }
 
-/// Merges `sorted` into `pending`, resolving collisions against the encoded block.
+/// Merges `sorted` into `pending`, leaving the block's values encoded.
 ///
-/// `block` walks that block in ascending order, yielding each sample's timestamp
-/// alongside its value - or `None` for the value where the caller has established that
-/// `policy` settles a collision without reading it, which is what lets the value column
-/// stay encoded. `sorted` ascends too, so the two advance together in one pass.
+/// The caller has established that `policy` settles every collision here without reading
+/// the sample underneath, so `block` yields only that block's timestamps, in ascending
+/// order - enough to tell which writes stand on an encoded sample. `sorted` ascends too,
+/// so the two advance together in one pass.
 ///
 /// `block_last` bounds how far that walk goes: past the block's last timestamp there is
 /// nothing left to collide with, and a batch of plain appends should not decode a
@@ -173,26 +170,20 @@ fn merge_pending<I>(
     results: &mut [SampleAddResult],
 ) -> TsdbResult<usize>
 where
-    I: Iterator<Item = (Timestamp, Option<f64>)>,
+    I: Iterator<Item = Timestamp>,
 {
     let mut block = block.peekable();
     let mut shadowed = 0;
 
     for (input_index, sample) in sorted {
         let sample = *sample;
-        let covered = if block_last.is_some_and(|last| sample.timestamp <= last) {
-            while block
-                .peek()
-                .is_some_and(|(timestamp, _)| *timestamp < sample.timestamp)
-            {
+        let covers_block = if block_last.is_some_and(|last| sample.timestamp <= last) {
+            while block.peek().is_some_and(|ts| *ts < sample.timestamp) {
                 block.next();
             }
-            block
-                .peek()
-                .filter(|(timestamp, _)| *timestamp == sample.timestamp)
-                .copied()
+            block.peek() == Some(&sample.timestamp)
         } else {
-            None
+            false
         };
 
         let outcome = match pending.binary_search_by_key(&sample.timestamp, |item| item.0) {
@@ -201,19 +192,9 @@ where
             // and it already counts as shadowing whatever is under it. A tombstone
             // reads as absent, and `insert_sample` revives the slot outright.
             Ok(_) => insert_sample(pending, sample, policy).map(|()| false),
-            Err(_) => covered
-                .and_then(|(_, value)| value)
-                .map_or(Ok(sample.value), |existing| {
-                    policy.duplicate_value(sample.timestamp, existing, sample.value)
-                })
-                .and_then(|value| {
-                    insert_sample(
-                        pending,
-                        Sample::new(sample.timestamp, value),
-                        DuplicatePolicy::KeepLast,
-                    )
-                })
-                .map(|()| covered.is_some()),
+            Err(_) => {
+                insert_sample(pending, sample, DuplicatePolicy::KeepLast).map(|()| covers_block)
+            }
         };
 
         results[*input_index] = match outcome {
@@ -449,11 +430,12 @@ mod tests {
             .unwrap();
 
         assert!(results.iter().all(SampleAddResult::is_ok));
-        // One walk to resolve the batch and one to re-encode around it. Resolving a sample
-        // at a time would instead cost that pair once per sample in the batch.
+        // Resolving the batch and building the columns that replace the block are the same
+        // walk, so the value column is decoded once - not once to resolve and again to
+        // re-encode, and certainly not that pair once per sample in the batch.
         let walks = decoded.load(Ordering::Relaxed);
         assert!(
-            walks <= 2 * PAGED_SERIES + 4 * PAGE,
+            walks <= PAGED_SERIES + PAGE,
             "a {}-sample batch decoded {walks} of {PAGED_SERIES} values",
             batch.len()
         );
