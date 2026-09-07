@@ -579,7 +579,7 @@ where
         self.buffer.shrink_to_fit();
     }
 
-    fn add_with_policy(&mut self, mut sample: Sample, policy: DuplicatePolicy) -> TsdbResult<()> {
+    fn add_with_policy(&mut self, sample: Sample, policy: DuplicatePolicy) -> TsdbResult<()> {
         // A pending update is the value a reader observes at this timestamp. Resolve a
         // later duplicate against it before considering the compressed block underneath;
         // the latter may be stale or may not have a sample at this timestamp at all.
@@ -598,28 +598,15 @@ where
             return self.buffer_write(sample, policy);
         }
 
-        // A tombstoned timestamp reads as absent, so the sample underneath it is not a
-        // duplicate to resolve against - the write simply revives the slot.
-        let tombstoned = matches!(
-            self.buffer.binary_search_by_key(&sample.timestamp, |item| item.0),
-            Ok(index) if self.buffer[index].1 == DeltaOp::Tombstone
-        );
-        if !tombstoned {
-            let compressed = self.decode_compressed()?;
-            if let Ok(index) =
-                compressed.binary_search_by_key(&sample.timestamp, |item| item.timestamp)
-            {
-                sample.value = policy.duplicate_value(
-                    sample.timestamp,
-                    compressed[index].value,
-                    sample.value,
-                )?;
-            }
+        // The write has to see the sample underneath it, so the block is decoded - once.
+        // Resolving the collision and building the columns that replace the block are the
+        // same walk, so the write is folded in as it goes rather than decoded again.
+        let mut rejection = [None];
+        let rebuild = self.plan_rebuild(&self.buffer, &[(0, sample)], policy, &mut rejection)?;
+        match rejection {
+            [Some(error)] => Err(error),
+            [None] => self.encode_rebuild(rebuild),
         }
-
-        let mut pending = self.buffer.clone();
-        insert_sample(&mut pending, sample, DuplicatePolicy::KeepLast)?;
-        self.recompress_with(&pending)
     }
 
     /// Buffers `sample` as a pending write, resolving a collision with another pending
@@ -713,74 +700,139 @@ where
         Ok(())
     }
 
+    /// Folds `pending` into the encoded block, decoding it once.
     fn recompress_with(&mut self, pending: &[(Timestamp, DeltaOp)]) -> TsdbResult<()> {
-        let mut compressed_timestamps = self
+        let rebuild = self.plan_rebuild(pending, &[], DuplicatePolicy::KeepLast, &mut [])?;
+        self.encode_rebuild(rebuild)
+    }
+
+    /// Works out the data that replaces the block once `pending` and `batch` are folded
+    /// into it, resolving `batch` against what the block holds as the same walk goes.
+    ///
+    /// Resolving a write means reading the sample underneath it, and rebuilding the block
+    /// means reading every sample: these are one traversal, not two, so the block is
+    /// decoded once however the write got here. The three streams - the block, the pending
+    /// writes standing over it, and `batch` - all ascend, so they advance together.
+    ///
+    /// A pending write is what a read yields at its timestamp, so it, rather than the block
+    /// sample hidden underneath it, is what an incoming duplicate resolves against.
+    /// `batch` may repeat a timestamp, and each repeat then resolves against what its
+    /// predecessor left standing.
+    ///
+    /// Nothing is committed: the caller holds the columns and decides whether encoding them
+    /// is worth it. `rejections` is indexed by the input index `batch` carries, and takes
+    /// the [`DuplicatePolicy::Block`] refusal for a write the policy turned away - which is
+    /// per-sample, unlike the decoding and ordering failures this returns.
+    fn plan_rebuild(
+        &self,
+        pending: &[(Timestamp, DeltaOp)],
+        batch: &[(usize, Sample)],
+        policy: DuplicatePolicy,
+        rejections: &mut [Option<TsdbError>],
+    ) -> TsdbResult<Rebuild> {
+        let mut block_timestamps = self
             .timestamp_codec
             .iter(&self.encoded_timestamps)
             .map_err(|_| TsdbError::ChunkDecoding)?;
-        let mut compressed_values = self
+        let mut block_values = self
             .double_codec
             .iter(&self.encoded_values)
             .map_err(|_| TsdbError::ChunkDecoding)?;
         let mut decoded_count = 0;
-        let mut previous_compressed_timestamp = None;
-        let mut compressed = next_compressed_sample(
-            &mut compressed_timestamps,
-            &mut compressed_values,
-            &mut decoded_count,
-            &mut previous_compressed_timestamp,
-        )?;
+        let mut block =
+            next_compressed_sample(&mut block_timestamps, &mut block_values, &mut decoded_count)?;
 
-        let capacity = self.compressed_len.saturating_add(pending.len());
+        let capacity = self
+            .compressed_len
+            .saturating_add(pending.len())
+            .saturating_add(batch.len());
         let mut timestamps = Vec::with_capacity(capacity);
         let mut values = Vec::with_capacity(capacity);
 
-        for (pending_timestamp, operation) in pending {
-            while compressed.is_some_and(|sample| sample.timestamp < *pending_timestamp) {
-                let sample = compressed.take().expect("sample checked above");
-                push_ordered_sample(&mut timestamps, &mut values, sample)?;
-                compressed = next_compressed_sample(
-                    &mut compressed_timestamps,
-                    &mut compressed_values,
-                    &mut decoded_count,
-                    &mut previous_compressed_timestamp,
-                )?;
+        let mut pending = pending.iter().peekable();
+        let mut batch = batch.iter().peekable();
+
+        loop {
+            let next = [
+                block.map(|sample| sample.timestamp),
+                pending.peek().map(|(timestamp, _)| *timestamp),
+                batch.peek().map(|(_, sample)| sample.timestamp),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let Some(timestamp) = next else { break };
+
+            let stored = match block.filter(|sample| sample.timestamp == timestamp) {
+                Some(sample) => {
+                    block = next_compressed_sample(
+                        &mut block_timestamps,
+                        &mut block_values,
+                        &mut decoded_count,
+                    )?;
+                    Some(sample.value)
+                }
+                None => None,
+            };
+
+            let mut state = pending
+                .next_if(|(pending_timestamp, _)| *pending_timestamp == timestamp)
+                .map(|(_, operation)| operation.clone());
+
+            while let Some((input_index, sample)) =
+                batch.next_if(|(_, sample)| sample.timestamp == timestamp)
+            {
+                // A tombstone reads as absent, so the sample underneath it is not a
+                // duplicate to resolve against - the write simply revives the slot.
+                let existing = match &state {
+                    Some(DeltaOp::Update(value)) => Some(*value),
+                    Some(DeltaOp::Tombstone) => None,
+                    None => stored,
+                };
+                match existing.map_or(Ok(sample.value), |old| {
+                    policy.duplicate_value(timestamp, old, sample.value)
+                }) {
+                    Ok(value) => state = Some(DeltaOp::Update(value)),
+                    Err(error @ TsdbError::DuplicateSample(_)) => {
+                        rejections[*input_index] = Some(error);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
 
-            if compressed.is_some_and(|sample| sample.timestamp == *pending_timestamp) {
-                compressed = next_compressed_sample(
-                    &mut compressed_timestamps,
-                    &mut compressed_values,
-                    &mut decoded_count,
-                    &mut previous_compressed_timestamp,
-                )?;
+            match state {
+                Some(DeltaOp::Update(value)) => {
+                    push_ordered_sample(
+                        &mut timestamps,
+                        &mut values,
+                        Sample::new(timestamp, value),
+                    )?;
+                }
+                // The block sample the tombstone hides does not survive the rebuild.
+                Some(DeltaOp::Tombstone) => {}
+                None => {
+                    if let Some(value) = stored {
+                        push_ordered_sample(
+                            &mut timestamps,
+                            &mut values,
+                            Sample::new(timestamp, value),
+                        )?;
+                    }
+                }
             }
-
-            if let DeltaOp::Update(value) = operation {
-                push_ordered_sample(
-                    &mut timestamps,
-                    &mut values,
-                    Sample::new(*pending_timestamp, *value),
-                )?;
-            }
-        }
-
-        while let Some(sample) = compressed {
-            push_ordered_sample(&mut timestamps, &mut values, sample)?;
-            compressed = next_compressed_sample(
-                &mut compressed_timestamps,
-                &mut compressed_values,
-                &mut decoded_count,
-                &mut previous_compressed_timestamp,
-            )?;
         }
 
         if decoded_count != self.compressed_len {
             return Err(TsdbError::ChunkDecoding);
         }
-        drop(compressed_timestamps);
-        drop(compressed_values);
 
+        Ok(Rebuild { timestamps, values })
+    }
+
+    /// Encodes the columns a [`plan_rebuild`](Self::plan_rebuild) walk produced and swaps
+    /// them in for the ones the chunk holds.
+    fn encode_rebuild(&mut self, rebuild: Rebuild) -> TsdbResult<()> {
+        let Rebuild { timestamps, values } = rebuild;
         let mut encoded_timestamps = Vec::new();
         let timestamp_metadata = self
             .timestamp_codec
@@ -799,14 +851,6 @@ where
 
         self.commit_encoded(encoded_timestamps, encoded_values, &timestamps, &values);
         Ok(())
-    }
-
-    fn decode_compressed(&self) -> TsdbResult<Vec<Sample>> {
-        if self.compressed_len == 0 {
-            return Ok(Vec::new());
-        }
-        let values = self.compressed_iter()?.collect::<Vec<_>>();
-        Ok(values)
     }
 
     fn commit_encoded(
@@ -857,11 +901,17 @@ fn insert_sample(
     Ok(())
 }
 
+/// The columns a rebuild would encode, before anything is committed to the chunk.
+struct Rebuild {
+    timestamps: Vec<Timestamp>,
+    values: Vec<f64>,
+}
+
+/// Pulls the next sample from the two columns, which have to run out together.
 fn next_compressed_sample<TI, VI>(
     timestamps: &mut TI,
     values: &mut VI,
     decoded_count: &mut usize,
-    previous_timestamp: &mut Option<Timestamp>,
 ) -> TsdbResult<Option<Sample>>
 where
     TI: Iterator<Item = Timestamp>,
@@ -869,7 +919,6 @@ where
 {
     match (timestamps.next(), values.next()) {
         (Some(timestamp), Some(value)) => {
-            *previous_timestamp = Some(timestamp);
             *decoded_count = decoded_count
                 .checked_add(1)
                 .ok_or(TsdbError::ChunkDecoding)?;
@@ -1129,6 +1178,7 @@ mod tests {
     use super::{BlockChunk, DeltaOp};
     use crate::common::Sample;
     use crate::config::DEFAULT_CHUNK_SIZE_BYTES;
+    use crate::error::TsdbError;
     use crate::series::DuplicatePolicy;
     use crate::series::chunks::ChunkOps;
     use crate::series::chunks::block::test_codecs::{
@@ -1194,6 +1244,61 @@ mod tests {
         decoded.store(0, Ordering::Relaxed);
         assert_eq!(chunk.iter().unwrap().count(), SAMPLES);
         assert_eq!(decoded.load(Ordering::Relaxed), SAMPLES);
+    }
+
+    #[test]
+    fn an_upsert_onto_the_block_decodes_the_value_column_once() {
+        const SAMPLES: usize = 200;
+        const PAGE: usize = 16;
+
+        let decoded = Arc::new(AtomicUsize::new(0));
+        let mut chunk = BlockChunk::<PagedDoubleCodec, 8, RawTimestampCodec>::with_codecs(
+            PagedDoubleCodec::new(PAGE, Arc::clone(&decoded)),
+            RawTimestampCodec,
+            DEFAULT_CHUNK_SIZE_BYTES,
+        );
+        for index in 0..SAMPLES as i64 {
+            chunk
+                .add_sample_inner(Sample::new(index * 10, index as f64))
+                .unwrap();
+        }
+        chunk.flush().unwrap();
+
+        // Encoding walked the column; the question is what the write costs from here.
+        decoded.store(0, Ordering::Relaxed);
+        chunk
+            .upsert_sample_inner(Sample::new(500, 1.0), DuplicatePolicy::Sum)
+            .unwrap();
+
+        // `Sum` has to read the sample underneath, and reading it is the same walk that
+        // rebuilds the block around it - so the column is decoded once, not twice.
+        let walks = decoded.load(Ordering::Relaxed);
+        assert!(
+            walks <= SAMPLES + PAGE,
+            "one upsert decoded {walks} of {SAMPLES} values"
+        );
+        assert_eq!(chunk.len(), SAMPLES);
+        assert_eq!(chunk.get_range(500, 500).unwrap(), [Sample::new(500, 51.0)]);
+    }
+
+    /// A rejected write must leave the block untouched, and not pay to re-encode it -
+    /// which a pending write still sitting in the buffer afterwards is what shows.
+    #[test]
+    fn an_upsert_the_policy_blocks_leaves_the_chunk_alone() {
+        let mut chunk = flushed(&SERIES);
+        chunk.add_sample_inner(Sample::new(1_000, 7.0)).unwrap();
+        let encoded_timestamps = chunk.encoded_timestamps.clone();
+        let encoded_values = chunk.encoded_values.clone();
+        let buffer = chunk.buffer.clone();
+
+        let error = chunk
+            .upsert_sample_inner(SERIES[1], DuplicatePolicy::Block)
+            .unwrap_err();
+
+        assert!(matches!(error, TsdbError::DuplicateSample(_)));
+        assert_eq!(chunk.encoded_timestamps, encoded_timestamps);
+        assert_eq!(chunk.encoded_values, encoded_values);
+        assert_eq!(chunk.buffer, buffer);
     }
 
     #[test]
