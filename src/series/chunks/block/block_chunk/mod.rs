@@ -369,12 +369,20 @@ where
             values.push(sample.value);
         }
 
-        let mut encoded_timestamps = Vec::new();
+        let mut encoded_timestamps = Vec::with_capacity(encoded_size_estimate(
+            self.encoded_timestamps.len(),
+            self.compressed_len,
+            timestamps.len(),
+        ));
         let timestamp_metadata = self
             .timestamp_codec
             .compress(&timestamps, &mut encoded_timestamps)
             .map_err(|_| TsdbError::ChunkEncoding)?;
-        let mut encoded_values = Vec::new();
+        let mut encoded_values = Vec::with_capacity(encoded_size_estimate(
+            self.encoded_values.len(),
+            self.compressed_len,
+            values.len(),
+        ));
         let value_metadata = self
             .double_codec
             .compress(&values, &mut encoded_values)
@@ -687,15 +695,22 @@ where
     }
 
     /// Folds every buffered write into the encoded block.
+    ///
+    /// The buffer has to be moved out to be folded in - it is read while the chunk it
+    /// belongs to is written - but it is handed back afterwards rather than dropped. The
+    /// writes that follow refill the same `APPEND_BUFFER_SIZE` slots, and regrowing that
+    /// allocation from nothing on every flush is churn the chunk has already paid for.
     pub(crate) fn flush(&mut self) -> TsdbResult<()> {
         if self.buffer.is_empty() {
             return Ok(());
         }
-        let pending = std::mem::take(&mut self.buffer);
+        let mut pending = std::mem::take(&mut self.buffer);
         if let Err(err) = self.recompress_with(&pending) {
             self.buffer = pending;
             return Err(err);
         }
+        pending.clear();
+        self.buffer = pending;
         self.shadowed_count = 0;
         Ok(())
     }
@@ -833,12 +848,20 @@ where
     /// them in for the ones the chunk holds.
     fn encode_rebuild(&mut self, rebuild: Rebuild) -> TsdbResult<()> {
         let Rebuild { timestamps, values } = rebuild;
-        let mut encoded_timestamps = Vec::new();
+        let mut encoded_timestamps = Vec::with_capacity(encoded_size_estimate(
+            self.encoded_timestamps.len(),
+            self.compressed_len,
+            timestamps.len(),
+        ));
         let timestamp_metadata = self
             .timestamp_codec
             .compress(&timestamps, &mut encoded_timestamps)
             .map_err(|_| TsdbError::ChunkEncoding)?;
-        let mut encoded_values = Vec::new();
+        let mut encoded_values = Vec::with_capacity(encoded_size_estimate(
+            self.encoded_values.len(),
+            self.compressed_len,
+            values.len(),
+        ));
         let value_metadata = self
             .double_codec
             .compress(&values, &mut encoded_values)
@@ -899,6 +922,28 @@ fn insert_sample(
         }
     }
     Ok(())
+}
+
+/// How many bytes to reserve for a column that is about to be encoded, going on what the
+/// last encode of that column produced.
+///
+/// The destination is grown from nothing otherwise, which for a codec that writes as it
+/// goes costs a realloc every doubling and leaves the slack the last one overshot by
+/// sitting in the chunk until [`shrink_to_fit`](BlockChunk::shrink_to_fit) runs. A rebuild
+/// re-encodes the column it just decoded with a handful of writes folded in, so the bytes
+/// that column took last time, scaled by how the sample count moved, lands close.
+///
+/// It is only a reservation: an estimate that comes up short costs the growth the
+/// destination would have paid anyway, and before the first encode there is nothing to go
+/// on and the caller reserves nothing.
+fn encoded_size_estimate(previous_bytes: usize, previous_count: usize, count: usize) -> usize {
+    if previous_bytes == 0 || previous_count == 0 {
+        return 0;
+    }
+    // Widened because the product of a byte count and a sample count need not fit a
+    // `usize`, and a reservation computed from a wrapped one would be catastrophic.
+    let estimate = (previous_bytes as u128 * count as u128).div_ceil(previous_count as u128);
+    usize::try_from(estimate).unwrap_or(previous_bytes)
 }
 
 /// The columns a rebuild would encode, before anything is committed to the chunk.
@@ -1181,6 +1226,7 @@ mod tests {
     use crate::error::TsdbError;
     use crate::series::DuplicatePolicy;
     use crate::series::chunks::ChunkOps;
+    use crate::series::chunks::block::delta_for_codec::DeltaForCodec;
     use crate::series::chunks::block::test_codecs::{
         PagedDoubleCodec, RawDoubleCodec, RawTimestampCodec,
     };
@@ -1299,6 +1345,91 @@ mod tests {
         assert_eq!(chunk.encoded_timestamps, encoded_timestamps);
         assert_eq!(chunk.encoded_values, encoded_values);
         assert_eq!(chunk.buffer, buffer);
+    }
+
+    /// A flush moves the append buffer out to fold it in. It has to come back, or every
+    /// flush cycle regrows the same allocation from nothing.
+    #[test]
+    fn flush_hands_the_append_buffer_its_allocation_back() {
+        const BUFFER: usize = 16;
+        let mut chunk = BlockChunk::<RawDoubleCodec, BUFFER, RawTimestampCodec>::default();
+        for index in 0..BUFFER as i64 {
+            chunk
+                .add_sample_inner(Sample::new(index * 10, index as f64))
+                .unwrap();
+        }
+        chunk.flush().unwrap();
+
+        assert!(chunk.buffer.is_empty());
+        assert!(
+            chunk.buffer.capacity() >= BUFFER,
+            "flush left the buffer with capacity {} of {BUFFER}",
+            chunk.buffer.capacity()
+        );
+    }
+
+    /// The encoded columns are grown from nothing only before the first encode; after that
+    /// the previous encode says how much to reserve, so a codec that writes as it goes
+    /// stops doubling its way up and leaving the overshoot in the chunk.
+    ///
+    /// [`DeltaForCodec`] is the production timestamp codec and writes a miniblock at a
+    /// time, which is the shape that pays for this; a codec that emits its column in one
+    /// `extend_from_slice` reserves exactly either way and would show nothing.
+    #[test]
+    fn a_rebuild_reserves_its_encoded_columns_from_the_previous_encode() {
+        const SAMPLES: i64 = 400;
+        // Jittered gaps, so the column is a few hundred bytes rather than the handful a
+        // constant cadence collapses to - the reservation has to matter to be observable.
+        let timestamp = |index: i64| index * 1000 + (index * 7919) % 617;
+        let mut chunk = BlockChunk::<RawDoubleCodec, 8, DeltaForCodec>::default();
+        for index in 0..SAMPLES {
+            chunk
+                .add_sample_inner(Sample::new(timestamp(index), index as f64))
+                .unwrap();
+        }
+        chunk.flush().unwrap();
+
+        chunk
+            .add_sample_inner(Sample::new(timestamp(SAMPLES), 1.0))
+            .unwrap();
+        chunk.flush().unwrap();
+
+        let (len, capacity) = (
+            chunk.encoded_timestamps.len(),
+            chunk.encoded_timestamps.capacity(),
+        );
+        assert!(
+            len > 128,
+            "the column has to be big enough to matter: {len}"
+        );
+        assert!(
+            capacity <= len + len / 8,
+            "timestamp column holds {len} bytes in capacity {capacity}"
+        );
+        assert_eq!(chunk.len(), SAMPLES as usize + 1);
+    }
+
+    #[test]
+    fn the_encoded_size_estimate_scales_with_the_sample_count() {
+        // Nothing encoded yet, so nothing to go on.
+        assert_eq!(super::encoded_size_estimate(0, 0, 100), 0);
+        assert_eq!(super::encoded_size_estimate(0, 10, 100), 0);
+        assert_eq!(super::encoded_size_estimate(80, 0, 100), 0);
+
+        // The same column again costs what it cost last time.
+        assert_eq!(super::encoded_size_estimate(800, 100, 100), 800);
+        // A flush folds a few writes in, and the estimate follows them up.
+        assert_eq!(super::encoded_size_estimate(800, 100, 110), 880);
+        // A removal shrinks it back down; the estimate rounds up rather than short.
+        assert_eq!(super::encoded_size_estimate(800, 100, 51), 408);
+        assert_eq!(super::encoded_size_estimate(10, 3, 1), 4);
+
+        // A product that overruns a `usize` falls back rather than wrapping into a
+        // reservation the allocator would choke on.
+        assert_eq!(
+            super::encoded_size_estimate(usize::MAX, 1, usize::MAX),
+            usize::MAX
+        );
     }
 
     #[test]
