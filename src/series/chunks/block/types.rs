@@ -49,17 +49,16 @@ pub enum CodecError {
     ProviderError(String),
 }
 
-/// Metadata describing the compressed payload. Stored in your TSDB block catalog.
+/// Metadata describing a compressed value block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockMetadata {
-    /// Number of floating point values (including nulls) represented in this block.
+    /// Number of floating point values represented in this block.
     pub total_count: usize,
     /// Length of the compressed binary byte payload.
     pub compressed_size: usize,
 }
 
-/// A highly optimized trait for pluggable f64 time-series column codecs.
-/// Designed for zero-allocation query execution loops.
+/// A pluggable f64 time-series column codec.
 pub trait DoubleCodec: Send + Sync + Debug {
     /// Iterator over the values encoded in a compressed buffer.
     type Iterator<'a>: Iterator<Item = f64> + 'a
@@ -86,15 +85,19 @@ pub trait DoubleCodec: Send + Sync + Debug {
     /// must not assume it of every codec.
     fn iter<'a>(&'a self, src: &'a [u8]) -> Result<Self::Iterator<'a>, CodecError>;
 
-    /// Compresses a slice of `f64` data and its associated bitpacked validity mask.
+    /// Compresses a slice of `f64` data.
     ///
     /// # Arguments
-    /// * `data` - The array of raw doubles. Null slots must contain a safe placeholder (e.g., `0.0`).
+    /// * `data` - The array of raw doubles.
     /// * `dst` - A mutable reference to a destination buffer to append the compressed bytes.
     fn compress(&self, data: &[f64], dst: &mut Vec<u8>) -> Result<BlockMetadata, CodecError>;
 
-    /// Decompresses data directly into a pre-allocated memory slice.
-    /// This avoids runtime allocations within the hot query path.
+    /// Decompresses data into a pre-allocated destination slice.
+    ///
+    /// Passing a caller-owned slice spares the caller its own allocation, but does not
+    /// guarantee the codec decodes without allocating internally - that is a property of
+    /// the implementation, not of this signature. [`DoubleCodec::iter`] is the path a hot
+    /// query loop should prefer.
     ///
     /// # Arguments
     /// * `src` - The raw compressed byte block slice.
