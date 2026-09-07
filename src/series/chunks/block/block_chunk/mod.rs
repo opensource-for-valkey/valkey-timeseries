@@ -1054,7 +1054,7 @@ where
     }
 
     pub fn memory_usage(&self) -> usize {
-        size_of::<Self>() + self.data_size()
+        size_of::<Self>() + self.heap_size()
     }
 
     pub fn compression_ratio(&self) -> f64 {
