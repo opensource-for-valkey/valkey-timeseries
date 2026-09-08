@@ -52,10 +52,7 @@ where
         if self.buffer.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
             return Err(TsdbError::ChunkDecoding);
         }
-        if self.compressed_len > MAX_PENDING_WRITES
-            || self.shadowed_count > self.buffer.len()
-            || self.shadowed_count > self.compressed_len
-        {
+        if self.shadowed_count > self.buffer.len() || self.shadowed_count > self.compressed_len {
             return Err(TsdbError::ChunkDecoding);
         }
 
@@ -348,10 +345,13 @@ where
 mod tests {
     use super::super::test_support::{SERIES, flushed};
     use super::super::{BlockChunk, DeltaOp};
+    use super::MAX_PENDING_WRITES;
     use crate::common::Sample;
     use crate::config::DEFAULT_CHUNK_SIZE_BYTES;
     use crate::series::DuplicatePolicy;
     use crate::series::chunks::block::test_codecs::{CountingTimestampCodec, RawDoubleCodec};
+    use crate::series::chunks::chunk::MAX_CHUNK_SIZE;
+    use crate::series::chunks::pco::PcoChunk;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -481,6 +481,21 @@ mod tests {
         chunk.validate_loaded_state().unwrap();
 
         assert_eq!(decoded.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn pco_constant_chunk_larger_than_the_pending_write_limit_round_trips() {
+        let samples = (0..=MAX_PENDING_WRITES)
+            .map(|index| Sample::new(index as i64, 1.0))
+            .collect::<Vec<_>>();
+        let mut chunk = PcoChunk::with_max_size(MAX_CHUNK_SIZE);
+        chunk.set_data(&samples).unwrap();
+        assert!(chunk.compressed_len > MAX_PENDING_WRITES);
+
+        let mut encoded = Vec::new();
+        chunk.serialize(&mut encoded);
+
+        assert!(PcoChunk::deserialize(&encoded).is_ok());
     }
 
     #[test]
