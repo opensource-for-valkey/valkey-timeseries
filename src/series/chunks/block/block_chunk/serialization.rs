@@ -103,7 +103,9 @@ where
     /// zero `compressed_len`, and committing encoded columns fills all three from the same
     /// non-empty slices. A non-zero `compressed_len` therefore means all three are present,
     /// which is what lets both payload formats write them unconditionally rather than
-    /// reserving a sentinel a real timestamp or value could collide with.
+    /// reserving a sentinel a real timestamp or value could collide with. Both formats
+    /// persist the tuple in the same order - first, then last, then value - so a reader of
+    /// either format reads the fields in struct order.
     fn compressed_metadata(&self) -> (Timestamp, Timestamp, f64) {
         debug_assert_ne!(self.compressed_len, 0);
         let (Some(first), Some(last), Some(last_value)) = (
@@ -130,8 +132,8 @@ where
 
         if self.compressed_len != 0 {
             let (first, last, last_value) = self.compressed_metadata();
-            write_signed_varint(dest, last);
             write_signed_varint(dest, first);
+            write_signed_varint(dest, last);
             write_f64_le(dest, last_value);
         }
 
@@ -186,16 +188,16 @@ where
             .map_err(|_| TsdbError::ChunkDecoding)?
             .to_vec();
 
-        let (compressed_last_timestamp, compressed_first_timestamp, compressed_last_value) =
+        let (compressed_first_timestamp, compressed_last_timestamp, compressed_last_value) =
             if compressed_len == 0 {
                 (None, None, None)
             } else {
-                let last =
-                    try_read_signed_varint(&mut buf).map_err(|_| TsdbError::ChunkDecoding)?;
                 let first =
                     try_read_signed_varint(&mut buf).map_err(|_| TsdbError::ChunkDecoding)?;
+                let last =
+                    try_read_signed_varint(&mut buf).map_err(|_| TsdbError::ChunkDecoding)?;
                 let value = try_read_f64_le(&mut buf).map_err(|_| TsdbError::ChunkDecoding)?;
-                (Some(last), Some(first), Some(value))
+                (Some(first), Some(last), Some(value))
             };
 
         let count = try_read_uvarint(&mut buf).map_err(|_| TsdbError::ChunkDecoding)? as usize;
