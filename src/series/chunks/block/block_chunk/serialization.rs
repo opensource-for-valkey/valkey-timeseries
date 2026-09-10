@@ -34,6 +34,14 @@ const PENDING_TOMBSTONE: u8 = 2;
 /// rather than the append-buffer threshold, is the only safe bound.
 const MAX_PENDING_WRITES: usize = MAX_CHUNK_SIZE / SAMPLE_SIZE;
 
+/// Slack above [`MAX_CHUNK_SIZE`] a persisted budget may claim.
+///
+/// The configured ceiling is exactly `MAX_CHUNK_SIZE`, but a chunk built at the limit
+/// can record a budget rounded up to alignment or padded by codec overhead, so a load
+/// accepts budgets up to a small percentage over the ceiling rather than rejecting a
+/// chunk that was legitimately persisted at the cap.
+const MAX_SIZE_OVER_ALLOCATION_SLACK: usize = MAX_CHUNK_SIZE / 100;
+
 impl<D, const APPEND_BUFFER_SIZE: usize, T> BlockChunk<D, APPEND_BUFFER_SIZE, T>
 where
     D: DoubleCodec,
@@ -46,6 +54,9 @@ where
     /// atomically by this module, so loading verifies the inexpensive structural conditions
     /// here and leaves codec-byte validation to the first operation that reads a column.
     fn validate_loaded_state(&self) -> TsdbResult<()> {
+        if self.max_size > MAX_CHUNK_SIZE + MAX_SIZE_OVER_ALLOCATION_SLACK {
+            return Err(TsdbError::ChunkDecoding);
+        }
         if self.buffer.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
             return Err(TsdbError::ChunkDecoding);
         }
@@ -339,7 +350,7 @@ where
 mod tests {
     use super::super::test_support::{SERIES, flushed};
     use super::super::{BlockChunk, DeltaOp};
-    use super::MAX_PENDING_WRITES;
+    use super::{MAX_PENDING_WRITES, MAX_SIZE_OVER_ALLOCATION_SLACK};
     use crate::common::Sample;
     use crate::config::DEFAULT_CHUNK_SIZE_BYTES;
     use crate::series::DuplicatePolicy;
@@ -473,6 +484,32 @@ mod tests {
         chunk.serialize(&mut encoded);
 
         assert!(BlockChunk::<RawDoubleCodec, 16>::deserialize(&encoded).is_err());
+    }
+
+    #[test]
+    fn deserialization_accepts_a_budget_within_the_over_allocation_slack() {
+        let mut chunk = BlockChunk::<RawDoubleCodec, 2>::with_max_size(
+            MAX_CHUNK_SIZE + MAX_SIZE_OVER_ALLOCATION_SLACK,
+        );
+        chunk.add_sample_inner(Sample::new(10, 1.0)).unwrap();
+
+        let mut encoded = Vec::new();
+        chunk.serialize(&mut encoded);
+
+        assert!(BlockChunk::<RawDoubleCodec, 2>::deserialize(&encoded).is_ok());
+    }
+
+    #[test]
+    fn deserialization_rejects_a_budget_beyond_the_over_allocation_slack() {
+        let mut chunk = BlockChunk::<RawDoubleCodec, 2>::with_max_size(
+            MAX_CHUNK_SIZE + MAX_SIZE_OVER_ALLOCATION_SLACK + 1,
+        );
+        chunk.add_sample_inner(Sample::new(10, 1.0)).unwrap();
+
+        let mut encoded = Vec::new();
+        chunk.serialize(&mut encoded);
+
+        assert!(BlockChunk::<RawDoubleCodec, 2>::deserialize(&encoded).is_err());
     }
 
     #[test]
