@@ -71,6 +71,42 @@ pub const MAX_EXCEPTIONS_PER_VECTOR: usize = 128;
 const HEADER_LEN: usize = size_of::<u32>();
 
 /// [`DoubleCodec`] storing values as a framed sequence of ALP vectors.
+///
+/// # The append-buffer share is deliberately the trait default
+///
+/// [`DoubleCodec::max_append_buffer_bytes`] decides how much of a chunk's byte budget may
+/// sit uncompressed before a write folds it in, and this codec does not override it.
+/// [`PcoCodec`](crate::series::chunks::PcoCodec) takes half the budget; ALP takes the
+/// default quarter, and the difference is not an oversight.
+///
+/// The trait's own rubric is about what a rebuild costs: a codec that pays a large fixed
+/// cost per rebuild buys deferral with capacity, and one whose rebuild scales with the
+/// block it re-encodes wants the boundary early. ALP is firmly the second kind - it has
+/// the cheapest bulk encode of any encoding here, 7.5x cheaper than pcodec's - so it
+/// needs less deferral than PCO to reach the same amortized cost.
+///
+/// The measurement agrees. Swept over six workloads, medians against the default, with
+/// the entry count held at [`ALP_APPEND_BUFFER_SIZE`](super::ALP_APPEND_BUFFER_SIZE):
+///
+/// | share | capacity @4 KiB | bytes/sample @4 KiB | append @4 KiB | bulk merge @4 KiB |
+/// |---|---|---|---|---|
+/// | budget/1 | 83.3% | 111.6% | 47.1% | 100.1% |
+/// | budget/2 | 94.8% | 103.0% | 63.2% | 100.3% |
+/// | budget/3 | 98.2% | 100.8% | 78.1% | 100.1% |
+/// | **budget/4** | **100%** | **100%** | **100%** | **100%** |
+/// | budget/8 | 102.2% | 98.9% | 178.1% | 99.9% |
+///
+/// The last column is why the trade is not worth taking. **The share governs only the
+/// per-sample append path; batched writes are insensitive to it**, because
+/// [`merge_samples`](crate::series::chunks::ChunkOps::merge_samples) writes a batch and
+/// folds once. So a smaller divisor spends capacity and ratio - the two things this
+/// encoding is chosen for - to speed up the one path it is documented as unsuitable for,
+/// where Chimp is 4.8x faster anyway and no setting here closes that gap. Going the other
+/// way, `budget/8` buys 1.1% of bytes per sample for a 78% slower append, which is a poor
+/// rate in the other direction.
+///
+/// At 64 KiB every row above reads 100%: the entry count binds first there, so this knob
+/// does nothing at large budgets.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, GetSize)]
 pub struct AlpCodec;
 

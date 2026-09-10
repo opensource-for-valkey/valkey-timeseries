@@ -285,6 +285,24 @@ mod tests {
         }
     }
 
+    /// The discriminants are persisted: they go into RDB and into the fan-out
+    /// protobuf's `CompressionType`, so a value here is a stored format, not an
+    /// implementation detail. A round-trip test does not pin them — swapping two
+    /// variants' values still round-trips, while silently reinterpreting every
+    /// chunk already on disk. This does pin them.
+    ///
+    /// `Alp` is 5 rather than 4 because a removed `entropack-alp` codec once used
+    /// 4, which now means `Pco`. Reusing 4 would make an old RDB decode as the
+    /// wrong codec instead of failing.
+    #[test]
+    fn chunk_encoding_discriminants_are_stable() {
+        assert_eq!(ChunkEncoding::Uncompressed as u8, 1);
+        assert_eq!(ChunkEncoding::Gorilla as u8, 2);
+        assert_eq!(ChunkEncoding::Chimp as u8, 3);
+        assert_eq!(ChunkEncoding::Pco as u8, 4);
+        assert_eq!(ChunkEncoding::Alp as u8, 5);
+    }
+
     #[test]
     fn chunk_encoding_invalid_u8_returns_err() {
         // The defined discriminants are 1..=5 (Uncompressed, Gorilla, Chimp, Pco, Alp);

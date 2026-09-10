@@ -1482,6 +1482,7 @@ mod tests {
             ChunkEncoding::Gorilla,
             ChunkEncoding::Chimp,
             ChunkEncoding::Pco,
+            ChunkEncoding::Alp,
         ] {
             assert_eq!(ChunkEncoding::try_from(encoding as u8).ok(), Some(encoding));
         }
