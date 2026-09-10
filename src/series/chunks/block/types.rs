@@ -121,4 +121,36 @@ pub trait DoubleCodec: Send + Sync + Debug {
     fn max_append_buffer_bytes(&self, chunk_budget: usize) -> usize {
         chunk_budget / 4
     }
+
+    /// How much buffer is worth folding in rather than sealing the chunk around.
+    ///
+    /// A chunk declared full is judged on [`data_size`], which charges a pending write
+    /// its uncompressed width, and it is sealed at that point - so every byte still
+    /// buffered when the chunk fills is a byte the block never gets to use, permanently.
+    /// Folding in first lets the chunk be judged on what it will actually keep.
+    ///
+    /// This is the floor that decides whether that last fold is worth its rebuild. Set it
+    /// high and a full chunk keeps whatever sits under the floor; set it low and a chunk
+    /// near its budget re-encodes more often, which is where a rebuild costs most.
+    ///
+    /// The default is a sixteenth of the *budget*, and it is deliberately measured
+    /// against the budget rather than against
+    /// [`max_append_buffer_bytes`](Self::max_append_buffer_bytes). What this floor costs
+    /// is bytes of a chunk that will never be reclaimed, and that is a property of the
+    /// chunk, not of how much buffer the codec likes to carry. Scaling it off the share
+    /// instead hands the most generous floor to whichever codec buffers most - which is
+    /// backwards, since a codec earns a large share by compressing hard, and the harder
+    /// the column compresses the more samples each unreclaimed byte displaces. At
+    /// `pco`'s 0.81 B/sample on a counter column, one 24-byte pending write is worth
+    /// about thirty samples.
+    ///
+    /// It cannot go much lower. Below roughly this value a chunk sitting at its budget
+    /// re-encodes every few writes, because each fold drops `data_size` back under the
+    /// limit and the next writes push it over again - measured at a 2.5x slower fill for
+    /// 3% more samples, which is the wrong end of the trade.
+    ///
+    /// [`data_size`]: crate::series::chunks::block::BlockChunk::data_size
+    fn seal_flush_floor(&self, chunk_budget: usize) -> usize {
+        chunk_budget / 16
+    }
 }

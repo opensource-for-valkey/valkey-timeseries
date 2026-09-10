@@ -3,6 +3,7 @@
 
 use crate::common::Sample;
 use crate::config::DEFAULT_CHUNK_SIZE_BYTES;
+use crate::series::DuplicatePolicy;
 use crate::series::chunks::{ChunkEncoding, ChunkOps, TimeSeriesChunk};
 
 pub const CHUNK_SIZE_1K: usize = 1024;
@@ -48,11 +49,39 @@ pub fn build_chunk(encoding: ChunkEncoding, chunk_size: usize, data: &[Sample]) 
     chunk
 }
 
+/// How a benchmark or report writes its samples into a chunk.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum WriteMode {
+    /// `add_sample`, the append path. Requires ascending timestamps: the
+    /// streaming encoders reject a backwards delta outright.
+    #[default]
+    Append,
+    /// `upsert_sample`, the path that tolerates a timestamp landing behind the
+    /// ones already written. The only way to feed an encoding samples that do
+    /// not arrive in order.
+    ///
+    /// The policy is [`DuplicatePolicy::Block`] because it is the default the
+    /// server runs with, and because it is the policy whose collision handling
+    /// costs a block chunk the most - measuring under anything cheaper would
+    /// understate what out-of-order arrival costs in production.
+    Upsert,
+}
+
 /// As [`build_chunk`], but also reports how many samples were consumed.
 pub fn build_chunk_until_full(
     encoding: ChunkEncoding,
     chunk_size: usize,
     data: &[Sample],
+) -> (TimeSeriesChunk, usize) {
+    build_chunk_until_full_with(encoding, chunk_size, data, WriteMode::Append)
+}
+
+/// As [`build_chunk_until_full`], choosing the write path.
+pub fn build_chunk_until_full_with(
+    encoding: ChunkEncoding,
+    chunk_size: usize,
+    data: &[Sample],
+    mode: WriteMode,
 ) -> (TimeSeriesChunk, usize) {
     let mut chunk = TimeSeriesChunk::new(encoding, chunk_size);
     let mut count = 0;
@@ -60,12 +89,25 @@ pub fn build_chunk_until_full(
         if chunk.is_full() {
             break;
         }
-        chunk
-            .add_sample(sample)
-            .expect("sample should append to benchmark chunk");
+        write_sample(&mut chunk, sample, mode);
         count += 1;
     }
     (chunk, count)
+}
+
+fn write_sample(chunk: &mut TimeSeriesChunk, sample: &Sample, mode: WriteMode) {
+    match mode {
+        WriteMode::Append => {
+            chunk
+                .add_sample(sample)
+                .expect("sample should append to benchmark chunk");
+        }
+        WriteMode::Upsert => {
+            chunk
+                .upsert_sample(*sample, DuplicatePolicy::Block)
+                .expect("sample should upsert into benchmark chunk");
+        }
+    }
 }
 
 /// The longest prefix of `data` that fits in a chunk of `chunk_size` bytes.
@@ -76,18 +118,17 @@ pub fn filled_prefix(data: &[Sample], encoding: ChunkEncoding, chunk_size: usize
 /// Length of the longest prefix of `data` that fits in a chunk of `chunk_size`
 /// bytes.
 pub fn filled_prefix_len(data: &[Sample], encoding: ChunkEncoding, chunk_size: usize) -> usize {
-    let mut chunk = TimeSeriesChunk::new(encoding, chunk_size);
-    let mut count = 0;
-    for sample in data {
-        if chunk.is_full() {
-            break;
-        }
-        chunk
-            .add_sample(sample)
-            .expect("sample should append to benchmark chunk");
-        count += 1;
-    }
-    count
+    filled_prefix_len_with(data, encoding, chunk_size, WriteMode::Append)
+}
+
+/// As [`filled_prefix_len`], choosing the write path.
+pub fn filled_prefix_len_with(
+    data: &[Sample],
+    encoding: ChunkEncoding,
+    chunk_size: usize,
+    mode: WriteMode,
+) -> usize {
+    build_chunk_until_full_with(encoding, chunk_size, data, mode).1
 }
 
 /// The number of bytes a chunk has actually written, for compression reporting.

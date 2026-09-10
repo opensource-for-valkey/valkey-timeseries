@@ -6,7 +6,7 @@
 //! exercise the timestamp compressors. Values are absolute: the generator's
 //! value range does not apply to these workloads.
 
-use crate::common::Timestamp;
+use crate::common::{Sample, Timestamp};
 use crate::common::rounding::round_to_decimal_digits;
 use rand::prelude::{IndexedRandom, StdRng};
 use rand_distr::{Distribution, Exp, Normal, Poisson, Uniform};
@@ -40,6 +40,111 @@ impl TimestampModel {
     pub const fn all() -> &'static [TimestampModel] {
         &[Self::Regular, Self::Jitter, Self::Irregular]
     }
+}
+
+/// Fraction of samples that arrive late under [`ArrivalOrder::Delayed`].
+pub const LATE_SAMPLE_FRACTION: f64 = 0.10;
+
+/// Furthest, in sample positions, that a late sample falls behind where it
+/// belongs.
+///
+/// Bounded on purpose. Real out-of-order ingest is near-sorted - a collection
+/// agent retries, a shard flushes a moment behind its neighbours - so lateness
+/// is measured in samples, not in eras. A uniform shuffle would instead drop
+/// nearly every write far below the block's last timestamp, which is a
+/// different workload and not one anything generates.
+pub const MAX_LATENESS: usize = 32;
+
+/// The order in which a dataset's samples are presented to a chunk.
+///
+/// This is an axis of its own, not a spacing model: it leaves both the
+/// timestamps and the values exactly as generated and changes only the sequence
+/// they are written in. The stored result is therefore identical for any
+/// encoding that sorts on write, and differs only where arrival order is
+/// itself recorded in the layout - which, for a [`BlockChunk`], is the point.
+///
+/// [`BlockChunk`]: crate::series::chunks::block::BlockChunk
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default)]
+pub enum ArrivalOrder {
+    /// Every sample arrives after the one before it.
+    #[default]
+    InOrder,
+    /// Near-sorted: [`LATE_SAMPLE_FRACTION`] of samples arrive up to
+    /// [`MAX_LATENESS`] positions behind where they belong.
+    Delayed,
+}
+
+impl ArrivalOrder {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::InOrder => "in_order",
+            Self::Delayed => "delayed",
+        }
+    }
+
+    /// Whether a chunk fed this order can be filled by plain appends.
+    ///
+    /// The streaming encoders reject a backwards timestamp outright rather than
+    /// re-encoding around it, so anything but [`InOrder`](Self::InOrder) has to
+    /// be written through `upsert_sample`.
+    pub const fn is_sorted(self) -> bool {
+        matches!(self, Self::InOrder)
+    }
+}
+
+/// Reorders `samples` to model how they arrive, leaving the multiset untouched.
+///
+/// Permuting rather than regenerating is what keeps an out-of-order row
+/// comparable with its in-order twin: same timestamps, same values, same seed,
+/// so any difference the report shows is the arrival order and nothing else.
+/// It also guarantees the timestamps stay distinct, so a duplicate policy never
+/// fires and the measurement is not quietly one of collision handling.
+pub fn apply_arrival_order(
+    order: ArrivalOrder,
+    samples: Vec<Sample>,
+    rng: &mut StdRng,
+) -> Vec<Sample> {
+    match order {
+        ArrivalOrder::InOrder => samples,
+        ArrivalOrder::Delayed => delay_samples(samples, rng),
+    }
+}
+
+/// Holds back a minority of samples for a bounded number of positions.
+///
+/// Each sample is either emitted where it belongs or held with a due position
+/// no more than [`MAX_LATENESS`] ahead; whatever has come due is released
+/// first, so a held sample lands after the writes it was overtaken by. The
+/// holding set stays small - the late fraction times the window - which is why
+/// the linear scan of it costs nothing.
+fn delay_samples(samples: Vec<Sample>, rng: &mut StdRng) -> Vec<Sample> {
+    let unit = Uniform::new(0.0_f64, 1.0).expect("valid uniform distribution");
+    let lateness =
+        Uniform::new_inclusive(1_usize, MAX_LATENESS).expect("valid uniform distribution");
+
+    let mut out = Vec::with_capacity(samples.len());
+    let mut held: Vec<(usize, Sample)> = Vec::new();
+
+    for (index, sample) in samples.into_iter().enumerate() {
+        let mut position = 0;
+        while position < held.len() {
+            if held[position].0 <= index {
+                out.push(held.remove(position).1);
+            } else {
+                position += 1;
+            }
+        }
+
+        if unit.sample(rng) < LATE_SAMPLE_FRACTION {
+            held.push((index + lateness.sample(rng), sample));
+        } else {
+            out.push(sample);
+        }
+    }
+
+    held.sort_by_key(|(due, _)| *due);
+    out.extend(held.into_iter().map(|(_, sample)| sample));
+    out
 }
 
 pub fn generate_timestamps_with_model(
@@ -204,4 +309,87 @@ pub fn noisy_quantized_values(count: usize, rng: &mut StdRng) -> Vec<f64> {
 /// [`bursty_values`] reported at two decimal places.
 pub fn bursty_quantized_values(count: usize, rng: &mut StdRng) -> Vec<f64> {
     quantize(bursty_values(count, rng))
+}
+
+#[cfg(test)]
+mod arrival_tests {
+    use super::*;
+    use rand::SeedableRng;
+
+    fn sorted_samples(count: usize) -> Vec<Sample> {
+        (0..count)
+            .map(|i| Sample::new((i as i64 + 1) * 1000, i as f64))
+            .collect()
+    }
+
+    fn reorder(count: usize, seed: u64) -> Vec<Sample> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        apply_arrival_order(ArrivalOrder::Delayed, sorted_samples(count), &mut rng)
+    }
+
+    #[test]
+    fn in_order_is_the_identity() {
+        let samples = sorted_samples(500);
+        let mut rng = StdRng::seed_from_u64(7);
+        let out = apply_arrival_order(ArrivalOrder::InOrder, samples.clone(), &mut rng);
+        assert_eq!(out, samples);
+    }
+
+    /// The permutation is what makes an out-of-order row comparable with its
+    /// in-order twin, so it has to move samples without adding, dropping or
+    /// altering any.
+    #[test]
+    fn delaying_preserves_the_samples_exactly() {
+        let expected = sorted_samples(5_000);
+        let mut actual = reorder(5_000, 42);
+        assert_eq!(actual.len(), expected.len());
+        actual.sort_by_key(|sample| sample.timestamp);
+        assert_eq!(actual, expected);
+    }
+
+    /// Distinct timestamps in, distinct timestamps out - otherwise the report
+    /// would be measuring duplicate-policy handling rather than arrival order.
+    #[test]
+    fn delaying_keeps_timestamps_distinct() {
+        let out = reorder(5_000, 43);
+        let mut seen: Vec<i64> = out.iter().map(|sample| sample.timestamp).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), out.len());
+    }
+
+    #[test]
+    fn delaying_actually_reorders() {
+        let out = reorder(5_000, 44);
+        let late = out
+            .windows(2)
+            .filter(|pair| pair[1].timestamp < pair[0].timestamp)
+            .count();
+        assert!(late > 0, "expected out-of-order arrivals, got none");
+    }
+
+    /// Lateness is bounded, which is what keeps this a near-sorted stream
+    /// rather than a shuffle. A sample may arrive at most `MAX_LATENESS`
+    /// positions after the position it belongs at.
+    #[test]
+    fn lateness_stays_within_the_window() {
+        let out = reorder(20_000, 45);
+        for (arrived_at, sample) in out.iter().enumerate() {
+            // Timestamps are `(index + 1) * 1000`, so the sorted position is
+            // recoverable from the timestamp itself.
+            let belongs_at = (sample.timestamp / 1000 - 1) as usize;
+            assert!(
+                arrived_at >= belongs_at.saturating_sub(MAX_LATENESS)
+                    && arrived_at <= belongs_at + MAX_LATENESS,
+                "sample for position {belongs_at} arrived at {arrived_at}, beyond ±{MAX_LATENESS}"
+            );
+        }
+    }
+
+    /// The matrix is only reproducible if the permutation is.
+    #[test]
+    fn delaying_is_deterministic() {
+        assert_eq!(reorder(2_000, 46), reorder(2_000, 46));
+        assert_ne!(reorder(2_000, 46), reorder(2_000, 47));
+    }
 }

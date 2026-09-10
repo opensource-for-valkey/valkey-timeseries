@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use get_size2::GetSize;
 use valkey_timeseries::series::chunks::{ChunkEncoding, ChunkOps};
 use valkey_timeseries::tests::chunk_utils::{
-    CHUNK_SIZE_1K, CHUNK_SIZE_4K, CHUNK_SIZE_64K, build_chunk_until_full, chunk_size_id,
-    encoded_size, filled_prefix_len, parse_chunk_size,
+    CHUNK_SIZE_1K, CHUNK_SIZE_4K, CHUNK_SIZE_64K, WriteMode, build_chunk_until_full_with,
+    chunk_size_id, encoded_size, filled_prefix_len_with, parse_chunk_size,
 };
 use valkey_timeseries::tests::generators::{
-    DATASET_SAMPLES, DatasetKey, DatasetRegistry, TimestampModel, ValueWorkload,
-    benchmark_dataset_keys,
+    ArrivalOrder, DATASET_SAMPLES, DatasetKey, DatasetRegistry, TimestampModel, ValueWorkload,
+    dataset_matrix_keys,
 };
 
 // -------- Report structures --------
@@ -24,8 +24,7 @@ const DATASET_LIMITED_MARK: &str = "\u{2020}";
 #[derive(Debug, Clone)]
 struct RowKey {
     encoding: ChunkEncoding,
-    workload: ValueWorkload,
-    timestamp_model: TimestampModel,
+    dataset: DatasetKey,
     chunk_size: usize,
 }
 
@@ -34,10 +33,15 @@ impl RowKey {
         format!(
             "{}/{}/{}/{}",
             self.encoding.name(),
-            self.workload.id(),
-            self.timestamp_model.id(),
+            self.dataset.workload.id(),
+            // Arrival order rides in this column; see `DatasetKey::cadence_id`.
+            self.dataset.cadence_id(),
             chunk_size_id(self.chunk_size)
         )
+    }
+
+    fn workload(&self) -> ValueWorkload {
+        self.dataset.workload
     }
 }
 
@@ -127,7 +131,7 @@ fn ensure_dir(p: &Path) -> std::io::Result<()> {
 fn write_csv(
     path: &Path,
     rows: &[(RowKey, RowVals)],
-    capacity4k: &HashMap<(String, ValueWorkload), usize>,
+    capacity4k: &HashMap<(String, ValueWorkload, ArrivalOrder), usize>,
 ) -> std::io::Result<()> {
     ensure_dir(path)?;
     let file = File::create(path)?;
@@ -137,14 +141,14 @@ fn write_csv(
         "encoding,workload,ts_model,chunk_size,len,data_size,size,bytes_per_sample,ratio,capacity_4k,dataset_limited"
     )?;
     for (k, v) in rows {
-        let cap_key = (k.encoding.name().to_string(), k.workload);
+        let cap_key = (k.encoding.name().to_string(), k.workload(), k.dataset.arrival);
         let cap = capacity4k.get(&cap_key).cloned().unwrap_or_default();
         writeln!(
             w,
             "{},{},{},{},{},{},{},{:.6},{:.6},{},{}",
             k.encoding.name(),
-            k.workload.id(),
-            k.timestamp_model.id(),
+            k.workload().id(),
+            k.dataset.cadence_id(),
             chunk_size_id(k.chunk_size),
             v.len,
             v.data_size,
@@ -172,8 +176,8 @@ fn write_markdown(path: &Path, rows: &[(RowKey, RowVals)]) -> std::io::Result<()
             w,
             "| {} | {} | {} | {} | {}{} | {} | {} | {:.6} | {:.6} |",
             k.encoding.name(),
-            k.workload.id(),
-            k.timestamp_model.id(),
+            k.workload().id(),
+            k.dataset.cadence_id(),
             chunk_size_id(k.chunk_size),
             v.len,
             if v.dataset_limited {
@@ -285,12 +289,13 @@ fn pivot_tables(rows: &[(RowKey, RowVals)]) -> Vec<(usize, Vec<PivotRow>)> {
             let mut keys: Vec<DatasetKey> = rows
                 .iter()
                 .filter(|(k, _)| k.chunk_size == chunk_size)
-                .map(|(k, _)| DatasetKey::new(k.workload, k.timestamp_model))
+                .map(|(k, _)| k.dataset)
                 .collect();
             keys.sort_by_key(|k| {
                 (
                     workload_index(k.workload),
                     timestamp_model_index(k.timestamp_model),
+                    k.arrival.id(),
                 )
             });
             keys.dedup();
@@ -304,8 +309,7 @@ fn pivot_tables(rows: &[(RowKey, RowVals)]) -> Vec<(usize, Vec<PivotRow>)> {
                             rows.iter()
                                 .find(|(k, _)| {
                                     k.chunk_size == chunk_size
-                                        && k.workload == key.workload
-                                        && k.timestamp_model == key.timestamp_model
+                                        && k.dataset == key
                                         && k.encoding == *encoding
                                 })
                                 .map(|(_, v)| v.clone())
@@ -369,7 +373,7 @@ fn write_pivot_markdown(
 
         for (key, cells) in table {
             let best = best_cell(metric, &cells);
-            let mut line = format!("| {} | {} |", key.workload.id(), key.timestamp_model.id());
+            let mut line = format!("| {} | {} |", key.workload.id(), key.cadence_id());
             for (idx, cell) in cells.iter().enumerate() {
                 match cell {
                     Some(v) => {
@@ -413,7 +417,7 @@ fn write_pivot_csv(
                 metric.id(),
                 chunk_size_id(chunk_size),
                 key.workload.id(),
-                key.timestamp_model.id()
+                key.cadence_id()
             );
             for cell in &cells {
                 line.push(',');
@@ -642,23 +646,33 @@ fn main() {
     let datasets = DatasetRegistry::with_samples(DATASET_SAMPLES);
 
     // Capacity@4k per (encoding, workload)
-    let mut capacity4k: HashMap<(String, ValueWorkload), usize> = HashMap::new();
+    let mut capacity4k: HashMap<(String, ValueWorkload, ArrivalOrder), usize> = HashMap::new();
 
     // Collect rows
     let mut rows: Vec<(RowKey, RowVals)> = Vec::new();
 
-    for key in benchmark_dataset_keys() {
+    for key in dataset_matrix_keys() {
         let data = datasets.dataset(key);
+        // Out-of-order samples cannot be appended: the streaming encoders reject
+        // a backwards timestamp rather than re-encoding around it, so the whole
+        // matrix row is written through `upsert_sample` instead. Every encoding
+        // sees the same path, so the comparison stays like-for-like.
+        let mode = if key.arrival.is_sorted() {
+            WriteMode::Append
+        } else {
+            WriteMode::Upsert
+        };
         for encoding in encodings() {
-            // capacity at 4k (only compute once per (enc, workload) pair)
-            let cap_key = (encoding.name().to_string(), key.workload);
+            // capacity at 4k (only compute once per (enc, workload, arrival) triple)
+            let cap_key = (encoding.name().to_string(), key.workload, key.arrival);
             capacity4k
                 .entry(cap_key)
-                .or_insert_with(|| filled_prefix_len(data, encoding, CHUNK_SIZE_4K));
+                .or_insert_with(|| filled_prefix_len_with(data, encoding, CHUNK_SIZE_4K, mode));
 
             for chunk_size in encode_matrix_chunk_sizes(&key, chunk_sizes.as_deref()) {
                 // Reuse the chunk constructed during the prefix search instead of rebuilding it
-                let (chunk, _needed) = build_chunk_until_full(encoding, chunk_size, data);
+                let (chunk, _needed) =
+                    build_chunk_until_full_with(encoding, chunk_size, data, mode);
 
                 let len = chunk.len();
                 // Bytes the encoder actually wrote. `chunk.size()` is not
@@ -682,8 +696,7 @@ fn main() {
                 };
                 let key_row = RowKey {
                     encoding,
-                    workload: key.workload,
-                    timestamp_model: key.timestamp_model,
+                    dataset: key,
                     chunk_size,
                 };
                 rows.push((key_row, vals));

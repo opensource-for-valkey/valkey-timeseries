@@ -615,14 +615,34 @@ where
         self.buffer.shrink_to_fit();
     }
 
+    /// Adds `sample`, resolving a collision through `policy` without re-encoding.
+    ///
+    /// A write never rebuilds the block. Whatever the policy decides, the decision is
+    /// recorded in the append buffer as an [`DeltaOp::Update`] standing over the encoded
+    /// sample - which is what the buffer is for, and what `MergeSortIterator` already
+    /// prefers when the two collide. Folding it into the columns is the flush's job, on
+    /// the flush's schedule.
+    ///
+    /// What the write does have to establish is what the policy needs, and that is a
+    /// three-way split:
+    ///
+    /// - Nothing at all, where a pending entry already stands here or the timestamp is
+    ///   outside the block, or where the policy settles without reading anything.
+    /// - Existence only, for [`DuplicatePolicy::Block`], which refuses every duplicate
+    ///   whatever is stored. That is a timestamp-column question and never touches the
+    ///   values.
+    /// - The stored value, for the policies that fold the two together - and even then
+    ///   only as far as this timestamp, not to the end of the block.
     fn add_with_policy(&mut self, sample: Sample, policy: DuplicatePolicy) -> TsdbResult<()> {
-        // A pending update is the value a reader observes at this timestamp. Resolve a
-        // later duplicate against it before considering the compressed block underneath;
-        // the latter may be stale or may not have a sample at this timestamp at all.
-        if matches!(
-            self.buffer.binary_search_by_key(&sample.timestamp, |item| item.0),
-            Ok(index) if matches!(self.buffer[index].1, DeltaOp::Update(_))
-        ) {
+        // A pending entry is what a reader observes at this timestamp, so it - not the
+        // block sample hidden underneath it - is what an incoming duplicate resolves
+        // against. An update resolves through the policy; a tombstone reads as absent and
+        // `insert_sample` revives the slot outright. Neither consults the block.
+        if self
+            .buffer
+            .binary_search_by_key(&sample.timestamp, |item| item.0)
+            .is_ok()
+        {
             return self.buffer_write(sample, policy);
         }
 
@@ -634,15 +654,84 @@ where
             return self.buffer_write(sample, policy);
         }
 
-        // The write has to see the sample underneath it, so the block is decoded - once.
-        // Resolving the collision and building the columns that replace the block are the
-        // same walk, so the write is folded in as it goes rather than decoded again.
-        let mut rejection = [None];
-        let rebuild = self.plan_rebuild(&self.buffer, &[(0, sample)], policy, &mut rejection)?;
-        match rejection {
-            [Some(error)] => Err(error),
-            [None] => self.encode_rebuild(rebuild),
+        self.resolve_against_block(sample, policy)
+    }
+
+    /// Settles a write that landed inside the block's range against what the block holds.
+    ///
+    /// The buffer is known to hold nothing at this timestamp, which is what lets the
+    /// resolved write be inserted rather than merged again.
+    fn resolve_against_block(
+        &mut self,
+        sample: Sample,
+        policy: DuplicatePolicy,
+    ) -> TsdbResult<()> {
+        if policy == DuplicatePolicy::Block {
+            if !self.compressed_contains(sample.timestamp)? {
+                return self.buffer_write(sample, policy);
+            }
+            // Every branch of `duplicate_value` refuses under this policy, whatever is
+            // stored, so the refusal is produced from the incoming value rather than by
+            // decoding the one underneath. That independence is what puts `Block` in the
+            // existence-only tier; asking the policy for the error rather than spelling
+            // it here is what keeps the message the one `DuplicatePolicy` defines.
+            return policy
+                .duplicate_value(sample.timestamp, sample.value, sample.value)
+                .map(|_| ());
         }
+
+        let Some(stored) = self.compressed_value_at(sample.timestamp)? else {
+            // Inside the block's range but in a gap: there is no sample here to resolve
+            // against, so this is an ordinary insert that happens to be out of order.
+            return self.buffer_write(sample, policy);
+        };
+
+        let resolved = policy.duplicate_value(sample.timestamp, stored, sample.value)?;
+        if resolved.to_bits() == stored.to_bits() {
+            // The chunk already reads this value here. Buffering a write that changes
+            // nothing would spend a slot and bring the next flush forward for nothing.
+            // Compared by bits rather than by `==` for the reason [`DeltaOp`]'s own
+            // `PartialEq` gives - `KeepFirst` over a stored `-0.0` must not be mistaken
+            // for a no-op against an incoming `0.0`.
+            return Ok(());
+        }
+
+        // The resolution is final, so it is inserted rather than merged: the buffer holds
+        // nothing here, and the block sample it stands over has already been consulted.
+        self.insert_buffered(
+            Sample {
+                timestamp: sample.timestamp,
+                value: resolved,
+            },
+            DuplicatePolicy::KeepLast,
+            true,
+        )
+    }
+
+    /// The value the block holds at `timestamp`, if it holds one.
+    ///
+    /// Both columns are walked together and only as far as `timestamp`, so a write
+    /// landing near the start of the block pays for the start of the block. A codec with
+    /// no interior seek point decides that for itself; see [`DoubleCodec::iter`].
+    fn compressed_value_at(&self, timestamp: Timestamp) -> TsdbResult<Option<f64>> {
+        if !self.is_in_compressed_range(timestamp) {
+            return Ok(None);
+        }
+
+        let timestamps = self
+            .timestamp_codec
+            .iter(&self.encoded_timestamps)
+            .map_err(|_| TsdbError::ChunkDecoding)?;
+        let values = self
+            .double_codec
+            .iter(&self.encoded_values)
+            .map_err(|_| TsdbError::ChunkDecoding)?;
+
+        Ok(timestamps
+            .zip(values)
+            .take_while(|(candidate, _)| *candidate <= timestamp)
+            .find(|(candidate, _)| *candidate == timestamp)
+            .map(|(_, value)| value))
     }
 
     /// Buffers `sample` as a pending write, resolving a collision with another pending
@@ -663,6 +752,18 @@ where
             false
         };
 
+        self.insert_buffered(sample, policy, shadows_block)
+    }
+
+    /// Buffers `sample` where the caller already knows whether it stands on an encoded
+    /// sample, sparing the scan [`buffer_write`](Self::buffer_write) would run to find
+    /// out.
+    fn insert_buffered(
+        &mut self,
+        sample: Sample,
+        policy: DuplicatePolicy,
+        shadows_block: bool,
+    ) -> TsdbResult<()> {
         insert_sample(&mut self.buffer, sample, policy)?;
         if shadows_block {
             self.shadowed_count += 1;
@@ -1251,7 +1352,7 @@ mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{SERIES, flushed};
+    use super::test_support::{PAGED_SERIES, SERIES, flushed, paged_chunk};
     use super::{BlockChunk, DeltaOp};
     use crate::common::{Sample, Timestamp};
     use crate::config::DEFAULT_CHUNK_SIZE_BYTES;
@@ -1552,8 +1653,164 @@ mod tests {
         );
     }
 
+    /// `Block` refuses a duplicate whatever is stored, so settling one is a
+    /// timestamp-column question: the value column is never opened, and the block is
+    /// left exactly as it stands.
     #[test]
-    fn late_insert_recompresses_with_pending_samples() {
+    fn a_blocked_duplicate_never_decodes_the_value_column() {
+        let decoded = Arc::new(AtomicUsize::new(0));
+        let mut chunk = paged_chunk(&decoded, 16);
+        for index in 0..PAGED_SERIES as i64 {
+            chunk
+                .add_sample_inner(Sample::new(index * 10, index as f64))
+                .unwrap();
+        }
+        chunk.flush().unwrap();
+
+        // Encoding walked the column; the question is what the collision costs from here.
+        decoded.store(0, Ordering::Relaxed);
+        let encoded = chunk.encoded_values().to_vec();
+        let before = chunk.len();
+
+        let error = chunk
+            .upsert_sample_inner(Sample::new(40, -1.0), DuplicatePolicy::Block)
+            .expect_err("BLOCK must refuse a duplicate");
+
+        assert!(matches!(error, TsdbError::DuplicateSample(_)));
+        assert_eq!(
+            decoded.load(Ordering::Relaxed),
+            0,
+            "BLOCK rejects whatever is stored, so no stored value is worth decoding"
+        );
+        assert_eq!(chunk.encoded_values(), encoded, "a refusal must not re-encode");
+        assert_eq!(chunk.len(), before);
+        assert_eq!(chunk.samples().unwrap()[4], Sample::new(40, 4.0));
+    }
+
+    /// The same for a `Block` write into a gap: nothing is stored at that timestamp, so
+    /// the refusal never fires and the write is simply buffered.
+    #[test]
+    fn a_blocked_gap_insert_never_decodes_the_value_column() {
+        let decoded = Arc::new(AtomicUsize::new(0));
+        let mut chunk = paged_chunk(&decoded, 16);
+        for index in 0..PAGED_SERIES as i64 {
+            chunk
+                .add_sample_inner(Sample::new(index * 10, index as f64))
+                .unwrap();
+        }
+        chunk.flush().unwrap();
+
+        decoded.store(0, Ordering::Relaxed);
+        let encoded = chunk.encoded_values().to_vec();
+
+        // 45 sits between the block's 40 and 50.
+        chunk
+            .upsert_sample_inner(Sample::new(45, 99.0), DuplicatePolicy::Block)
+            .unwrap();
+
+        assert_eq!(
+            decoded.load(Ordering::Relaxed),
+            0,
+            "a gap insert has nothing underneath it to decode"
+        );
+        assert_eq!(
+            chunk.encoded_values(),
+            encoded,
+            "a gap insert must not re-encode the block"
+        );
+        assert_eq!(chunk.len(), PAGED_SERIES + 1);
+        assert_eq!(chunk.samples().unwrap()[5], Sample::new(45, 99.0));
+    }
+
+    /// A policy that folds the two values together has to read the stored one, but
+    /// reading it is all it has to do: the resolution lands in the buffer, over the
+    /// sample it resolved against, and the columns stay as they were.
+    #[test]
+    fn a_value_resolving_policy_reads_the_block_but_does_not_re_encode() {
+        for (policy, expected) in [
+            (DuplicatePolicy::Min, 4.0),
+            (DuplicatePolicy::Max, 10.0),
+            (DuplicatePolicy::Sum, 14.0),
+        ] {
+            let decoded = Arc::new(AtomicUsize::new(0));
+            let mut chunk = paged_chunk(&decoded, 16);
+            for index in 0..PAGED_SERIES as i64 {
+                chunk
+                    .add_sample_inner(Sample::new(index * 10, index as f64))
+                    .unwrap();
+            }
+            chunk.flush().unwrap();
+
+            let encoded = chunk.encoded_values().to_vec();
+            let before = chunk.len();
+            chunk
+                .upsert_sample_inner(Sample::new(40, 10.0), policy)
+                .unwrap();
+
+            assert_eq!(
+                chunk.encoded_values(),
+                encoded,
+                "{policy:?} must not re-encode the block"
+            );
+            assert_eq!(chunk.len(), before, "{policy:?} must not change the count");
+            assert_eq!(
+                chunk.samples().unwrap()[4],
+                Sample::new(40, expected),
+                "{policy:?} resolved wrongly"
+            );
+            assert_eq!(chunk.iter().unwrap().count(), before);
+        }
+    }
+
+    /// Reading the stored value stops at the write, so a collision near the front of a
+    /// long block does not pay for the back of it.
+    #[test]
+    fn resolving_decodes_only_as_far_as_the_write() {
+        const PAGE: usize = 8;
+        let decoded = Arc::new(AtomicUsize::new(0));
+        let mut chunk = paged_chunk(&decoded, PAGE);
+        for index in 0..PAGED_SERIES as i64 {
+            chunk
+                .add_sample_inner(Sample::new(index * 10, index as f64))
+                .unwrap();
+        }
+        chunk.flush().unwrap();
+
+        decoded.store(0, Ordering::Relaxed);
+        chunk
+            .upsert_sample_inner(Sample::new(30, 100.0), DuplicatePolicy::Max)
+            .unwrap();
+
+        let decoded_values = decoded.load(Ordering::Relaxed);
+        assert!(
+            decoded_values <= 2 * PAGE,
+            "resolving at the 4th sample decoded {decoded_values} values of {PAGED_SERIES}"
+        );
+    }
+
+    /// A resolution that lands back on the stored value changes nothing a reader can
+    /// see, so it must not spend a buffer slot bringing the next flush forward.
+    #[test]
+    fn a_no_op_resolution_does_not_buffer() {
+        let mut chunk = flushed(&SERIES);
+        let buffered = chunk.buffered_len();
+        let encoded = chunk.encoded_values().to_vec();
+
+        // KEEP_FIRST keeps what is stored, so this is a no-op by construction.
+        chunk
+            .upsert_sample_inner(Sample::new(SERIES[1].timestamp, 99.0), DuplicatePolicy::KeepFirst)
+            .unwrap();
+
+        assert_eq!(chunk.buffered_len(), buffered, "a no-op must not buffer");
+        assert_eq!(chunk.encoded_values(), encoded);
+        assert_eq!(chunk.samples().unwrap(), SERIES);
+    }
+
+    /// A write into a gap inside the block's range is an ordinary insert that happens to
+    /// be out of order: there is no sample under it to resolve against, so it waits in
+    /// the buffer like any other pending write and the encoded columns are not touched.
+    #[test]
+    fn late_insert_into_a_gap_is_buffered_not_recompressed() {
         let mut chunk = BlockChunk::<RawDoubleCodec, 3>::new();
         chunk.add_sample_inner(Sample::new(10, 1.0)).unwrap();
         chunk.add_sample_inner(Sample::new(30, 3.0)).unwrap();
@@ -1561,9 +1818,17 @@ mod tests {
         chunk.add_sample_inner(Sample::new(50, 5.0)).unwrap();
 
         assert_eq!(chunk.buffered_len(), 1);
+        let encoded = chunk.encoded_values().to_vec();
+
+        // 20 falls between the block's 10 and 30, inside its range but on no sample.
         chunk.add_sample_inner(Sample::new(20, 2.0)).unwrap();
 
-        assert_eq!(chunk.buffered_len(), 0);
+        assert_eq!(chunk.buffered_len(), 2, "the late write should be buffered");
+        assert_eq!(
+            chunk.encoded_values(),
+            encoded,
+            "a gap insert must not re-encode the block"
+        );
         assert_eq!(
             chunk.iter().unwrap().collect::<Vec<_>>(),
             [
@@ -1574,6 +1839,7 @@ mod tests {
                 Sample::new(50, 5.0),
             ]
         );
+        assert_eq!(chunk.len(), 5);
     }
 
     #[test]
