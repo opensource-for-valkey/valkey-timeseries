@@ -57,7 +57,8 @@ where
         let share = self.double_codec.max_append_buffer_bytes(self.max_size);
         let buffered = self.buffered_size();
         let past_its_share = buffered > share;
-        let costing_capacity = self.data_size() >= self.max_size && buffered * 4 >= share;
+        let costing_capacity = self.data_size() >= self.max_size
+            && buffered >= self.double_codec.seal_flush_floor(self.max_size);
         if past_its_share || costing_capacity {
             self.flush()?;
         }
