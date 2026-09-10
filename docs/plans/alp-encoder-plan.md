@@ -1,6 +1,6 @@
 # Plan: `alp` block encoder on top of `fastalp`
 
-Status: **implemented 2026-09-10**. Phases 0-5 complete; only the append-buffer sweep is outstanding.
+Status: **complete 2026-09-10**. Phases 0-5 done, including the append-buffer sweep and its follow-up.
 Branch: `fastalp-encoder`.
 
 ## Outcome (2026-09-10)
@@ -8,21 +8,34 @@ Branch: `fastalp-encoder`.
 The fitness gate passed, with a different headline than expected. Final figures come from
 regenerated `compression_report` and `latency_report` runs, not from the throwaway spike.
 
-**Ratio**: ALP is *not* smaller than PCO. Geomean 5.03 across the 28 baseline scenarios
-against PCO's 5.41, Chimp's 3.35 and Gorilla's 3.03. It wins 7/28 outright, is within 5%
-in 15/28, and its floor is 0.64 — against Chimp's 0.05 and Gorilla's 0.10. Second place on
-ratio, but a different class from the streaming pair.
+**Ratio**: ALP is *not* smaller than PCO. Geomean 5.00 across the 28 baseline scenarios
+against PCO's 5.61, Chimp's 3.35 and Gorilla's 3.03. Its floor is 0.58 — against Chimp's
+0.05 and Gorilla's 0.10. Second place on ratio, but a different class from the streaming
+pair.
+
+Two retunes stand behind those figures. The append-buffer follow-up below moved ALP's
+geomean 5.029 -> 5.005 on six 64 KiB rows. The later `seal_flush_floor` retune - see the
+follow-up section of `docs/plans/block-chunk-feature-request.md` - moved PCO's 5.41 ->
+5.61 by lifting 19 in-order rows 5-11%, and left ALP's own bytes untouched; ALP's floor
+reads 0.58 rather than 0.64 only because the encoding it is measured against got better.
 
 **Latency**: this is where it earns its place. Across 36 workload × timestamp-model
 scenarios it is the fastest compressed encoding on **bulk encode and all three read paths,
 36/36 each** — median 3.0× Chimp on bulk encode, 2.9× the better streaming codec on a full
-scan, 1.5× PCO. It is the *slowest but one* on per-sample append, 4.8× Chimp's median,
-which is five times better than PCO's 22× but still an order of magnitude off the
-streaming pair.
+scan, 1.5× PCO.
+
+Per-sample append is the one path it loses, and after the sweep the answer depends on the
+chunk budget, because that is what decides which of the two buffer bounds binds. At the
+shipped 4 KiB chunk size the byte share binds, the count never fires, and ALP sits at
+**8.9× Chimp's median**. At the latency tool's 1 MiB default the count binds instead and
+ALP is **0.51× Chimp** — the cheapest appender of any encoding here, streaming codecs
+included. PCO, left at 64 entries, stays at 22× Chimp. Any append figure quoted without a
+budget attached is meaningless for this encoding.
 
 So the shipped position is: **fastest reads and fastest bulk encode, near-PCO ratio, and a
-real per-sample append penalty.** Good for batch-written or read-bound series; not a
-default, and not for high-rate single-sample ingest.
+per-sample append cost that is real at small chunk budgets and inverted at large ones.**
+Good for batch-written or read-bound series; not a default at the shipped chunk size, and
+not for high-rate single-sample ingest there.
 
 Where it beats PCO on size at 4 KiB: `counter` (0.714 vs 0.812 B/sample), `noisy_q2`
 (1.903 vs 2.066), `periodic_q2` (1.248 vs 1.352). Where it loses: `bursty_q2` at 1.6× PCO,
@@ -47,9 +60,8 @@ Resolved open questions:
   per-block choice stands.
 - **Should ALP be the default?** No. It beats Chimp on ratio, bulk encode and every read
   path, but loses on per-sample append by 4.8×, and appends are what a default does most.
-- **Append buffer share**: left at the trait default (a quarter), not the half the removed
-  `entropack-alp` codec needed. That codec's half was compensating for padding every vector
-  to 1024 values, which `fastalp` does not do. A sweep is still owed (Phase 4).
+- **Append buffer share**: swept 2026-09-10 and **kept at the trait default (a quarter)**,
+  not the half the removed `entropack-alp` codec needed. See the sweep section below.
 - **Codec id**: `"ALP"`, no collision. See the risk note at the end.
 
 ## Goal
@@ -280,6 +292,106 @@ when to use), ALP columns in the rubric tables and the appendix, the `ts-encodin
 value list in Configuration, and the ALP paper plus `fastalp` in References. The
 selection-rubric claim to make, if Phase 4 supports it, is: "quantized data, still being
 written: ALP; quantized data, write-once: PCO or ALP; full-entropy floats: unchanged".
+
+## Append-buffer sweep (2026-09-10)
+
+Swept both bounds on how long a write stays uncompressed, over six workloads
+(`drift`, `drift_q2`, `counter`, `discrete`, `noisy`, `bursty_q2`) at three budgets
+(1 KiB, 4 KiB, 64 KiB): the byte share `budget/D` for D in {1,2,3,4,8}, and the entry count
+for {32,64,128,256,512,1024}. Metrics were samples-per-chunk at seal, serialized
+bytes/sample, per-sample append time, batched-merge time, and heap footprint.
+
+**Outcome: keep both constants.** `ALP_APPEND_BUFFER_SIZE = 64`, share at the trait
+default quarter. The rationale is now in the doc comments on `ALP_APPEND_BUFFER_SIZE` and
+`AlpCodec`.
+
+The two bounds bind in different regimes — the byte share at 1 KiB and 4 KiB, the entry
+count at 64 KiB — so each was judged where it actually governs.
+
+**The byte share is memory-neutral but only helps per-sample appends.** At 4 KiB, medians
+against the default:
+
+| share | capacity | bytes/sample | per-sample append | batched merge |
+|---|---|---|---|---|
+| budget/1 | 83.3% | 111.6% | 47.1% | 100.1% |
+| budget/2 | 94.8% | 103.0% | 63.2% | 100.3% |
+| budget/3 | 98.2% | 100.8% | 78.1% | 100.1% |
+| **budget/4** | **100%** | **100%** | **100%** | **100%** |
+| budget/8 | 102.2% | 98.9% | 178.1% | 99.9% |
+
+The last column decides it. `merge_samples` writes a batch and folds once, so the share
+never governs the bulk path — every divisor lands within 0.4% of the default. Lowering it
+therefore spends capacity and ratio, which is what ALP is chosen for, to speed up
+single-sample ingest, which the docs already steer away from ALP (Chimp is 4.8x faster
+there and no setting here closes that gap: even `budget/1` only reaches ~2.3x Chimp while
+costing 12% of bytes/sample). Raising it to `budget/8` buys 1.1% of bytes/sample for a
+78% slower append — a poor rate in the other direction.
+
+This also matches the trait's own rubric, which ties the share to rebuild cost. PCO takes
+half because its rebuild is the most expensive here; ALP's bulk encode is 7.5x cheaper, so
+it needs less deferral for the same amortized cost.
+
+**The entry count is blocked by an unconditional preallocation.** Raising it pays off
+handsomely at 64 KiB — 512 entries is a 7.8x cheaper append for 1% of capacity — but
+`BlockChunk::with_codecs` does `Vec::with_capacity(APPEND_BUFFER_SIZE)`, so the cost is
+resident memory on *every* chunk at *every* budget:
+
+| entries | empty chunk | heap @1 KiB | heap @4 KiB | append @64 KiB | capacity @64 KiB |
+|---|---|---|---|---|---|
+| **64** | **1,680 B** | **100%** | **100%** | **100%** | **100%** |
+| 256 | 6,288 B | 272% | 167% | 24.9% | 98.9% |
+| 512 | 12,432 B | 502% | 256% | 12.8% | 99.0% |
+| 1024 | 24,720 B | 961% | 433% | 10.0% | 99.0% |
+
+At 512 an empty 1 KiB chunk would carry 12 KiB of buffer, twelve times the budget it is
+meant to respect. Lowering the count is no better: 32 entries costs 18% on appends at
+4 KiB and buys no capacity, because the byte share binds first there.
+
+### Follow-up: done 2026-09-10
+
+`BlockChunk::with_codecs` used to reserve the append buffer for `APPEND_BUFFER_SIZE`
+entries at every budget, so the constant was a memory tax paid by every chunk whether or
+not it could reach the count. It now reserves the smaller of the two bounds
+(`initial_buffer_capacity`), which decouples them: the byte share is what a small chunk
+can reach, the count is what a large one can, and each budget reserves only that.
+
+Empty-chunk footprint, before and after:
+
+| encoding | 1 KiB | 4 KiB | 64 KiB |
+|---|---|---|---|
+| ALP before (64 entries) | 1,680 B | 1,680 B | 1,680 B |
+| ALP after (512 entries) | **408 B** | **1,176 B** | 12,432 B |
+| PCO before (64) | 1,680 B | 1,680 B | 1,680 B |
+| PCO after (64) | **672 B** | 1,680 B | 1,680 B |
+
+With the tax gone, `ALP_APPEND_BUFFER_SIZE` went 64 -> 512. It is free at 1 KiB and 4 KiB
+(the share binds at ~11 and ~43 entries, so the count is unreachable) and at 64 KiB and
+above it is worth **7.8x on both write paths** for 1.5-2.8% of ratio on the high-entropy
+shapes. ALP's geomean moved 5.029 -> 5.005, a 0.48% change; wins (7/28) and floor (0.64)
+are unchanged, and `--check` passes.
+
+The headline effect is at large budgets, where the count is the binding bound. Measured at
+the latency tool's 1 MiB default, ALP's per-sample append went from 158.5 us to 19.5 us —
+**from 4.8x Chimp to 0.51x Chimp**, making it the cheapest appender of any encoding here,
+streaming codecs included. At the shipped 4 KiB chunk size nothing changes, because the
+byte share binds there and the count never fires; ALP stays at 8.9x Chimp on that path.
+That budget split is now documented in `docs/topics/encodings.md`, whose latency tables had
+never stated which budget they were measured at.
+
+**PCO was measured and left at 64.** Raising it to 512 buys the same 8x, but PCO seals
+holding far more uncompressed buffer and `data_size` charges a pending write at its full
+24 bytes: `bursty_q2` lost 43% of its ratio at 4 KiB, `counter` 16%, and the 64 KiB shapes
+6-8%. PCO is the ratio-leading encoding; that is not a trade it should take. Its constant
+now carries that measurement so the next person does not repeat it.
+
+### Methodology note
+
+The first pass of this sweep measured chunk size as *serialized* bytes and concluded the
+cost of a larger count was 0.5%. That was wrong: the compression baseline's ratio divides
+by `data_size`, which counts a pending write at its uncompressed 24 bytes rather than at
+what it serializes to. Re-measured on `data_size`, the real cost is 1.5-2.8% for ALP and
+up to 43% for PCO — which is what turned the PCO decision around. Anything tuning the
+append buffer must measure `ChunkOps::size`, not the serialized length.
 
 ## Risks and open questions
 
