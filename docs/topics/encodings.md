@@ -4,22 +4,6 @@ This document describes the four time-series chunk encodings covered here,
 their algorithms, performance characteristics, and a selection rubric for
 choosing the right encoding based on your data.
 
-Compression figures (sizes, ratios, winners) come from the committed baseline,
-`benches/baselines/compression_baseline.csv`, which reflects the current Chimp
-grammar. Latency figures come from `latency_report` runs that include the Chimp
-grammar change and the Gorilla changes (see
-[Latency summary](#latency-summary) for how they were taken). For the Gorilla
-changes and their fixed-sample A/B results, see
-[the Gorilla evaluation](../benchmarks/gorilla-evaluation.md); for the Chimp
-encoder changes, measured the same way, see
-[the Chimp evaluation](../benchmarks/chimp-evaluation.md).
-
-**Persistence.** RDB, DUMP and rewritten AOF payloads use module encoding
-version **1**. Until the first release, the chunk grammars change in place,
-**without a version bump**: the Chimp grammar and Gorilla's timestamp buckets
-and XOR windows described below are the current ones, and data written by older
-builds is not supported.
-
 ---
 
 ## Overview
@@ -28,8 +12,8 @@ builds is not supported.
 |---|---|---|---|---|
 | **Uncompressed** | 1 | — | None (16 B/sample) | High-throughput ingest, heavy backfill, very short series |
 | **Gorilla** | 2 | Facebook Gorilla (2015) | XOR + delta-of-delta | Repetitive data (constants, flags, discrete sets, integer counters); fastest encode |
-| **Chimp** | 3 (default) | Chimp + ELF| ELF erasure + Chimp XOR | Decimal-quantized data, unknown workloads; fastest decode |
-| **PCO** | 4 | pcodec (lossless, adaptive) | Block-compressed columns (pcodec + delta) | Highest ratio; write-once / backfill; storage-bound |
+| **Chimp** | 3 (default) | Chimp + ELF| ELF erasure + Chimp XOR | Decimal-quantized data, unknown workloads; fastest streaming reader under irregular arrival |
+| **PCO** | 4 | pcodec (lossless, adaptive) | Block-compressed columns (pcodec + delta) | Highest ratio **and fastest reads**; write-once / backfill; storage- or read-bound |
 
 Three of the four are *streaming* encodings: each sample compresses against the
 one before it, and a chunk is a single bitstream. **PCO** is the exception — a
@@ -88,9 +72,6 @@ range 64 B – 1 MiB, must be a multiple of 8).
 
 ### 2. Gorilla
 
-The Gorilla evaluation and its measured tradeoffs are recorded in
-[the benchmark report](../benchmarks/gorilla-evaluation.md).
-
 **Algorithm:** Two-stage compression based on the Facebook Gorilla paper
 (Pelkonen et al., 2015).
 
@@ -104,12 +85,12 @@ The Gorilla evaluation and its measured tradeoffs are recorded in
    | dod range | total bits |
    |---|---|
    | `0` | 1 |
-   | ±15 | 7 |
-   | ±255 | 12 |
-   | ±4,095 | 17 |
-   | ±65,535 | 22 |
-   | ±8,388,607 | 30 |
-   | ±2,147,483,647 | 39 |
+   | ±3 | 7 |
+   | ±31 | 12 |
+   | ±255 | 17 |
+   | ±2,047 | 22 |
+   | ±131,071 | 30 |
+   | ±16,777,215 | 39 |
    | ±3.6e16 | 64 |
    | anything else | 72 |
 
@@ -117,21 +98,10 @@ The Gorilla evaluation and its measured tradeoffs are recorded in
 1. Sample 0: raw 64-bit IEEE 754 value
 2. Compute `xor = current ^ previous`
 3. If `xor == 0` (unchanged): **1 bit** — the cheapest repeat of any encoding here
-4. If the XOR fits a previous 32–57-bit window, keep that window to avoid
-   frequent header changes on noisy values, unless an extended window can remove
-   leading-zero padding. For compact windows (at most 31 bits) and wide windows
-   (58–64 bits), compare the total costs of reuse and a fresh window, preferring
-   reuse on a tie. Reuse costs 2 bits plus the old width; an ordinary fresh window
-   costs 13 bits plus the new width.
-5. A fresh ordinary window uses 2 control bits, a 5-bit leading count and a
-   6-bit significant width (zero represents width 64).
-6. For more than 36 leading zeros, a fresh extended window can pay off: the
-   otherwise-invalid `(leading=31, width>33)` headers encode an extended
-   leading count, followed by a 5-bit significant width. A zero width code
-   represents leading=63. Its total cost is 18 bits plus the payload; subsequent
-   reuses still cost only 2 bits plus the width. Ordinary windows keep their
-   original header size. This targets large absolute counters and very small
-   mantissa changes without adding a bit to every window.
+4. If the non-zero window fits within the previous leading/trailing zero bounds:
+   2 control bits + the significant bits
+5. Otherwise: 2 control bits + new leading zeros (5 bits) + significant count
+   (6 bits) + the significant bits
 
 A repeated value therefore costs **2 bits total** per sample (1 for the
 delta-of-delta, 1 for the XOR), which is what produces the 64× ratio on
@@ -141,16 +111,18 @@ constant series.
 - Sequential/causal: each point compresses using only the previous point
 
 **Strengths:**
-- The faster compressed encoder: Chimp takes 1.22–1.34× Gorilla's bulk-encode
-  time and 1.25–1.38× its append time (1,000–10,000 samples per chunk)
+- The fastest compressed encoder — 1.67× faster bulk encode and 1.74× faster
+  append than Chimp
 - Unbeatable on repetition: constants (0.25 B/sample, 64×), discrete sets
-  (12×) and counters (9×) are all Gorilla wins, by 1.06–2.00× over Chimp
+  (12×) and counters (9×) are all Gorilla wins, by 1.34–2.00× over Chimp
 - Delta-of-delta timestamps collapse regular intervals to 1 bit
 - Mature, well-understood algorithm with predictable behavior
 
 **Weaknesses:**
-- Slower to read than Chimp: Chimp decodes in 0.82–0.83× Gorilla's time and
-  scans in 0.81–0.83× of it
+- Slower to decode than Chimp *when timestamps are irregular* (~27% on the
+  jitter and irregular models); at a fixed interval Gorilla is the faster
+  reader of the two, in 12/12 workloads. See
+  [Timestamp regularity flips Gorilla vs. Chimp](#timestamp-regularity-flips-gorilla-vs-chimp)
 - No special handling for decimal precision — floating-point noise in the low
   mantissa bits consumes bits. This is the single largest compression gap
   against Chimp (up to 3.08×) and it fires on most agent-reported telemetry
@@ -171,12 +143,7 @@ constant series.
 ### 3. Chimp (ELF-on-Chimp, Default)
 
 **Algorithm:** A two-layer codec combining ELF (Erasing-based Lossless
-Floating-point) erasure with Chimp XOR compression. Both layers started as ports
-of the published algorithms; the grammar has since been changed in place in
-several places, noted below (no encoding version bump; see **Persistence** at the
-top of this page). The source of truth is `src/series/chunks/chimp/`
-(`compressor.rs` for the ELF layer and timestamps, `encoder.rs` for Chimp), and
-golden streams in `src/series/chunks/chimp/fixtures/` pin the current grammar.
+Floating-point) erasure with Chimp XOR compression.
 
 ```
 Sample (timestamp, f64 value)
@@ -195,129 +162,53 @@ Sample (timestamp, f64 value)
       BitStream
 ```
 
-Each sample is written as `[timestamp][ELF marker][Chimp value]` into one bit
-stream. The stream has no terminator: the chunk stores its sample count, and the
-decoder reads exactly that many samples, so no bit pattern (NaN included) is
-reserved as a sentinel.
+**Layer 1 — ELF Erasure:**
 
-**Layer 1 — ELF erasure:**
+For each value, ELF determines whether low mantissa bits can be safely erased. For each 
+value it computes the decimal significant-digit count, erases the low mantissa bits that 
+carry no decimal information, and emits a 1- or 6-bit case marker so the decoder can reverse them.
+Erasure only fires when it's provably reversible.
 
-ELF clears the low mantissa bits a value does not need for its decimal places,
-when the decoder can provably put them back. In practice, values like `3.14`
-(stored as `3.140000000000000124...`) lose most of their spurious low bits,
-because the original precision is known to be 2 decimal places; those bits were
-IEEE 754 representation artifacts, not information.
+In practice, this means values like `3.14` (stored as `3.140000000000000124...`)
+can erase most of the spurious low bits because the original precision is known
+to be 2 decimal places. The erased bits were never real information — they were
+IEEE 754 representation artifacts.
 
-Every value carries a 1-, 2- or 6-bit case marker ahead of its Chimp value:
+**Layer 2 — Chimp XOR Compression:**
 
-| Marker | Meaning | Value is |
-|---|---|---|
-| `0` | Same decimal places as the last `11` header (or a repeat, see below) | erased to `alpha` places |
-| `10` | Raw | the bit pattern verbatim |
-| `11` + `alpha` (4 bits) | New decimal-place count, `alpha` in 0..=15 | erased to `alpha` places |
+Chimp compresses the (possibly erased) bit pattern using a 2-bit flag scheme:
 
-The header carries `alpha`, the number of decimal places, and the decoder
-recovers an erased `v'` as
+| Flag | Meaning |
+|---|---|
+| `00` | XOR is zero (value unchanged) — 2 bits |
+| `01` | New window with ≥6 trailing zeros — 2 + 3 + 6 + sig bits |
+| `10` | Same leading zeros as last — 2 + sig bits |
+| `11` | New leading zero count — 2 + 3 + sig bits |
 
-```
-v = copysign(ceil(|v'| · 10^alpha) / 10^alpha, v')
-```
+Chimp uses **rounded** 3-bit leading-zero buckets (vs Gorilla's exact 5-bit
+count) and a 2-bit fixed-width flag (vs Gorilla's variable-length control
+bits). This makes Chimp's decode cost flatter than Gorilla's — faster under
+jitter or irregular arrival, slower at a fixed interval — and its encode
+~1.67× slower.
 
-which needs no scale position or digit count from the value itself. The encoder
-erases only when that recovery returns the original value bit for bit, when the
-erasure clears more than 4 bits, and when the erased value is not already the
-bit pattern Chimp holds (that pairing spells a repeat). Anything else is stored
-raw, so the layer is lossless.
+**Repeated values** bypass ELF entirely and are written as ELF case `0` plus
+Chimp's `xor == 0` flag — **3 value bits**, or 4 bits per sample once the
+delta-of-delta bit is counted. That is double Gorilla's 2, and it is the whole
+reason Gorilla wins the constant and discrete workloads.
 
-How the encoder picks `alpha` (policy, not format; the decoder only reads the
-header):
-
-- **Values on a 1/16 grid skip ELF.** A normal double that is a multiple of
-  1/16, which includes every integer, has no erasable bits, so it goes straight
-  to the raw marker without a digit count. So do zero, the infinities and NaN.
-  Counters, enums and other integral series pay the 2-bit raw marker and nothing
-  else.
-- **The previous `alpha` is tried first.** Quantized data keeps one precision,
-  so the encoder first tries to erase to the last header's `alpha` and, if that
-  recovers exactly, writes marker `0` without counting digits. This also keeps a
-  value with fewer places (`100.2` after `100.23`) under marker `0`. The hint is
-  skipped after a raw value, and every 16th sample counts digits regardless, so
-  a series whose precision drops is re-measured within 16 samples.
-- **Otherwise the decimal places are counted** (at most 15 significant digits
-  and 15 decimal places; more is stored raw).
-
-**Layer 2 — Chimp XOR compression:**
-
-Chimp compresses the XOR of each (possibly erased) bit pattern with the previous
-one under a 2-bit flag. The first value is 64 raw bits.
-
-| Flag | Fields | Bits | Meaning |
-|---|---|---:|---|
-| `00` | — | 2 | XOR is zero: the value repeats. The stored window is kept |
-| `01` | lz code (3), width (6), payload | 11 + width | New window with trailing zeros: leading zeros rounded down to a bucket, `width = 64 − lz − tz` (the decoder reads 0 as 64; the encoder never writes it) |
-| `01` | `111`, ext (6), width (6), payload | 17 + width | Extended window: an `ext` field of 41..=63 names an exact leading count `32 + (ext − 41)`, 32..=54 |
-| `10` | payload | 2 + width | Reuse the stored window: the same leading **and** trailing zeros |
-| `11` | lz code (3), payload | 5 + (64 − lz) | New window with no trailing zeros |
-
-The leading-zero code names one of eight buckets: 0, 8, 12, 16, 18, 20, 22, 24.
-An XOR's leading-zero count rounds down to a bucket, and the difference is
-carried as payload padding. The encoder writes `01` when the XOR has more than
-6 trailing zeros and `11` otherwise. The extended `01` form is chosen by cost
-instead, whatever the trailing zeros: whenever it and its payload are strictly
-shorter than that header and its payload.
-
-What the grammar change altered from the published Chimp:
-
-- **`10` reuses the whole window.** The stored window is the last header's
-  `(leading, trailing)` pair, and `10` writes the XOR's bits between them. The
-  encoder takes it whenever the XOR fits (at least as many leading and trailing
-  zeros) and `2 + width` is no more than the fresh header plus its payload would
-  cost. A repeat leaves the window as it was.
-- **Extended leading zeros.** Under the top bucket (24), width fields of 41..=63
-  can never be a real window, so they escape to an exact leading count of
-  32..=54 followed by a second 6-bit width. Large, slowly changing values (a
-  counter far above zero, for example) then stop paying up to 30 bits of padding
-  per window. The encoder rounds the count down to `32 + 3k` (headroom for later
-  XORs to reuse the window) and uses the escape only when it is strictly cheaper
-  than an ordinary header.
-
-**Repeated values** bypass ELF entirely and are written as ELF marker `0` plus
-Chimp's `00` flag — **3 value bits**, or 4 bits per sample with a regular
-timestamp. That is double Gorilla's 2, and it is the whole reason Gorilla wins
-the constant and discrete workloads.
-
-Reserving that pairing for repeats is not free: a *distinct* value can erase
-onto the bit pattern Chimp already holds, and the encoder must push those onto
-the raw path so they cannot be read back as a repeat.
-
-**Timestamp encoding:** The first timestamp is a varint. Every later one is the
-zig-zagged delta-of-delta `d` behind a unary prefix:
-
-| Prefix | `d` range | Total bits |
-|---|---|---:|
-| `0` | 0 | 1 |
-| `10` | −64..63 | 9 |
-| `110` | −256..255 | 12 |
-| `1110` | −2,048..2,047 | 16 |
-| `11110` | −32,768..32,767 | 21 |
-| `111110` | −2^31..2^31−1 | 38 |
-| `111111` | anything else | 70 |
-
-The grammar change added the 16-bit tier (21 bits) between the 12- and 32-bit ones, so a
-delta-of-delta beyond ±2,048 but within ±32,768 (milliseconds, for millisecond
-timestamps) no longer takes the 32-bit escape, which was 37 bits before; the two
-escapes each cost one bit more than they did (38 and 70, from 37 and 69). Because the delta-of-delta is zigzagged and signed,
-**descending timestamps round-trip**, where Gorilla's encoder refuses them.
+**Timestamp encoding:** Delta-of-delta with zigzag encoding and adaptive prefix
+lengths — 1 bit for a regular interval, then 9/12/16-bit forms, then a 37- or
+69-bit escape.
 
 **Key characteristics:**
 - Two-layer design: ELF erasure runs first, Chimp compresses the result
 
 **Strengths:**
 - **Dramatically better on quantized data.** Values recorded to a fixed number
-  of decimal places (e.g., `12.34`, `99.9`, `0.001`) compress 2.6–4.2× better
-  than Gorilla because ELF erases the spurious low mantissa bits
-- The faster reader: decode in 0.82–0.83× Gorilla's time, full-range reads in
-  0.84–0.85× and scans in 0.81–0.83× (1,000–10,000 samples per chunk)
+  of decimal places (e.g., `12.34`, `99.9`, `0.001`) compress 2–3× better than
+  Gorilla because ELF erases the spurious low mantissa bits
+- Cadence-insensitive reads: ~27% faster decode and scan than Gorilla under
+  jitter or irregular arrival, though ~17% slower at a fixed interval
 - 2-bit fixed-width control flags enable efficient branch prediction
 - **The best streaming choice when the workload is unknown.** Among the two
   streaming XOR codecs, the higher geometric-mean ratio (3.35 vs Gorilla's
@@ -327,16 +218,13 @@ escapes each cost one bit more than they did (38 and 70, from 37 and 69). Becaus
   but Chimp stays the cheapest streaming reader and the sensible default
 
 **Weaknesses:**
-- Slower to encode: 1.22–1.34× Gorilla's bulk-encode time and 1.25–1.38× its
-  append time. Before the encoder changes it was 1.6–1.9×; skipping the ELF
-  search for integers and short binary fractions, and trying the previous
-  decimal-place count first, closed most of that gap
+- ~1.67× slower bulk encode and ~1.74× slower append than Gorilla (ELF analysis
+  on top of Chimp encoding)
 - Repetition costs double: 4 bits per sample against Gorilla's 2, which loses
-  the constant workload by 2.00× and discrete by 1.35×
+  the constant workload by 2.00× and discrete by 1.67×
 - On unquantized floating-point data with random low mantissa bits, Chimp is a
   near-tie with Gorilla — ELF finds nothing to erase and the rounded
-  leading-zero encoding is slightly less precise (Gorilla leads `noisy` by up to
-  1.04×)
+  leading-zero encoding is slightly less precise
 
 **When to use:**
 - **Data recorded with fixed decimal precision** — currency, percentages,
@@ -374,6 +262,10 @@ block. A chunk is written column-by-column on rebuild, not sample-by-sample.
   1.5–2.9× better than Chimp — ELF-class gains without ELF's per-value markers
 - Robust worst case: even where it loses, it trails the best encoding by at most
   18%, versus Chimp's 0.50 and Gorilla's 0.32 among the streaming pair
+- **Fastest reader of the four compressed-or-not paths that matter.** ~1.9×
+  faster full scan and ~1.7× faster `get_range` than whichever streaming
+  codec is faster for the shape, and fastest in 36/36 measured scenarios —
+  see [Read latency detail](#read-latency-detail)
 - Lazy page decode: readers that want few samples pay for few batches
 
 **Example — hourly Ethereum closing prices:** On 77,458 timestamped closes from
@@ -395,8 +287,9 @@ For the same data, Chimp wrote 236,475 bytes (5.24×; 80.92% saved) and Gorilla
 - Like the other compressed codecs, an out-of-order upsert re-encodes the block
 
 **When to use:**
-- Storage-bound workloads and write-once read-many shapes: backfill, archived
-  series, downsampled history
+- Storage-bound **or read-bound** workloads, and write-once read-many shapes:
+  backfill, archived series, downsampled history. PCO is both the smallest
+  and the fastest to scan; only its append path is expensive
 - Series dominated by repetition or fixed decimal precision — constants,
   counters, discrete sets, rounded telemetry
 - Large chunks where the per-rebuild and buffer cost is amortized
@@ -451,20 +344,20 @@ of 28 do the same for Gorilla.
 
 | Concern | Recommendation |
 |---|---|
-| **Maximize ingest throughput** | **Uncompressed** — roughly 50–70× cheaper bulk encode than either compressed encoding |
+| **Maximize ingest throughput** | **Uncompressed** — ~110× cheaper bulk encode than Gorilla, ~185× than Chimp |
 | **Minimize storage, shape known** | Per the data-type table above |
 | **Minimize storage, shape unknown** | **PCO** — best geomean (5.88) and shallowest worst case (0.82 of best), for write-once/backfill; **Chimp** if the series is still being written |
 | **Minimize storage, write-once / backfill** | **PCO** — highest ratio by far; the price is the slowest encode |
-| **Minimize decode / scan latency** | **Chimp** — ~18% faster decode, ~21% faster scan than Gorilla |
+| **Minimize decode / scan latency** | **PCO** — ~1.9× faster full scan than the better streaming codec, and fastest in 36/36 scenarios. Among the streaming codecs the winner depends on cadence: **Gorilla** at fixed intervals, **Chimp** under jitter or irregular arrival |
 | **Minimize encode latency** | **Gorilla** — 1.67× faster bulk, 1.74× faster append than Chimp |
 | **Predictable memory** | **Uncompressed** — exactly 16 B/sample, `chunk_size / 16` samples |
 | **Best balance (default)** | **Chimp** — the shipped default; see [On the default](#on-the-default) |
 
 ### Timestamp regularity
 
-Irregular arrival costs both compressed encodings roughly the same and flips
-the winner only where the two were within 1% at a regular cadence, so it is not
-a selection criterion — but it does change what you should expect:
+Irregular arrival costs both compressed encodings roughly the same and **never
+flips the winner**, so it is not a selection criterion — but it does change what
+you should expect:
 
 | Timestamp model | Gorilla | Chimp | PCO |
 |---|---|---|---|
@@ -511,7 +404,7 @@ workload by only 1.04× — so choose on encode/decode cost rather than size.
 
 Note the asymmetry in risk: choosing Chimp for data that turns out to be
 unquantized costs about 4%, while choosing Gorilla for data that turns out to be
-quantized costs up to 324%.
+quantized costs up to 208%.
 
 ---
 
@@ -525,18 +418,23 @@ streaming XOR codecs*. Chimp wins 19 of 28 scenarios to Gorilla's 9, has the
 higher geometric-mean ratio (3.35 vs 3.03), lands within 5% of the best streaming
 ratio more often (24/28 vs 16/28), and has a shallower floor (0.50 vs 0.32) — the
 number that bounds how badly a blind default can go wrong. It is also the cheaper
-reader on all three read paths.
+reader on all three read paths *once timestamps are irregular*; on a fixed
+interval Gorilla reads faster (see
+[Timestamp regularity flips Gorilla vs. Chimp](#timestamp-regularity-flips-gorilla-vs-chimp)),
+so the read argument for the default is weaker than the ratio argument.
 
 Measured alongside them, PCO beats both on ratio — geomean 5.88, 15/28 scenarios
 won, floor 0.82 — but it is not a default candidate. Its encode is the slowest
 of the four encodings by a wide margin, and its block buffering means a live,
 still-being-written series holds its newest samples uncompressed and pays a
-column re-encode on every flush. A default must serve streaming ingest at
-Chimp's read speed; PCO is a per-series choice for storage-bound, write-once
-shapes (see [PCO](#4-pco-block-codec)).
+column re-encode on every flush. PCO also reads about 2× faster than either
+streaming codec, so the default gives up read speed as well as ratio — but a
+default has to serve live ingest, and a 210× append cost disqualifies it. PCO is
+a per-series choice for storage-bound or read-bound, write-once shapes (see
+[PCO](#4-pco-block-codec)).
 
-The cost of that default is **encode speed**: Chimp takes 1.22–1.34× Gorilla's
-bulk-encode time and 1.25–1.38× its append time. If ingest is your binding
+The cost of that default is **encode speed**: Chimp is 1.67× slower on bulk
+encode and 1.74× slower on append than Gorilla. If ingest is your binding
 constraint, or your series are dominated by repetition (constants, flags,
 discrete sets, integer counters), set `ts-encoding GORILLA` — Gorilla's wins are
 real, but narrow in scope.
@@ -567,8 +465,7 @@ documented in `AGENTS.md` under Benchmarks. Neither is a criterion bench.
 
 ```sh
 tools/compression_report.sh --check                                   # 112 rows
-tools/latency_report.sh --workloads all --ts-models all --samples 1000 \
-  --iterations 500 --warmup 50                                        # 108 rows
+tools/latency_report.sh --workloads all --ts-models all --samples 1000 # 144 rows
 ```
 
 Outputs land in `target/bench-reports/{compression,latency}.{csv,md}`.
@@ -603,44 +500,74 @@ to 0.12 and 0.16.
 
 ### Latency summary
 
-Measured on 2026-11-08, with the Chimp grammar change, the Chimp encoder changes
-and the Gorilla changes in place. Every workload and timestamp model was run at
-1,000 and 10,000 samples per chunk, 500 iterations after 50 warmups. Five passes
-alternated with a build of the code before those changes, and each cell is the
-fastest of its five medians.
+1,000 samples, medians across all 36 workload × timestamp-model scenarios,
+expressed as a multiple of Uncompressed. Lower is better.
 
-Median time per operation across the 36 workload × timestamp cells, in
-microseconds. Lower is better.
-
-| Encoding | Samples | Encode bulk | Encode append | Decode iter | `get_range` | Scan mid 10% |
-|---|---:|---:|---:|---:|---:|---:|
-| Uncompressed | 1,000 | 0.21 | 1.83 | 0.88 | 0.21 | 0.04 |
-| Gorilla | 1,000 | **10.3** | **10.9** | 11.3 | 11.6 | 4.98 |
-| Chimp | 1,000 | 11.8 | 13.0 | **10.0** | **10.8** | **4.23** |
-| Uncompressed | 10,000 | 2.02 | 17.7 | 8.79 | 2.04 | 0.04 |
-| Gorilla | 10,000 | **120** | **127** | 150 | 156 | 70.9 |
-| Chimp | 10,000 | 143 | 153 | **112** | **120** | **53.5** |
-
-Chimp's time divided by Gorilla's. Each figure is the median of the per-cell ratios
-(Chimp and Gorilla on the same workload and timestamp model), so it differs from
-dividing the column medians above: at 1,000 samples those give 1.15× for bulk encode
-and 0.88× for decode.
-
-| Samples | Encode bulk | Encode append | Decode iter | `get_range` | Scan mid 10% |
-|---:|---:|---:|---:|---:|---:|
-| 1,000 | 1.22× | 1.25× | 0.82× | 0.85× | 0.83× |
-| 10,000 | 1.34× | 1.38× | 0.83× | 0.84× | 0.81× |
+| Encoding | Encode bulk | Encode append | Decode iter | `get_range` | Scan mid 10% |
+|---|---:|---:|---:|---:|---:|
+| Uncompressed | 1.00× | 1.00× | 1.00× | 1.00× | 1.00× |
+| Gorilla | **80.2×** | **6.09×** | 14.4× | 113× | 51.4× |
+| Chimp | 130× | 9.60× | 11.0× | 90.0× | 39.7× |
+| PCO | 212× | 210× | **5.02×** | **50.1×** | **21.9×** |
 
 Read this as: compression costs one to two orders of magnitude on encode against
-a raw `Vec`, Gorilla is the cheaper encoder, and Chimp is the cheaper reader on
-all three read paths. PCO is absent here: it is a block codec — appends buffer
-uncompressed and decode is page-oriented — so the whole-chunk paths this table
-measures don't apply the same way; its (much higher) encode cost is covered in
-[PCO](#4-pco-block-codec). Uncompressed times under a microsecond are a few
-ticks of the 42 ns timer, so ratios against them are not meaningful.
+a raw `Vec`, Gorilla is the cheapest encoder — and **PCO is the fastest reader by
+a wide margin**, at roughly half the cost of the better streaming codec on every
+read path. PCO pays for that with the worst append path in the set (210× against
+Gorilla's 6×): it is a block codec, so appends buffer uncompressed and a flush
+re-encodes whole columns. That trade — cheapest reads, most expensive appends —
+is exactly why PCO belongs on write-once / backfill series rather than live ones.
 
-Against the code before these changes, Chimp encode is 28–34 % faster and its
-reads 10–15 % faster; Gorilla encode is 6–11 % faster and its reads 2–7 % faster.
+Note that `get_range` and the 10% scan cost *more* than a full `decode_iter` for
+every compressed encoding, because both decode and then copy into a `Vec`. Only
+Uncompressed gets a cheap range: 0.21 µs to memcpy the backing slice against
+1.9 µs to iterate it, the one place where the raw layout wins by an order of
+magnitude rather than losing.
+
+### Read latency detail
+
+The three read paths as absolute medians over the same 36 scenarios, plus PCO's
+speedup over whichever streaming codec was faster in each scenario:
+
+| Read path | What it measures | Gorilla | Chimp | PCO | PCO vs. best streaming |
+|---|---|---:|---:|---:|---:|
+| `decode_iter` | full scan via `chunk.iter()` | 28.2 µs | 21.2 µs | **10.0 µs** | **1.89×** (1.21–2.47×) |
+| `get_range` | full-range materialization to a `Vec` | 29.5 µs | 22.1 µs | **11.4 µs** | **1.74×** (1.11–2.33×) |
+| scan mid 10% | `range_iter` over the middle 10% of the span | 13.6 µs | 10.2 µs | **5.6 µs** | **1.55×** (0.90–2.12×) |
+
+PCO is the fastest reader in **36/36** scenarios on `decode_iter` and
+`get_range`, and 31/36 on the 10% scan. The narrow scan is the only path where it
+can lose, and the reason is structural: a page-oriented decode has to materialize
+a whole page to serve a slice of one, so the smaller the sub-range the less its
+bulk advantage pays off.
+
+Read cost is linear in sample count, so these numbers transfer to other chunk
+budgets. At 10,000 samples (`drift`, regular timestamps) the ordering is
+unchanged and the gap widens: PCO 68 µs, Gorilla 158 µs, Chimp 184 µs on
+`decode_iter`.
+
+#### Timestamp regularity flips Gorilla vs. Chimp
+
+Aggregating across timestamp models hides a clean inversion in the read columns.
+Median `decode_iter` over the 12 workloads, split by cadence:
+
+| Timestamp model | Gorilla | Chimp | PCO | Faster streaming codec |
+|---|---:|---:|---:|---|
+| Regular (fixed interval) | **15.3 µs** | 18.0 µs | 8.9 µs | **Gorilla**, in 12/12 workloads |
+| Jitter (±50 ms) | 28.6 µs | **20.9 µs** | 10.3 µs | **Chimp**, in 11/12 workloads |
+| Irregular (exponential gaps) | 30.9 µs | **22.4 µs** | 10.0 µs | **Chimp**, in 12/12 workloads |
+
+Gorilla's delta-of-delta timestamp path is near-free at a fixed interval — one
+bit per sample, one branch to decode — and degrades sharply the moment arrival
+jitters, because every sample then falls through to a wider varbit bucket.
+Chimp's timestamp path is flatter, so it reads at roughly the same speed
+regardless of cadence and only pulls ahead once cadence is irregular. PCO is
+essentially cadence-insensitive.
+
+**If your series arrives on a fixed interval, Gorilla — not Chimp — is the
+faster streaming reader.** A blended "Chimp decodes faster" figure is an artifact
+of averaging the two irregular models against the one regular one; it does not
+hold for the regular cadence that most collection agents actually produce.
 
 ### Workload detail (4 KiB chunks, regular timestamps)
 
