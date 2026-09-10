@@ -19,7 +19,7 @@ acl_categories!(TS_CREATE, "ts.create", "write fast timeseries");
 /// TS.CREATE key
 ///   [METRIC metric]
 ///   [RETENTION retentionPeriod]
-///   [ENCODING <gorilla|chimp|uncompressed|compressed>]
+///   [ENCODING <gorilla|chimp|pco|alp|uncompressed|compressed>]
 ///   [CHUNK_SIZE chunkSize]
 ///   [DUPLICATE_POLICY duplicatePolicy]
 ///   [SIGNIFICANT_DIGITS significantDigits | DECIMAL_DIGITS decimalDigits]
