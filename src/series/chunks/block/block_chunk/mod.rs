@@ -183,12 +183,13 @@ where
             APPEND_BUFFER_SIZE > 0,
             "append buffer size must be non-zero"
         );
+        let buffer_capacity = Self::initial_buffer_capacity(&double_codec, max_size);
         Self {
             double_codec,
             timestamp_codec,
             encoded_values: Vec::new(),
             encoded_timestamps: Vec::new(),
-            buffer: Vec::with_capacity(APPEND_BUFFER_SIZE),
+            buffer: Vec::with_capacity(buffer_capacity),
             compressed_len: 0,
             compressed_first_timestamp: None,
             compressed_last_timestamp: None,
@@ -196,6 +197,33 @@ where
             shadowed_count: 0,
             max_size,
         }
+    }
+
+    /// Entries to pre-size the append buffer for.
+    ///
+    /// `APPEND_BUFFER_SIZE` is one of the two bounds on how long a write stays
+    /// uncompressed; the other is the value codec's share of the byte budget
+    /// ([`DoubleCodec::max_append_buffer_bytes`]), and a write folds in at whichever it
+    /// reaches first. Sizing the allocation to the constant alone therefore reserves slots
+    /// a small chunk can never fill: at a 1 KiB budget and the default quarter share, the
+    /// buffer flushes after ten entries however many the constant names, so the rest is
+    /// memory the chunk holds and never uses.
+    ///
+    /// That mattered more than it looks, because the reservation is charged to every chunk
+    /// at every budget while the constant only pays off at large ones. It is what kept
+    /// `APPEND_BUFFER_SIZE` pinned low: raising it to buy cheaper appends on a 64 KiB
+    /// chunk used to multiply the resident size of a 1 KiB one by the same factor.
+    ///
+    /// Taking the smaller of the two bounds decouples them. The share is the cap that
+    /// actually binds on a small chunk, the constant is the cap that binds on a large one,
+    /// and each budget now reserves only what it can reach. This is a hint, not a limit -
+    /// a batched write that overshoots both bounds simply grows the `Vec` as usual.
+    fn initial_buffer_capacity(double_codec: &D, max_size: usize) -> usize {
+        // `+ 1` because the byte rule folds the buffer in once it is *over* its share, so
+        // the entry that crosses the line is still stored before the flush.
+        let admitted_by_share =
+            double_codec.max_append_buffer_bytes(max_size) / size_of::<(Timestamp, DeltaOp)>() + 1;
+        APPEND_BUFFER_SIZE.min(admitted_by_share)
     }
 
     /// Number of samples a full read of this chunk yields.
@@ -1225,7 +1253,7 @@ mod test_support {
 mod tests {
     use super::test_support::{SERIES, flushed};
     use super::{BlockChunk, DeltaOp};
-    use crate::common::Sample;
+    use crate::common::{Sample, Timestamp};
     use crate::config::DEFAULT_CHUNK_SIZE_BYTES;
     use crate::error::TsdbError;
     use crate::series::DuplicatePolicy;
@@ -1370,6 +1398,67 @@ mod tests {
             "flush left the buffer with capacity {} of {BUFFER}",
             chunk.buffer.capacity()
         );
+    }
+
+    /// The append buffer is reserved for the smaller of its two bounds, so a chunk too
+    /// small to reach the entry count does not hold slots it can never fill.
+    #[test]
+    fn the_append_buffer_is_reserved_for_what_the_budget_can_reach() {
+        const BUFFER: usize = 512;
+        let entry = size_of::<(Timestamp, DeltaOp)>();
+
+        // A small budget: the quarter share admits far fewer entries than the constant, so
+        // the share is what the reservation follows.
+        let small = BlockChunk::<RawDoubleCodec, BUFFER, RawTimestampCodec>::with_max_size(1024);
+        let admitted = 1024 / 4 / entry + 1;
+        assert!(admitted < BUFFER, "the small budget must be share-bound");
+        assert_eq!(small.buffer.capacity(), admitted);
+        assert!(
+            small.memory_usage() < 1024,
+            "an empty 1 KiB chunk holds {} bytes, more than the budget it respects",
+            small.memory_usage()
+        );
+
+        // A large budget: the share admits more than the constant, so the constant binds
+        // and the chunk reserves all of it.
+        let large = BlockChunk::<RawDoubleCodec, BUFFER, RawTimestampCodec>::with_max_size(1 << 20);
+        assert_eq!(large.buffer.capacity(), BUFFER);
+    }
+
+    /// Reserving less must not change *when* a write folds in - only how much the chunk
+    /// reserved up front. A budget that admits fewer entries than the constant still
+    /// buffers and flushes on the share, and still reads back everything written.
+    ///
+    /// The write goes through [`ChunkOps::add_sample`] rather than the inner method
+    /// because the share rule lives in that layer; the inner path knows only the entry
+    /// count. That split is also why the reservation is a hint: an internal caller can
+    /// legitimately push past the share, and the `Vec` grows for it.
+    #[test]
+    fn a_share_bound_chunk_still_buffers_and_flushes_correctly() {
+        const BUFFER: usize = 512;
+        const BUDGET: usize = 4096;
+        let entry = size_of::<(Timestamp, DeltaOp)>();
+        let mut chunk =
+            BlockChunk::<RawDoubleCodec, BUFFER, RawTimestampCodec>::with_max_size(BUDGET);
+        assert!(
+            chunk.buffer.capacity() < BUFFER,
+            "this budget must be share-bound for the test to mean anything"
+        );
+
+        let samples = (0..400)
+            .map(|index| Sample::new((index as i64 + 1) * 10, index as f64))
+            .collect::<Vec<_>>();
+        for sample in &samples {
+            ChunkOps::add_sample(&mut chunk, sample).unwrap();
+            // One entry may sit above the share: the rule folds in once it is exceeded.
+            assert!(
+                chunk.buffered_size() <= BUDGET / 4 + entry,
+                "buffer grew past its share: {} bytes",
+                chunk.buffered_size()
+            );
+        }
+        assert!(chunk.encoded_len() > 0, "nothing was ever folded in");
+        assert_eq!(chunk.iter().unwrap().collect::<Vec<_>>(), samples);
     }
 
     /// The encoded columns are grown from nothing only before the first encode; after that

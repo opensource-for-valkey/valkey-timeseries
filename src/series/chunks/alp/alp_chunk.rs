@@ -9,16 +9,56 @@
 //! is that machinery.
 
 use super::AlpCodec;
-use crate::series::chunks::block::BlockChunk;
-use crate::series::chunks::block::DeltaForCodec;
+#[cfg(doc)]
+use crate::series::chunks::block::DoubleCodec;
+use crate::series::chunks::block::{BlockChunk, DeltaForCodec};
 
 /// Appends buffered before an ALP chunk rebuilds its columns.
 ///
 /// A pending write sits uncompressed and counts against the chunk's byte budget until it
 /// is folded in, so this trades chunk capacity for rebuilds avoided. It is the coarser of
-/// the two bounds on that trade; the finer one is proportional to the budget and lives in
-/// [`AlpCodec`]'s `max_append_buffer_bytes`.
-pub const ALP_APPEND_BUFFER_SIZE: usize = 64;
+/// the two bounds on that trade; the finer one is proportional to the budget and is
+/// [`DoubleCodec::max_append_buffer_bytes`], which [`AlpCodec`] leaves at the trait
+/// default. Which of the two binds depends on the budget: the byte share binds at 1 KiB
+/// and 4 KiB, this count at 64 KiB.
+///
+/// # Why 512
+///
+/// This bound only governs where the byte share does not, which is large budgets: at
+/// 1 KiB the quarter share admits about 11 entries and at 4 KiB about 43, so anything
+/// above that is unreachable there and costs nothing. At 64 KiB it is the only bound in
+/// play, and raising it is worth a great deal. Swept over six workloads, medians against
+/// the previous value of 64:
+///
+/// | entries | append @64 KiB | bulk merge @64 KiB | capacity @64 KiB | bytes/sample @64 KiB |
+/// |---|---|---|---|---|
+/// | 64 | 100% | 100% | 100% | 100% |
+/// | 128 | 49.3% | 49.5% | 99.3% | 100.7% |
+/// | 256 | 24.7% | 24.9% | 98.9% | 101.2% |
+/// | **512** | **12.8%** | **13.0%** | **99.0%** | **101.0%** |
+///
+/// Sizes here are [`data_size`](BlockChunk::data_size), not the serialized length: a
+/// pending write is charged at its full uncompressed width, which is both what a byte
+/// budget is measured against and what the compression baseline divides by. Measuring the
+/// serialized length instead understates the cost of a larger buffer by roughly half, and
+/// is what made an earlier pass of this sweep reach the wrong answer for PCO.
+///
+/// Both write paths gain, which is worth noting because the byte share moves only one of
+/// them: a batched [`merge_samples`](crate::series::chunks::ChunkOps::merge_samples) folds
+/// once per call, so a count low enough to trip on every batch makes every batch a
+/// rebuild. 512 buys a 7.8x cheaper write for 1% of bytes per sample - which lands as
+/// 1.5-2.8% of ratio on the high-entropy 64 KiB shapes and nothing anywhere else, moving
+/// the encoding's geomean by 0.5%. The value is deliberately below the ~682 entries a
+/// 64 KiB chunk's quarter share admits, so the two bounds still meet rather than one
+/// shadowing the other; past it the ratio cost climbs sharply for little further speed.
+///
+/// This was 64 until the reservation became budget-aware. [`BlockChunk`] used to pre-size
+/// the buffer to this constant at every budget, so the cost was resident memory on every
+/// chunk whether it could reach the count or not, and 512 would have put 12 KiB of buffer
+/// in an empty 1 KiB chunk. It now reserves the smaller of the two bounds - see
+/// `BlockChunk::initial_buffer_capacity` - so an empty 1 KiB chunk holds 408 bytes and an
+/// empty 4 KiB chunk 1,176, whatever this says.
+pub const ALP_APPEND_BUFFER_SIZE: usize = 512;
 
 /// A chunk that compresses its values with [`AlpCodec`].
 pub type AlpChunk = BlockChunk<AlpCodec, ALP_APPEND_BUFFER_SIZE, DeltaForCodec>;
