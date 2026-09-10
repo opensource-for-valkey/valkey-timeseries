@@ -28,9 +28,6 @@ use valkey_module::{RedisModuleIO, ValkeyError, ValkeyResult, raw};
 const PENDING_UPDATE: u8 = 1;
 const PENDING_TOMBSTONE: u8 = 2;
 
-/// NaN payload used as the sentinel for a `None` double in serialized payloads.
-const STALE_NAN: f64 = f64::from_bits(0x7ff0000000000002);
-
 /// Upper bound on pending writes declared by a serialized payload.
 ///
 /// Interior deletes become tombstones without flushing, so the chunk's sample budget,
@@ -89,6 +86,25 @@ where
         Ok(())
     }
 
+    /// The cached bounds and last value of a non-empty compressed block.
+    ///
+    /// Only two writers touch these fields: clearing sets all three to `None` alongside a
+    /// zero `compressed_len`, and committing encoded columns fills all three from the same
+    /// non-empty slices. A non-zero `compressed_len` therefore means all three are present,
+    /// which is what lets both payload formats write them unconditionally rather than
+    /// reserving a sentinel a real timestamp or value could collide with.
+    fn compressed_metadata(&self) -> (Timestamp, Timestamp, f64) {
+        debug_assert_ne!(self.compressed_len, 0);
+        let (Some(first), Some(last), Some(last_value)) = (
+            self.compressed_first_timestamp,
+            self.compressed_last_timestamp,
+            self.compressed_last_value,
+        ) else {
+            unreachable!("a non-empty compressed block has cached bounds and a last value")
+        };
+        (first, last, last_value)
+    }
+
     /// Appends the encoded columns and pending writes to the wire payload.
     pub(crate) fn serialize(&self, dest: &mut Vec<u8>) {
         write_uvarint(dest, self.max_size as u64);
@@ -102,9 +118,7 @@ where
         write_byte_slice(dest, &self.encoded_values);
 
         if self.compressed_len != 0 {
-            let first = self.compressed_first_timestamp.unwrap_or(i64::MIN);
-            let last = self.compressed_last_timestamp.unwrap_or(i64::MIN);
-            let last_value = self.compressed_last_value.unwrap_or(STALE_NAN);
+            let (first, last, last_value) = self.compressed_metadata();
             write_signed_varint(dest, last);
             write_signed_varint(dest, first);
             write_f64_le(dest, last_value);
@@ -170,14 +184,7 @@ where
                 let first =
                     try_read_signed_varint(&mut buf).map_err(|_| TsdbError::ChunkDecoding)?;
                 let value = try_read_f64_le(&mut buf).map_err(|_| TsdbError::ChunkDecoding)?;
-                let last = if last == i64::MIN { None } else { Some(last) };
-                let first = if first == i64::MIN { None } else { Some(first) };
-                let value = if value.to_bits() == STALE_NAN.to_bits() {
-                    None
-                } else {
-                    Some(value)
-                };
-                (last, first, value)
+                (Some(last), Some(first), Some(value))
             };
 
         let count = try_read_uvarint(&mut buf).map_err(|_| TsdbError::ChunkDecoding)? as usize;
@@ -218,16 +225,6 @@ where
     }
 }
 
-fn rdb_save_optional_timestamp(rdb: *mut RedisModuleIO, value: Option<Timestamp>) {
-    let v = value.unwrap_or(i64::MIN);
-    raw::save_signed(rdb, v);
-}
-
-fn rdb_load_optional_timestamp(rdb: *mut RedisModuleIO) -> ValkeyResult<Option<Timestamp>> {
-    let v = raw::load_signed(rdb)?;
-    if v == i64::MIN { Ok(None) } else { Ok(Some(v)) }
-}
-
 impl<D, const APPEND_BUFFER_SIZE: usize, T> RdbSerializable for BlockChunk<D, APPEND_BUFFER_SIZE, T>
 where
     D: DoubleCodec + Default,
@@ -245,13 +242,10 @@ where
         raw::save_slice(rdb, &self.encoded_values);
 
         if self.compressed_len != 0 {
-            rdb_save_optional_timestamp(rdb, self.compressed_first_timestamp);
-            rdb_save_optional_timestamp(rdb, self.compressed_last_timestamp);
-            raw::save_double(
-                rdb,
-                self.compressed_last_value
-                    .expect("non-empty compressed block has a last value"),
-            );
+            let (first, last, last_value) = self.compressed_metadata();
+            raw::save_signed(rdb, first);
+            raw::save_signed(rdb, last);
+            raw::save_double(rdb, last_value);
         }
 
         rdb_save_usize(rdb, self.buffer.len());
@@ -297,10 +291,10 @@ where
             if compressed_len == 0 {
                 (None, None, None)
             } else {
-                let first = rdb_load_optional_timestamp(rdb)?;
-                let last = rdb_load_optional_timestamp(rdb)?;
+                let first = raw::load_signed(rdb)?;
+                let last = raw::load_signed(rdb)?;
                 let value = raw::load_double(rdb)?;
-                (first, last, Some(value))
+                (Some(first), Some(last), Some(value))
             };
 
         let count = rdb_load_len(rdb, MAX_PENDING_WRITES)?;
@@ -405,6 +399,20 @@ mod tests {
                 .map(|sample| (sample.timestamp, sample.value.to_bits()))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// A single-sample block puts the sentinel timestamp in the `last` slot as well.
+    #[test]
+    fn serialization_round_trips_a_lone_sample_at_the_former_sentinel_timestamp() {
+        let chunk = flushed(&[Sample::new(i64::MIN, 7.0)]);
+
+        let mut encoded = Vec::new();
+        chunk.serialize(&mut encoded);
+        let decoded = BlockChunk::<RawDoubleCodec, 16>::deserialize(&encoded).unwrap();
+
+        assert_eq!(decoded.compressed_first_timestamp, Some(i64::MIN));
+        assert_eq!(decoded.compressed_last_timestamp, Some(i64::MIN));
+        assert_eq!(decoded.samples().unwrap(), [Sample::new(i64::MIN, 7.0)]);
     }
 
     #[test]
