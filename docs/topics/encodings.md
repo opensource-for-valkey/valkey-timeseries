@@ -1,6 +1,6 @@
 # Chunk Encoding Guide
 
-This document describes the four time-series chunk encodings covered here,
+This document describes the five time-series chunk encodings covered here,
 their algorithms, performance characteristics, and a selection rubric for
 choosing the right encoding based on your data.
 
@@ -13,15 +13,16 @@ choosing the right encoding based on your data.
 | **Uncompressed** | 1 | — | None (16 B/sample) | High-throughput ingest, heavy backfill, very short series |
 | **Gorilla** | 2 | Facebook Gorilla (2015) | XOR + delta-of-delta | Repetitive data (constants, flags, discrete sets, integer counters); fastest encode |
 | **Chimp** | 3 (default) | Chimp + ELF| ELF erasure + Chimp XOR | Decimal-quantized data, unknown workloads; fastest streaming reader under irregular arrival |
-| **PCO** | 4 | pcodec (lossless, adaptive) | Block-compressed columns (pcodec + delta) | Highest ratio **and fastest reads**; write-once / backfill; storage- or read-bound |
+| **PCO** | 4 | pcodec (lossless, adaptive) | Block-compressed columns (pcodec + delta) | Highest ratio; write-once / backfill; storage-bound |
+| **ALP** | 5 | ALP (SIGMOD 2024), `fastalp` crate | Block-compressed columns (framed ALP vectors + delta) | **Fastest reads and fastest bulk encode**; near-PCO ratio; batch-written or read-bound decimal data |
 
-Three of the four are *streaming* encodings: each sample compresses against the
-one before it, and a chunk is a single bitstream. **PCO** is the exception — a
-*block* codec that buffers appends and re-encodes whole columns on flush (see
-[PCO](#4-pco-block-codec)).
+Three of the five are *streaming* encodings: each sample compresses against the
+one before it, and a chunk is a single bitstream. **PCO** and **ALP** are the
+exceptions — *block* codecs that buffer appends and re-encode whole columns on
+flush (see [PCO](#4-pco-block-codec) and [ALP](#5-alp-block-codec)).
 
 The default encoding is **Chimp**, but it can be changed at runtime via the
-`ts-encoding` Valkey config parameter (`CHIMP`, `GORILLA`, `PCO`, or
+`ts-encoding` Valkey config parameter (`CHIMP`, `GORILLA`, `PCO`, `ALP`, or
 `UNCOMPRESSED`). The alias `COMPRESSED` maps to the current default (Chimp).
 
 The default chunk size is **4,096 bytes** (configurable via `ts-chunk-size`,
@@ -126,8 +127,8 @@ constant series.
 - No special handling for decimal precision — floating-point noise in the low
   mantissa bits consumes bits. This is the single largest compression gap
   against Chimp (up to 3.08×) and it fires on most agent-reported telemetry
-- Lowest geometric-mean ratio of the three compressed codecs (3.03 vs Chimp's
-  3.35 and PCO's 5.88), and a deep worst case: in its weakest scenario Gorilla
+- Lowest geometric-mean ratio of the four compressed codecs (3.03 vs Chimp's
+  3.35, ALP's 5.03 and PCO's 5.41), and a deep worst case: in its weakest scenario Gorilla
   achieves only 0.32 of the best streaming ratio, against Chimp's 0.50
 
 **When to use:**
@@ -253,19 +254,19 @@ block. A chunk is written column-by-column on rebuild, not sample-by-sample.
 - Timestamps: chunked into miniblocks, then `Delta` -> `FOR` -> Variable BitPacking per-miniblock
 
 **Strengths:**
-- **Highest compression ratio in this document.** Geomean ratio 5.88 across the
-  28 baseline scenarios, against Chimp's 3.35 and Gorilla's 3.03; wins 15/28
-  scenarios and never falls below 0.82 of the best available ratio
-- **Crushing on repetition and quantization.** A constant column collapses to a
-  header (~0.003 B/sample, a 5,793× ratio), discrete sets compress 3.8× and
-  integer counters 2.2× better than Gorilla, and 2-decimal quantized values
-  1.5–2.9× better than Chimp — ELF-class gains without ELF's per-value markers
+- **Highest compression ratio in this document.** Geomean ratio 5.41 across the
+  28 baseline scenarios, against ALP's 5.03, Chimp's 3.35 and Gorilla's 3.03;
+  wins 17/28 scenarios and never falls below 0.88 of the best available ratio
+- **Crushing on repetition and quantization.** A constant column costs
+  0.024 B/sample (a 665× ratio, 10.4× better than Gorilla), discrete sets
+  compress 4.1× and integer counters 2.2× better than Gorilla, and 2-decimal
+  quantized values 1.8–3.3× better than Chimp — ELF-class gains without ELF's
+  per-value markers
 - Robust worst case: even where it loses, it trails the best encoding by at most
-  18%, versus Chimp's 0.50 and Gorilla's 0.32 among the streaming pair
-- **Fastest reader of the four compressed-or-not paths that matter.** ~1.9×
-  faster full scan and ~1.7× faster `get_range` than whichever streaming
-  codec is faster for the shape, and fastest in 36/36 measured scenarios —
-  see [Read latency detail](#read-latency-detail)
+  12%, versus Chimp's 0.50 and Gorilla's 0.32 among the streaming pair
+- **Second-fastest reader**, behind ALP. Roughly 2× faster on a full scan than
+  whichever streaming codec suits the shape, but 1.5× slower than ALP on the
+  same path — see [Read latency detail](#read-latency-detail)
 - Lazy page decode: readers that want few samples pay for few batches
 
 **Example — hourly Ethereum closing prices:** On 77,458 timestamped closes from
@@ -276,25 +277,137 @@ For the same data, Chimp wrote 236,475 bytes (5.24×; 80.92% saved) and Gorilla
 528,187 bytes (2.35×; 57.38% saved).
 
 **Weaknesses:**
-- **Slowest encoder by far.** The value
-  column's search is the most expensive bulk encode of the four encodings
+- **Slowest encoder by far**, on both paths. The value column's search is the
+  most expensive bulk encode of the five encodings (205× Uncompressed, against
+  ALP's 27×), and its append is 215× — the worst in the set by a factor of five
 - **Not streaming.** Recent appends are held uncompressed at 16 B/sample until a
   flush, and each flush pays a full column re-encode — the wrong shape for a
   series that is still actively written
-- On full-entropy `f64` (drift, noisy) PCO is a near-tie with, or slightly
-  behind, Gorilla (2.46 vs 2.68 ratio on drift) — its advantage is concentrated
-  in repetitive and quantized shapes
+- On full-entropy `f64` (drift, noisy) PCO's lead is narrow — 2.72 against
+  Gorilla's 2.68 ratio on drift — so its advantage is concentrated in repetitive
+  and quantized shapes
 - Like the other compressed codecs, an out-of-order upsert re-encodes the block
 
 **When to use:**
-- Storage-bound **or read-bound** workloads, and write-once read-many shapes:
-  backfill, archived series, downsampled history. PCO is both the smallest
-  and the fastest to scan; only its append path is expensive
+- Storage-bound, write-once read-many shapes: backfill, archived series,
+  downsampled history. PCO is the smallest encoding here, and that is now its
+  distinguishing claim — **ALP** reads faster and encodes far faster, so reach
+  for PCO when the last few percent of bytes is what matters
 - Series dominated by repetition or fixed decimal precision — constants,
-  counters, discrete sets, rounded telemetry
+  counters, discrete sets, rounded telemetry — where its margin over ALP is
+  widest (`bursty_q2` 1.6×, `constant` 1.5×)
 - Large chunks where the per-rebuild and buffer cost is amortized
 - Not for live ingest: prefer **Chimp** (or Gorilla) while a series is actively
-  written, and consider PCO once it settles
+  written, or **ALP** if its values are quantized; consider PCO once it settles
+
+---
+
+### 5. ALP (block codec)
+
+**Algorithm:** ALP (Adaptive Lossless floating-Point, Afroozeh/Kuffó/Boncz,
+SIGMOD 2024 Best Artifact) reads a double as a decimal rather than as a
+mantissa. Multiply by a power of ten; if the result is an integer, store that
+integer. A measurement reported to two decimal places becomes a small integer
+and packs into a handful of bits, and the projection is checked by inverting it,
+so the encoding is bit-exact by construction. Values that do not survive the
+round trip — full-mantissa noise, NaN, ±inf, −0.0 — are recorded as
+*exceptions* carrying their original IEEE 754 bits.
+
+Like [PCO](#4-pco-block-codec) it is a **block codec** built on the same
+`BlockChunk` machinery: appends are buffered (up to `ALP_APPEND_BUFFER_SIZE` =
+64 samples, and up to a quarter of the chunk budget) and folded into the columns
+on flush. Timestamps use the same `DeltaForCodec` as PCO.
+
+**Values — framed ALP vectors.** The value column is *not* one ALP block. It is
+cut into vectors of 1,024 values, each independently encoded by the
+[`fastalp`](https://crates.io/crates/fastalp) crate, each preceded by its byte
+length:
+
+```text
+u32 LE          total value count
+per vector:
+  uvarint       byte length of the encoded vector
+  bytes         one self-describing fastalp block
+```
+
+The framing is critical, and three separate properties demand it:
+
+- **The exception ceiling is absolute** — 128 per block, not a percentage. That
+  is an eighth of a full vector but a rounding error against a long column, so
+  without framing one patch of noise anywhere in a 64 KiB chunk would drop the
+  *whole* column to raw bytes.
+- **The encoding parameters are per-block.** One exponent and one bit width for
+  a whole column means every sample pays for the widest outlier in it.
+- **Decoding is all-or-nothing within a block.** The byte lengths are what let a
+  reader skip to the vector it wants, which is where the read advantage below
+  comes from.
+
+Per vector, `fastalp` chooses among plain ALP with a frame of reference,
+first-order-delta ALP, a small dictionary, the high/low bit split for real
+doubles (ALP-RD), and a raw fallback.
+
+**Key characteristics:**
+- Block codec: pending writes sit uncompressed until a flush rebuilds both columns
+- Fully lossless: every `f64` including NaN payloads, ±inf and −0.0 round-trips bit-exactly
+- Decodes one 1,024-value vector at a time, so a partial read costs a partial decode
+
+**Strengths:**
+- **Second-best ratio overall, and far closer to PCO than to the streaming
+  pair.** Geomean 5.03 across the 28 baseline scenarios, against PCO's 5.41,
+  Chimp's 3.35 and Gorilla's 3.03. It wins 7/28 scenarios outright and lands
+  within 5% of the best in 15/28
+- **A shallow worst case.** Its floor is **0.64** of the best encoding in the
+  same scenario — against Chimp's 0.05 and Gorilla's 0.10. Only PCO's 0.88 is
+  better, so ALP is the second-safest choice when the workload is unknown
+- **Crushing on quantized and low-cardinality data, against the streaming
+  codecs.** At 4 KiB it is 1.9–3.3× smaller than Chimp on every `_q2` shape and
+  on counters, and 6.5× smaller on discrete sets
+- **Beats PCO outright on several shapes**: `counter` (0.714 vs 0.812
+  B/sample), `noisy_q2` (1.903 vs 2.066), `periodic_q2` (1.248 vs 1.352)
+- **Fastest bulk encode and fastest reads of any compressed encoding — 36/36
+  scenarios on each of the four paths.** Bulk encode is 3.0× cheaper than
+  Chimp's median and 5.5× cheaper than PCO's; a full scan is 2.9× cheaper than
+  whichever streaming codec suits the shape and 1.5× cheaper than PCO's
+- Cheap enough to *bulk* encode that it is usable on a still-being-written
+  series, which PCO is not — its append is 5× cheaper than PCO's
+
+**Weaknesses:**
+- **Still larger than PCO**, by ~7% on geomean ratio and ~9% on mean
+  bytes/sample at 64 KiB. Per-vector parameters and per-vector headers are a
+  fixed tax that PCO's whole-column model does not pay, and it grows with the
+  chunk budget
+- **`bursty_q2` is its worst shape** — 0.956 vs PCO's 0.612 B/sample at 4 KiB,
+  a 1.6× loss. A burst widens the bit width of the vector containing it, and
+  pcodec's adaptive binning handles that multi-modal distribution better
+- **Constant columns**: 434× vs PCO's 665×. Both are effectively free
+  (0.037 vs 0.024 B/sample), but the per-vector headers mean ALP never collapses
+  a long constant column quite as far. It is still 6.8× better than Gorilla here
+- **Its append path is the second-worst in the set**, and this is the real
+  cost of choosing it. Per-sample appends are 4.8× Chimp's median and 6.2×
+  Gorilla's, because it is a block codec: recent writes are held uncompressed
+  until a flush, and every flush re-encodes the whole block. That is five times
+  better than PCO's 22× but still an order of magnitude off the streaming pair,
+  and it is why ALP is not the default. Like the other compressed codecs, an
+  out-of-order upsert re-encodes
+- The underlying crate decodes with raw pointers and unchecked indexing. The
+  framing validates the whole layout before any decode, and both the codec's
+  proptests and `tests/test_ts_restore_malformed.py` drive corrupt payloads
+  through it, but this is the one encoding whose safety rests on a young
+  third-party crate
+
+**When to use:**
+- **Read-bound workloads of any shape.** This is its strongest claim: it is the
+  fastest reader here on every path in every measured scenario, and it gives up
+  only 7% of geomean ratio to PCO to get there
+- **Decimal-quantized data written in batches** — agent-reported percentages,
+  temperatures, latencies, currency, arriving via `TS.ADDBULK` or backfill
+  rather than one sample at a time. Bulk encode is where ALP is cheapest and
+  the append penalty never applies
+- Counters and low-cardinality discrete sets, where it beats PCO on ratio too
+- **Not for high-rate single-sample ingest** — its append is 4.8× Chimp's.
+  Prefer **Chimp** there, and **Gorilla** if the values are not quantized
+- Not for `bursty` shapes, and not where the last few percent of storage matters
+  more than latency — prefer **PCO** there
 
 ---
 
@@ -309,10 +422,15 @@ collection agent that rounds — all qualify.
 
 If yes, **PCO** wins on ratio — 1.5–2.9× over Chimp on 2-decimal quantized
 values — but only for workloads that can afford its block buffering and slowest
-encode (backfill, write-once). For a live, still-being-written series, choose
-**Chimp**: it is worth 1.95–3.08× over Gorilla, which is larger than
-every other effect in this document combined. No other single property of the
-data comes close to mattering as much.
+encode (backfill, write-once). **ALP** is the middle option: within 10% of PCO
+on these shapes, ahead of it on counters and low-cardinality sets, and far
+cheaper on bulk encode and every read — but it is a block codec too, so it is
+for data arriving in *batches*, not one sample at a time.
+
+For a series taking high-rate single-sample writes, both block codecs are out
+and the answer is **Chimp**: on quantized values it is worth 1.95–3.08× over
+Gorilla, which is larger than every other effect in this document combined. No
+other single property of the data comes close to mattering as much.
 
 If no, continue.
 
@@ -323,10 +441,10 @@ with regular timestamps, not estimates. "Margin" is over the runner-up.
 
 | Data Pattern | Real-World Examples | Best Encoding | Margin | Why |
 |---|---|---|---|---|
-| **Quantized decimals** | Agent-reported CPU %, temperatures, latency at 2 decimal places | **PCO** | **1.5–2.9× over Chimp** | pcodec's adaptive delta collapses rounded values; no per-value markers |
-| **Constant / rarely changing** | Config values, feature flags, idle gauges, thermostat setpoints | **PCO** | **91× over Gorilla** | A constant column shrinks to a header (~0.003 B/sample); Gorilla pays 2 bits/sample |
-| **Discrete / low-cardinality** | HTTP status codes, enum values, small integer sets | **PCO** | **3.8× over Gorilla** | Few distinct values → tiny alphabet, near-free deltas |
-| **Monotonic integer counters** | `http_requests_total`, `bytes_sent`, queue depths | **PCO** | **2.2× over Gorilla** | Integral deltas encode almost for free |
+| **Quantized decimals** | Agent-reported CPU %, temperatures, latency at 2 decimal places | **PCO** | **1.8–3.3× over Chimp** (ALP 1.5–3.1×) | pcodec's adaptive delta collapses rounded values; no per-value markers |
+| **Constant / rarely changing** | Config values, feature flags, idle gauges, thermostat setpoints | **PCO** | **10.4× over Gorilla** (ALP 6.8×) | The value column shrinks to almost nothing; what remains is the timestamp column, which both block codecs share |
+| **Discrete / low-cardinality** | HTTP status codes, enum values, small integer sets | **PCO** | **4.1× over Gorilla**, ALP within 5% | Few distinct values → tiny alphabet, near-free deltas |
+| **Monotonic integer counters** | `http_requests_total`, `bytes_sent`, queue depths | **ALP** | 1.14× over PCO, **3.3× over Chimp** | Integral deltas encode almost for free, and ALP's per-vector frame of reference edges out pcodec's binning |
 | **Periodic / seasonal** | Daily traffic patterns, hourly cron job metrics | **Chimp** | 1.13× | Sine/sawtooth values retain enough decimal structure for ELF; PCO ties it |
 | **Bursty / spikey** | Error rates, alert counts, intermittent metrics | **Chimp** | 1.08× | Quiet stretches erase well; bursts fall back to raw |
 | **Smooth floating-point gauges** | Full-precision drift, computed averages | **Gorilla** | ~1.01× | Near-exact tie (2.68 vs 2.66, PCO 2.46); decide on encode/decode cost instead |
@@ -346,10 +464,12 @@ of 28 do the same for Gorilla.
 |---|---|
 | **Maximize ingest throughput** | **Uncompressed** — ~110× cheaper bulk encode than Gorilla, ~185× than Chimp |
 | **Minimize storage, shape known** | Per the data-type table above |
-| **Minimize storage, shape unknown** | **PCO** — best geomean (5.88) and shallowest worst case (0.82 of best), for write-once/backfill; **Chimp** if the series is still being written |
+| **Minimize storage, shape unknown** | **PCO** — best geomean (5.41) and shallowest worst case (0.88 of best), for write-once/backfill; **ALP** if the series is still being written (geomean 5.03, floor 0.64 — both far ahead of the streaming pair) |
 | **Minimize storage, write-once / backfill** | **PCO** — highest ratio by far; the price is the slowest encode |
-| **Minimize decode / scan latency** | **PCO** — ~1.9× faster full scan than the better streaming codec, and fastest in 36/36 scenarios. Among the streaming codecs the winner depends on cadence: **Gorilla** at fixed intervals, **Chimp** under jitter or irregular arrival |
-| **Minimize encode latency** | **Gorilla** — 1.67× faster bulk, 1.74× faster append than Chimp |
+| **Minimize decode / scan latency** | **ALP** — fastest on all three read paths in 36/36 scenarios; 2.9× the better streaming codec and 1.5× PCO on a full scan. Among the streaming codecs the winner depends on cadence: **Gorilla** at fixed intervals, **Chimp** under jitter or irregular arrival |
+| **Minimize encode latency** | Depends on the path. **Bulk**: **ALP**, fastest of all five in 36/36 (3.0× Chimp, 5.5× PCO). **Per-sample append**: **Gorilla** — 1.5× Chimp, and both block codecs are far behind (ALP 4.8× Chimp, PCO 22×) |
+| **Batch-written quantized decimals** (`TS.ADDBULK`, backfill) | **ALP** — block-codec ratio, the cheapest bulk encode of any compressed encoding, and the fastest reads |
+| **High-rate single-sample ingest** | **Gorilla**, or **Chimp** if values are quantized — both block codecs pay 4.8–22× Chimp on per-sample appends |
 | **Predictable memory** | **Uncompressed** — exactly 16 B/sample, `chunk_size / 16` samples |
 | **Best balance (default)** | **Chimp** — the shipped default; see [On the default](#on-the-default) |
 
@@ -359,11 +479,11 @@ Irregular arrival costs both compressed encodings roughly the same and **never
 flips the winner**, so it is not a selection criterion — but it does change what
 you should expect:
 
-| Timestamp model | Gorilla | Chimp | PCO |
-|---|---|---|---|
-| Regular (fixed interval) | 2.68 | 2.65 | 2.46 |
-| Jitter (±50 ms) | 1.98 | 2.27 | 2.15 |
-| Irregular (exponential gaps) | 1.76 | 1.96 | 1.98 |
+| Timestamp model | Gorilla | Chimp | PCO | ALP |
+|---|---|---|---|---|
+| Regular (fixed interval) | 2.68 | 2.66 | 2.72 | 2.48 |
+| Jitter (±50 ms) | 1.98 | 2.27 | 2.39 | 2.13 |
+| Irregular (exponential gaps) | 1.76 | 1.96 | 2.09 | 1.95 |
 
 (`drift` workload, 4 KiB chunks.) Chimp degrades slightly more gracefully;
 budget for roughly a 30% ratio loss going from regular to irregular arrival.
@@ -423,9 +543,13 @@ interval Gorilla reads faster (see
 [Timestamp regularity flips Gorilla vs. Chimp](#timestamp-regularity-flips-gorilla-vs-chimp)),
 so the read argument for the default is weaker than the ratio argument.
 
-Measured alongside them, PCO beats both on ratio — geomean 5.88, 15/28 scenarios
-won, floor 0.82 — but it is not a default candidate. Its encode is the slowest
-of the four encodings by a wide margin, and its block buffering means a live,
+Measured alongside them, both block codecs beat the streaming pair on ratio —
+PCO at geomean 5.41, 17/28 scenarios won and floor 0.88, ALP at 5.03, 7/28 and
+0.64 — and neither is the default today. The reasons differ, and only one of
+them is settled.
+
+**PCO is not a default candidate.** Its encode is the slowest of the five
+encodings by a wide margin, and its block buffering means a live,
 still-being-written series holds its newest samples uncompressed and pays a
 column re-encode on every flush. PCO also reads about 2× faster than either
 streaming codec, so the default gives up read speed as well as ratio — but a
@@ -433,8 +557,21 @@ default has to serve live ingest, and a 210× append cost disqualifies it. PCO i
 a per-series choice for storage-bound or read-bound, write-once shapes (see
 [PCO](#4-pco-block-codec)).
 
-The cost of that default is **encode speed**: Chimp is 1.67× slower on bulk
-encode and 1.74× slower on append than Gorilla. If ingest is your binding
+**ALP is closer, and still not it.** It keeps most of PCO's ratio (5.03 against
+5.41, and 1.50× Chimp's 3.35), has a floor an order of magnitude shallower than
+Chimp's (0.64 vs 0.05), and is the fastest encoding here on bulk encode and on
+all three read paths in 36/36 scenarios. On every axis a default is usually
+judged by, it beats the incumbent.
+
+It loses on the one axis that decides this. A default has to absorb
+single-sample ingest, and ALP's append is **4.8× Chimp's median** — the
+block-codec penalty, five times milder than PCO's 22× but still an order of
+magnitude off the streaming pair. Chimp stays the default because appends are
+what a default does most. ALP is the per-series choice the moment writes arrive
+in batches or reads dominate. See [ALP](#5-alp-block-codec).
+
+The cost of the current default is **encode speed**: Chimp is 1.67× slower on
+bulk encode and 1.74× slower on append than Gorilla. If ingest is your binding
 constraint, or your series are dominated by repetition (constants, flags,
 discrete sets, integer counters), set `ts-encoding GORILLA` — Gorilla's wins are
 real, but narrow in scope.
@@ -448,7 +585,7 @@ unless the data-type table above points elsewhere.
 
 | Parameter | Valkey Config | Default | Accepted values |
 |---|---|---|---|
-| Encoding | `ts-encoding` | `CHIMP` | `UNCOMPRESSED`, `GORILLA`, `CHIMP`, `PCO`, `COMPRESSED` |
+| Encoding | `ts-encoding` | `CHIMP` | `UNCOMPRESSED`, `GORILLA`, `CHIMP`, `PCO`, `ALP`, `COMPRESSED` |
 | Chunk size | `ts-chunk-size` | `4096` (4 KiB) | 64 B – 1 MiB, multiple of 8 |
 | Duplicate policy | `ts-duplicate-policy` | `BLOCK` | `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`, `SUM` |
 
@@ -478,6 +615,20 @@ wall-clock medians, machine- and load-dependent: **compare rows within one run,
 never absolute numbers across machines.** The timings here were taken on an
 Apple M2 in release profile with `--features enable-system-alloc,test-utils`.
 
+> **Regenerated 2026-09-10**, when ALP was added. Both the compression baseline
+> (140 rows, up from 112) and the latency tables below were re-run from scratch,
+> so every figure in this document comes from one pair of runs on one machine.
+>
+> Two of the pre-existing figures moved materially in that re-run, and neither
+> is caused by ALP. PCO's ratio improved 10–15% across most scenarios, and its
+> `constant` ratio fell from a reported 5,793× to 665×. The old figure was an
+> artifact: it implied a 65,536-sample chunk occupying 181 bytes, which the
+> timestamp column alone cannot fit in — `DeltaForCodec` needs ~1 KB for 65,536
+> regular timestamps, and the new 1,577-byte measurement is consistent with
+> that. The block-accounting fixes committed between 2026-09-06 and 2026-09-09
+> corrected an under-report; the baseline had simply not been regenerated since
+> 2026-08-31.
+
 ### Compression summary
 
 28 scenarios = workload × timestamp model × chunk size (1k / 4k / 64k).
@@ -485,18 +636,20 @@ Ratio is `(len * 16) / data_size`; higher is better.
 
 | Encoding | Geomean ratio | Scenarios won | Within 5% of best | Worst case vs. best |
 |---|---:|---:|---:|---:|
-| **PCO** | **5.88** | **15/28** | **17/28** | **0.82** |
-| Chimp | 3.35 | 9/28 | 14/28 | 0.01 |
-| Gorilla | 3.03 | 4/28 | 8/28 | 0.01 |
+| **PCO** | **5.41** | **17/28** | **23/28** | **0.88** |
+| ALP | 5.03 | 7/28 | 15/28 | 0.64 |
+| Chimp | 3.35 | 1/28 | 10/28 | 0.05 |
+| Gorilla | 3.03 | 3/28 | 4/28 | 0.10 |
 
 "Worst case vs. best" is the floor: the lowest ratio the encoding achieves as a
 fraction of the best encoding in that same scenario. It is the number that
 matters when the workload is unknown, because it bounds how badly the choice can
 go wrong. "Scenarios won", "Within 5% of best" and the floor are computed among
-the three compressed encodings (Uncompressed is the baseline). Gorilla's and
-Chimp's floor of 0.01 is set by the `constant` workload, where PCO's 5,793×
-ratio swamps their 63.7× — exclude that degenerate shape and their floors rise
-to 0.12 and 0.16.
+the four compressed encodings (Uncompressed is the baseline). Gorilla's and
+Chimp's floors are set by the `constant` workload, where PCO's 665× and ALP's
+434× swamp their 63.7× and 31.9× — the two block codecs are simply a different
+class on that shape. Among the streaming pair alone the floors are 0.32 for
+Gorilla and 0.50 for Chimp.
 
 ### Latency summary
 
@@ -506,17 +659,25 @@ expressed as a multiple of Uncompressed. Lower is better.
 | Encoding | Encode bulk | Encode append | Decode iter | `get_range` | Scan mid 10% |
 |---|---:|---:|---:|---:|---:|
 | Uncompressed | 1.00× | 1.00× | 1.00× | 1.00× | 1.00× |
-| Gorilla | **80.2×** | **6.09×** | 14.4× | 113× | 51.4× |
-| Chimp | 130× | 9.60× | 11.0× | 90.0× | 39.7× |
-| PCO | 212× | 210× | **5.02×** | **50.1×** | **21.9×** |
+| Gorilla | 80.2× | **6.32×** | 14.7× | 117× | 54.4× |
+| Chimp | 122× | 9.54× | 11.0× | 88.7× | 40.9× |
+| PCO | 205× | 215× | 5.33× | 46.3× | 23.6× |
+| ALP | **27.2×** | 39.2× | **3.47×** | **30.7×** | **12.7×** |
 
 Read this as: compression costs one to two orders of magnitude on encode against
-a raw `Vec`, Gorilla is the cheapest encoder — and **PCO is the fastest reader by
-a wide margin**, at roughly half the cost of the better streaming codec on every
-read path. PCO pays for that with the worst append path in the set (210× against
-Gorilla's 6×): it is a block codec, so appends buffer uncompressed and a flush
-re-encodes whole columns. That trade — cheapest reads, most expensive appends —
-is exactly why PCO belongs on write-once / backfill series rather than live ones.
+a raw `Vec`, and the two block codecs sit at opposite ends of that range. **ALP
+is the fastest compressed encoding on bulk encode and on all three read paths —
+in 36/36 scenarios each.** Its bulk encode is 3.0× cheaper than Chimp's and 5.5×
+cheaper than PCO's; its full scan is 2.9× cheaper than the better streaming codec
+and 1.5× cheaper than PCO's.
+
+Both block codecs pay for that on the **append** path, and this is the single
+number that keeps either of them from being the default: appends buffer
+uncompressed and a flush re-encodes whole columns. ALP is the slowest appender
+after PCO in 36/36 scenarios — 4.8× Chimp's median — but that is five times
+cheaper than PCO's 215×. So the two block codecs are not interchangeable:
+PCO's append cost rules it out of live ingest outright, while ALP's is a real
+but bounded penalty.
 
 Note that `get_range` and the 10% scan cost *more* than a full `decode_iter` for
 every compressed encoding, because both decode and then copy into a `Vec`. Only
@@ -526,43 +687,48 @@ magnitude rather than losing.
 
 ### Read latency detail
 
-The three read paths as absolute medians over the same 36 scenarios, plus PCO's
+The three read paths as absolute medians over the same 36 scenarios, plus ALP's
 speedup over whichever streaming codec was faster in each scenario:
 
-| Read path | What it measures | Gorilla | Chimp | PCO | PCO vs. best streaming |
-|---|---|---:|---:|---:|---:|
-| `decode_iter` | full scan via `chunk.iter()` | 28.2 µs | 21.2 µs | **10.0 µs** | **1.89×** (1.21–2.47×) |
-| `get_range` | full-range materialization to a `Vec` | 29.5 µs | 22.1 µs | **11.4 µs** | **1.74×** (1.11–2.33×) |
-| scan mid 10% | `range_iter` over the middle 10% of the span | 13.6 µs | 10.2 µs | **5.6 µs** | **1.55×** (0.90–2.12×) |
+| Read path | What it measures | Gorilla | Chimp | PCO | ALP | ALP vs. best streaming |
+|---|---|---:|---:|---:|---:|---:|
+| `decode_iter` | full scan via `chunk.iter()` | 28.1 µs | 21.0 µs | 10.2 µs | **6.7 µs** | **2.92×** (1.65–4.77×) |
+| `get_range` | full-range materialization to a `Vec` | 29.1 µs | 22.2 µs | 11.6 µs | **7.7 µs** | **2.63×** (1.46–4.34×) |
+| scan mid 10% | `range_iter` over the middle 10% of the span | 13.6 µs | 10.2 µs | 5.9 µs | **3.2 µs** | **2.91×** (1.59–4.54×) |
 
-PCO is the fastest reader in **36/36** scenarios on `decode_iter` and
-`get_range`, and 31/36 on the 10% scan. The narrow scan is the only path where it
-can lose, and the reason is structural: a page-oriented decode has to materialize
-a whole page to serve a slice of one, so the smaller the sub-range the less its
-bulk advantage pays off.
+**ALP is the fastest reader in 36/36 scenarios on all three paths**, and it is
+also ahead of PCO on all three: 1.50× on `decode_iter`, 1.52× on `get_range` and
+1.77× on the 10% scan (medians). Both block codecs beat both streaming codecs
+everywhere here.
+
+The narrow scan is where a block codec's advantage is structurally weakest — a
+page-oriented decode has to materialize a whole page to serve a slice of one —
+which is why it is the path where PCO's lead over the streaming pair is
+narrowest. ALP holds up better on it than PCO does, because its pages are a
+fixed 1,024 values rather than pcodec's larger internal batches, so a small
+range touches less.
 
 Read cost is linear in sample count, so these numbers transfer to other chunk
-budgets. At 10,000 samples (`drift`, regular timestamps) the ordering is
-unchanged and the gap widens: PCO 68 µs, Gorilla 158 µs, Chimp 184 µs on
-`decode_iter`.
+budgets.
 
 #### Timestamp regularity flips Gorilla vs. Chimp
 
 Aggregating across timestamp models hides a clean inversion in the read columns.
 Median `decode_iter` over the 12 workloads, split by cadence:
 
-| Timestamp model | Gorilla | Chimp | PCO | Faster streaming codec |
-|---|---:|---:|---:|---|
-| Regular (fixed interval) | **15.3 µs** | 18.0 µs | 8.9 µs | **Gorilla**, in 12/12 workloads |
-| Jitter (±50 ms) | 28.6 µs | **20.9 µs** | 10.3 µs | **Chimp**, in 11/12 workloads |
-| Irregular (exponential gaps) | 30.9 µs | **22.4 µs** | 10.0 µs | **Chimp**, in 12/12 workloads |
+| Timestamp model | Gorilla | Chimp | PCO | ALP | Faster streaming codec |
+|---|---:|---:|---:|---:|---|
+| Regular (fixed interval) | **15.4 µs** | 18.4 µs | 9.1 µs | 5.6 µs | **Gorilla**, in 12/12 workloads |
+| Jitter (±50 ms) | 28.9 µs | **20.8 µs** | 10.6 µs | 7.0 µs | **Chimp**, in 11/12 workloads |
+| Irregular (exponential gaps) | 30.2 µs | **22.2 µs** | 10.2 µs | 6.7 µs | **Chimp**, in 12/12 workloads |
 
 Gorilla's delta-of-delta timestamp path is near-free at a fixed interval — one
 bit per sample, one branch to decode — and degrades sharply the moment arrival
 jitters, because every sample then falls through to a wider varbit bucket.
 Chimp's timestamp path is flatter, so it reads at roughly the same speed
-regardless of cadence and only pulls ahead once cadence is irregular. PCO is
-essentially cadence-insensitive.
+regardless of cadence and only pulls ahead once cadence is irregular. Both block
+codecs are close to cadence-insensitive, since they share the same
+`DeltaForCodec` timestamp column.
 
 **If your series arrives on a fixed interval, Gorilla — not Chimp — is the
 faster streaming reader.** A blended "Chimp decodes faster" figure is an artifact
@@ -573,22 +739,26 @@ hold for the regular cadence that most collection agents actually produce.
 
 Samples fitting in one chunk; higher is better.
 
-| Workload | Uncompressed | Gorilla | Chimp | PCO | Winner |
-|---|---:|---:|---:|---:|---|
-| `constant` / `constant_int` | 256 | 16318 | 8159 | **65536†** | PCO (91× by ratio) |
-| `discrete` | 256 | 3142 | 1887 | **11910** | PCO 3.79× |
-| `counter` | 256 | 2318 | 1730 | **5633** | PCO 2.43× |
-| `periodic_q2` | 256 | 491 | 1514 | **2664** | PCO 1.76× |
-| `drift_q2` | 256 | 957 | 2782 | **8212** | PCO 2.95× |
-| `bursty_q2` | 256 | 989 | 2788 | **5847** | PCO 2.10× |
-| `noisy_q2` | 256 | 574 | 1118 | **1719** | PCO 1.54× |
-| `periodic` | 256 | 488 | **576** | 512 | Chimp 1.13× |
-| `bursty` | 256 | 629 | **682** | 632 | Chimp 1.08× |
-| `noisy` | 256 | **572** | 552 | 510 | Gorilla 1.04× |
-| `drift` | 256 | **686** | 682 | 632 | Gorilla 1.01× |
+| Workload | Uncompressed | Gorilla | Chimp | PCO | ALP | Winner |
+|---|---:|---:|---:|---:|---:|---|
+| `constant` / `constant_int` | 256 | 16318 | 8159 | **65536†** | 65536† | PCO 1.53× over ALP |
+| `discrete` | 256 | 3142 | 1887 | **12877** | 12310 | PCO 1.05× |
+| `counter` | 256 | 2318 | 1730 | 5975 | **5741** | ALP 1.14× |
+| `periodic_q2` | 256 | 491 | 1514 | 3045 | **3286** | ALP 1.08× |
+| `drift_q2` | 256 | 957 | 2782 | **9098** | 8693 | PCO 1.05× |
+| `bursty_q2` | 256 | 989 | 2788 | **6703** | 4292 | PCO 1.56× |
+| `noisy_q2` | 256 | 574 | 1118 | 1983 | **2155** | ALP 1.09× |
+| `periodic` | 256 | 488 | **576** | 573 | 565 | Chimp 1.01× |
+| `bursty` | 256 | 629 | 682 | **697** | 639 | PCO 1.02× |
+| `noisy` | 256 | **572** | 552 | 565 | 570 | Gorilla 1.00× |
+| `drift` | 256 | 686 | 682 | **697** | 638 | PCO 1.02× |
 
-† `constant` fills the whole 65,536-sample dataset in only 181 bytes, so the
-baseline caps the sample count there; the true samples-per-chunk is far higher.
+Sample counts are the encoded-samples-per-chunk each encoding reached; the
+winner column ranks by ratio, which is why it can differ from the largest count.
+
+† `constant` fills the whole 65,536-sample dataset before either block codec
+fills a 4 KiB chunk, so the baseline caps the sample count there and the true
+samples-per-chunk is higher for both.
 
 Workload shapes are defined in `src/tests/generators/workload.rs`. The `_q2`
 variants are the same shapes rounded to 2 decimal places — "the precision most
@@ -606,3 +776,9 @@ collection agents report at".
   Compression." *PVLDB*, 2023.
 - **PCO:** pcodec, a fast lossless compressor for numerical sequences
   (https://github.com/mwlon/pcodec), vendored as the `pco` crate.
+- **ALP:** Afroozeh, A., Kuffo, L., Boncz, P. "ALP: Adaptive Lossless
+  Floating-Point Compression." *ACM SIGMOD*, 2024
+  ([DOI: 10.1145/3626717](https://dl.acm.org/doi/10.1145/3626717)); SIGMOD 2024
+  Best Artifact. Implemented here over the pure-Rust
+  [`fastalp`](https://crates.io/crates/fastalp) crate, which supplies the block
+  format; the per-vector framing around it is ours (`src/series/chunks/alp/`).

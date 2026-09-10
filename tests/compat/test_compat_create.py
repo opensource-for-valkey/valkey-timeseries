@@ -80,7 +80,7 @@ class TestEncoding:
         diff("TS.CREATE", "c:enc:case", "ENCODING", encoding)
         diff("TS.INFO", "c:enc:case")
 
-    @pytest.mark.parametrize("encoding", ["", "COMPRESSED2", "PCO"])
+    @pytest.mark.parametrize("encoding", ["", "COMPRESSED2", "PCO", "ALP"])
     def test_unknown_encoding_rejected(self, diff, encoding):
         with pytest.raises(ResponseError):
             diff("TS.CREATE", "c:enc:bad", "ENCODING", encoding)

@@ -34,7 +34,7 @@ CURRENT_ENCVER = 1
 
 class TestTimeseriesRestoreMalformed(ValkeyTimeSeriesTestCaseDebugMode):
 
-    def _genuine_payload(self, key='payload_src', bucket_duration=None):
+    def _genuine_payload(self, key='payload_src', bucket_duration=None, encoding=None):
         """Produce a real TS._RESTORE payload by way of the command-format AOF.
 
         `aof_rewrite` emits `TS._RESTORE key <blob> <encoding-version>`, where the blob is what
@@ -48,7 +48,10 @@ class TestTimeseriesRestoreMalformed(ValkeyTimeSeriesTestCaseDebugMode):
         if bucket_duration is not None:
             destination = f'{key}:destination'
             client.execute_command('TS.CREATE', destination)
-        client.execute_command('TS.CREATE', key, 'LABELS', 'host', 'a', 'region', 'b')
+        create_args = ['TS.CREATE', key]
+        if encoding is not None:
+            create_args += ['ENCODING', encoding]
+        client.execute_command(*create_args, 'LABELS', 'host', 'a', 'region', 'b')
         if bucket_duration is not None:
             client.execute_command(
                 'TS.CREATERULE', key, destination,
@@ -156,6 +159,59 @@ class TestTimeseriesRestoreMalformed(ValkeyTimeSeriesTestCaseDebugMode):
             client.execute_command('TS._RESTORE', 'encver_missing', payload)
         assert client.execute_command('TS._RESTORE', 'encver_ok', payload, self.payload_encver)
         assert self.ts_info('encver_ok')['totalSamples'] == 200
+
+    def _assert_corrupt_block_payload_is_survivable(self, encoding):
+        """Drive bit-flipped payloads of one block encoding through the restore path.
+
+        The block encodings decode with far less of a safety net than the streaming ones:
+        PCO hands its columns to `pco`, and ALP to `fastalp`, which decodes with raw
+        pointers and unchecked indexing. The framing and header checks in each codec are
+        what stand between a corrupt RDB payload and that code, so this exercises that
+        boundary through the real server rather than trusting the unit tests' view of it.
+        """
+        client = self.client
+        rng = random.Random(11)
+        payload = self._genuine_payload(key=f'block_src_{encoding.lower()}', encoding=encoding)
+
+        # The clean payload has to restore, or corrupting it proves nothing.
+        restored = f'block_ok_{encoding.lower()}'
+        assert client.execute_command('TS._RESTORE', restored, payload, self.payload_encver)
+        assert self.ts_info(restored)['encoding'] == encoding.lower()
+        assert self.ts_info(restored)['totalSamples'] == 200
+
+        survivors = []
+        for trial in range(300):
+            b = bytearray(payload)
+            for _ in range(rng.randint(1, 8)):
+                b[rng.randrange(len(b))] = rng.randrange(256)
+            name = f'{encoding.lower()}_fuzz{trial}'
+            try:
+                client.execute_command('TS._RESTORE', name, bytes(b), self.payload_encver)
+            except Exception:
+                pass  # any clean error is fine; only a dead server is a failure
+            else:
+                survivors.append(name)
+            assert client.ping(), f'server died on a corrupt {encoding} payload, trial {trial}'
+
+        # A payload that restored still has to survive being read: a block codec validates
+        # its frame up front but decodes its columns lazily afterwards, so the decoder is
+        # reached on the read rather than on the restore.
+        for name in survivors:
+            try:
+                client.execute_command('TS.RANGE', name, '-', '+')
+            except Exception:
+                pass
+            assert client.ping(), f'server died reading a restored {encoding} series ({name})'
+
+        assert self.server.is_alive()
+
+    def test_restore_corrupt_pco_payload_does_not_crash(self):
+        """Corrupt bytes reaching pcodec's decoder through a PCO chunk."""
+        self._assert_corrupt_block_payload_is_survivable('PCO')
+
+    def test_restore_corrupt_alp_payload_does_not_crash(self):
+        """Corrupt bytes reaching fastalp's unsafe decoder through an ALP chunk."""
+        self._assert_corrupt_block_payload_is_survivable('ALP')
 
     def test_restore_zero_duration_rule_is_rejected(self):
         """A restored zero-duration rule is rejected before a later write can divide by zero."""

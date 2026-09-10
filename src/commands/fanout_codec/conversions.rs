@@ -92,6 +92,7 @@ map_enum! {
         Gorilla <=> Gorilla,
         Chimp <=> Chimp,
         Pco <=> Pco,
+        Alp <=> Alp,
     }
 }
 

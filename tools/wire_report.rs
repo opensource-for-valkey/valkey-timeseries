@@ -62,11 +62,12 @@ const DEFAULT_WORKLOADS: [ValueWorkload; 6] = [
     ValueWorkload::DriftQuantized,
 ];
 
-const ALL_ENCODINGS: [ChunkEncoding; 4] = [
+const ALL_ENCODINGS: [ChunkEncoding; 5] = [
     ChunkEncoding::Uncompressed,
     ChunkEncoding::Gorilla,
     ChunkEncoding::Chimp,
     ChunkEncoding::Pco,
+    ChunkEncoding::Alp,
 ];
 
 /// The baseline every delta is measured against — what the non-clustered path

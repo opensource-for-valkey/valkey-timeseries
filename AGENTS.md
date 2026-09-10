@@ -69,17 +69,23 @@ Valkey module (Rust crate) exposing `TS.*` commands via `valkey_module!` in `src
   `TS._DEBUG` (dispatcher, subcommands, and the fanout commands only it uses) lives in
   `src/commands/debug/`.
 - `src/series/` — storage, chunk encodings, compaction, background tasks, indexes, serialization.
-  - `chunks/`: four encodings — **Chimp** (default), **Gorilla**, **Uncompressed**, and **PCO**
+  - `chunks/`: five encodings — **Chimp** (ELF-on-Chimp, default), **Gorilla**, **Uncompressed**, and
+    two *block* codecs, **PCO** (pcodec + delta) and **ALP** (framed ALP vectors + delta)
     (`DEFAULT_CHUNK_ENCODING` in `src/config.rs`; details in `docs/topics/encodings.md`). Storage
     encoding is a user choice; cluster *wire* encoding is a separate, internal policy (see
     Conventions below).
-    - PCO is a *block* codec built on `chunks/block/`: `BlockChunk` keeps encoded columns plus an append
+    - Both block codecs are built on `chunks/block/`: `BlockChunk` keeps encoded columns plus an append
       buffer and compresses whole columns rather than sample-by-sample, driven by the pluggable
       `TimestampCodec`/`DoubleCodec` traits (`block/types.rs`; impls `DeltaForCodec`,
       `DeltaBitpackCodec`). Each codec exposes an `id()` tag that the RDB/wire serialization writes and
       validates on decode, so a codec mismatch surfaces as a decode error instead of silently misreading
-      the payload. `PcoChunk` is `BlockChunk<PcoCodec, PCO_APPEND_BUFFER_SIZE, DeltaForCodec>`
-      (`chunks/pco/pco_chunk.rs`).
+      the payload. The two production consumers are `PcoChunk` =
+      `BlockChunk<PcoCodec, PCO_APPEND_BUFFER_SIZE, DeltaForCodec>` (`chunks/pco/`) and `AlpChunk` =
+      `BlockChunk<AlpCodec, ALP_APPEND_BUFFER_SIZE, DeltaForCodec>` (`chunks/alp/`). `AlpCodec` frames
+      the `fastalp` crate's blocks into fixed 1024-value vectors rather than encoding a column as one
+      block — that crate's exception ceiling and encoding parameters are both per-block, and its decoder
+      is unsafe, so the framing is what bounds all three. Don't remove it to "simplify"; `alp_codec.rs`
+      explains why.
   - `index/asm.rs` — atomic slot migration (ASM, Valkey 9.0+): event subscription and the registry
     of imports in flight. Imported series are indexed on arrival but hidden from reads
     (`index/postings/hidden.rs`) until the import completes. During an ASM the source node's
