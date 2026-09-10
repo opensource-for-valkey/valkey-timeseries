@@ -41,6 +41,7 @@ pub enum ChunkEncoding {
     #[default]
     Chimp = 3,
     Pco = 4,
+    Alp = 5,
 }
 
 impl ChunkEncoding {
@@ -50,6 +51,7 @@ impl ChunkEncoding {
             ChunkEncoding::Gorilla => "gorilla",
             ChunkEncoding::Chimp => "chimp",
             ChunkEncoding::Pco => "pco",
+            ChunkEncoding::Alp => "alp",
         }
     }
 
@@ -72,6 +74,7 @@ impl TryFrom<u8> for ChunkEncoding {
             2 => Ok(ChunkEncoding::Gorilla),
             3 => Ok(ChunkEncoding::Chimp),
             4 => Ok(ChunkEncoding::Pco),
+            5 => Ok(ChunkEncoding::Alp),
             _ => Err(ValkeyError::Str(error_consts::INVALID_CHUNK_ENCODING)),
         }
     }
@@ -104,6 +107,7 @@ fn parse_encoding(encoding: &str) -> Option<ChunkEncoding> {
         "gorilla" => Some(ChunkEncoding::Gorilla),
         "chimp" => Some(ChunkEncoding::Chimp),
         "pco" => Some(ChunkEncoding::Pco),
+        "alp" => Some(ChunkEncoding::Alp),
         _ => None
     )
 }
@@ -271,6 +275,7 @@ mod tests {
             ChunkEncoding::Gorilla,
             ChunkEncoding::Chimp,
             ChunkEncoding::Pco,
+            ChunkEncoding::Alp,
         ];
 
         for &enc in &encodings {
@@ -282,9 +287,9 @@ mod tests {
 
     #[test]
     fn chunk_encoding_invalid_u8_returns_err() {
-        // The defined discriminants are 1..=4 (Uncompressed, Gorilla, Chimp, Pco);
+        // The defined discriminants are 1..=5 (Uncompressed, Gorilla, Chimp, Pco, Alp);
         // everything else is invalid.
-        for invalid in [0u8, 5u8, 6u8, 255u8] {
+        for invalid in [0u8, 6u8, 7u8, 255u8] {
             assert!(
                 ChunkEncoding::try_from(invalid).is_err(),
                 "byte {invalid} should not decode to an encoding"

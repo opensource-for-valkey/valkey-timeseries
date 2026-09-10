@@ -18,6 +18,7 @@ croaring = "2.9.0"
 # `TS.LABELSTATS TOTALS`: shards send a CPC sketch of their label-value pairs (`series::index`).
 datasketches = { version = "0.7.1", default-features = false, features = ["cpc"] }
 enum_dispatch = "0.3.13"
+fastalp = "=0.1.42"
 get-size2 = { version = "0.11.1", features = ["derive"] }
 hashify = { version = "0.3" }
 itertools = "0.15.0"

@@ -1102,9 +1102,13 @@ where
     /// timestamps. Costs a decode of both columns, so the loader runs it only for a foreign
     /// payload.
     pub(crate) fn verify_stream(&self) -> Result<(), String> {
-        let decoded = self
-            .decode_compressed()
-            .map_err(|e| format!("undecodable block: {e}"))?;
+        let decoded: Vec<Sample> = if self.compressed_len == 0 {
+            Vec::new()
+        } else {
+            self.compressed_iter()
+                .map_err(|e| format!("undecodable block: {e}"))?
+                .collect()
+        };
         if decoded.len() != self.compressed_len {
             return Err(format!(
                 "block decodes {} samples, header says {}",

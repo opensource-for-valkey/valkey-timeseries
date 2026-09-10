@@ -867,7 +867,7 @@ pub static CONFIGS: &[ConfigDesc] = &[
         min: None,
         max: None,
         flags: ConfigurationFlags::DEFAULT,
-        description: "Default chunk encoding: GORILLA or UNCOMPRESSED",
+        description: "Default chunk encoding: UNCOMPRESSED, GORILLA, CHIMP, PCO or ALP",
         storage: ConfigStorage::Str {
             cell: || &CHUNK_ENCODING_STRING,
             apply: update_chunk_encoding,

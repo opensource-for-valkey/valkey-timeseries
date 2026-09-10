@@ -1,4 +1,4 @@
-//! Property-based round-trip tests for the three chunk encodings.
+//! Property-based round-trip tests for every chunk encoding.
 //!
 //! For every encoding, a randomly generated run of samples that is written into a
 //! chunk must survive a `serialize` → `deserialize` round-trip unchanged: the
@@ -12,11 +12,12 @@ use crate::series::chunks::{Chunk, ChunkEncoding, ChunkOps, TimeSeriesChunk};
 use proptest::prelude::*;
 
 /// Every encoding under test.
-const CHUNK_TYPES: [ChunkEncoding; 4] = [
+const CHUNK_TYPES: [ChunkEncoding; 5] = [
     ChunkEncoding::Uncompressed,
     ChunkEncoding::Gorilla,
     ChunkEncoding::Chimp,
     ChunkEncoding::Pco,
+    ChunkEncoding::Alp,
 ];
 
 /// A chunk size comfortably larger than the sample runs we generate, so the
