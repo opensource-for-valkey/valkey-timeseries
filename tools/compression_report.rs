@@ -49,7 +49,15 @@ impl RowKey {
 struct RowVals {
     len: usize,
     data_size: usize,
+    /// Heap footprint of the chunk as it stands when it fills: what the one live tail
+    /// chunk of a series holds, reserved-but-unused capacity included.
     size: usize,
+    /// Heap footprint after the chunk is sealed the way the series seals a chunk that
+    /// stops being the append target (`seal_chunk` → `optimize`): pending writes folded
+    /// in and every buffer shrunk to what it holds. This is what every chunk but the tail
+    /// costs, so it is the figure to quote for a series' memory; `size` less this is the
+    /// transient the live chunk carries.
+    sealed_size: usize,
     bytes_per_sample: f64,
     /// The dataset ran out before the chunk reported full, so `len` and
     /// `bytes_per_sample` understate what this encoding really holds at this
@@ -103,16 +111,22 @@ fn load_baseline(path: &Path) -> HashMap<String, f64> {
     let Ok(text) = fs::read_to_string(path) else {
         return map;
     };
-    for (i, line) in text.lines().enumerate() {
-        if i == 0 {
-            continue;
-        } // header
+    let mut lines = text.lines();
+    // The column is found by name so that a column added elsewhere in the row, as
+    // `sealed_size` was, does not shift the ratio out from under an older baseline.
+    let Some(ratio_col) = lines
+        .next()
+        .and_then(|header| header.split(',').position(|name| name == "ratio"))
+    else {
+        return map;
+    };
+    for line in lines {
         let cols: Vec<&str> = line.split(',').collect();
-        if cols.len() < 9 {
+        if cols.len() <= ratio_col.max(3) {
             continue;
         }
         let id = format!("{}/{}/{}/{}", cols[0], cols[1], cols[2], cols[3]);
-        if let Ok(r) = cols[8].parse::<f64>() {
+        if let Ok(r) = cols[ratio_col].parse::<f64>() {
             map.insert(id, r);
         }
     }
@@ -138,14 +152,14 @@ fn write_csv(
     let mut w = BufWriter::new(file);
     writeln!(
         w,
-        "encoding,workload,ts_model,chunk_size,len,data_size,size,bytes_per_sample,ratio,capacity_4k,dataset_limited"
+        "encoding,workload,ts_model,chunk_size,len,data_size,size,sealed_size,bytes_per_sample,ratio,capacity_4k,dataset_limited"
     )?;
     for (k, v) in rows {
         let cap_key = (k.encoding.name().to_string(), k.workload(), k.dataset.arrival);
         let cap = capacity4k.get(&cap_key).cloned().unwrap_or_default();
         writeln!(
             w,
-            "{},{},{},{},{},{},{},{:.6},{:.6},{},{}",
+            "{},{},{},{},{},{},{},{},{:.6},{:.6},{},{}",
             k.encoding.name(),
             k.workload().id(),
             k.dataset.cadence_id(),
@@ -153,6 +167,7 @@ fn write_csv(
             v.len,
             v.data_size,
             v.size,
+            v.sealed_size,
             v.bytes_per_sample,
             v.ratio(),
             cap,
@@ -168,13 +183,13 @@ fn write_markdown(path: &Path, rows: &[(RowKey, RowVals)]) -> std::io::Result<()
     let mut w = BufWriter::new(file);
     writeln!(
         w,
-        "| encoding | workload | ts_model | chunk | samples/chunk | data_size | size | bytes/sample | ratio |"
+        "| encoding | workload | ts_model | chunk | samples/chunk | data_size | size | sealed | bytes/sample | ratio |"
     )?;
-    writeln!(w, "|---|---|---|---|---:|---:|---:|---:|---:|")?;
+    writeln!(w, "|---|---|---|---|---:|---:|---:|---:|---:|---:|")?;
     for (k, v) in rows {
         writeln!(
             w,
-            "| {} | {} | {} | {} | {}{} | {} | {} | {:.6} | {:.6} |",
+            "| {} | {} | {} | {} | {}{} | {} | {} | {} | {:.6} | {:.6} |",
             k.encoding.name(),
             k.workload().id(),
             k.dataset.cadence_id(),
@@ -187,6 +202,7 @@ fn write_markdown(path: &Path, rows: &[(RowKey, RowVals)]) -> std::io::Result<()
             },
             v.data_size,
             v.size,
+            v.sealed_size,
             v.bytes_per_sample,
             v.ratio(),
         )?;
@@ -195,6 +211,12 @@ fn write_markdown(path: &Path, rows: &[(RowKey, RowVals)]) -> std::io::Result<()
     writeln!(
         w,
         "{DATASET_LIMITED_MARK} the dataset ran out before the chunk filled."
+    )?;
+    writeln!(
+        w,
+        "`size` is the heap footprint of the chunk as it filled - the live tail chunk's \
+         state; `sealed` is the footprint after the seal a series applies once a chunk stops \
+         being the append target, which is what every other chunk costs."
     )?;
     Ok(())
 }
@@ -680,6 +702,16 @@ fn main() {
                 let data_size = encoded_size(&chunk);
                 // Total heap footprint, including unused buffer capacity.
                 let footprint = chunk.get_size();
+                // And the footprint once sealed, which is how the series leaves every chunk
+                // but its tail. Measured on a clone so `len`, `data_size` and `is_full`
+                // above describe the chunk as it filled.
+                let sealed_size = {
+                    let mut sealed = chunk.clone();
+                    sealed
+                        .optimize()
+                        .expect("sealing a benchmark chunk should not fail");
+                    sealed.get_size()
+                };
                 let bps = if len > 0 {
                     data_size as f64 / len as f64
                 } else {
@@ -689,6 +721,7 @@ fn main() {
                     len,
                     data_size,
                     size: footprint,
+                    sealed_size,
                     bytes_per_sample: bps,
                     // The loop above stops on `is_full()` or on running out of
                     // samples; only the latter leaves the chunk short.
