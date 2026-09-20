@@ -1062,7 +1062,22 @@ fn insert_sample(
 /// re-encodes the column it just decoded with a handful of writes folded in, so the bytes
 /// that column took last time, scaled by how the sample count moved, lands close.
 ///
-/// It is only a reservation: an estimate that comes up short costs the growth the
+/// Close is not enough on its own, though, because a `Vec` that comes up short by a
+/// single byte grows to twice its capacity, and a rebuild allocates the column afresh,
+/// so that doubling is what the chunk keeps until the next rebuild - or for good, once
+/// the chunk seals. The proportional figure is short about half the time: bytes per
+/// sample drift with the column's length, since every codec here has per-block overhead
+/// (a vector prefix, a miniblock header, a page) that the last partial block pays
+/// unevenly. Measured on the compression report's `drift` column, the miss was 1 to 40
+/// bytes on 14 of 21 ALP rebuilds and 108 of 192 Pco ones, and left the sealed chunk at
+/// twice its data on the rows where the last rebuild happened to be one of them.
+///
+/// So the estimate carries a margin: a thirty-second of itself, and never less than
+/// [`ENCODED_SIZE_MARGIN_FLOOR`] bytes, so that a column too small for the fraction to
+/// cover a block header still clears it. Three percent of slack on every column is the
+/// price of never paying a hundred.
+///
+/// It is only a reservation: an estimate that still comes up short costs the growth the
 /// destination would have paid anyway, and before the first encode there is nothing to go
 /// on and the caller reserves nothing.
 fn encoded_size_estimate(previous_bytes: usize, previous_count: usize, count: usize) -> usize {
@@ -1072,8 +1087,16 @@ fn encoded_size_estimate(previous_bytes: usize, previous_count: usize, count: us
     // Widened because the product of a byte count and a sample count need not fit a
     // `usize`, and a reservation computed from a wrapped one would be catastrophic.
     let estimate = (previous_bytes as u128 * count as u128).div_ceil(previous_count as u128);
-    usize::try_from(estimate).unwrap_or(previous_bytes)
+    let estimate = usize::try_from(estimate).unwrap_or(previous_bytes);
+    estimate.saturating_add((estimate / 32).max(ENCODED_SIZE_MARGIN_FLOOR))
 }
+
+/// The least headroom a column reservation carries over its proportional estimate.
+///
+/// Sized to cover what one more block of any codec here can cost beyond its share of the
+/// samples: an ALP vector's length prefix and exception table, a delta-for miniblock's
+/// bit-width header, a Pco page. See [`encoded_size_estimate`].
+const ENCODED_SIZE_MARGIN_FLOOR: usize = 64;
 
 /// The columns a rebuild would encode, before anything is committed to the chunk.
 struct Rebuild {
@@ -1605,25 +1628,85 @@ mod tests {
 
     #[test]
     fn the_encoded_size_estimate_scales_with_the_sample_count() {
-        // Nothing encoded yet, so nothing to go on.
-        assert_eq!(super::encoded_size_estimate(0, 0, 100), 0);
-        assert_eq!(super::encoded_size_estimate(0, 10, 100), 0);
-        assert_eq!(super::encoded_size_estimate(80, 0, 100), 0);
+        use super::{ENCODED_SIZE_MARGIN_FLOOR as FLOOR, encoded_size_estimate as estimate};
 
-        // The same column again costs what it cost last time.
-        assert_eq!(super::encoded_size_estimate(800, 100, 100), 800);
+        // Nothing encoded yet, so nothing to go on - and no margin on nothing.
+        assert_eq!(estimate(0, 0, 100), 0);
+        assert_eq!(estimate(0, 10, 100), 0);
+        assert_eq!(estimate(80, 0, 100), 0);
+
+        // The same column again costs what it cost last time, plus the margin floor:
+        // a thirty-second of 800 is under 64 bytes, so the floor is what applies.
+        assert_eq!(estimate(800, 100, 100), 800 + FLOOR);
         // A flush folds a few writes in, and the estimate follows them up.
-        assert_eq!(super::encoded_size_estimate(800, 100, 110), 880);
+        assert_eq!(estimate(800, 100, 110), 880 + FLOOR);
         // A removal shrinks it back down; the estimate rounds up rather than short.
-        assert_eq!(super::encoded_size_estimate(800, 100, 51), 408);
-        assert_eq!(super::encoded_size_estimate(10, 3, 1), 4);
+        assert_eq!(estimate(800, 100, 51), 408 + FLOOR);
+        assert_eq!(estimate(10, 3, 1), 4 + FLOOR);
+
+        // Past 2 KiB the fractional margin overtakes the floor.
+        assert_eq!(estimate(64_000, 1_000, 1_000), 64_000 + 2_000);
+        assert_eq!(estimate(64_000, 1_000, 1_010), 64_640 + 2_020);
 
         // A product that overruns a `usize` falls back rather than wrapping into a
-        // reservation the allocator would choke on.
-        assert_eq!(
-            super::encoded_size_estimate(usize::MAX, 1, usize::MAX),
-            usize::MAX
-        );
+        // reservation the allocator would choke on, and the margin saturates on top.
+        assert_eq!(estimate(usize::MAX, 1, usize::MAX), usize::MAX);
+    }
+
+    /// The reservation has to hold under the production codecs, not just a raw one: the
+    /// value codecs' per-block overhead is what makes the proportional figure land short
+    /// about half the time, and a one-byte shortfall doubles the column. This drives the
+    /// two block encodings through the same fill the compression report uses and checks
+    /// that no rebuild leaves either column with more than an eighth of slack.
+    #[test]
+    fn a_rebuild_never_doubles_a_column_under_the_production_codecs() {
+        use crate::series::chunks::alp::AlpChunk;
+        use crate::series::chunks::pco::PcoChunk;
+        use crate::tests::generators::{
+            DATASET_SAMPLES, DatasetKey, DatasetRegistry, TimestampModel, ValueWorkload,
+        };
+
+        fn fill<D, const N: usize>(chunk: &mut BlockChunk<D, N, DeltaForCodec>, name: &str)
+        where
+            D: DoubleCodec + Default,
+        {
+            let registry = DatasetRegistry::with_samples(DATASET_SAMPLES);
+            let data = registry.dataset(DatasetKey::new(
+                ValueWorkload::Drift,
+                TimestampModel::Jitter,
+            ));
+            let mut rebuilds = 0;
+            let mut last_len = 0;
+            for sample in data {
+                if chunk.is_full() {
+                    break;
+                }
+                chunk.add_sample(sample).unwrap();
+                if chunk.compressed_len == last_len {
+                    continue;
+                }
+                last_len = chunk.compressed_len;
+                rebuilds += 1;
+                for (column, bytes) in [
+                    ("timestamps", &chunk.encoded_timestamps),
+                    ("values", &chunk.encoded_values),
+                ] {
+                    let (len, capacity) = (bytes.len(), bytes.capacity());
+                    assert!(
+                        capacity <= len + len / 8 + super::ENCODED_SIZE_MARGIN_FLOOR,
+                        "{name} rebuild {rebuilds}: {column} column holds {len} bytes in \
+                         capacity {capacity}"
+                    );
+                }
+            }
+            assert!(
+                rebuilds > 10,
+                "{name}: only {rebuilds} rebuilds - the fill has to exercise the estimate"
+            );
+        }
+
+        fill(&mut AlpChunk::with_max_size(64 * 1024), "alp");
+        fill(&mut PcoChunk::with_max_size(64 * 1024), "pco");
     }
 
     #[test]
