@@ -244,6 +244,8 @@ where
         self.encoded_timestamps.len() + self.encoded_values.len()
     }
 
+    /// Test-only: the number of writes buffered since the last rebuild.
+    #[cfg(test)]
     pub(crate) fn buffered_len(&self) -> usize {
         self.buffer.len()
     }
@@ -270,15 +272,22 @@ where
             + self.buffer.capacity() * size_of::<(Timestamp, DeltaOp)>()
     }
 
+    /// Test-only: the encoded timestamp column.
+    #[cfg(test)]
     pub(crate) fn encoded_timestamps(&self) -> &[u8] {
         &self.encoded_timestamps
     }
 
+    /// Test-only: the encoded value column.
+    #[cfg(test)]
     pub(crate) fn encoded_values(&self) -> &[u8] {
         &self.encoded_values
     }
 
     /// The writes buffered since the last rebuild, in ascending timestamp order.
+    ///
+    /// Test-only.
+    #[cfg(test)]
     fn pending(&self) -> &[(Timestamp, DeltaOp)] {
         &self.buffer
     }
@@ -661,11 +670,7 @@ where
     ///
     /// The buffer is known to hold nothing at this timestamp, which is what lets the
     /// resolved write be inserted rather than merged again.
-    fn resolve_against_block(
-        &mut self,
-        sample: Sample,
-        policy: DuplicatePolicy,
-    ) -> TsdbResult<()> {
+    fn resolve_against_block(&mut self, sample: Sample, policy: DuplicatePolicy) -> TsdbResult<()> {
         if policy == DuplicatePolicy::Block {
             if !self.compressed_contains(sample.timestamp)? {
                 return self.buffer_write(sample, policy);
@@ -1765,7 +1770,11 @@ mod tests {
             0,
             "BLOCK rejects whatever is stored, so no stored value is worth decoding"
         );
-        assert_eq!(chunk.encoded_values(), encoded, "a refusal must not re-encode");
+        assert_eq!(
+            chunk.encoded_values(),
+            encoded,
+            "a refusal must not re-encode"
+        );
         assert_eq!(chunk.len(), before);
         assert_eq!(chunk.samples().unwrap()[4], Sample::new(40, 4.0));
     }
@@ -1881,7 +1890,10 @@ mod tests {
 
         // KEEP_FIRST keeps what is stored, so this is a no-op by construction.
         chunk
-            .upsert_sample_inner(Sample::new(SERIES[1].timestamp, 99.0), DuplicatePolicy::KeepFirst)
+            .upsert_sample_inner(
+                Sample::new(SERIES[1].timestamp, 99.0),
+                DuplicatePolicy::KeepFirst,
+            )
             .unwrap();
 
         assert_eq!(chunk.buffered_len(), buffered, "a no-op must not buffer");

@@ -1,11 +1,8 @@
 use crate::common::logging::log_warning;
-use crate::common::{Sample, Timestamp};
-use crate::error_consts;
 use crate::series::chunks::block::CodecError;
 use pco::FULL_BATCH_N;
 use pco::data_types::Number;
 use pco::standalone::{DecompressorItem, FileDecompressor};
-use valkey_module::{ValkeyError, ValkeyResult};
 
 const EMPTY_SLICE: [u8; 0] = [];
 
@@ -150,140 +147,6 @@ impl<T: Number + Default> Iterator for StreamState<'_, T> {
                 log_warning(format!("Error {err:?}"));
                 None
             }
-        }
-    }
-}
-
-pub struct PcoSampleIterator<'a> {
-    timestamp_state: StreamState<'a, Timestamp>,
-    values_state: StreamState<'a, f64>,
-    first_ts: Timestamp,
-    last_ts: Timestamp,
-    idx: usize,
-    count: usize,
-    filtered: bool,
-}
-
-impl<'a> PcoSampleIterator<'a> {
-    pub fn new(timestamps: &'a [u8], values: &'a [u8]) -> ValkeyResult<Self> {
-        let timestamp_state = StreamState::new(timestamps)
-            .map_err(|_| ValkeyError::Str(error_consts::CHUNK_DECOMPRESSION))?;
-        let values_state = StreamState::new(values)
-            .map_err(|_| ValkeyError::Str(error_consts::CHUNK_DECOMPRESSION))?;
-
-        Ok(Self {
-            timestamp_state,
-            values_state,
-            first_ts: 0,
-            last_ts: 0,
-            idx: 0,
-            count: timestamps.len(),
-            filtered: false,
-        })
-    }
-
-    pub fn new_range(
-        timestamps: &'a [u8],
-        values: &'a [u8],
-        start_ts: Timestamp,
-        end_ts: Timestamp,
-    ) -> ValkeyResult<Self> {
-        let mut iter = Self::new(timestamps, values)?;
-        iter.filtered = true;
-        iter.first_ts = start_ts;
-        iter.last_ts = end_ts;
-        Ok(iter)
-    }
-
-    fn next_item<T: Number + Default>(state: &mut StreamState<'a, T>) -> Option<T> {
-        state.next()
-    }
-}
-
-impl Iterator for PcoSampleIterator<'_> {
-    type Item = Sample;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            match (
-                Self::next_item(&mut self.timestamp_state),
-                Self::next_item(&mut self.values_state),
-            ) {
-                (Some(ts), Some(val)) => {
-                    self.idx += 1;
-                    if self.filtered {
-                        if ts < self.first_ts {
-                            continue;
-                        }
-                        if ts > self.last_ts {
-                            return None;
-                        }
-                    }
-                    break Some(Sample {
-                        timestamp: ts,
-                        value: val,
-                    });
-                }
-                _ => break None,
-            }
-        }
-    }
-}
-
-impl ExactSizeIterator for PcoSampleIterator<'_> {
-    fn len(&self) -> usize {
-        self.count - self.idx
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::PcoSampleIterator;
-    use crate::common::Sample;
-    use crate::series::chunks::pco::pco_utils::{compress_timestamps, compress_values};
-    use crate::tests::generators::{DataGenerator, ValueWorkload};
-    use std::time::Duration;
-
-    #[test]
-    fn test_pco_sample_iterator() {
-        const SAMPLE_COUNT: usize = 1000;
-
-        let epoch = 10000;
-        let values = DataGenerator::builder()
-            .start(epoch)
-            .samples(SAMPLE_COUNT)
-            .significant_digits(6)
-            .maybe_interval(Some(Duration::from_millis(5000)))
-            .algorithm(ValueWorkload::StdNorm)
-            .build()
-            .generate();
-
-        let timestamps = values.iter().map(|v| v.timestamp).collect::<Vec<_>>();
-        let values = values.iter().map(|v| v.value).collect::<Vec<_>>();
-
-        let mut timestamp_buf: Vec<u8> = Vec::with_capacity(1024);
-        let mut values_buf: Vec<u8> = Vec::with_capacity(1024);
-
-        compress_timestamps(&mut timestamp_buf, &timestamps)
-            .expect("Unable to compress timestamps");
-        compress_values(&mut values_buf, &values).expect("Unable to compress values");
-
-        let expected: Vec<_> = timestamps
-            .iter()
-            .zip(values.iter())
-            .map(|(ts, val)| Sample {
-                timestamp: *ts,
-                value: *val,
-            })
-            .collect();
-
-        let iterator =
-            PcoSampleIterator::new(&timestamp_buf, &values_buf).expect("Unable to create iterator");
-        let actual: Vec<Sample> = iterator.collect();
-
-        assert_eq!(actual.len(), expected.len());
-        for (i, sample) in actual.iter().enumerate() {
-            assert_eq!(sample, &expected[i]);
         }
     }
 }
