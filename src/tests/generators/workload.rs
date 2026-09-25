@@ -6,8 +6,8 @@
 //! exercise the timestamp compressors. Values are absolute: the generator's
 //! value range does not apply to these workloads.
 
-use crate::common::{Sample, Timestamp};
 use crate::common::rounding::round_to_decimal_digits;
+use crate::common::{Sample, Timestamp};
 use rand::prelude::{IndexedRandom, StdRng};
 use rand_distr::{Distribution, Exp, Normal, Poisson, Uniform};
 

@@ -155,7 +155,11 @@ fn write_csv(
         "encoding,workload,ts_model,chunk_size,len,data_size,size,sealed_size,bytes_per_sample,ratio,capacity_4k,dataset_limited"
     )?;
     for (k, v) in rows {
-        let cap_key = (k.encoding.name().to_string(), k.workload(), k.dataset.arrival);
+        let cap_key = (
+            k.encoding.name().to_string(),
+            k.workload(),
+            k.dataset.arrival,
+        );
         let cap = capacity4k.get(&cap_key).cloned().unwrap_or_default();
         writeln!(
             w,
