@@ -263,7 +263,12 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
         query_result.has_more |= self.has_more;
 
         let cursor = self.args.next_cursor(&query_result);
-        match reply_with_label_search_result(ctx, query_result, hints.include_meta, cursor) {
+        match reply_with_label_search_result(
+            ctx.context(),
+            query_result,
+            hints.include_meta,
+            cursor,
+        ) {
             Ok(_) => Status::Ok,
             Err(_e) => Status::Err,
         }
