@@ -13,9 +13,9 @@
 //! deferral is saving, so a write through these entry points flushes it.
 
 use super::BlockChunk;
+use crate::common::logging::log_warning;
 use crate::common::rdb::RdbSerializable;
 use crate::common::{SAMPLE_SIZE, Sample, Timestamp};
-use crate::common::logging::log_warning;
 use crate::error::TsdbResult;
 use crate::iterators::SampleIter;
 use crate::series::chunks::block::types::{DoubleCodec, TimestampCodec};

@@ -1296,7 +1296,6 @@ where
     }
 }
 
-
 /// Requires non-negative, strictly increasing timestamps.
 fn check_ascending(timestamps: impl Iterator<Item = Timestamp>) -> Result<(), String> {
     let mut prev: Option<Timestamp> = None;
