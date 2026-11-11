@@ -2,7 +2,9 @@ use super::{SampleAddResult, SampleDuplicatePolicy, TimeSeriesOptions};
 use crate::common::logging::log_warning;
 use crate::common::metrics::WarningLimit;
 use crate::common::rounding::RoundingStrategy;
-use crate::common::threads::{IntoParRayon, ParMutRayon, ParRayon, request_par_threads};
+use crate::common::threads::{
+    IntoParRayon, ParMutRayon, ParRayon, on_pool_worker, request_par_threads,
+};
 use crate::common::time::current_time_millis;
 use crate::common::{Sample, Timestamp};
 use crate::config::DEFAULT_CHUNK_SIZE_BYTES;
@@ -971,8 +973,7 @@ impl TimeSeries {
     }
 
     /// Copy the chunks `[start, end]` touches, for decoding after this series
-    /// is no longer borrowed. See [`RangeSnapshot`]. Ported from the promql
-    /// branch (9c845860e) for the deferred TS.MRANGE experiment.
+    /// is no longer borrowed. See [`RangeSnapshot`].
     pub fn snapshot_range(&self, start: Timestamp, end: Timestamp) -> RangeSnapshot {
         self.snapshot_range_keeping(start, end, SnapshotKeep::All)
     }
@@ -986,19 +987,11 @@ impl TimeSeries {
         end: Timestamp,
         keep: SnapshotKeep,
     ) -> RangeSnapshot {
-        let start = start.max(self.get_min_timestamp());
-        let chunks = if start > end || self.is_empty() || !self.overlaps(start, end) {
-            Vec::new()
-        } else {
-            match self.get_chunk_index_bounds(start, end) {
-                Some((first, last)) => keep.trim(&self.chunks[first..=last], start, end).to_vec(),
-                None => Vec::new(),
-            }
-        };
+        let (start, chunks) = self.range_chunks(start, end);
         RangeSnapshot {
             start,
             end,
-            chunks,
+            chunks: keep.trim(chunks, start, end).to_vec(),
             series_extent: (!self.is_empty())
                 .then(|| (self.first_timestamp, self.last_timestamp())),
             series_total_samples: self.total_samples,
@@ -1091,17 +1084,6 @@ impl TimeSeries {
             series_total_samples: self.total_samples,
             floor,
             whole: true,
-        }
-    }
-
-    /// Copy the chunks `[start, end]` touches, for decoding after this series
-    /// is no longer borrowed. See [`RangeSnapshot`].
-    pub fn snapshot_range(&self, start: Timestamp, end: Timestamp) -> RangeSnapshot {
-        let (start, chunks) = self.range_chunks(start, end);
-        RangeSnapshot {
-            start,
-            end,
-            chunks: chunks.to_vec(),
         }
     }
 
@@ -1785,74 +1767,9 @@ pub(super) fn find_last_ge_index(chunks: &[TimeSeriesChunk], ts: Timestamp) -> (
     }
 }
 
-/// Sample-equivalents a chunk split is worth in the dispatch decision: both
-/// halves are re-encoded, so it is roughly one chunk's worth of samples.
-const SPLIT_WORK: usize = 2048;
-
 /// Below this many chunks, `get_range` decodes on the calling thread even
 /// when it is free to fan out.
 const PARALLEL_RANGE_MIN_CHUNKS: usize = 4;
-
-/// The compressed chunks a range read needs, copied out of a series so they
-/// can be decoded after the series — and the module lock guarding it — are
-/// released.
-///
-/// A chunk is a few KB of compressed bytes; its decoded samples are several
-/// times that. Copying chunks under the lock and decoding outside it turns a
-/// lock hold proportional to the decode into one proportional to the memcpy.
-/// Only the chunks overlapping the range are copied.
-pub struct RangeSnapshot {
-    /// Already clamped to the series' retention floor, as `range_iter` would.
-    start: Timestamp,
-    end: Timestamp,
-    chunks: Vec<TimeSeriesChunk>,
-}
-
-impl RangeSnapshot {
-    /// Whether no chunk overlaps the range: the series has nothing in it to decode.
-    pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
-    }
-
-    /// What taking this snapshot copied: each chunk's encoded bytes plus its
-    /// own struct, a stand-in for the allocation the copy made for it.
-    pub fn copied_bytes(&self) -> usize {
-        chunk_copy_bytes(&self.chunks)
-    }
-
-    /// A lower bound on the samples [`Self::get_range`] yields, without
-    /// decoding: those of the chunks lying wholly inside `[start, end]`. A
-    /// boundary chunk counts nothing, since any of its samples may fall
-    /// outside, so a read can be refused on this count but never wrongly.
-    pub fn min_samples(&self) -> usize {
-        self.chunks
-            .iter()
-            .filter(|c| c.first_timestamp() >= self.start && c.last_timestamp() <= self.end)
-            .map(|c| c.len())
-            .sum()
-    }
-
-    /// The decoded samples in `[start, end]`, ascending. Equivalent to
-    /// [`TimeSeries::get_range`] over the same range at snapshot time.
-    pub fn get_range(&self) -> Vec<Sample> {
-        let capacity = self
-            .chunks
-            .iter()
-            .map(|chunk| estimate_range_len(chunk, self.start, self.end))
-            .sum();
-        let mut samples = Vec::with_capacity(capacity);
-        samples.extend(self.range_iter());
-        samples
-    }
-
-    /// The samples in `[start, end]`, ascending, decoded on demand. Equivalent
-    /// to [`TimeSeries::range_iter`] over the same range at snapshot time.
-    pub fn range_iter(&self) -> impl Iterator<Item = Sample> + '_ {
-        self.chunks
-            .iter()
-            .flat_map(|chunk| chunk.range_iter(self.start, self.end))
-    }
-}
 
 /// See [`RangeSnapshot::copied_bytes`].
 fn chunk_copy_bytes(chunks: &[TimeSeriesChunk]) -> usize {
@@ -1881,6 +1798,10 @@ fn estimate_range_len(chunk: &TimeSeriesChunk, start: Timestamp, end: Timestamp)
         .saturating_add(8)
         .min(len)
 }
+
+/// Sample-equivalents a chunk split is worth in the dispatch decision: both
+/// halves are re-encoded, so it is roughly one chunk's worth of samples.
+const SPLIT_WORK: usize = 2048;
 
 fn get_range_parallel(
     chunks: &[TimeSeriesChunk],
@@ -1927,6 +1848,50 @@ pub struct RangeSnapshot {
 }
 
 impl RangeSnapshot {
+    /// Whether no chunk overlaps the range: the series has nothing in it to decode.
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    /// What taking this snapshot copied: each chunk's encoded bytes plus its
+    /// own struct, a stand-in for the allocation the copy made for it.
+    pub fn copied_bytes(&self) -> usize {
+        chunk_copy_bytes(&self.chunks)
+    }
+
+    /// A lower bound on the samples [`Self::get_range`] yields, without
+    /// decoding: those of the chunks lying wholly inside `[start, end]`. A
+    /// boundary chunk counts nothing, since any of its samples may fall
+    /// outside, so a read can be refused on this count but never wrongly.
+    pub fn min_samples(&self) -> usize {
+        self.chunks
+            .iter()
+            .filter(|c| c.first_timestamp() >= self.start && c.last_timestamp() <= self.end)
+            .map(|c| c.len())
+            .sum()
+    }
+
+    /// The decoded samples in `[start, end]`, ascending. Equivalent to
+    /// [`TimeSeries::get_range`] over the same range at snapshot time.
+    pub fn get_range(&self) -> Vec<Sample> {
+        let capacity = self
+            .chunks
+            .iter()
+            .map(|chunk| estimate_range_len(chunk, self.start, self.end))
+            .sum();
+        let mut samples = Vec::with_capacity(capacity);
+        samples.extend(self.range_iter());
+        samples
+    }
+
+    /// The samples in `[start, end]`, ascending, decoded on demand. Equivalent
+    /// to [`TimeSeries::range_iter`] over the same range at snapshot time.
+    pub fn range_iter(&self) -> impl Iterator<Item = Sample> + '_ {
+        self.chunks
+            .iter()
+            .flat_map(|chunk| chunk.range_iter(self.start, self.end))
+    }
+
     /// The copied samples at any of `timestamps` that were visible, in or out of the window,
     /// ascending: what looking them up in the series finds, when the copy holds every chunk
     /// they fall in ([`TimeSeries::snapshot_named_chunks`]).
