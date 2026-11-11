@@ -191,11 +191,6 @@ name = "promql_engine"
 harness = false
 required-features = ["enable-system-alloc"]
 
-[[bin]]
-name = "benchmark_dataset"
-path = "tools/benchmark_dataset.rs"
-required-features = ["test-utils", "enable-system-alloc"]
-
 [[bench]]
 name = "fast_path"
 harness = false
@@ -208,6 +203,11 @@ required-features = ["bench", "enable-system-alloc"]
 name = "literal_set_filter"
 harness = false
 required-features = ["enable-system-alloc"]
+
+[[bin]]
+name = "benchmark_dataset"
+path = "tools/benchmark_dataset.rs"
+required-features = ["test-utils", "enable-system-alloc"]
 
 [features]
 default = ["min-valkey-compatibility-version-8-0"]
