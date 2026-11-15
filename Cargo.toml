@@ -41,7 +41,7 @@ min-max-heap = "1.3"
 num-traits = "0.2"
 krcf = "0.4"
 papaya = "0.2"
-pco = "1.0.3"
+pco = "=1.0.3"
 prost = "0.14"
 rand = { version = "0.10" }
 # Label search cursors (`commands::label_search_cursor`): base64url JSON. `float_roundtrip` parses
