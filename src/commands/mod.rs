@@ -42,6 +42,7 @@ pub(crate) mod fanout_codec;
 mod label_search_cursor;
 mod label_search_utils;
 mod outliers;
+mod promql_utils;
 mod ts_add;
 mod ts_addbulk;
 mod ts_alter;
