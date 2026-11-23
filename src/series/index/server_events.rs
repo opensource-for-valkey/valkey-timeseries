@@ -1,6 +1,7 @@
 //! This module subscribes to Valkey events to ensure secondary index consistency.
 //!
 use crate::common::context::{create_key_string, get_current_db, register_server_event_handler};
+use crate::common::forkless;
 use crate::common::sync::lock;
 use crate::series::index::asm::{reconcile_imports_after_load, register_asm_event_handler};
 use crate::series::index::persistence::{
@@ -21,10 +22,12 @@ use valkey_module::server_events::{
 use valkey_module::{Context, NotifyEvent, ValkeyResult, logging, raw};
 use valkey_module_macros::{loading_event_handler, persistence_event_handler};
 
-/// Logs persistence activity. Nothing here touches a slot import's state: a save that fails (a
+/// Logs persistence activity and tracks whether a forkless save is running
+/// (`common::forkless`). Nothing here touches a slot import's state: a save that fails (a
 /// BGSAVE out of disk, say) says nothing about the import.
 #[persistence_event_handler]
 fn __persistence_event_handler(ctx: &Context, persistence_event: PersistenceSubevent) {
+    forkless::on_persistence_event(ctx, persistence_event);
     match persistence_event {
         PersistenceSubevent::RdbStart => ctx.log_notice("RDB persistence started"),
         PersistenceSubevent::AofStart => ctx.log_notice("AOF persistence started"),

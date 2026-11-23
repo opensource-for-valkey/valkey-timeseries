@@ -6,6 +6,7 @@ pub mod block_on_keys;
 pub mod constants;
 pub mod context;
 pub mod encoding;
+pub mod forkless;
 pub mod hash;
 pub mod humanize;
 pub mod logging;
