@@ -187,3 +187,8 @@ use-redismodule-api = [] # We don't support this feature flag which is why it is
 test-utils = ["dep:bon", "dep:rand_distr", "dep:sha2"]
 # tools/fleet_loader: the fleet generator plus a Valkey client to load it with.
 fleet-loader = ["test-utils", "dep:redis"]
+# Declares VALKEYMODULE_OPTIONS_HANDLE_FORKLESS so Valkey 9.2+ can save without forking.
+# Experimental and NOT safe yet: writes to keys a command did not declare (compaction
+# destinations, TS.MDEL, background tasks) are not coordinated with the save. For testing
+# only (tests/test_ts_forkless_save.py).
+experimental-forkless = []

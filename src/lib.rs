@@ -162,6 +162,14 @@ fn initialize(ctx: &Context, args: &[ValkeyString]) -> Status {
     // rather than returning an error we can report.
     declare_module_options(ctx, HANDLE_IO_ERRORS);
 
+    #[cfg(feature = "experimental-forkless")]
+    {
+        declare_module_options(ctx, common::module_options::HANDLE_FORKLESS);
+        ctx.log_warning(
+            "Built with experimental-forkless: forkless saves are enabled but not yet safe",
+        );
+    }
+
     if let Err(e) = register_config(ctx, args) {
         let msg = format!("Failed to register config: {e}");
         ctx.log_warning(&msg);
