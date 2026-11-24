@@ -62,10 +62,16 @@ mod tests {
                 "{encoding}"
             );
 
-            assert_eq!(series.get_range(0, i64::MAX), samples, "{encoding}");
+            assert_eq!(
+                series.get_range(0, i64::MAX).unwrap(),
+                samples,
+                "{encoding}"
+            );
             let window = &samples[1500..=2500];
             assert_eq!(
-                series.get_range(window[0].timestamp, window[window.len() - 1].timestamp),
+                series
+                    .get_range(window[0].timestamp, window[window.len() - 1].timestamp)
+                    .unwrap(),
                 window,
                 "{encoding}"
             );
@@ -94,7 +100,9 @@ mod tests {
                 "{encoding}"
             );
             assert_eq!(
-                series.get_range(target.timestamp, target.timestamp),
+                series
+                    .get_range(target.timestamp, target.timestamp)
+                    .unwrap(),
                 [Sample::new(target.timestamp, 42.5)],
                 "{encoding}"
             );
@@ -130,8 +138,8 @@ mod tests {
             series.chunks.len()
         );
 
-        assert_eq!(series.get_range(0, i64::MAX), samples);
-        assert_eq!(series.get_range(i64::MIN, i64::MAX), samples);
+        assert_eq!(series.get_range(0, i64::MAX).unwrap(), samples);
+        assert_eq!(series.get_range(i64::MIN, i64::MAX).unwrap(), samples);
         // The same bound feeds deletion, which slices the chunk list the same way.
         assert_eq!(series.remove_range(0, i64::MAX).unwrap(), samples.len());
         assert!(series.is_empty());

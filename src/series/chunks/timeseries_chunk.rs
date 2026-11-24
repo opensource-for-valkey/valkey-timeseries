@@ -35,6 +35,8 @@ impl TimeSeriesChunk {
             TimeSeriesChunk::Uncompressed(chunk) => Ok(chunk.samples.clone()),
             TimeSeriesChunk::Gorilla(chunk) => chunk.decode_all(),
             TimeSeriesChunk::Chimp(chunk) => chunk.decode_all(),
+            TimeSeriesChunk::Pco(chunk) => chunk.decode_all(),
+            TimeSeriesChunk::Alp(chunk) => chunk.decode_all(),
         }
     }
 
