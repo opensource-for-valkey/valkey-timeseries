@@ -16,9 +16,6 @@ use valkey_module::{AclPermissions, Context, ValkeyResult, ValkeyString};
 
 use crate::common::hash::BuildNoHashHasher;
 use crate::common::threads::{BoundedExecutor, Capacity};
-use crate::series::index::postings::Postings;
-use crate::common::logging::log_warning;
-use crate::error_consts;
 use crate::series::request_types::MatchFilterOptions;
 use crate::series::{SeriesGuardMut, SeriesRef, TimeSeries, try_get_timeseries_mut};
 pub use batched_querier::*;
@@ -363,59 +360,4 @@ pub fn mark_series_for_removal(ctx: &Context, id: SeriesRef) {
     // mark the id for removal, signal to src_series to remove it
     let index = get_timeseries_index(ctx);
     index.mark_id_as_stale(id);
-}
-
-const BITMAP_SERIALIZATION_VERSION: u8 = 1;
-pub fn serialize_bitmap(bitmap: &PostingsBitmap) -> Vec<u8> {
-    let serialization_size = bitmap.get_serialized_size_in_bytes::<Portable>();
-    let mut buffer = Vec::with_capacity(1 + serialization_size);
-    buffer.push(BITMAP_SERIALIZATION_VERSION);
-    let _ = bitmap.serialize_into_vec::<Portable>(&mut buffer);
-    buffer
-}
-
-/// The bitmap [`serialize_bitmap`] wrote. An empty buffer is an empty bitmap: a protobuf field
-/// left unset decodes to one. Anything else unreadable is an error, because treating it as empty
-/// would silently undercount whatever the bitmap holds.
-pub fn deserialize_bitmap(bitmap: &[u8]) -> ValkeyResult<PostingsBitmap> {
-    let Some((&version, serialized)) = bitmap.split_first() else {
-        return Ok(PostingsBitmap::default());
-    };
-    if version != BITMAP_SERIALIZATION_VERSION {
-        return Err(ValkeyError::String(format!(
-            "TSDB: unsupported postings bitmap serialization version: {version}"
-        )));
-    }
-    PostingsBitmap::try_deserialize::<Portable>(serialized)
-        .ok_or(ValkeyError::Str(error_consts::INVALID_POSTINGS_BITMAP))
-}
-
-#[cfg(test)]
-mod bitmap_serialization_tests {
-    use super::*;
-
-    #[test]
-    fn a_bitmap_round_trips() {
-        let bitmap = PostingsBitmap::of(&[1, 2, 1 << 40]);
-        assert_eq!(
-            deserialize_bitmap(&serialize_bitmap(&bitmap)).unwrap(),
-            bitmap
-        );
-    }
-
-    #[test]
-    fn an_empty_buffer_is_an_empty_bitmap() {
-        assert_eq!(deserialize_bitmap(&[]).unwrap(), PostingsBitmap::default());
-    }
-
-    #[test]
-    fn an_unreadable_bitmap_is_an_error() {
-        let mut other_version = serialize_bitmap(&PostingsBitmap::of(&[1]));
-        other_version[0] = BITMAP_SERIALIZATION_VERSION + 1;
-        assert!(deserialize_bitmap(&other_version).is_err());
-
-        let truncated = serialize_bitmap(&PostingsBitmap::of(&[1, 2, 3]));
-        assert!(deserialize_bitmap(&truncated[..truncated.len() - 1]).is_err());
-        assert!(deserialize_bitmap(&[BITMAP_SERIALIZATION_VERSION, 0xFF, 0xFF]).is_err());
-    }
 }
