@@ -355,6 +355,24 @@ where
         Ok(self.iter()?.collect())
     }
 
+    /// Every stored sample, in order, or an error. The column iterators end early rather
+    /// than fail mid-stream, so a short read is detected against [`Self::len`]: rewrites
+    /// (see `merge_by_capacity`) must not proceed on a partial read.
+    pub(crate) fn decode_all(&self) -> TsdbResult<Vec<Sample>> {
+        let expected = self.len();
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(expected).map_err(|e| {
+            TsdbError::DecodingError(format!(
+                "cannot reserve {expected} samples for a block chunk: {e}"
+            ))
+        })?;
+        samples.extend(self.iter()?);
+        if samples.len() != expected {
+            return Err(TsdbError::ChunkDecoding);
+        }
+        Ok(samples)
+    }
+
     fn compressed_iter(&self) -> TsdbResult<impl Iterator<Item = Sample> + '_> {
         // Both columns stream. Nothing here decodes ahead of what the caller pulls, so a
         // reader that wants the first few samples of a full chunk - a range query clipped
