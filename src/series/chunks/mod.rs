@@ -1,7 +1,7 @@
-#[cfg(test)]
-mod capacity_tests;
 mod alp;
 mod block;
+#[cfg(test)]
+mod capacity_tests;
 mod chimp;
 mod chunk;
 mod gorilla;
