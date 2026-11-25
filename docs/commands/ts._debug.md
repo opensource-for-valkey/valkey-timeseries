@@ -215,7 +215,8 @@ Atomic slot migration (Valkey 9.0+). One task, with the same lifecycle names as 
 | `optimize` | Importing | Compact the posting lists a completed slot import grew |
 
 So `asm_optimize_started_total`, `asm_optimize_completed_total`,
-`asm_optimize_skipped_inflight_total`, `asm_optimize_spawn_failures_total`, `asm_optimize_running`,
+`asm_optimize_skipped_inflight_total`, `asm_optimize_spawn_failures_total`,
+`asm_optimize_forkless_deferrals_total`, `asm_optimize_running`,
 `asm_optimize_duration_seconds` and `asm_optimize_last_completed_timestamp_seconds`. The task only
 compacts: imported series are indexed as they arrive, hidden from reads, and published on the main
 thread when the import completes. One runs at a time. An import that completes during a run counts
@@ -403,6 +404,7 @@ identity; otherwise they mean what the [`task`](#task) lifecycle names mean.
 | `index_reconciliation_completed_total` | counter | Passes that returned without a panic or shutdown abort |
 | `index_reconciliation_skipped_inflight_total` | counter | Always 0: passes are not single-flight |
 | `index_reconciliation_spawn_failures_total` | counter | Threads that could not be started; these do not count as started passes |
+| `index_reconciliation_forkless_deferrals_total` | counter | Times the repair scan found a forkless save running and waited (it checks every 100 ms) |
 | `index_reconciliation_running` | gauge | Passes executing now |
 | `index_reconciliation_duration_seconds` | histogram | Pass time, including the keyspace sweep when the digest check does not skip it |
 | `index_reconciliation_last_completed_timestamp_seconds` | gauge | Unix timestamp of the most recent completed pass, or zero before any |
@@ -508,12 +510,16 @@ Each task exposes the following names, with `<task>` replaced by its identity:
 | `task_<task>_completed_total` | counter | Runs that returned without a panic or shutdown abort; recoverable per-item errors can still occur |
 | `task_<task>_skipped_inflight_total` | counter | Attempts skipped because another run holds the single-flight guard |
 | `task_<task>_spawn_failures_total` | counter | Threads that could not be started; these do not count as started runs |
+| `task_<task>_forkless_deferrals_total` | counter | Batches put off because a forkless save was running; a run that waits counts each retry |
 | `task_<task>_running` | gauge | Task bodies executing, including time waiting for locks |
 | `task_<task>_duration_seconds` | histogram | Execution time including lock waits, panics and shutdown aborts |
 | `task_<task>_last_completed_timestamp_seconds` | gauge | Unix timestamp of the most recent normal completion, or zero before any completion |
 
 The periodic tasks skip an attempt while their previous run remains in flight; the full stale-ID
-sweep, which runs on its caller's thread, shares that guard. The generic fields are present for
+sweep, which runs on its caller's thread, shares that guard. Tasks that open series for writing
+(`retention_trim`, and the repair scan behind `index_reconciliation`) hold off while a forkless
+save runs: retention trim ends its run and resumes from the same place next tick, and the repair
+scan waits for the save to end. The generic fields are present for
 every task; fields that cannot apply (such as spawn failures for the full sweep) remain zero.
 A normal run can find nothing to do. Completion timestamps therefore show that a task is alive;
 work and pass counters show its progress. Timestamps and running gauges survive `METRICS RESET`.

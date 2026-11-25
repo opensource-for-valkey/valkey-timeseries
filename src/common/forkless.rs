@@ -63,6 +63,13 @@ pub fn on_persistence_event(ctx: &Context, subevent: PersistenceSubevent) {
     TRACKER.observe(subevent, in_fork_child, std::process::id());
 }
 
+/// Feeds an event from this process's main thread to the global tracker, for tests of code that
+/// reads [`is_forkless_save_in_progress`].
+#[cfg(test)]
+pub(crate) fn observe_for_test(subevent: PersistenceSubevent) {
+    TRACKER.observe(subevent, false, std::process::id());
+}
+
 /// The server's own report of the running background save type. Main thread only (it builds an
 /// `INFO persistence` section). `None` on servers that don't report the field (before 9.2).
 ///

@@ -29,6 +29,7 @@ use crate::series::{SeriesRef, TimeSeries};
 use std::os::raw::c_int;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use valkey_module::key::ValkeyKey;
 use valkey_module::{Context, KeysCursor, MODULE_CONTEXT, RedisModuleIO, ValkeyString, raw};
 
@@ -604,6 +605,9 @@ fn read_indexed_count(db: i32) -> u64 {
     postings.id_to_key.len() as u64
 }
 
+/// How often the repair scan checks whether a forkless save it is waiting out has ended.
+const FORKLESS_SAVE_POLL: Duration = Duration::from_millis(100);
+
 /// Post-sweep repair for a preloaded db whose digest disagreed with the loaded set. `reconcile_db`
 /// has just stale-marked every id that maps to no live key, so the index holds no phantom; what
 /// it may still lack is a loaded key the preload missed. Scan the db's keyspace and index
@@ -638,6 +642,13 @@ fn verify_and_repair_db(db: i32, loaded_count: u64, run: &TaskRun<'_>) {
         }
         // Lock per scan bucket so the main thread is not starved for the whole scan.
         let ctx = MODULE_CONTEXT.lock_gil();
+        // Indexing a key opens it for writing. During a forkless save, give the GIL back and
+        // wait for the save to end; the cursor keeps its place.
+        if run.defer_for_forkless_save() {
+            drop(ctx);
+            std::thread::sleep(FORKLESS_SAVE_POLL);
+            continue;
+        }
         let save_db = get_current_db(&ctx);
         set_current_db(&ctx, db);
         more = cursor.scan(&ctx, &scan_callback);

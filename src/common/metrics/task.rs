@@ -18,6 +18,9 @@ pub struct TaskMetrics {
     completed: AtomicU64,
     pub skipped_inflight: AtomicU64,
     pub spawn_failures: AtomicU64,
+    /// Batch attempts put off because a forkless save was in progress (see
+    /// [`TaskRun::defer_for_forkless_save`]).
+    forkless_deferrals: AtomicU64,
     running: AtomicU64,
     last_completed: AtomicU64,
     duration: LazyLock<BucketHistogram>,
@@ -32,6 +35,7 @@ impl TaskMetrics {
             completed: AtomicU64::new(0),
             skipped_inflight: AtomicU64::new(0),
             spawn_failures: AtomicU64::new(0),
+            forkless_deferrals: AtomicU64::new(0),
             running: AtomicU64::new(0),
             last_completed: AtomicU64::new(0),
             duration: duration_histogram(),
@@ -63,6 +67,27 @@ impl TaskRun<'_> {
     pub fn check_shutdown(&self) -> bool {
         if crate::is_shutting_down() {
             self.aborted.set(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether a batch that opens keys for writing must wait because a forkless save is running.
+    /// Call it while holding the GIL, after taking it for the batch. A forkless save starts and
+    /// ends on the main thread, which holds the GIL while it does, so the answer can't change
+    /// before the batch gives the GIL back.
+    ///
+    /// The save thread captures keys while commands run, and a module write to a key the save
+    /// hasn't reached yet leaves that key out of the snapshot: closing a writable key marks it
+    /// modified even if nothing changed. Background tasks declare no keys, so the server can't
+    /// save them first. Waiting out the save is the only safe choice. Counted in
+    /// `<task>_forkless_deferrals_total`.
+    pub fn defer_for_forkless_save(&self) -> bool {
+        if crate::common::forkless::is_forkless_save_in_progress() {
+            self.metrics
+                .forkless_deferrals
+                .fetch_add(1, Ordering::Relaxed);
             true
         } else {
             false
@@ -155,6 +180,11 @@ pub(super) fn register_task(registry: &mut Registry<'static>, task: &'static Tas
             &task.spawn_failures,
             "Task threads that could not be started; no run was counted",
         ),
+        (
+            "forkless_deferrals",
+            &task.forkless_deferrals,
+            "Batch attempts put off because a forkless save was in progress; a task that waits counts each retry",
+        ),
     ] {
         registry.register(
             counter(task_metric_name(task, name))
@@ -246,6 +276,22 @@ mod tests {
     use crate::common::threads::{SingleFlight, spawn_task_single};
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn a_forkless_save_defers_batches_and_counts_them() {
+        use crate::common::forkless::observe_for_test;
+        use valkey_module::server_events::PersistenceSubevent::{Ended, RdbStart};
+
+        static TASK: TaskMetrics = TaskMetrics::new("forkless_test", "ts-forkless-test");
+        let run = TASK.start();
+        assert!(!run.defer_for_forkless_save());
+        observe_for_test(RdbStart);
+        assert!(run.defer_for_forkless_save());
+        assert!(run.defer_for_forkless_save());
+        observe_for_test(Ended);
+        assert!(!run.defer_for_forkless_save());
+        assert_eq!(TASK.forkless_deferrals.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn spawned_task_threads_are_named_after_the_task() {

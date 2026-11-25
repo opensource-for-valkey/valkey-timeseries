@@ -7,6 +7,8 @@ the command did *not* declare is not coordinated: closing the writable key marks
 and the iterator then skips it as if it had been created after the save started.
 
 Compaction is such a write: `TS.ADD src` declares only `src`, and the rule writes `dst`.
+Background tasks that open series for writing (retention trim) declare no keys at all, so they
+hold off until the save ends.
 
 These tests need a module built with the `experimental-forkless` feature (it declares
 `VALKEYMODULE_OPTIONS_HANDLE_FORKLESS`); without it the server falls back to a fork-based save
@@ -19,7 +21,7 @@ and the tests skip:
 (`./build.sh` exports its own `MODULE_PATH`, so it always tests the default build.)
 """
 import pytest
-from valkeytestframework.util.waiters import wait_for_equal
+from valkeytestframework.util.waiters import wait_for_equal, wait_for_true
 
 from common import SERVER_VERSION
 from valkey_timeseries_test_case import ValkeyTimeSeriesTestCaseBase, VALKEY_SERVER_PATH
@@ -33,6 +35,10 @@ SERIES = 100
 BUCKET_MS = 10
 # Per-key delay (µs) of the save, so the iterator is still running while the test writes.
 SAVE_DELAY_US = 20_000
+# Retention trim runs every 10 s. A save of TRIM_SERIES keys at this delay (16 s) outlasts a
+# tick and still has keys it hasn't reached when the tick comes.
+TRIM_SERIES = 800
+TRIM_SAVE_DELAY_US = 20_000
 
 
 class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
@@ -41,7 +47,7 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
     def setup_test(self, request):
         args = {
             "enable-debug-command": "yes",
-            "loadmodule": self.resolve_module_path(),
+            "loadmodule": f"{self.resolve_module_path()} debug-mode yes",
             "forkless-infrastructure-enabled": "yes",
             "forkless-policy": "prefer-forkless",
             "save": "",
@@ -50,10 +56,10 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
             testdir=self.testdir, server_path=VALKEY_SERVER_PATH, args=args
         )
 
-    def start_slow_forkless_save(self):
-        """Start a BGSAVE slowed to SAVE_DELAY_US per key, and skip unless it is forkless."""
+    def start_slow_forkless_save(self, delay_us=SAVE_DELAY_US):
+        """Start a BGSAVE slowed to `delay_us` per key, and skip unless it is forkless."""
         client = self.client
-        client.config_set("rdb-key-save-delay", SAVE_DELAY_US)
+        client.config_set("rdb-key-save-delay", delay_us)
         client.bgsave()
         wait_for_equal(lambda: client.info("persistence")["rdb_bgsave_in_progress"], 1)
         save_type = client.info("persistence").get("rdb_current_bgsave_type")
@@ -73,6 +79,50 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
 
     def range_of(self, key):
         return self.client.execute_command("TS.RANGE", key, "-", "+")
+
+    def task_metrics(self):
+        flat = self.client.execute_command("TS._DEBUG", "METRICS", "task")
+        return {flat[i].decode(): flat[i + 1] for i in range(0, len(flat), 2)}
+
+    def test_retention_trim_waits_for_the_save(self):
+        """Retention trim opens for writing every series with expired samples it still stores,
+        and declares none of them. Run during the save, it would leave the series the iterator
+        had not reached out of the snapshot. It defers instead, and every series is saved."""
+        client = self.client
+        keys = [f"ret:{i}" for i in range(TRIM_SERIES)]
+        pipe = client.pipeline(transaction=False)
+        for i, key in enumerate(keys):
+            pipe.execute_command("TS.CREATE", key, "RETENTION", 1000)
+            for ts in range(0, 100, 10):
+                pipe.execute_command("TS.ADD", key, ts, i)
+            # The floor moves to 50, but the write path leaves the head chunk alone until a
+            # quarter of its span has expired: samples 0..40 stay stored for the trim to drop.
+            pipe.execute_command("TS.ADD", key, 1050, i)
+        pipe.execute()
+        at_start = {key: self.range_of(key) for key in keys}
+
+        # Start the save just after a trim run, so the next one comes due ~10 s in, while the
+        # iterator still has keys it hasn't been fed (it is fed ~100 keys ahead of the save).
+        started = self.task_metrics()["task_retention_trim_started_total"]
+        wait_for_true(
+            lambda: self.task_metrics()["task_retention_trim_completed_total"] > started,
+            timeout=15,
+        )
+        deferred = self.task_metrics()["task_retention_trim_forkless_deferrals_total"]
+        self.start_slow_forkless_save(TRIM_SAVE_DELAY_US)
+        wait_for_true(
+            lambda: self.task_metrics()["task_retention_trim_forkless_deferrals_total"]
+            > deferred,
+            timeout=15,
+        )
+        assert client.info("persistence")["rdb_bgsave_in_progress"] == 1
+        self.finish_save_and_reload()
+
+        missing = [key for key in keys if not client.exists(key)]
+        assert not missing, (
+            f"{len(missing)} of {TRIM_SERIES} series missing after reload: {missing[:10]}"
+        )
+        assert {key: self.range_of(key) for key in keys} == at_start
 
     def test_declared_writes_during_the_save_are_not_in_the_snapshot(self):
         """Control: with no rules, every write is to a key the command declares. The snapshot

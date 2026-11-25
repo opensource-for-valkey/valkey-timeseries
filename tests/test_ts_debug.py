@@ -1074,7 +1074,7 @@ class TestDebugMetrics(ValkeyTimeSeriesTestCaseDebugMode):
     TASKS = ['retention_trim', 'tombstone_sweep', 'optimize_index', 'measure_index_memory']
     ASM_TASKS = ['optimize']
     TASK_FIELDS = ('started_total', 'completed_total', 'skipped_inflight_total',
-                   'spawn_failures_total', 'running', 'duration_seconds',
+                   'spawn_failures_total', 'forkless_deferrals_total', 'running', 'duration_seconds',
                    'last_completed_timestamp_seconds')
     HISTOGRAMS = {'fanout_duration_seconds'} | {
         f'task_{task}_duration_seconds' for task in TASKS
