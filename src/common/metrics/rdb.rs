@@ -22,6 +22,10 @@ pub static LOAD_SUCCESS: AtomicU64 = AtomicU64::new(0);
 /// by the parser. The index is rebuilt from the keys instead.
 pub static LOAD_FAILURE: AtomicU64 = AtomicU64::new(0);
 
+/// Forkless saves that left the index out of the RDB (see `series::index::persistence`). A
+/// forkless save runs in the server process, so a plain atomic is enough.
+pub static SAVE_FORKLESS_SKIPS: AtomicU64 = AtomicU64::new(0);
+
 /// Rules a loaded series broke and was brought back within, one per rule per series.
 pub static SERIES_REPAIRS: AtomicU64 = AtomicU64::new(0);
 /// Rules a series loaded from the server's own data still breaks, one per rule per series.
@@ -155,5 +159,10 @@ pub(super) fn register(registry: &mut Registry<'static>) {
             counter("save_failures")
                 .source(&save.failure)
                 .help("RDB saves that left the index aux field out because the index was locked, or whose write failed"),
+        )
+        .register(
+            counter("save_forkless_skips")
+                .source(&SAVE_FORKLESS_SKIPS)
+                .help("Forkless saves that left the index aux field out (the loader indexes key by key); not in rdb_saves_total"),
         );
 }

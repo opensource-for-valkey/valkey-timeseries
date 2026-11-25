@@ -487,7 +487,8 @@ pub fn is_debug_mode_enabled() -> bool {
 }
 
 /// Runtime toggle for persisting the postings index as an RDB aux field
-/// (`ts-index-persist`, default on; see docs/postings-index-persistence.md).
+/// (`ts-index-persist`, default on; see `series::index::persistence`). A
+/// forkless save never writes the payload, whatever this says.
 /// Gates both save and load: with it off, BGSAVE writes no aux payload and
 /// load discards any payload found in the RDB (the payload is still consumed
 /// to keep the RDB stream in sync) and rebuilds the index per key. Loading a

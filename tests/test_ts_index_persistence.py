@@ -373,7 +373,7 @@ class TestIndexPersistenceMetrics(ValkeyTimeSeriesTestCaseBase):
         assert set(self.rdb_info(client)) == {
             "rdb_loads_total", "rdb_load_failures_total",
             "rdb_load_repairs_total", "rdb_load_tolerated_total",
-            "rdb_saves_total", "rdb_save_failures_total",
+            "rdb_saves_total", "rdb_save_failures_total", "rdb_save_forkless_skips_total",
         }
 
     def test_bgsave_counts_the_fork_childs_save(self):

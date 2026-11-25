@@ -425,6 +425,7 @@ these counters with the server, so its saves are counted on the node that forked
 | `rdb_load_failures_total` | counter | Loads whose aux field was unreadable, of a foreign encoding version, or rejected by the parser; the index is rebuilt from the keys instead |
 | `rdb_saves_total` | counter | Saves with an aux field to write, failed ones included |
 | `rdb_save_failures_total` | counter | Saves that left the aux field out because the index was locked at fork time, or whose write failed |
+| `rdb_save_forkless_skips_total` | counter | Forkless saves (Valkey 9.2+), which leave the aux field out; the loader indexes each key as it loads. Not part of `rdb_saves_total` |
 | `rdb_load_repairs_total` | counter | Rules a loaded series broke and was repaired for, one per rule per series: empty chunks dropped, chunks out of order (but disjoint) sorted, an oversized chunk split, a chunk budget, `CHUNK_SIZE`, retention or rounding digits clamped, rounding to zero significant digits dropped, an `IGNORE` time window clamped or an `IGNORE` with an unparseable value window reset, a stray chunk encoding re-encoded or the series' encoding taken from its chunks, compaction state without an open bucket cleared or a bucket off its grid marked for rebuild |
 | `rdb_load_tolerated_total` | counter | Rules a series loaded from the server's own RDB, AOF or full sync still breaks, one per rule per series: negative timestamps, overlapping chunks, a chunk of another encoding kept because its stream does not decode fully. `RESTORE` and slot imports refuse these instead |
 
@@ -434,7 +435,8 @@ should not have, and a tolerated rule means the series still holds it.
 
 Successful loads are `rdb_loads_total - rdb_load_failures_total`, and likewise for saves. Neither
 load counter moves when `ts-index-persist` is off and the payload is discarded, and neither
-save counter moves for a save with nothing to write (persistence off, or no series). A failed load
+save counter moves for a save with nothing to write (persistence off, or no series) or for a
+forkless save, which `rdb_save_forkless_skips_total` counts instead. A failed load
 of a foreign encoding fails the whole RDB load; every other failure falls back to rebuilding the
 index from the keys.
 

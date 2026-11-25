@@ -39,6 +39,10 @@ SAVE_DELAY_US = 20_000
 # tick and still has keys it hasn't reached when the tick comes.
 TRIM_SERIES = 800
 TRIM_SAVE_DELAY_US = 20_000
+# A full sync of SYNC_SERIES keys at this delay (4 s) has most keys past the feed window while
+# the test relabels them.
+SYNC_SERIES = 800
+SYNC_SAVE_DELAY_US = 5_000
 
 
 class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
@@ -123,6 +127,86 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
             f"{len(missing)} of {TRIM_SERIES} series missing after reload: {missing[:10]}"
         )
         assert {key: self.range_of(key) for key in keys} == at_start
+
+    def rdb_info(self):
+        parsed = self.client.execute_command("INFO", "ts_rdb")
+        return {name.removeprefix("ts_"): int(value) for name, value in parsed.items()}
+
+    def test_the_index_is_left_out_and_rebuilt_from_the_keys(self):
+        """A forkless save writes no index aux field: `aux_save` runs on the main thread, where
+        the server wants only limited data. The reload indexes each series as it loads."""
+        client = self.client
+        for i in range(SERIES):
+            client.execute_command(
+                "TS.CREATE", f"idx:{i}", "LABELS", "group", i % 3, "id", i
+            )
+        before = self.rdb_info()
+
+        self.start_slow_forkless_save()
+        self.finish_save_and_reload()
+
+        after = self.rdb_info()
+        assert after["rdb_save_forkless_skips_total"] == before["rdb_save_forkless_skips_total"] + 1
+        assert after["rdb_saves_total"] == before["rdb_saves_total"]
+        # No aux field in the RDB, so the load had none to read.
+        assert after["rdb_loads_total"] == before["rdb_loads_total"]
+        for group in range(3):
+            expected = {f"idx:{i}".encode() for i in range(SERIES) if i % 3 == group}
+            found = client.execute_command("TS.QUERYINDEX", f"group={group}")
+            assert set(found) == expected
+        assert client.execute_command("TS.CARD") == SERIES
+
+    def test_a_full_sync_indexes_the_labels_each_series_arrives_with(self):
+        """A diskless full sync sends each key as it is when the iterator reaches it, so an
+        index written at the start would be stale for any series relabelled before it is sent.
+        The replica installed such an index and skipped indexing the keys it covered: the
+        relabelled series stayed under their old labels. With no aux field, each series is
+        indexed with the labels it arrives with."""
+        client = self.client
+        keys = [f"lbl:{i}" for i in range(SYNC_SERIES)]
+        pipe = client.pipeline(transaction=False)
+        for key in keys:
+            pipe.execute_command("TS.CREATE", key, "LABELS", "color", "red")
+        pipe.execute()
+        client.config_set("repl-diskless-sync", "yes")
+        client.config_set("repl-diskless-sync-delay", 0)
+        client.config_set("rdb-key-save-delay", SYNC_SAVE_DELAY_US)
+
+        replica, replica_client = self.create_server(
+            testdir=self.testdir,
+            server_path=VALKEY_SERVER_PATH,
+            args={
+                "loadmodule": f"{self.resolve_module_path()} debug-mode yes",
+                "forkless-infrastructure-enabled": "yes",
+                "forkless-policy": "prefer-forkless",
+                "save": "",
+                "dbfilename": "replica.rdb",
+            },
+        )
+        replica_client.execute_command("REPLICAOF", self.server.bind_ip, self.server.port)
+        wait_for_equal(lambda: client.info("persistence")["rdb_bgsave_in_progress"], 1)
+        save_type = client.info("persistence").get("rdb_current_bgsave_type")
+        if save_type != "forkless":
+            pytest.skip(f"full sync ran as {save_type!r}")
+
+        # Most keys are past the iterator's feed window, so the server neither saves them first
+        # nor forwards the ALTER: they arrive later, relabelled.
+        pipe = client.pipeline(transaction=False)
+        for key in keys:
+            pipe.execute_command("TS.ALTER", key, "LABELS", "color", "blue")
+        pipe.execute()
+        client.config_set("rdb-key-save-delay", 0)
+        wait_for_equal(
+            lambda: replica_client.info("replication")["master_link_status"], "up", timeout=30
+        )
+        client.execute_command("WAIT", 1, 10_000)
+
+        still_red = replica_client.execute_command("TS.QUERYINDEX", "color=red")
+        assert not still_red, (
+            f"{len(still_red)} of {SYNC_SERIES} series indexed under their old labels"
+        )
+        blue = replica_client.execute_command("TS.QUERYINDEX", "color=blue")
+        assert set(blue) == {key.encode() for key in keys}
 
     def test_declared_writes_during_the_save_are_not_in_the_snapshot(self):
         """Control: with no rules, every write is to a key the command declares. The snapshot

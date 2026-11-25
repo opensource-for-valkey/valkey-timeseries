@@ -145,10 +145,11 @@ unsafe extern "C" fn rdb_load(rdb: *mut RedisModuleIO, enc_ver: c_int) -> *mut c
     }
 }
 
-/// Persists the postings index as an RDB aux field (`AUX_BEFORE_RDB`). Runs in the BGSAVE fork
-/// child, so all locking inside is non-blocking; on contention nothing is written and the loader
-/// falls back to the per-key rebuild. Registered as `aux_save2`, so writing nothing omits the aux
-/// field from the RDB entirely.
+/// Persists the postings index as an RDB aux field (`AUX_BEFORE_RDB`). In a fork save this runs
+/// in the fork child, so all locking inside is non-blocking; on contention nothing is written and
+/// the loader falls back to the per-key rebuild. A forkless save (main thread, Valkey 9.2+)
+/// writes nothing either. Registered as `aux_save2`, so writing nothing omits the aux field from
+/// the RDB entirely.
 unsafe extern "C" fn aux_save(rdb: *mut RedisModuleIO, when: c_int) {
     if when != REDISMODULE_AUX_BEFORE_RDB as c_int {
         return;
