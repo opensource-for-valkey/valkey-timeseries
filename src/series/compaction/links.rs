@@ -1,14 +1,22 @@
 use super::{CompactionRule, rebuild_open_bucket_as_of};
 use crate::aggregators::AggregationHandler;
 use crate::common::Sample;
-use crate::common::context::create_key_string;
+use crate::common::context::{create_key_string, get_current_db, set_current_db};
+use crate::common::forkless::{is_forkless_save_in_progress, is_in_use_reply};
+use crate::common::logging::log_warning;
+use crate::common::sync::lock;
 use crate::error_consts;
 use crate::series::index::persistence::is_loading_active;
 use crate::series::{
     SeriesLink, TimeSeries, is_key_in_use, try_get_timeseries, try_get_timeseries_mut,
 };
 use std::collections::HashSet;
-use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+use valkey_module::{
+    CallOptionsBuilder, CallResult, Context, Status, ValkeyError, ValkeyResult, ValkeyString,
+};
 
 /// The key of the series that feeds `series`, while that source still has a rule for it.
 ///
@@ -17,13 +25,14 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString};
 /// whose link still names the original's source. Like compaction itself, anything that asks
 /// whether a series has a source must check the back-link.
 pub(crate) fn live_source_key(ctx: &Context, series: &TimeSeries) -> Option<ValkeyString> {
-    let source_key = series.src_series.as_ref()?.to_key_string(ctx);
+    let db = get_current_db(ctx);
+    let source_key = source_key_of(ctx, db, series)?;
     let feeds_series = matches!(
         try_get_timeseries(ctx, &source_key, None),
         Ok(Some(source)) if source
             .rules
             .iter()
-            .any(|rule| rule.dest.points_to(&series.key))
+            .any(|rule| rule_feeds(db, rule.dest.key(), &series.key))
     );
     feeds_series.then_some(source_key)
 }
@@ -32,7 +41,8 @@ pub(crate) fn live_source_key(ctx: &Context, series: &TimeSeries) -> Option<Valk
 /// false only when its key is known to be gone, to hold another kind of value, or to name another
 /// source, the test the cascade applies before writing. Anything that cannot be told counts as
 /// live: a destination in use, and a rule whose destination is the source itself, which the
-/// caller has open.
+/// caller has open. A destination renamed during a forkless save, whose relink is still pending,
+/// is found under its new name, as the cascade finds it.
 ///
 /// A rule outlives its destination until a write next tries to open it, which an append inside
 /// the open bucket does not do. Anything that acts on a stored rule without opening its
@@ -41,19 +51,40 @@ pub(super) fn rule_may_be_live(ctx: &Context, source_key: &[u8], rule: &Compacti
     if rule.dest.points_to(source_key) {
         return true;
     }
-    match try_get_timeseries(ctx, &rule.dest.to_key_string(ctx), None) {
-        Ok(Some(dest)) => dest
-            .src_series
-            .as_ref()
-            .is_some_and(|src| src.points_to(source_key)),
+    let db = get_current_db(ctx);
+    let names_source = |dest_key: &ValkeyString| match try_get_timeseries(ctx, dest_key, None) {
+        Ok(Some(dest)) => dest.src_series.as_ref().is_some_and(|src| {
+            src.points_to(source_key) || is_pending_rename(db, src.key(), source_key)
+        }),
         Ok(None) => false,
         Err(err) => is_key_in_use(&err),
-    }
+    };
+    names_source(&rule.dest.to_key_string(ctx))
+        || pending_rename_target(db, rule.dest.key()).is_some_and(|new_key| {
+            new_key.as_ref() == source_key || names_source(&create_key_string(ctx, &new_key))
+        })
+}
+
+/// The key `series`' source link names: its new name if the source was renamed and the relink
+/// of `series` is still pending (see `defer_relinks`).
+fn source_key_of(ctx: &Context, db: i32, series: &TimeSeries) -> Option<ValkeyString> {
+    let src = series.src_series.as_ref()?;
+    Some(match pending_rename_target(db, src.key()) {
+        Some(new_key) => create_key_string(ctx, &new_key),
+        None => src.to_key_string(ctx),
+    })
+}
+
+/// Whether a rule naming `rule_dest` feeds the series under `key`: by name, or by the name it
+/// had before a rename whose relink is still pending.
+fn rule_feeds(db: i32, rule_dest: &[u8], key: &[u8]) -> bool {
+    rule_dest == key || is_pending_rename(db, rule_dest, key)
 }
 
 /// The still-open bucket of the rule that feeds `series`, a compaction destination (`LATEST`).
 pub(crate) fn get_latest_compaction_sample(ctx: &Context, series: &TimeSeries) -> Option<Sample> {
-    let parent_key = series.src_series.as_ref()?.to_key_string(ctx);
+    let db = get_current_db(ctx);
+    let parent_key = source_key_of(ctx, db, series)?;
     let Ok(Some(parent)) = try_get_timeseries(ctx, &parent_key, None) else {
         // No source series or it doesn't exist
         return None;
@@ -62,7 +93,7 @@ pub(crate) fn get_latest_compaction_sample(ctx: &Context, series: &TimeSeries) -
     let rule = parent
         .rules
         .iter()
-        .find(|rule| rule.dest.points_to(&series.key))?;
+        .find(|rule| rule_feeds(db, rule.dest.key(), &series.key))?;
     let (start, mut agg) = if rule.dirty {
         // Failed applications and load repairs leave the saved aggregator untrustworthy.
         // Rebuild a copy so LATEST is correct before the next write, without mutating state
@@ -116,31 +147,207 @@ pub(crate) fn relink_renamed_series(ctx: &Context, series: &mut TimeSeries, old_
     {
         series.src_series = None;
     }
-    // No link names the renamed series any more, so none of the partners opened below is the
-    // series the caller holds.
+    let db = get_current_db(ctx);
+    // A relink still waiting for `old_key`'s partners now has to name the newest key.
+    follow_rename_in_pending(db, old_key, new_key);
 
-    if let Some(source_link) = series.src_series.as_ref()
-        && let Ok(Some(mut source)) =
-            try_get_timeseries_mut(ctx, &source_link.to_key_string(ctx), None)
-        && source.rules.iter().any(|rule| rule.dest.points_to(old_key))
-    {
-        source.rules.retain(|rule| !rule.dest.points_to(new_key));
-        for rule in source.rules.iter_mut() {
-            if rule.dest.points_to(old_key) {
-                rule.dest = SeriesLink::from_key(new_key);
-            }
+    // No link names the renamed series any more, so none of the partners is the series the
+    // caller holds.
+    let partners: Vec<&SeriesLink> = series
+        .src_series
+        .iter()
+        .chain(series.rules.iter().map(|rule| &rule.dest))
+        .collect();
+    if partners.is_empty() {
+        return;
+    }
+    if is_forkless_save_in_progress() && defer_relinks(ctx, db, &partners, old_key, new_key) {
+        return;
+    }
+    for partner in partners {
+        if let Ok(Some(mut partner)) =
+            try_get_timeseries_mut(ctx, &partner.to_key_string(ctx), None)
+        {
+            relink_partner(&mut partner, old_key, new_key);
         }
     }
+}
 
-    for rule in series.rules.iter() {
-        if let Ok(Some(mut dest)) = try_get_timeseries_mut(ctx, &rule.dest.to_key_string(ctx), None)
-            && dest
-                .src_series
-                .as_ref()
-                .is_some_and(|src| src.points_to(old_key))
-        {
-            dest.src_series = Some(SeriesLink::from_key(new_key));
+/// Points `partner`'s links to `old_key` at `new_key`: its rule for the renamed series, if it is
+/// the source, or its source link, if it is a destination. A source's rule for whatever `new_key`
+/// held before the rename is dropped first, so it is not left with two rules for one key.
+/// Returns whether anything changed.
+pub(crate) fn relink_partner(partner: &mut TimeSeries, old_key: &[u8], new_key: &[u8]) -> bool {
+    let mut changed = false;
+    if partner
+        .rules
+        .iter()
+        .any(|rule| rule.dest.points_to(old_key))
+    {
+        partner.rules.retain(|rule| !rule.dest.points_to(new_key));
+    }
+    for rule in partner.rules.iter_mut() {
+        if rule.dest.points_to(old_key) {
+            rule.dest = SeriesLink::from_key(new_key);
+            changed = true;
         }
+    }
+    if let Some(src) = partner.src_series.as_mut()
+        && src.points_to(old_key)
+    {
+        *src = SeriesLink::from_key(new_key);
+        changed = true;
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// Relinking during a forkless save
+// ---------------------------------------------------------------------------
+//
+// RENAME declares only its own two keys, and the relink writes the partners. Written from the
+// rename event, a partner a forkless disk save hasn't reached is marked modified and left out of
+// the snapshot, and one the save holds can't be opened at all. So while a save runs, the event
+// hands the partners to a post-notification job, which relinks each through `TS._RELINK` (its
+// declared key is the partner): the server saves the partner first or replies `-INUSE`, and on
+// a full sync forwards the relink if the replica already has the partner. A partner that must
+// wait goes to `PENDING_RELINKS`, retried from a timer until the save lets it through. Until
+// then compaction resolves the old name through [`pending_rename_target`] and
+// [`is_pending_rename`], so the stale link isn't mistaken for a broken one.
+
+/// A relink a forkless save made wait: `partner`, in `db`, still names `old` instead of `new`.
+struct PendingRelink {
+    db: i32,
+    partner: Box<[u8]>,
+    old: Box<[u8]>,
+    new: Box<[u8]>,
+}
+
+static PENDING_RELINKS: Mutex<Vec<PendingRelink>> = Mutex::new(Vec::new());
+/// `PENDING_RELINKS.len()`, so the compaction path's lookups cost a load when nothing waits.
+static PENDING_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// A retry timer is armed.
+static RETRY_ARMED: AtomicBool = AtomicBool::new(false);
+
+const RELINK_COMMAND: &str = "TS._RELINK";
+const RELINK_RETRY: Duration = Duration::from_millis(5);
+
+/// The key a series renamed from `old` now has, while a partner's relink to it is pending.
+pub(crate) fn pending_rename_target(db: i32, old: &[u8]) -> Option<Box<[u8]>> {
+    if PENDING_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let pending = lock(&PENDING_RELINKS);
+    pending
+        .iter()
+        .find(|p| p.db == db && p.old.as_ref() == old)
+        .map(|p| p.new.clone())
+}
+
+/// Whether the series renamed from `old` to `new` still has a partner waiting to be relinked.
+pub(crate) fn is_pending_rename(db: i32, old: &[u8], new: &[u8]) -> bool {
+    if PENDING_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let pending = lock(&PENDING_RELINKS);
+    pending
+        .iter()
+        .any(|p| p.db == db && p.old.as_ref() == old && p.new.as_ref() == new)
+}
+
+fn follow_rename_in_pending(db: i32, old: &[u8], new: &[u8]) {
+    if PENDING_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for p in lock(&PENDING_RELINKS).iter_mut() {
+        if p.db == db && p.new.as_ref() == old {
+            p.new = new.into();
+        }
+    }
+}
+
+/// Hands the relink of `partners` to a post-notification job. Returns `false` when the server
+/// refuses the job (a read-only replica), and the caller relinks inline.
+fn defer_relinks(
+    ctx: &Context,
+    db: i32,
+    partners: &[&SeriesLink],
+    old_key: &[u8],
+    new_key: &[u8],
+) -> bool {
+    let relinks: Vec<PendingRelink> = partners
+        .iter()
+        .map(|partner| PendingRelink {
+            db,
+            partner: partner.key().into(),
+            old: old_key.into(),
+            new: new_key.into(),
+        })
+        .collect();
+    let status = ctx.add_post_notification_job(move |ctx| {
+        let waiting: Vec<PendingRelink> = relinks
+            .into_iter()
+            .filter(|relink| !relink_through_call(ctx, relink))
+            .collect();
+        if !waiting.is_empty() {
+            let mut pending = lock(&PENDING_RELINKS);
+            pending.extend(waiting);
+            PENDING_COUNT.store(pending.len(), Ordering::Release);
+            drop(pending);
+            arm_retry(ctx);
+        }
+    });
+    status == Status::Ok
+}
+
+/// Relinks one partner through [`RELINK_COMMAND`]. Returns `false` if the save still holds it.
+fn relink_through_call(ctx: &Context, relink: &PendingRelink) -> bool {
+    let options = CallOptionsBuilder::new()
+        .replicate()
+        .errors_as_replies()
+        .build();
+    let saved_db = get_current_db(ctx);
+    set_current_db(ctx, relink.db);
+    let args: [&[u8]; 3] = [&relink.partner, &relink.old, &relink.new];
+    let reply: CallResult = ctx.call_ext(RELINK_COMMAND, &options, &args);
+    set_current_db(ctx, saved_db);
+    match reply {
+        Ok(_) => true,
+        Err(err) if is_in_use_reply(err.as_bytes()) => false,
+        Err(err) => {
+            log_warning(format!(
+                "TSDB: could not relink '{}' after a rename: {err}",
+                String::from_utf8_lossy(&relink.partner)
+            ));
+            true
+        }
+    }
+}
+
+fn arm_retry(ctx: &Context) {
+    if !RETRY_ARMED.swap(true, Ordering::AcqRel) {
+        ctx.create_timer(RELINK_RETRY, retry_pending_relinks, ());
+    }
+}
+
+/// Timer callback: retries every pending relink, and re-arms while any still waits. Runs as a
+/// top-level call, so each relink goes through the server's checks like a client command.
+fn retry_pending_relinks(ctx: &Context, (): ()) {
+    RETRY_ARMED.store(false, Ordering::Release);
+    let relinks = std::mem::take(&mut *lock(&PENDING_RELINKS));
+    let waiting: Vec<PendingRelink> = relinks
+        .into_iter()
+        .filter(|relink| !relink_through_call(ctx, relink))
+        .collect();
+    let mut pending = lock(&PENDING_RELINKS);
+    // Relinks deferred while this ran were appended behind the ones that still wait.
+    let added = std::mem::replace(&mut *pending, waiting);
+    pending.extend(added);
+    PENDING_COUNT.store(pending.len(), Ordering::Release);
+    let more = !pending.is_empty();
+    drop(pending);
+    if more {
+        arm_retry(ctx);
     }
 }
 
@@ -455,7 +662,74 @@ fn chain_above(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aggregators::{AggregationType, Aggregator};
+    use crate::series::compaction::CompactionRule;
     use std::collections::HashMap;
+
+    fn rule_to(dest: &str) -> CompactionRule {
+        CompactionRule {
+            dest: SeriesLink::from_key(dest.as_bytes()),
+            aggregator: Aggregator::try_from(AggregationType::Sum).unwrap(),
+            bucket_duration: 10,
+            align_timestamp: 0,
+            bucket_start: None,
+            has_samples: false,
+            dirty: false,
+        }
+    }
+
+    #[test]
+    fn a_partner_is_relinked_on_whichever_side_names_the_old_key() {
+        let mut source = TimeSeries::new();
+        source.rules = vec![rule_to("old"), rule_to("other")];
+        assert!(relink_partner(&mut source, b"old", b"new"));
+        let dests: Vec<&[u8]> = source.rules.iter().map(|r| r.dest.key()).collect();
+        assert_eq!(dests, [b"new".as_slice(), b"other".as_slice()]);
+
+        let mut dest = TimeSeries::new();
+        dest.src_series = Some(SeriesLink::from_key(b"old"));
+        assert!(relink_partner(&mut dest, b"old", b"new"));
+        assert!(dest.src_series.as_ref().unwrap().points_to(b"new"));
+        // Already relinked (a replica that relinked from its own rename event): nothing to do.
+        assert!(!relink_partner(&mut dest, b"old", b"new"));
+    }
+
+    #[test]
+    fn a_pending_relink_resolves_the_old_name_and_follows_later_renames() {
+        let relink = |old: &[u8], new: &[u8]| PendingRelink {
+            db: 3,
+            partner: b"partner".as_slice().into(),
+            old: old.into(),
+            new: new.into(),
+        };
+        {
+            let mut pending = lock(&PENDING_RELINKS);
+            pending.push(relink(b"a", b"b"));
+            PENDING_COUNT.store(pending.len(), Ordering::Release);
+        }
+        assert_eq!(
+            pending_rename_target(3, b"a").as_deref(),
+            Some(b"b".as_slice())
+        );
+        assert_eq!(pending_rename_target(4, b"a"), None);
+        assert!(is_pending_rename(3, b"a", b"b"));
+        assert!(!is_pending_rename(3, b"b", b"a"));
+
+        // `RENAME b c` before the relink ran: the partner must end up naming `c`.
+        follow_rename_in_pending(3, b"b", b"c");
+        assert_eq!(
+            pending_rename_target(3, b"a").as_deref(),
+            Some(b"c".as_slice())
+        );
+        assert!(is_pending_rename(3, b"a", b"c"));
+        assert!(!is_pending_rename(3, b"a", b"b"));
+
+        let mut pending = lock(&PENDING_RELINKS);
+        pending.clear();
+        PENDING_COUNT.store(0, Ordering::Release);
+        drop(pending);
+        assert_eq!(pending_rename_target(3, b"a"), None);
+    }
 
     /// A rule graph from `source -> dest` edges, every key with a live back-link to its source.
     fn graph(edges: &[(String, String)]) -> HashMap<Vec<u8>, RuleNode> {

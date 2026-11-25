@@ -51,6 +51,9 @@ SYNC_SAVE_DELAY_US = 5_000
 # TS.MDEL queues every key it writes at once, and the save writes them at its per-key delay.
 MDEL_SERIES = 300
 MDEL_SAVE_DELAY_US = 2_000
+# Renames during the save: enough pairs that most partners are past the feed window.
+RENAME_SERIES = 300
+RENAME_SAVE_DELAY_US = 5_000
 
 
 def retrying(command, *args, client, timeout=30):
@@ -380,3 +383,90 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
             if replica_client.execute_command("TS.RANGE", key, "-", "+") != self.range_of(key)
         ]
         assert not differ, f"{len(differ)} of {len(keys)} series differ on the replica: {differ[:10]}"
+
+    def info(self, key, client=None):
+        reply = (client or self.client).execute_command("TS.INFO", key)
+        return {reply[i].decode(): reply[i + 1] for i in range(0, len(reply), 2)}
+
+    def create_rule_pairs(self, prefix, count):
+        """`count` sources `{prefix}src:i`, each with a SUM rule into `{prefix}dst:i` holding the
+        closed buckets 0 and 10."""
+        pipe = self.client.pipeline(transaction=False)
+        for i in range(count):
+            pipe.execute_command("TS.CREATE", f"{prefix}src:{i}")
+            pipe.execute_command("TS.CREATE", f"{prefix}dst:{i}")
+            pipe.execute_command(
+                "TS.CREATERULE", f"{prefix}src:{i}", f"{prefix}dst:{i}", "AGGREGATION", "SUM",
+                BUCKET_MS,
+            )
+            for ts in (0, BUCKET_MS, 2 * BUCKET_MS):
+                pipe.execute_command("TS.ADD", f"{prefix}src:{i}", ts, 1)
+        pipe.execute()
+
+    def assert_renamed_pairs_compact(self, prefix, count, client=None):
+        """Every renamed source `{prefix}new:i` is linked both ways with `{prefix}dst:i`."""
+        client = client or self.client
+        for i in range(count):
+            assert self.info(f"{prefix}dst:{i}", client)["sourceKey"] == f"{prefix}new:{i}".encode()
+            rules = self.info(f"{prefix}new:{i}", client)["rules"]
+            assert [rule[0] for rule in rules] == [f"{prefix}dst:{i}".encode()]
+
+    def test_a_rename_during_the_save_relinks_without_dropping_partners(self):
+        """RENAME relinks the renamed series' partners, which it doesn't declare. During the save
+        the relink waits until the save has each partner: the snapshot keeps every key as it was
+        at the start, and once the save ends the links name the new key and compaction works."""
+        client = self.client
+        self.create_rule_pairs("r", RENAME_SERIES)
+        keys = [f"r{side}:{i}" for i in range(RENAME_SERIES) for side in ("src", "dst")]
+        at_start = {key: self.range_of(key) for key in keys}
+
+        self.start_slow_forkless_save(RENAME_SAVE_DELAY_US)
+        for i in range(RENAME_SERIES):
+            client.execute_command("RENAME", f"rsrc:{i}", f"rnew:{i}")
+        client.config_set("rdb-key-save-delay", 0)
+        self.server.wait_for_save_done()
+
+        wait_for_true(
+            lambda: self.info(f"rdst:{RENAME_SERIES - 1}")["sourceKey"]
+            == f"rnew:{RENAME_SERIES - 1}".encode()
+        )
+        self.assert_renamed_pairs_compact("r", RENAME_SERIES)
+        for i in range(RENAME_SERIES):
+            client.execute_command("TS.ADD", f"rnew:{i}", 3 * BUCKET_MS, 1)
+        short = [i for i in range(RENAME_SERIES) if self.range_of(f"rdst:{i}")[-1][0] != 2 * BUCKET_MS]
+        assert not short, f"{len(short)} of {RENAME_SERIES} destinations lack bucket 20"
+
+        client.execute_command("DEBUG", "RELOAD", "NOSAVE")
+        missing = [key for key in keys if not client.exists(key)]
+        assert not missing, f"{len(missing)} of {len(keys)} keys missing after reload: {missing[:10]}"
+        assert {key: self.range_of(key) for key in keys} == at_start
+        for i in range(RENAME_SERIES):
+            assert self.info(f"rdst:{i}")["sourceKey"] == f"rsrc:{i}".encode()
+
+    def test_a_rename_during_a_full_sync_relinks_on_the_replica(self):
+        """During a full sync, every destination ends up naming the renamed source on both
+        sides. The primary relinks a destination the save holds only once it's sent; the
+        replica relinks what it has from its own rename event, and `TS._RELINK` is replicated in
+        case it has a partner the forwarded RENAME didn't reach. Half the renames go onto
+        existing keys, half onto new names."""
+        client = self.client
+        self.create_rule_pairs("f", SYNC_SERIES)
+        for i in range(0, SYNC_SERIES, 2):
+            client.execute_command("SET", f"fnew:{i}", "placeholder")
+        replica_client = self.start_slow_full_sync()
+        for i in range(SYNC_SERIES):
+            client.execute_command("RENAME", f"fsrc:{i}", f"fnew:{i}")
+        self.finish_full_sync(replica_client)
+        wait_for_true(
+            lambda: self.info(f"fdst:{SYNC_SERIES - 1}")["sourceKey"]
+            == f"fnew:{SYNC_SERIES - 1}".encode()
+        )
+        assert client.execute_command("WAIT", 1, 10_000) == 1
+
+        self.assert_renamed_pairs_compact("f", SYNC_SERIES)
+        stale = [
+            i for i in range(SYNC_SERIES)
+            if self.info(f"fdst:{i}", replica_client)["sourceKey"] != f"fnew:{i}".encode()
+        ]
+        assert not stale, f"{len(stale)} of {SYNC_SERIES} replica destinations name the old source"
+

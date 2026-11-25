@@ -45,6 +45,7 @@ pub use links::{
 pub(crate) use links::{
     batch_feeds_itself, get_latest_compaction_sample, live_source_key, relink_renamed_series,
 };
+pub(crate) use links::{pending_rename_target, relink_partner};
 pub(crate) use write_order::BatchOrder;
 
 /// Inline capacity of the per-pass buffers that hold one entry per rule: a source may have

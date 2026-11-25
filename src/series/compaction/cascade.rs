@@ -1,10 +1,11 @@
 use super::engine::{CompactionContext, CompactionOp, apply_op, feed_open_bucket, is_all_appends};
+use super::links::{is_pending_rename, pending_rename_target};
 use super::{
     COMPACTION_FAILURES, COMPACTION_STATE_REBUILDS, CompactionRule, TEMP_VEC_LEN,
     rebuild_open_bucket_as_of,
 };
 use crate::common::block_on_keys::signal_timeseries_ready;
-use crate::common::context::notify_keyspace_event;
+use crate::common::context::{create_key_string, get_current_db, notify_keyspace_event};
 use crate::common::logging::log_warning;
 use crate::common::threads::ParMutRayon;
 use crate::common::{Sample, Timestamp};
@@ -793,7 +794,30 @@ fn resolve_destination<'a>(
         return Resolved::Stale;
     }
 
-    let dest_key = rule.dest.to_key_string(ctx);
+    let db = get_current_db(ctx);
+    let resolved = open_destination(ctx, db, source_key, rule.dest.to_key_string(ctx));
+    if !matches!(resolved, Resolved::Stale) {
+        return resolved;
+    }
+    // The destination was renamed during a forkless save, which is holding back the relink of
+    // this rule (see `links::defer_relinks`): the rule still names the old key.
+    if let Some(new_key) = pending_rename_target(db, dest_bytes) {
+        if new_key.as_ref() == source_key || visited.contains(&new_key) {
+            return Resolved::Skip;
+        }
+        return open_destination(ctx, db, source_key, create_key_string(ctx, &new_key));
+    }
+    resolved
+}
+
+/// Opens `dest_key` as the destination of the series under `source_key`, checking that it
+/// names that series as its source (or its old name, while a relink after a rename is pending).
+fn open_destination<'a>(
+    ctx: &'a Context,
+    db: i32,
+    source_key: &[u8],
+    dest_key: ValkeyString,
+) -> Resolved<'a> {
     let dest = match try_get_timeseries_mut(ctx, &dest_key, None) {
         Ok(Some(dest)) => dest,
         Err(err) if is_key_in_use(&err) => {
@@ -806,10 +830,9 @@ fn resolve_destination<'a>(
             return Resolved::Stale;
         }
     };
-    let links_back = dest
-        .src_series
-        .as_ref()
-        .is_some_and(|src| src.points_to(source_key));
+    let links_back = dest.src_series.as_ref().is_some_and(|src| {
+        src.points_to(source_key) || is_pending_rename(db, src.key(), source_key)
+    });
     if !links_back {
         ctx.log_verbose("Compaction destination no longer names this series as its source");
         return Resolved::Stale;

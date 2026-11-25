@@ -166,7 +166,7 @@ fn expedite(ctx: &Context, keys: &[ValkeyString]) -> ValkeyResult<bool> {
 
 /// `ValkeyModule_Call`'s reply when a key must wait for the save (`-INUSE Key is being
 /// processed`).
-fn is_in_use_reply(reply: &[u8]) -> bool {
+pub(crate) fn is_in_use_reply(reply: &[u8]) -> bool {
     let reply = reply.strip_prefix(b"-").unwrap_or(reply);
     reply.starts_with(b"INUSE")
 }

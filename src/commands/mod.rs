@@ -77,6 +77,7 @@ mod ts_querylabels;
 mod ts_querylabels_fanout_command;
 mod ts_range;
 mod ts_read;
+mod ts_relink;
 mod ts_restore;
 mod utils;
 
@@ -91,6 +92,7 @@ pub use debug::ts_debug_cmd;
 pub use ts_expedite::*;
 pub use ts_mget::*;
 pub(crate) use ts_mrange::mrange_lane_stats;
+pub use ts_relink::*;
 pub use ts_restore::*;
 
 #[cfg(test)]
