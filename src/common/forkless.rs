@@ -97,7 +97,7 @@ pub fn is_forkless_save_in_progress() -> bool {
 ///   wait, and expediting would make things worse: a queued key is held by the save, so the
 ///   write that follows would be refused and the live series would lose it. Unexpedited, the
 ///   live data is right and only the replica's own snapshot can miss a series. Hence the
-///   advice to keep `forkless-policy` at `fork` on replicas.
+///   advice to keep `forkless-policy` at `require-fork` on replicas.
 pub fn expedite_undeclared_writes(ctx: &Context, keys: &[ValkeyString]) -> ValkeyResult<()> {
     if keys.is_empty() || !is_forkless_save_in_progress() {
         return Ok(());
@@ -182,7 +182,7 @@ pub fn on_persistence_event(ctx: &Context, subevent: PersistenceSubevent) {
              series their command doesn't name (compaction destinations, renamed series' \
              partners) are applied without coordinating with it, so this replica's snapshot \
              can miss series (rdb_forkless_replicated_unguarded_total). Set forkless-policy \
-             to fork on replicas.",
+             to require-fork on replicas.",
         );
     }
 }

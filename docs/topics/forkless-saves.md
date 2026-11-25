@@ -21,8 +21,8 @@ setting, every save falls back to a fork, and the server counts it in
 
 **On replicas:** load the module with `ts-forkless-saves yes` too. Otherwise the replica doesn't
 advertise inline replication, and the primary forks to feed its full sync
-(`forkless_fallbacks_missing_inband_repl` in the primary's `INFO debug`). But keep the replica's own `forkless-policy` at
-`fork`. See [Replicas](#replicas) for why.
+(`forkless_fallbacks_missing_inband_repl` in the primary's `INFO debug`). But keep the replica's
+own `forkless-policy` at `require-fork`. See [Replicas](#replicas) for why.
 
 On servers before 9.2 the setting has no effect.
 
@@ -67,7 +67,7 @@ own (a `BGSAVE` on the replica, or a full sync it feeds to a sub-replica), the w
 can touch series that save hasn't captured. The module applies them anyway, so the replica's
 data stays right, but its snapshot can miss a series. Each such write is counted in
 `rdb_forkless_replicated_unguarded_total`, and the module logs a warning when a forkless save
-starts on a replica. Keep `forkless-policy` at `fork` on replicas.
+starts on a replica. Keep `forkless-policy` at `require-fork` on replicas.
 
 ## Metrics
 

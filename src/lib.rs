@@ -174,7 +174,7 @@ fn initialize(ctx: &Context, args: &[ValkeyString]) -> Status {
         declare_module_options(ctx, common::module_options::HANDLE_FORKLESS);
         ctx.log_notice(
             "ts-forkless-saves: forkless saves enabled (Valkey 9.2+ with forkless-policy \
-             prefer-forkless); keep forkless-policy at fork on replicas",
+             prefer-forkless); keep forkless-policy at require-fork on replicas",
         );
     }
 

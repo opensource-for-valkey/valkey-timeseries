@@ -1204,7 +1204,7 @@ pub static CONFIGS: &[ConfigDesc] = &[
         max: None,
         // Declared as a module option during load, which the server reads only then.
         flags: ConfigurationFlags::IMMUTABLE,
-        description: "Let Valkey 9.2+ save and full-sync without forking (forkless-policy); keep forkless-policy at fork on replicas",
+        description: "Let Valkey 9.2+ save and full-sync without forking (forkless-policy); keep forkless-policy at require-fork on replicas",
         storage: ConfigStorage::Bool {
             cell: || &FORKLESS_SAVES,
         },
