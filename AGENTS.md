@@ -64,8 +64,9 @@ Valkey module (Rust crate) exposing `TS.*` commands via `valkey_module!` in `src
 
 - `src/commands/` — one `ts_<name>.rs` file per command, exporting `ts_<name>_cmd`. Almost all are
   registered via `#[valkey_module_macros::command({...})]` on the handler, picked up by
-  `register_commands`. Only `ts._debug` and `ts._restore` (internal/admin, undocumented) sit in the
-  positional `commands:` table in `src/lib.rs` instead — see Conventions below for why.
+  `register_commands`. Only `ts._debug`, `ts._restore` and `ts._expedite` (internal/admin,
+  undocumented) sit in the positional `commands:` table in `src/lib.rs` instead — see Conventions
+  below for why.
   `TS._DEBUG` (dispatcher, subcommands, and the fanout commands only it uses) lives in
   `src/commands/debug/`.
 - `src/series/` — storage, chunk encodings, compaction, background tasks, indexes, serialization.
@@ -102,8 +103,9 @@ Valkey module (Rust crate) exposing `TS.*` commands via `valkey_module!` in `src
   (`src/commands/mod.rs`). These feed a `linkme::distributed_slice` (`COMMAND_ACL_CATEGORIES`) that
   `assign_command_acl_categories` applies at load time, **aborting the module load** on an unknown
   name/category. A test (`every_annotated_command_declares_acl_categories`) pins the two counts to
-  match, so a handler missing its declaration fails `cargo test`. `ts._debug`/`ts._restore` are the
-  only exceptions — registered positionally in `valkey_module!`, which sets their categories directly.
+  match, so a handler missing its declaration fails `cargo test`. `ts._debug`/`ts._restore`/
+  `ts._expedite` are the only exceptions — registered positionally in `valkey_module!`, which sets
+  their categories directly.
 - Wire encoding for cluster fan-out is decided in exactly one place — `samples_to_chunk[_lossless]`
   in `src/series/chunks/serialization.rs` (below `WIRE_COMPRESSION_MIN_SAMPLES`=16 samples:
   uncompressed; at/above: Chimp). Don't hand-roll encoding at a call site or add a third tier —
@@ -117,7 +119,8 @@ Valkey module (Rust crate) exposing `TS.*` commands via `valkey_module!` in `src
   deliberate, record it in [COMPATIBILITY.md](COMPATIBILITY.md) and/or `tests/compat/divergences.yml`
   (behavior-kind entries need explicit PR sign-off).
 - When adding/changing a command, update `docs/COMMANDS.md`, `docs/commands/`, `docs/overview.md`,
-  and `README.md` (skip this for `TS._DEBUG`/`TS._RESTORE` — intentionally undocumented internals).
+  and `README.md` (skip this for `TS._DEBUG`/`TS._RESTORE`/`TS._EXPEDITE` — intentionally
+  undocumented internals).
 - Per-request parallel sections in command handlers enter the shared pool through the `*_rayon`
   adapters with `.num_threads(request_par_threads(items, work))` (see `series/mrange.rs`,
   `sample_merge.rs`): below the threshold a pool round trip costs more than the work. When the

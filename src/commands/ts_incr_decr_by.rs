@@ -5,7 +5,10 @@ use crate::common::block_on_keys::signal_timeseries_ready;
 use crate::common::context::notify_keyspace_event;
 use crate::common::{Sample, Timestamp};
 use crate::error_consts;
-use crate::series::{SampleAddResult, TimeSeries, create_and_store_series, try_get_timeseries_mut};
+use crate::series::{
+    SampleAddResult, TimeSeries, create_and_store_series, prepare_compaction_writes,
+    try_get_timeseries_mut,
+};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 acl_categories!(TS_INCRBY, "ts.incrby", "write timeseries");
@@ -72,6 +75,7 @@ fn incr_decr(ctx: &Context, args: Vec<ValkeyString>, is_increment: bool) -> Valk
     // No module-side ACL check: the key spec covers the key (see TS.ADD). It declares `Access` as
     // well as `Update`, as the server's own INCRBY does: the new value depends on the stored one.
     let outcome = if let Some(mut series) = try_get_timeseries_mut(ctx, &key_name, None)? {
+        prepare_compaction_writes(ctx, [&key_name], [&*series])?;
         handle_update(ctx, &mut series, &key_name, timestamp, delta, is_increment)?
     } else {
         create_series_and_update(ctx, args, timestamp, delta, is_increment)?

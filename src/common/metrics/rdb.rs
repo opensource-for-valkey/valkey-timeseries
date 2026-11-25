@@ -26,6 +26,16 @@ pub static LOAD_FAILURE: AtomicU64 = AtomicU64::new(0);
 /// forkless save runs in the server process, so a plain atomic is enough.
 pub static SAVE_FORKLESS_SKIPS: AtomicU64 = AtomicU64::new(0);
 
+/// `TS._EXPEDITE` calls made during a forkless save, one per hash slot per command (see
+/// `common::forkless::expedite_undeclared_writes`).
+pub static FORKLESS_EXPEDITES: AtomicU64 = AtomicU64::new(0);
+/// Writes refused with `TRYAGAIN` because a forkless save hadn't captured every series they
+/// would write.
+pub static FORKLESS_RETRIES: AtomicU64 = AtomicU64::new(0);
+/// Replicated writes applied while a forkless save still had some of their series queued. A
+/// replica can't refuse them; a series the save held may miss the write.
+pub static FORKLESS_REPLICATED_IN_USE: AtomicU64 = AtomicU64::new(0);
+
 /// Rules a loaded series broke and was brought back within, one per rule per series.
 pub static SERIES_REPAIRS: AtomicU64 = AtomicU64::new(0);
 /// Rules a series loaded from the server's own data still breaks, one per rule per series.
@@ -164,5 +174,20 @@ pub(super) fn register(registry: &mut Registry<'static>) {
             counter("save_forkless_skips")
                 .source(&SAVE_FORKLESS_SKIPS)
                 .help("Forkless saves that left the index aux field out (the loader indexes key by key); not in rdb_saves_total"),
+        )
+        .register(
+            counter("forkless_expedites")
+                .source(&FORKLESS_EXPEDITES)
+                .help("Calls asking a forkless save to capture the series a write touches but does not declare, one per hash slot"),
+        )
+        .register(
+            counter("forkless_retries")
+                .source(&FORKLESS_RETRIES)
+                .help("Writes refused with TRYAGAIN because a forkless save had not yet captured every series they would write"),
+        )
+        .register(
+            counter("forkless_replicated_in_use")
+                .source(&FORKLESS_REPLICATED_IN_USE)
+                .help("Replicated writes applied while a forkless save still had some of their series queued; a held series may miss the write"),
         );
 }

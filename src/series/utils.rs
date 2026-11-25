@@ -419,8 +419,10 @@ fn add_default_compactions(
             ..base_config
         };
 
-        let value_key = ValkeyKeyWritable::open(ctx.ctx, &child_key)?;
-        if !value_key.is_empty() {
+        // Checked read-only first: closing a key opened for writing marks it modified, and
+        // during a forkless save that leaves a key the save hasn't reached out of it. This key
+        // isn't one the command declares, so the server can't capture it first.
+        if !ctx.open_key(&child_key).is_null() {
             // Not ours to write into (adopting it would accept input RTS rejects). Skipped on
             // every node alike — a replica applies no policy and receives no rule for it — so
             // the nodes stay consistent; the warning is the only trace, and an operator who
@@ -432,6 +434,7 @@ fn add_default_compactions(
             ctx.log_warning(&msg);
             continue;
         }
+        let value_key = ValkeyKeyWritable::open(ctx.ctx, &child_key)?;
 
         let destination = match create_series(&child_key, options, ctx) {
             Ok(dest_series) => dest_series,

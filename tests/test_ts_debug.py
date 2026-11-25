@@ -1064,7 +1064,9 @@ class TestDebugMetrics(ValkeyTimeSeriesTestCaseDebugMode):
     SECTIONS = ['asm', 'chunk', 'clustermap', 'compaction', 'exec', 'fanout',
                 'index_reconciliation', 'rdb', 'blocked_read', 'string_interning', 'task']
     # Within a section, metrics are sorted by family name (a counter's name before `_total`).
-    RDB_METRICS = ['rdb_load_failures_total', 'rdb_load_repairs_total',
+    RDB_METRICS = ['rdb_forkless_expedites_total', 'rdb_forkless_replicated_in_use_total',
+                   'rdb_forkless_retries_total',
+                   'rdb_load_failures_total', 'rdb_load_repairs_total',
                    'rdb_load_tolerated_total', 'rdb_loads_total',
                    'rdb_save_failures_total', 'rdb_save_forkless_skips_total',
                    'rdb_saves_total']
@@ -1326,7 +1328,7 @@ class TestDebugMetrics(ValkeyTimeSeriesTestCaseDebugMode):
         # VERBOSE combines with a section filter, in either position.
         rdb = self.client.execute_command('TS._DEBUG', 'METRICS', 'verbose', 'rdb')
         assert [e[1].decode() for e in rdb] == self.RDB_METRICS
-        assert self.client.execute_command('TS._DEBUG', 'METRICS', 'rdb', 'VERBOSE')[0][1] == b'rdb_load_failures_total'
+        assert self.client.execute_command('TS._DEBUG', 'METRICS', 'rdb', 'VERBOSE')[0][1] == self.RDB_METRICS[0].encode()
 
     def test_cluster_needs_cluster_mode(self):
         # The error names the keyword that was given.

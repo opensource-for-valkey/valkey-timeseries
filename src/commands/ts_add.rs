@@ -8,7 +8,8 @@ use crate::common::context::notify_keyspace_event;
 use crate::common::{Sample, Timestamp};
 use crate::error_consts;
 use crate::series::{
-    DuplicatePolicy, SampleAddResult, TimeSeries, create_and_store_series, try_get_timeseries_mut,
+    DuplicatePolicy, SampleAddResult, TimeSeries, create_and_store_series,
+    prepare_compaction_writes, try_get_timeseries_mut,
 };
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
@@ -75,6 +76,8 @@ pub fn ts_add_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         // not even validate them on this path. ON_DUPLICATE is the exception: it is
         // a per-call override, so it must still be read (and rejected if invalid).
         let on_duplicate = parse_on_duplicate(&args)?;
+        // A series created below has no destinations that existed before this command.
+        prepare_compaction_writes(ctx, [&args[1]], [&*guard])?;
         return handle_add(
             ctx,
             &mut guard,

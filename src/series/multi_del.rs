@@ -1,14 +1,16 @@
 use crate::common::Timestamp;
 use crate::common::acl::KeyAccess;
 use crate::common::context::{create_key_string, notify_keyspace_event};
+use crate::common::forkless::{expedite_undeclared_writes, is_forkless_save_in_progress};
 use crate::common::threads::{ParMutRayon, request_par_threads};
 use crate::config::num_threads;
 use crate::error::{TsdbError, TsdbResult};
 use crate::labels::filters::SeriesSelector;
 use crate::series::index::{PostingsBitmap, read_timeseries_index, with_timeseries_postings};
 use crate::series::{
-    SeriesGuardMut, SeriesRef, TimeSeries, TimestampRange, batch_feeds_itself, is_key_in_use,
-    resync_rules_after_removal, try_get_timeseries_mut,
+    SeriesGuardMut, SeriesRef, TimeSeries, TimestampRange, batch_feeds_itself,
+    compaction_destinations, is_key_in_use, resync_rules_after_removal, try_get_timeseries,
+    try_get_timeseries_mut,
 };
 use ahash::AHashSet;
 use blart::AsBytes;
@@ -41,6 +43,7 @@ pub fn delete_series_by_selectors(
     selectors: &[SeriesSelector],
     date_range: Option<TimestampRange>,
 ) -> ValkeyResult<usize> {
+    prepare_forkless_writes(ctx, selectors, date_range.is_some())?;
     match date_range {
         Some(range) => {
             let (start_ts, end_ts) = range.get_timestamps(None);
@@ -48,6 +51,34 @@ pub fn delete_series_by_selectors(
         }
         None => handle_delete_keys(ctx, selectors),
     }
+}
+
+/// During a forkless save, has the save capture every series this deletion writes before it
+/// writes any (see [`expedite_undeclared_writes`]): TS.MDEL declares no keys. Its matches, and
+/// for a range deletion every compaction destination below them. Deleted keys need no
+/// destinations: a deletion doesn't write its partners. Matched without an ACL filter: the set
+/// only has to cover what is written.
+fn prepare_forkless_writes(
+    ctx: &Context,
+    selectors: &[SeriesSelector],
+    ranged: bool,
+) -> ValkeyResult<()> {
+    if !is_forkless_save_in_progress() {
+        return Ok(());
+    }
+    let index = read_timeseries_index(ctx);
+    let mut keys = index.keys_for_selectors(ctx, selectors, None)?;
+    if ranged {
+        let sources: Vec<_> = keys
+            .iter()
+            .filter_map(|key| try_get_timeseries(ctx, key, None).ok().flatten())
+            .collect();
+        let known: Vec<&ValkeyString> = keys.iter().collect();
+        let destinations = compaction_destinations(ctx, &known, sources.iter().map(|s| &**s));
+        drop(sources);
+        keys.extend(destinations);
+    }
+    expedite_undeclared_writes(ctx, &keys)
 }
 
 fn delete_key(ctx: &Context, key: &ValkeyString) -> ValkeyResult<usize> {

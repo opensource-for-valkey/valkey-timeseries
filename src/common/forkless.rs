@@ -29,9 +29,25 @@
 //! `rdb_current_bgsave_type`) for main-thread callers that want it; it is not needed for
 //! [`is_forkless_save_in_progress`].
 
+use crate::common::metrics::rdb::{
+    FORKLESS_EXPEDITES, FORKLESS_REPLICATED_IN_USE, FORKLESS_RETRIES,
+};
+use crate::fanout::{calculate_hash_slot, is_clustered};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use valkey_module::server_events::PersistenceSubevent;
-use valkey_module::{Context, ContextFlags};
+use valkey_module::{
+    CallOptionsBuilder, CallResult, Context, ContextFlags, ValkeyError, ValkeyResult, ValkeyString,
+};
+
+/// The reply to a write refused because a forkless save hasn't captured every series it would
+/// write. `TRYAGAIN`, so clients that already retry it (cluster clients do) retry this too.
+pub const SAVE_IN_PROGRESS: &str =
+    "TRYAGAIN TSDB: a forkless save has not yet captured the series this command writes; retry";
+
+/// The internal command whose declared keys are every argument and whose body does nothing
+/// (`commands::ts_expedite`). Calling it makes the server's `call()` treat those keys as a
+/// write's keys.
+const EXPEDITE_COMMAND: &str = "TS._EXPEDITE";
 
 /// The kind of background save the server reports, from `rdb_current_bgsave_type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +70,105 @@ static TRACKER: ForklessSaveTracker = ForklessSaveTracker::new();
 /// save that has been asked to cancel and has not yet stopped.
 pub fn is_forkless_save_in_progress() -> bool {
     TRACKER.in_progress(std::process::id())
+}
+
+/// Before a command writes series it does not declare, has the running forkless save capture
+/// them first. `keys` are the command's declared keys plus every series it may write besides
+/// them (compaction destinations, TS.MDEL matches): a superset is fine. Main thread, inside the
+/// command. Does nothing unless a forkless save is in progress.
+///
+/// A forkless save coordinates writes only with the keys a command declares. A module write to
+/// any other key either finds it held by the save thread (the open fails) or, on a disk save,
+/// marks a key the save hasn't reached as modified, and the save then leaves it out. Calling
+/// [`EXPEDITE_COMMAND`] through `ValkeyModule_Call` runs the server's own check on all of
+/// `keys`: it queues any that aren't saved yet and returns `-INUSE` until they are. Including
+/// the declared keys keeps the replication decision of a full sync right: the nested call
+/// recomputes it over every key the command touches.
+///
+/// - Nothing to wait for: `Ok`, and the command writes as usual.
+/// - Keys queued: [`SAVE_IN_PROGRESS`] before anything is written. The keys stay queued, so a
+///   retry usually succeeds at once. The command can't wait here: a write re-run outside the
+///   server's `call()` (from a timer or a blocked-client callback) skips the full sync's
+///   per-command replication decision, so its writes could miss the replica.
+/// - MULTI, scripts and other modules' `RM_Call`: [`SAVE_IN_PROGRESS`] without calling. The
+///   nested call would reset the replication decision the transaction already made.
+/// - Replicated from the primary: never refused, since a replica can't drop a write. The call
+///   still queues the keys; writes made while some are still queued are counted in
+///   `rdb_forkless_replicated_in_use_total`.
+pub fn expedite_undeclared_writes(ctx: &Context, keys: &[ValkeyString]) -> ValkeyResult<()> {
+    if keys.is_empty() || !is_forkless_save_in_progress() {
+        return Ok(());
+    }
+    let flags = ctx.get_flags();
+    let replicated = flags.contains(ContextFlags::REPLICATED);
+    if !replicated
+        && flags.intersects(ContextFlags::MULTI | ContextFlags::LUA | ContextFlags::DENY_BLOCKING)
+    {
+        FORKLESS_RETRIES.fetch_add(1, Ordering::Relaxed);
+        return Err(ValkeyError::Str(SAVE_IN_PROGRESS));
+    }
+    let must_wait = match expedite(ctx, keys) {
+        Ok(must_wait) => must_wait,
+        Err(err) if replicated => {
+            ctx.log_warning(&format!(
+                "TSDB: could not expedite keys for a replicated write: {err}"
+            ));
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    if !must_wait {
+        return Ok(());
+    }
+    if replicated {
+        FORKLESS_REPLICATED_IN_USE.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
+    FORKLESS_RETRIES.fetch_add(1, Ordering::Relaxed);
+    Err(ValkeyError::Str(SAVE_IN_PROGRESS))
+}
+
+/// Calls [`EXPEDITE_COMMAND`] over `keys`, one call per hash slot in cluster mode
+/// (`ValkeyModule_Call` refuses keys of several slots in one call). Returns whether any key
+/// must wait for the save.
+fn expedite(ctx: &Context, keys: &[ValkeyString]) -> ValkeyResult<bool> {
+    let mut groups: Vec<(u16, Vec<&ValkeyString>)> = Vec::new();
+    if is_clustered(ctx) {
+        for key in keys {
+            let slot = calculate_hash_slot(key.as_slice());
+            match groups.iter_mut().find(|(s, _)| *s == slot) {
+                Some((_, group)) => group.push(key),
+                None => groups.push((slot, vec![key])),
+            }
+        }
+    } else {
+        groups.push((0, keys.iter().collect()));
+    }
+
+    let options = CallOptionsBuilder::new().errors_as_replies().build();
+    let mut must_wait = false;
+    for (_, group) in &groups {
+        FORKLESS_EXPEDITES.fetch_add(1, Ordering::Relaxed);
+        let reply: CallResult = ctx.call_ext(EXPEDITE_COMMAND, &options, group.as_slice());
+        match reply {
+            Ok(_) => {}
+            Err(err) if is_in_use_reply(err.as_bytes()) => must_wait = true,
+            Err(err) => {
+                return Err(ValkeyError::String(format!(
+                    "TSDB: could not check the series this command writes against the forkless \
+                     save: {err}"
+                )));
+            }
+        }
+    }
+    Ok(must_wait)
+}
+
+/// `ValkeyModule_Call`'s reply when a key must wait for the save (`-INUSE Key is being
+/// processed`).
+fn is_in_use_reply(reply: &[u8]) -> bool {
+    let reply = reply.strip_prefix(b"-").unwrap_or(reply);
+    reply.starts_with(b"INUSE")
 }
 
 /// Feeds a persistence server event to the tracker. Called from the module's persistence event
@@ -139,6 +254,14 @@ mod tests {
 
     const PID: u32 = 4242;
     const CHILD_PID: u32 = 4343;
+
+    #[test]
+    fn the_in_use_reply_is_recognized_with_or_without_its_dash() {
+        assert!(is_in_use_reply(b"-INUSE Key is being processed"));
+        assert!(is_in_use_reply(b"INUSE Key is being processed"));
+        assert!(!is_in_use_reply(b"ERR unknown command"));
+        assert!(!is_in_use_reply(b""));
+    }
 
     #[test]
     fn forkless_save_is_tracked_from_start_to_end() {

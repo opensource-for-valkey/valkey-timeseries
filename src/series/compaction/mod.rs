@@ -24,6 +24,7 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, raw};
 mod cascade;
 mod compaction_policy;
 mod engine;
+mod forkless;
 mod links;
 mod twa;
 mod write_order;
@@ -34,6 +35,8 @@ pub use compaction_policy::*;
 pub use engine::CompactionOp;
 #[cfg(feature = "test-utils")]
 pub use engine::{bench_ingest_one, bench_rule};
+pub(crate) use forkless::compaction_destinations;
+pub use forkless::prepare_compaction_writes;
 use links::rule_may_be_live;
 pub use links::{
     MAX_COMPACTION_CHAIN_LENGTH, MAX_COMPACTION_RULES_PER_SOURCE, MAX_COMPACTION_TREE_RULES,

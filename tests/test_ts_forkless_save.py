@@ -6,7 +6,9 @@ declares, saving any it has not reached yet before the command runs. A module wr
 the command did *not* declare is not coordinated: closing the writable key marks it modified,
 and the iterator then skips it as if it had been created after the save started.
 
-Compaction is such a write: `TS.ADD src` declares only `src`, and the rule writes `dst`.
+Compaction is such a write: `TS.ADD src` declares only `src`, and the rule writes `dst`. So
+before writing, a command has the save capture every series it may write (`TS._EXPEDITE`), and
+replies TRYAGAIN until the save has; inside MULTI it can't, and refuses the write outright.
 Background tasks that open series for writing (retention trim) declare no keys at all, so they
 hold off until the save ends.
 
@@ -20,7 +22,10 @@ and the tests skip:
 
 (`./build.sh` exports its own `MODULE_PATH`, so it always tests the default build.)
 """
+import time
+
 import pytest
+from valkey import ResponseError
 from valkeytestframework.util.waiters import wait_for_equal, wait_for_true
 
 from common import SERVER_VERSION
@@ -43,6 +48,25 @@ TRIM_SAVE_DELAY_US = 20_000
 # the test relabels them.
 SYNC_SERIES = 800
 SYNC_SAVE_DELAY_US = 5_000
+# TS.MDEL queues every key it writes at once, and the save writes them at its per-key delay.
+MDEL_SERIES = 300
+MDEL_SAVE_DELAY_US = 2_000
+
+
+def retrying(command, *args, client, timeout=30):
+    """Runs a command, retrying while it replies TRYAGAIN. Returns the reply and the retries.
+    A retry succeeds once the save has written the keys the first attempt queued, which takes
+    the save's per-key delay for each of them."""
+    deadline = time.monotonic() + timeout
+    retries = 0
+    while True:
+        try:
+            return client.execute_command(command, *args), retries
+        except ResponseError as err:
+            if not str(err).startswith("TRYAGAIN") or time.monotonic() > deadline:
+                raise
+            retries += 1
+            time.sleep(0.002)
 
 
 class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
@@ -156,23 +180,14 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
             assert set(found) == expected
         assert client.execute_command("TS.CARD") == SERIES
 
-    def test_a_full_sync_indexes_the_labels_each_series_arrives_with(self):
-        """A diskless full sync sends each key as it is when the iterator reaches it, so an
-        index written at the start would be stale for any series relabelled before it is sent.
-        The replica installed such an index and skipped indexing the keys it covered: the
-        relabelled series stayed under their old labels. With no aux field, each series is
-        indexed with the labels it arrives with."""
+    def start_slow_full_sync(self):
+        """Attaches a replica and holds the diskless full sync open at SYNC_SAVE_DELAY_US per
+        key. Skips unless the sync is forkless. Returns the replica's client."""
         client = self.client
-        keys = [f"lbl:{i}" for i in range(SYNC_SERIES)]
-        pipe = client.pipeline(transaction=False)
-        for key in keys:
-            pipe.execute_command("TS.CREATE", key, "LABELS", "color", "red")
-        pipe.execute()
         client.config_set("repl-diskless-sync", "yes")
         client.config_set("repl-diskless-sync-delay", 0)
         client.config_set("rdb-key-save-delay", SYNC_SAVE_DELAY_US)
-
-        replica, replica_client = self.create_server(
+        _, replica_client = self.create_server(
             testdir=self.testdir,
             server_path=VALKEY_SERVER_PATH,
             args={
@@ -188,6 +203,29 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
         save_type = client.info("persistence").get("rdb_current_bgsave_type")
         if save_type != "forkless":
             pytest.skip(f"full sync ran as {save_type!r}")
+        return replica_client
+
+    def finish_full_sync(self, replica_client):
+        """Lets the full sync run out and waits until the replica has every write so far."""
+        self.client.config_set("rdb-key-save-delay", 0)
+        wait_for_equal(
+            lambda: replica_client.info("replication")["master_link_status"], "up", timeout=30
+        )
+        assert self.client.execute_command("WAIT", 1, 10_000) == 1
+
+    def test_a_full_sync_indexes_the_labels_each_series_arrives_with(self):
+        """A diskless full sync sends each key as it is when the iterator reaches it, so an
+        index written at the start would be stale for any series relabelled before it is sent.
+        The replica installed such an index and skipped indexing the keys it covered: the
+        relabelled series stayed under their old labels. With no aux field, each series is
+        indexed with the labels it arrives with."""
+        client = self.client
+        keys = [f"lbl:{i}" for i in range(SYNC_SERIES)]
+        pipe = client.pipeline(transaction=False)
+        for key in keys:
+            pipe.execute_command("TS.CREATE", key, "LABELS", "color", "red")
+        pipe.execute()
+        replica_client = self.start_slow_full_sync()
 
         # Most keys are past the iterator's feed window, so the server neither saves them first
         # nor forwards the ALTER: they arrive later, relabelled.
@@ -195,11 +233,7 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
         for key in keys:
             pipe.execute_command("TS.ALTER", key, "LABELS", "color", "blue")
         pipe.execute()
-        client.config_set("rdb-key-save-delay", 0)
-        wait_for_equal(
-            lambda: replica_client.info("replication")["master_link_status"], "up", timeout=30
-        )
-        client.execute_command("WAIT", 1, 10_000)
+        self.finish_full_sync(replica_client)
 
         still_red = replica_client.execute_command("TS.QUERYINDEX", "color=red")
         assert not still_red, (
@@ -244,15 +278,13 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
         assert all(len(at_start[f"dst:{i}"]) == 2 for i in range(SERIES))
 
         self.start_slow_forkless_save()
-        for i in range(SERIES):
-            client.execute_command("TS.ADD", f"src:{i}", 3 * BUCKET_MS, 1)
+        retries = sum(
+            retrying("TS.ADD", f"src:{i}", 3 * BUCKET_MS, 1, client=client)[1]
+            for i in range(SERIES)
+        )
+        assert retries > 0, "no write had to wait for the save: the test proves nothing"
         return at_start
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="a compaction write to a destination the iterator holds is refused (INUSE): "
-        "the rule is left dirty, but the bucket it would have closed is lost",
-    )
     def test_compaction_writes_during_the_save_reach_their_destinations(self):
         """Every rule's write during the save reaches its destination: once the save ends,
         each destination holds the bucket its source closed."""
@@ -267,11 +299,6 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
         ]
         assert not short, f"{len(short)} of {SERIES} destinations lack bucket 20: {short[:10]}"
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="a compaction write to a destination the iterator has not reached marks it "
-        "modified, and the point-in-time iterator then skips it: the key is not saved",
-    )
     def test_compaction_writes_during_the_save_keep_every_destination(self):
         """A rule's write during the save does not drop its destination from the snapshot:
         after a reload, every key is there as it was when the save started."""
@@ -283,3 +310,73 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
             f"{len(missing)} of {len(at_start)} keys missing after reload: {missing[:10]}"
         )
         assert {key: self.range_of(key) for key in at_start} == at_start
+
+    def test_a_transaction_is_refused_a_compaction_write(self):
+        """Inside MULTI the command can't have the save capture its destinations first (that
+        would reset the transaction's replication decision), so it refuses the write. A write
+        with no rules in the same transaction goes ahead."""
+        client = self.client
+        self.create_rules_and_start_save()
+        client.execute_command("TS.CREATE", "plain")
+        pipe = client.pipeline(transaction=True)
+        pipe.execute_command("TS.ADD", "src:0", 4 * BUCKET_MS, 1)
+        pipe.execute_command("TS.ADD", "plain", 1, 1)
+        refused, accepted = pipe.execute(raise_on_error=False)
+        assert isinstance(refused, ResponseError) and str(refused).startswith("TRYAGAIN")
+        assert accepted == 1
+        assert self.range_of("src:0")[-1][0] == 3 * BUCKET_MS
+
+    def test_a_range_mdel_during_the_save_keeps_every_series(self):
+        """TS.MDEL declares no keys and writes every series it matches and their destinations.
+        The save captures them all first: the snapshot holds every key as it was at the start."""
+        client = self.client
+        for i in range(MDEL_SERIES):
+            client.execute_command("TS.CREATE", f"msrc:{i}", "LABELS", "kind", "src")
+            client.execute_command("TS.CREATE", f"mdst:{i}")
+            client.execute_command(
+                "TS.CREATERULE", f"msrc:{i}", f"mdst:{i}", "AGGREGATION", "SUM", BUCKET_MS
+            )
+            for ts in (0, BUCKET_MS, 2 * BUCKET_MS):
+                client.execute_command("TS.ADD", f"msrc:{i}", ts, 1)
+        keys = [f"{side}:{i}" for i in range(MDEL_SERIES) for side in ("msrc", "mdst")]
+        at_start = {key: self.range_of(key) for key in keys}
+
+        self.start_slow_forkless_save(MDEL_SAVE_DELAY_US)
+        deleted, retries = retrying("TS.MDEL", 0, BUCKET_MS - 1, "FILTER", "kind=src", client=client)
+        assert deleted == MDEL_SERIES
+        assert retries > 0, "TS.MDEL never had to wait for the save: the test proves nothing"
+        self.finish_save_and_reload()
+
+        missing = [key for key in keys if not client.exists(key)]
+        assert not missing, f"{len(missing)} of {len(keys)} keys missing after reload: {missing[:10]}"
+        assert {key: self.range_of(key) for key in keys} == at_start
+
+    def test_a_full_sync_forwards_compaction_writes_to_the_replica(self):
+        """During a diskless full sync, a write is forwarded to the replica only if the sync
+        has already sent some key it touches. A rule's destination is one of those keys: with
+        the destination sent and its source not, the source arrives later carrying the sample,
+        but nothing would bring the destination its new bucket. Having the save capture every
+        key a write touches makes the server decide over all of them."""
+        client = self.client
+        pipe = client.pipeline(transaction=False)
+        for i in range(SYNC_SERIES):
+            pipe.execute_command("TS.CREATE", f"ssrc:{i}")
+            pipe.execute_command("TS.CREATE", f"sdst:{i}")
+            pipe.execute_command(
+                "TS.CREATERULE", f"ssrc:{i}", f"sdst:{i}", "AGGREGATION", "SUM", BUCKET_MS
+            )
+            for ts in (0, BUCKET_MS, 2 * BUCKET_MS):
+                pipe.execute_command("TS.ADD", f"ssrc:{i}", ts, 1)
+        pipe.execute()
+
+        replica_client = self.start_slow_full_sync()
+        for i in range(SYNC_SERIES):
+            retrying("TS.ADD", f"ssrc:{i}", 3 * BUCKET_MS, 1, client=client)
+        self.finish_full_sync(replica_client)
+
+        keys = [f"{side}:{i}" for i in range(SYNC_SERIES) for side in ("ssrc", "sdst")]
+        differ = [
+            key for key in keys
+            if replica_client.execute_command("TS.RANGE", key, "-", "+") != self.range_of(key)
+        ]
+        assert not differ, f"{len(differ)} of {len(keys)} series differ on the replica: {differ[:10]}"

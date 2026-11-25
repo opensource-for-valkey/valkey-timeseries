@@ -1,6 +1,7 @@
 use crate::commands::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers_list};
 use crate::commands::fanout_codec::{CountResponse, DateRange, MDelRequest};
 use crate::common::context::is_replica;
+use crate::common::forkless::{SAVE_IN_PROGRESS, is_forkless_save_in_progress};
 use crate::common::replies::ReplyContext;
 use crate::error_consts;
 use crate::fanout::FanoutTarget;
@@ -85,6 +86,13 @@ impl FanoutClientCommand for MDelFanoutCommand {
         // Checked under the same lock as the delete so the role can't flip in between.
         if is_replica(&ctx) {
             return Err(ValkeyError::Str(error_consts::FANOUT_WRITE_ON_REPLICA));
+        }
+        // This handler runs outside the server's `call()`, so during a forkless save it can
+        // neither have the save capture what it writes first nor rely on a full sync forwarding
+        // its writes (see `expedite_undeclared_writes`). Checked under the lock: a save starts
+        // and ends on the main thread, which holds it.
+        if is_forkless_save_in_progress() {
+            return Err(ValkeyError::Str(SAVE_IN_PROGRESS));
         }
 
         // `delete_series_by_selectors` propagates its own effects (`DEL` / `TS.DEL`) to this
