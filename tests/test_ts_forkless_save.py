@@ -12,15 +12,8 @@ replies TRYAGAIN until the save has; inside MULTI it can't, and refuses the writ
 Background tasks that open series for writing (retention trim) declare no keys at all, so they
 hold off until the save ends.
 
-These tests need a module built with the `experimental-forkless` feature (it declares
-`VALKEYMODULE_OPTIONS_HANDLE_FORKLESS`); without it the server falls back to a fork-based save
-and the tests skip:
-
-    cargo build --release --features experimental-forkless --target-dir target/forkless
-    MODULE_PATH=$PWD/target/forkless/release/libvalkey_timeseries.dylib SERVER_VERSION=unstable \
-        uv run python3 -m pytest tests/test_ts_forkless_save.py -v
-
-(`./build.sh` exports its own `MODULE_PATH`, so it always tests the default build.)
+The module declares `VALKEYMODULE_OPTIONS_HANDLE_FORKLESS` only with `ts-forkless-saves yes`,
+which these tests load it with. On a server before 9.2 the save forks and the tests skip.
 """
 import time
 
@@ -78,7 +71,7 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
     def setup_test(self, request):
         args = {
             "enable-debug-command": "yes",
-            "loadmodule": f"{self.resolve_module_path()} debug-mode yes",
+            "loadmodule": f"{self.resolve_module_path()} debug-mode yes ts-forkless-saves yes",
             "forkless-infrastructure-enabled": "yes",
             "forkless-policy": "prefer-forkless",
             "save": "",
@@ -98,7 +91,7 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
             client.config_set("rdb-key-save-delay", 0)
             self.server.wait_for_save_done()
             pytest.skip(
-                f"BGSAVE ran as {save_type!r}: build the module with --features experimental-forkless"
+                f"BGSAVE ran as {save_type!r}: forkless saves need Valkey 9.2+"
             )
 
     def finish_save_and_reload(self):
@@ -194,7 +187,7 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
             testdir=self.testdir,
             server_path=VALKEY_SERVER_PATH,
             args={
-                "loadmodule": f"{self.resolve_module_path()} debug-mode yes",
+                "loadmodule": f"{self.resolve_module_path()} debug-mode yes ts-forkless-saves yes",
                 "forkless-infrastructure-enabled": "yes",
                 "forkless-policy": "prefer-forkless",
                 "save": "",
@@ -469,4 +462,49 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
             if self.info(f"fdst:{i}", replica_client)["sourceKey"] != f"fnew:{i}".encode()
         ]
         assert not stale, f"{len(stale)} of {SYNC_SERIES} replica destinations name the old source"
+
+    def server_without_forkless_saves(self, dbfilename):
+        """A second server that loads the module without `ts-forkless-saves`."""
+        return self.create_server(
+            testdir=self.testdir,
+            server_path=VALKEY_SERVER_PATH,
+            args={
+                "loadmodule": f"{self.resolve_module_path()} debug-mode yes",
+                "forkless-infrastructure-enabled": "yes",
+                "forkless-policy": "prefer-forkless",
+                "save": "",
+                "dbfilename": dbfilename,
+            },
+        )
+
+    def test_without_the_config_a_save_forks(self):
+        """`ts-forkless-saves` is off by default: the module doesn't declare forkless support,
+        so the server falls back to a fork even with `forkless-policy prefer-forkless`."""
+        server, client = self.server_without_forkless_saves("off.rdb")
+        client.execute_command("TS.CREATE", "k")
+        assert client.config_get("ts.ts-forkless-saves") == {"ts.ts-forkless-saves": "no"}
+        before = client.info("debug")["forkless_fallbacks_module"]
+        client.bgsave()
+        server.wait_for_save_done()
+        assert client.info("persistence")["rdb_last_bgsave_type"] == "fork"
+        assert client.info("debug")["forkless_fallbacks_module"] == before + 1
+
+    def test_a_replica_without_the_config_gets_a_forked_full_sync(self):
+        """A forkless full sync streams commands inline, which a replica takes only if all its
+        modules handle forkless. A replica that loads this one without the config doesn't
+        advertise it, so the primary forks for it, and the replica gets every series."""
+        client = self.client
+        for i in range(SERIES):
+            client.execute_command("TS.ADD", f"r6:{i}", 1, i)
+        before = client.info("debug")["forkless_fallbacks_missing_inband_repl"]
+        client.config_set("repl-diskless-sync", "yes")
+        client.config_set("repl-diskless-sync-delay", 0)
+        _, replica_client = self.server_without_forkless_saves("replica-off.rdb")
+        replica_client.execute_command("REPLICAOF", self.server.bind_ip, self.server.port)
+        wait_for_equal(
+            lambda: replica_client.info("replication")["master_link_status"], "up", timeout=30
+        )
+        assert client.execute_command("WAIT", 1, 10_000) == 1
+        assert client.info("debug")["forkless_fallbacks_missing_inband_repl"] == before + 1
+        assert replica_client.dbsize() == SERIES
 

@@ -334,6 +334,11 @@ unsafe extern "C" fn aof_rewrite(
     // serialize the value directly through the type's own `rdb_save` callback, which needs no lock,
     // and emit `TS._RESTORE key <payload> <encoding-version>` — reconstructed by `ts_restore_cmd`
     // on replay.
+    //
+    // `raw_type` is a `RefCell`, borrowed here without the GIL. That's sound only because AOF
+    // rewrites and slot migrations still fork, even on a server running forkless saves (Valkey
+    // 9.2): a fork child has one thread. If either ever runs on a background thread, this borrow
+    // races the main thread's (`ts_restore_cmd`) and needs a `Sync` home.
     let raw_type = *VK_TIME_SERIES_TYPE.raw_type.borrow();
     let payload = unsafe {
         raw::RedisModule_SaveDataTypeToString.unwrap()(std::ptr::null_mut(), value, raw_type)

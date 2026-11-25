@@ -56,6 +56,10 @@ The command set generally follows the `TS.<COMMAND>` pattern.
 
 ### Replication
 
+On Valkey 9.2+, `ts-forkless-saves yes` lets the server save and full-sync without forking; see
+[topics/forkless-saves.md](topics/forkless-saves.md) for what that changes (writes can reply
+`TRYAGAIN` during a save) and why replicas should keep forkless saves off.
+
 Series and compaction destinations are shaped by the primary. Every series creation — an
 explicit `TS.CREATE` or the auto-create of a write command (`TS.ADD`, `TS.INCRBY`/`TS.DECRBY`,
 `TS.ADDBULK`) — is replicated as a `TS.CREATE` carrying the primary's resolved options (retention,

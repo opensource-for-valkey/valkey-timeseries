@@ -92,6 +92,11 @@ Valkey module (Rust crate) exposing `TS.*` commands via `valkey_module!` in `src
   pools, RDB, interning; `acl.rs` is the one home for ACL checks and the thread-scoped ACL identity
   that fan-out and background work run them as), `src/labels/`, `src/iterators/`,
   `src/server_events.rs` (keyspace event → index sync for FLUSHDB/SWAPDB/RENAME/RESTORE/load).
+- Forkless saves (Valkey 9.2+, opt-in `ts-forkless-saves`): `src/common/forkless.rs`. Any write
+  to a key its command doesn't declare must go through `expedite_undeclared_writes` (or
+  `prepare_compaction_writes`) first, and background tasks that open keys writable must check
+  `TaskRun::defer_for_forkless_save`. Tests: `tests/test_ts_forkless_save.py`; user doc
+  `docs/topics/forkless-saves.md`.
 
 ## Conventions
 

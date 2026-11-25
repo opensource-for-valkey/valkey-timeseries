@@ -2,7 +2,9 @@ use super::{CompactionRule, rebuild_open_bucket_as_of};
 use crate::aggregators::AggregationHandler;
 use crate::common::Sample;
 use crate::common::context::{create_key_string, get_current_db, set_current_db};
-use crate::common::forkless::{is_forkless_save_in_progress, is_in_use_reply};
+use crate::common::forkless::{
+    is_forkless_save_in_progress, is_in_use_reply, note_unguarded_replicated_write,
+};
 use crate::common::logging::log_warning;
 use crate::common::sync::lock;
 use crate::error_consts;
@@ -161,8 +163,12 @@ pub(crate) fn relink_renamed_series(ctx: &Context, series: &mut TimeSeries, old_
     if partners.is_empty() {
         return;
     }
-    if is_forkless_save_in_progress() && defer_relinks(ctx, db, &partners, old_key, new_key) {
-        return;
+    if is_forkless_save_in_progress() {
+        if defer_relinks(ctx, db, &partners, old_key, new_key) {
+            return;
+        }
+        // A read-only replica: the server runs no post-notification jobs there.
+        note_unguarded_replicated_write();
     }
     for partner in partners {
         if let Ok(Some(mut partner)) =

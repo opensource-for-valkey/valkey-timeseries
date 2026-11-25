@@ -267,6 +267,7 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
             'ts-cluster-map-expiration-ms',
             'ts-outliers-max-samples',
             'ts-index-persist',
+            'ts-forkless-saves',
             'debug-mode',
         ]
 
@@ -426,7 +427,7 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
         assert before['ts-compaction-policy']['value'] == ''
         assert before['ts-decimal-digits']['value'] == 'none'
 
-        # ts-num-threads cannot be changed after startup; everything else can
+        # ts-num-threads (like ts-forkless-saves) cannot be changed after startup
         assert before['ts-num-threads']['mutable'] == 'no'
         assert before['ts-chunk-size-bytes']['mutable'] == 'yes'
 
@@ -1064,7 +1065,7 @@ class TestDebugMetrics(ValkeyTimeSeriesTestCaseDebugMode):
     SECTIONS = ['asm', 'chunk', 'clustermap', 'compaction', 'exec', 'fanout',
                 'index_reconciliation', 'rdb', 'blocked_read', 'string_interning', 'task']
     # Within a section, metrics are sorted by family name (a counter's name before `_total`).
-    RDB_METRICS = ['rdb_forkless_expedites_total', 'rdb_forkless_replicated_in_use_total',
+    RDB_METRICS = ['rdb_forkless_expedites_total', 'rdb_forkless_replicated_unguarded_total',
                    'rdb_forkless_retries_total',
                    'rdb_load_failures_total', 'rdb_load_repairs_total',
                    'rdb_load_tolerated_total', 'rdb_loads_total',

@@ -30,7 +30,7 @@
 //! [`is_forkless_save_in_progress`].
 
 use crate::common::metrics::rdb::{
-    FORKLESS_EXPEDITES, FORKLESS_REPLICATED_IN_USE, FORKLESS_RETRIES,
+    FORKLESS_EXPEDITES, FORKLESS_REPLICATED_UNGUARDED, FORKLESS_RETRIES,
 };
 use crate::fanout::{calculate_hash_slot, is_clustered};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -92,40 +92,36 @@ pub fn is_forkless_save_in_progress() -> bool {
 ///   per-command replication decision, so its writes could miss the replica.
 /// - MULTI, scripts and other modules' `RM_Call`: [`SAVE_IN_PROGRESS`] without calling. The
 ///   nested call would reset the replication decision the transaction already made.
-/// - Replicated from the primary: never refused, since a replica can't drop a write. The call
-///   still queues the keys; writes made while some are still queued are counted in
-///   `rdb_forkless_replicated_in_use_total`.
+/// - Replicated from the primary (a replica running its own forkless save): applied as is, and
+///   counted in `rdb_forkless_replicated_unguarded_total`. A replica can neither refuse nor
+///   wait, and expediting would make things worse: a queued key is held by the save, so the
+///   write that follows would be refused and the live series would lose it. Unexpedited, the
+///   live data is right and only the replica's own snapshot can miss a series. Hence the
+///   advice to keep `forkless-policy` at `fork` on replicas.
 pub fn expedite_undeclared_writes(ctx: &Context, keys: &[ValkeyString]) -> ValkeyResult<()> {
     if keys.is_empty() || !is_forkless_save_in_progress() {
         return Ok(());
     }
     let flags = ctx.get_flags();
-    let replicated = flags.contains(ContextFlags::REPLICATED);
-    if !replicated
-        && flags.intersects(ContextFlags::MULTI | ContextFlags::LUA | ContextFlags::DENY_BLOCKING)
-    {
+    if flags.contains(ContextFlags::REPLICATED) {
+        FORKLESS_REPLICATED_UNGUARDED.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
+    if flags.intersects(ContextFlags::MULTI | ContextFlags::LUA | ContextFlags::DENY_BLOCKING) {
         FORKLESS_RETRIES.fetch_add(1, Ordering::Relaxed);
         return Err(ValkeyError::Str(SAVE_IN_PROGRESS));
     }
-    let must_wait = match expedite(ctx, keys) {
-        Ok(must_wait) => must_wait,
-        Err(err) if replicated => {
-            ctx.log_warning(&format!(
-                "TSDB: could not expedite keys for a replicated write: {err}"
-            ));
-            return Ok(());
-        }
-        Err(err) => return Err(err),
-    };
-    if !must_wait {
-        return Ok(());
+    if expedite(ctx, keys)? {
+        FORKLESS_RETRIES.fetch_add(1, Ordering::Relaxed);
+        return Err(ValkeyError::Str(SAVE_IN_PROGRESS));
     }
-    if replicated {
-        FORKLESS_REPLICATED_IN_USE.fetch_add(1, Ordering::Relaxed);
-        return Ok(());
-    }
-    FORKLESS_RETRIES.fetch_add(1, Ordering::Relaxed);
-    Err(ValkeyError::Str(SAVE_IN_PROGRESS))
+    Ok(())
+}
+
+/// Counts a write the module applied during a forkless save without coordinating it, because
+/// it came from the primary (see [`expedite_undeclared_writes`]).
+pub(crate) fn note_unguarded_replicated_write() {
+    FORKLESS_REPLICATED_UNGUARDED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Calls [`EXPEDITE_COMMAND`] over `keys`, one call per hash slot in cluster mode
@@ -174,8 +170,21 @@ pub(crate) fn is_in_use_reply(reply: &[u8]) -> bool {
 /// Feeds a persistence server event to the tracker. Called from the module's persistence event
 /// handler, which the server runs on its main thread (or in a fork child's only thread).
 pub fn on_persistence_event(ctx: &Context, subevent: PersistenceSubevent) {
-    let in_fork_child = ctx.get_flags().contains(ContextFlags::IS_CHILD);
+    let flags = ctx.get_flags();
+    let in_fork_child = flags.contains(ContextFlags::IS_CHILD);
     TRACKER.observe(subevent, in_fork_child, std::process::id());
+    if subevent == PersistenceSubevent::RdbStart
+        && !in_fork_child
+        && flags.contains(ContextFlags::SLAVE)
+    {
+        ctx.log_warning(
+            "TSDB: a forkless save started on a replica. Writes from the primary that reach \
+             series their command doesn't name (compaction destinations, renamed series' \
+             partners) are applied without coordinating with it, so this replica's snapshot \
+             can miss series (rdb_forkless_replicated_unguarded_total). Set forkless-policy \
+             to fork on replicas.",
+        );
+    }
 }
 
 /// Feeds an event from this process's main thread to the global tracker, for tests of code that

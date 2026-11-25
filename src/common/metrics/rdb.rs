@@ -32,9 +32,9 @@ pub static FORKLESS_EXPEDITES: AtomicU64 = AtomicU64::new(0);
 /// Writes refused with `TRYAGAIN` because a forkless save hadn't captured every series they
 /// would write.
 pub static FORKLESS_RETRIES: AtomicU64 = AtomicU64::new(0);
-/// Replicated writes applied while a forkless save still had some of their series queued. A
-/// replica can't refuse them; a series the save held may miss the write.
-pub static FORKLESS_REPLICATED_IN_USE: AtomicU64 = AtomicU64::new(0);
+/// Writes from the primary that touched series their command doesn't declare while this node
+/// ran a forkless save: applied without coordinating with it, so the save can miss a series.
+pub static FORKLESS_REPLICATED_UNGUARDED: AtomicU64 = AtomicU64::new(0);
 
 /// Rules a loaded series broke and was brought back within, one per rule per series.
 pub static SERIES_REPAIRS: AtomicU64 = AtomicU64::new(0);
@@ -186,8 +186,8 @@ pub(super) fn register(registry: &mut Registry<'static>) {
                 .help("Writes refused with TRYAGAIN because a forkless save had not yet captured every series they would write"),
         )
         .register(
-            counter("forkless_replicated_in_use")
-                .source(&FORKLESS_REPLICATED_IN_USE)
-                .help("Replicated writes applied while a forkless save still had some of their series queued; a held series may miss the write"),
+            counter("forkless_replicated_unguarded")
+                .source(&FORKLESS_REPLICATED_UNGUARDED)
+                .help("Writes from the primary that touched undeclared series during this node's forkless save, applied without coordinating with it"),
         );
 }
