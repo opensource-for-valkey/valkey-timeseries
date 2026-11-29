@@ -152,13 +152,15 @@ The evaluator supports scalar, instant-vector, and range-vector expressions, inc
   `changes`, `resets`, `predict_linear`, `avg_over_time`, `count_over_time`,
   `first_over_time`, `last_over_time`, `max_over_time`, `min_over_time`,
   `present_over_time`, `quantile_over_time`, `stddev_over_time`, `stdvar_over_time`,
-  `sum_over_time`, `integral`, `correlation_over_time` and `time_to_threshold`
-  (experimental), and timestamp-of-extrema functions.
+  `sum_over_time`, `integral`, `correlation_over_time`, `time_to_threshold`,
+  `zscore_over_time` and `modified_zscore_over_time` (experimental), and
+  timestamp-of-extrema functions.
 - Math and date functions, including trigonometric, logarithmic, rounding, clamping,
   calendar, `time()`, and `timestamp()` functions.
 - Label and ordering helpers: `label_join`, `label_replace`, `sort`, `sort_desc`,
   `sort_by_label`, and `sort_by_label_desc`.
 - Special functions: `absent`, `scalar`, and `vector`.
+- Cross-series scores: `zscore` and `modified_zscore` (experimental).
 - Classic histogram functions: `histogram_quantile`, `histogram_quantiles`,
   `histogram_fraction`, `histogram_avg`, `histogram_stddev`, and `histogram_stdvar`. See
   [Classic histogram functions](#classic-histogram-functions).
@@ -265,6 +267,47 @@ and is available only when `ts-promql-enable-experimental-functions` is on.
 ```
 # Disks predicted to fill within the next 24 hours.
 time_to_threshold(node_filesystem_avail_bytes[1h], 0) < 86400
+```
+
+**`zscore(v instant-vector)`**, **`zscore_over_time(v range-vector)`**,
+**`modified_zscore(v instant-vector)`**, **`modified_zscore_over_time(v range-vector)`** — how
+far a value sits from its peers, in units of their spread. They follow the experimental
+functions proposed in [prometheus/prometheus#20574](https://github.com/prometheus/prometheus/pull/20574),
+where the median-based pair is named `robust_zscore` and `robust_zscore_over_time`; this
+engine uses the name the literature gives that score, the *modified* z-score. They are
+available only when `ts-promql-enable-experimental-functions` is on.
+
+| Function                    | Score                                         | Of / against                          |
+|-----------------------------|-----------------------------------------------|---------------------------------------|
+| `zscore`                    | `(v - avg(v)) / stddev(v)`                    | each sample / the whole vector, per step |
+| `zscore_over_time`          | `(last - avg) / stddev`                       | the window's last sample / its window |
+| `modified_zscore`           | `(v - median(v)) / (1.4826 * MAD(v))`         | each sample / the whole vector, per step |
+| `modified_zscore_over_time` | `(last - median) / (1.4826 * MAD)`            | the window's last sample / its window |
+
+`MAD(v) = median(|v - median(v)|)`, and `1.4826` scales it to estimate the standard
+deviation of normally distributed data. The standard deviation is the population one, as
+`stddev` and `stddev_over_time` compute it. A few extreme values drag a mean and standard
+deviation along with them, which can bury the very outlier being looked for; the median and
+MAD barely move, so the modified score is the one to reach for when the cohort may hold
+outliers.
+
+- A zero spread answers `NaN` for every score rather than dividing by zero: a constant input,
+  a single sample, or, for the modified score, a majority of equal values (which drives the
+  MAD to `0`, a known limit of MAD).
+- A `NaN` input makes the mean-based scores `NaN`. Every result drops `__name__`.
+- The instant forms score each series against all the others, so the cohort is exactly their
+  argument: filter it there (`zscore(latency{job="api"})`) to score within a group. A filter on
+  the other side of a binary operation, as in `zscore(m) and m{job="api"}`, picks which scores
+  answer but never narrows the cohort. They are evaluated on the coordinator.
+- The `_over_time` forms depend on one series' window alone, and are pushed down to the
+  shards in cluster mode.
+
+```
+# Pods whose memory sits far from the rest of their deployment.
+abs(modified_zscore(container_memory_usage_mib{deployment="checkout"})) > 3
+
+# Request latency more than three standard deviations from its own past hour.
+abs(zscore_over_time(http_request_duration_seconds[1h])) > 3
 ```
 
 ### Functions beyond Prometheus

@@ -4228,6 +4228,8 @@ mod tests {
             "resets(metric[1m])",
             "predict_linear(metric[1m], 60)",
             "time_to_threshold(metric[1m], 0)",
+            "zscore_over_time(metric[1m])",
+            "modified_zscore_over_time(metric[1m])",
             "state_duration_over_time(metric[1m], 12)",
             "state_duration_over_time(metric[1m], 12, \"1m\")",
             "state_count_over_time(metric[1m], 12)",
@@ -4264,8 +4266,9 @@ mod tests {
         }
     }
 
-    /// The state functions, `range_over_time`, `integral` and
-    /// `time_to_threshold` are registered as experimental, so they must be refused unless the request enables
+    /// The state functions, `range_over_time`, `integral`,
+    /// `time_to_threshold` and the z-score functions are registered as
+    /// experimental, so they must be refused unless the request enables
     /// experimental functions.
     #[test]
     fn extension_functions_are_experimental() {
@@ -4276,15 +4279,19 @@ mod tests {
         };
         let evaluator = Evaluator::new(&reader, options);
         for (name, args) in [
-            ("state_duration_over_time", ", 12"),
-            ("state_count_over_time", ", 12"),
-            ("range_over_time", ""),
-            ("integral", ""),
-            ("time_to_threshold", ", 0"),
+            ("state_duration_over_time", "metric[1m], 12"),
+            ("state_count_over_time", "metric[1m], 12"),
+            ("range_over_time", "metric[1m]"),
+            ("integral", "metric[1m]"),
+            ("time_to_threshold", "metric[1m], 0"),
+            ("zscore", "metric"),
+            ("zscore_over_time", "metric[1m]"),
+            ("modified_zscore", "metric"),
+            ("modified_zscore_over_time", "metric[1m]"),
         ] {
             let err = parse_and_evaluate(
                 &evaluator,
-                &format!("{name}(metric[1m]{args})"),
+                &format!("{name}({args})"),
                 UNIX_EPOCH + Duration::from_secs(120),
                 Duration::from_secs(300),
             )

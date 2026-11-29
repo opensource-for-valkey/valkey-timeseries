@@ -649,6 +649,10 @@ fn push_into_call(fe: &mut Call, common_filters: &[Matcher], cx: &Pass) -> Vec<M
             )),
         )),
         "label_replace" | "label_join" | "absent" | "absent_over_time" => None,
+        // Each sample is scored against the whole vector: narrowing the argument
+        // shrinks the cohort and changes every score, not just which series
+        // answer. The result keeps its input's labels, so filters still flow up.
+        "zscore" | "modified_zscore" => None,
         _ => series_arg_index(fe).map(|index| {
             let filters = match labels_rewritten_by_call(fe) {
                 Some(labels) => Cow::Owned(

@@ -22,6 +22,7 @@ mod state;
 mod time_to_threshold;
 mod types;
 pub(crate) mod utils;
+mod zscore;
 
 pub(in crate::promql) use date_functions::{DateTimePart, datetime_from_seconds};
 pub(crate) use function_list::*;
@@ -54,6 +55,7 @@ pub(crate) fn register_parser_functions() -> Result<(), String> {
             functions.push(state::count_parser_function());
             functions.push(correlation::parser_function());
             functions.push(time_to_threshold::parser_function());
+            functions.extend(zscore::parser_functions());
             promql_parser::parser::register_extra_functions(functions)
         })
         .clone()
