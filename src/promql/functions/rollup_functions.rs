@@ -19,6 +19,7 @@ use crate::promql::functions::types::RollupWindow;
 use crate::promql::functions::utils::{
     exact_arity_error, expect_range_vector, expect_scalar, labels_for_absent, two_args,
 };
+use crate::promql::functions::zscore::{rollup_modified_zscore, rollup_zscore};
 use crate::promql::{EvalContext, EvalResult, EvalSample, EvalSamples, ExprResult};
 use promql_parser::parser::Expr;
 use promql_parser::parser::Function;
@@ -105,6 +106,8 @@ rollup_kinds! {
     StateCountOverTime,
     RangeOverTime,
     Integral,
+    ZscoreOverTime,
+    ModifiedZscoreOverTime,
 }
 
 /// How a rollup reduces one window, mirroring the shapes the local evaluation
@@ -250,6 +253,8 @@ impl RollupKind {
             RollupKind::StateCountOverTime => RollupImpl::Windowed(rollup_state_count),
             RollupKind::RangeOverTime => RollupImpl::Windowed(rollup_range),
             RollupKind::Integral => RollupImpl::Windowed(rollup_integral),
+            RollupKind::ZscoreOverTime => RollupImpl::Windowed(rollup_zscore),
+            RollupKind::ModifiedZscoreOverTime => RollupImpl::Windowed(rollup_modified_zscore),
         }
     }
 
@@ -404,6 +409,7 @@ rollup_function!(LastOverTimeFunction, LastOverTime);
 rollup_function!(MadOverTimeFunction, MadOverTime);
 rollup_function!(MaxOverTimeFunction, MaxOverTime);
 rollup_function!(MinOverTimeFunction, MinOverTime);
+rollup_function!(ModifiedZscoreOverTimeFunction, ModifiedZscoreOverTime);
 rollup_function!(PresentOverTimeFunction, PresentOverTime);
 rollup_function!(RangeOverTimeFunction, RangeOverTime);
 rollup_function!(RateFunction, Rate);
@@ -415,6 +421,7 @@ rollup_function!(TsOfFirstOverTimeFunction, TsOfFirstOverTime);
 rollup_function!(TsOfLastOverTimeFunction, TsOfLastOverTime);
 rollup_function!(TsOfMaxOverTimeFunction, TsOfMaxOverTime);
 rollup_function!(TsOfMinOverTimeFunction, TsOfMinOverTime);
+rollup_function!(ZscoreOverTimeFunction, ZscoreOverTime);
 
 fn rollup_avg(rfa: &RollupWindow, _param: Option<f64>) -> f64 {
     kahan_avg(rfa.values)

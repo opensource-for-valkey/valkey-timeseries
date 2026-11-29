@@ -24,10 +24,11 @@ use crate::promql::functions::rollup_functions::{
     AbsentOverTimeFunction, AvgOverTimeFunction, ChangesFunction, CountOverTimeFunction,
     DeltaFunction, DerivFunction, FirstOverTimeFunction, IDeltaFunction, IRateFunction,
     IncreaseFunction, LastOverTimeFunction, MadOverTimeFunction, MaxOverTimeFunction,
-    MinOverTimeFunction, PresentOverTimeFunction, QuantileOverTimeFunction, RangeOverTimeFunction,
-    RateFunction, ResetsFunction, StddevOverTimeFunction, StdvarOverTimeFunction,
-    SumOverTimeFunction, TsOfFirstOverTimeFunction, TsOfLastOverTimeFunction,
-    TsOfMaxOverTimeFunction, TsOfMinOverTimeFunction,
+    MinOverTimeFunction, ModifiedZscoreOverTimeFunction, PresentOverTimeFunction,
+    QuantileOverTimeFunction, RangeOverTimeFunction, RateFunction, ResetsFunction,
+    StddevOverTimeFunction, StdvarOverTimeFunction, SumOverTimeFunction, TsOfFirstOverTimeFunction,
+    TsOfLastOverTimeFunction, TsOfMaxOverTimeFunction, TsOfMinOverTimeFunction,
+    ZscoreOverTimeFunction,
 };
 use crate::promql::functions::sort::{
     SortByLabelDescFunction, SortByLabelFunction, SortDescFunction, SortFunction,
@@ -38,6 +39,7 @@ use crate::promql::functions::special_functions::{
 };
 use crate::promql::functions::state::{StateCountOverTimeFunction, StateDurationOverTimeFunction};
 use crate::promql::functions::time_to_threshold::TimeToThresholdFunction;
+use crate::promql::functions::zscore::{ModifiedZscoreFunction, ZscoreFunction};
 use std::fmt::Display;
 use strum_macros::EnumIter;
 use valkey_module::ValkeyError;
@@ -240,6 +242,9 @@ macro_rules! promql_function_list {
             (End, "end", EndFunction),
             (Range, "range", RangeFunction),
             (Step, "step", StepFunction),
+            // ── Cross-series ─────────────────────────────────────────────
+            (Zscore, "zscore", ZscoreFunction),
+            (ModifiedZscore, "modified_zscore", ModifiedZscoreFunction),
             // ── Histogram ────────────────────────────────────────────────
             (HistogramAvg, "histogram_avg", HistogramAvgFunction),
             (
@@ -285,6 +290,11 @@ macro_rules! promql_function_list {
             (MadOverTime, "mad_over_time", MadOverTimeFunction),
             (MaxOverTime, "max_over_time", MaxOverTimeFunction),
             (MinOverTime, "min_over_time", MinOverTimeFunction),
+            (
+                ModifiedZscoreOverTime,
+                "modified_zscore_over_time",
+                ModifiedZscoreOverTimeFunction
+            ),
             (PredictLinear, "predict_linear", PredictLinearFunction),
             (
                 PresentOverTime,
@@ -338,6 +348,7 @@ macro_rules! promql_function_list {
                 "ts_of_first_over_time",
                 TsOfFirstOverTimeFunction
             ),
+            (ZscoreOverTime, "zscore_over_time", ZscoreOverTimeFunction),
             // ── Label helpers ─────────────────────────────────────────────
             (LabelJoin, "label_join", LabelJoinFunction),
             (LabelReplace, "label_replace", LabelReplaceFunction),

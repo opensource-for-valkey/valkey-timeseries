@@ -118,8 +118,16 @@ pub(crate) fn kahan_avg(values: &[f64]) -> f64 {
 ///   - <https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Welford's_online_algorithm>
 ///   - Prometheus: `promql/functions.go::varianceOverTime`
 pub(crate) fn kahan_variance(values: &[f64]) -> f64 {
+    kahan_mean_variance(values).1
+}
+
+/// The running mean and population variance of [`kahan_variance`], from the
+/// same single pass, for callers that need both: `zscore` measures a value
+/// against exactly the mean and spread `avg`/`stddev` would report.
+/// `(NaN, NaN)` for empty input.
+pub(crate) fn kahan_mean_variance(values: &[f64]) -> (f64, f64) {
     if values.is_empty() {
-        return f64::NAN;
+        return (f64::NAN, f64::NAN);
     }
 
     let mut count = 0.0;
@@ -135,7 +143,7 @@ pub(crate) fn kahan_variance(values: &[f64]) -> f64 {
         (m2, c_m2) = kahan_inc(delta * new_delta, m2, c_m2);
     }
 
-    (m2 + c_m2) / count
+    (mean, (m2 + c_m2) / count)
 }
 
 /// No single-value shortcut: `kahan_variance` is already 0 for one finite

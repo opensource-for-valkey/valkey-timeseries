@@ -760,6 +760,36 @@ mod tests {
         validate_optimized(q, result_expected);
     }
 
+    /// `zscore` and `modified_zscore` score each sample against the whole
+    /// vector, so narrowing their argument would change every score: filters
+    /// must not cross them going down. Their result keeps the input's labels,
+    /// so filters still flow up. The `_over_time` forms are per series and
+    /// narrow like any rollup.
+    #[rstest]
+    #[case(r#"zscore(foo) + bar{a="b"}"#, r#"zscore(foo) + bar{a="b"}"#)]
+    #[case(
+        r#"modified_zscore(foo) and bar{a="b"}"#,
+        r#"modified_zscore(foo) and bar{a="b"}"#
+    )]
+    #[case(r#"zscore(foo{x="y"}) + bar"#, r#"zscore(foo{x="y"}) + bar{x="y"}"#)]
+    #[case(
+        r#"modified_zscore(foo{x="y"}) + bar"#,
+        r#"modified_zscore(foo{x="y"}) + bar{x="y"}"#
+    )]
+    #[case(
+        r#"zscore_over_time(foo[5m]) + bar{a="b"}"#,
+        r#"zscore_over_time(foo{a="b"}[5m]) + bar{a="b"}"#
+    )]
+    #[case(
+        r#"modified_zscore_over_time(foo[5m]) + bar{a="b"}"#,
+        r#"modified_zscore_over_time(foo{a="b"}[5m]) + bar{a="b"}"#
+    )]
+    fn test_optimize_cross_series_scores(#[case] q: &str, #[case] result_expected: &str) {
+        // Extension functions, which module load declares to the parser.
+        crate::promql::register_parser_functions().unwrap();
+        validate_optimized(q, result_expected);
+    }
+
     #[rstest]
     #[case(
         r#"(foo @ end()) + bar{baz="a"}"#,

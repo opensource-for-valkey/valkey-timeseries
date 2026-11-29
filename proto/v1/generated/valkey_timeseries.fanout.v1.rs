@@ -1013,6 +1013,8 @@ pub enum RollupKind {
     StateCountOverTime = 26,
     RangeOverTime = 27,
     Integral = 28,
+    ZscoreOverTime = 29,
+    ModifiedZscoreOverTime = 30,
 }
 impl RollupKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1050,6 +1052,8 @@ impl RollupKind {
             Self::StateCountOverTime => "ROLLUP_KIND_STATE_COUNT_OVER_TIME",
             Self::RangeOverTime => "ROLLUP_KIND_RANGE_OVER_TIME",
             Self::Integral => "ROLLUP_KIND_INTEGRAL",
+            Self::ZscoreOverTime => "ROLLUP_KIND_ZSCORE_OVER_TIME",
+            Self::ModifiedZscoreOverTime => "ROLLUP_KIND_MODIFIED_ZSCORE_OVER_TIME",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1084,6 +1088,8 @@ impl RollupKind {
             "ROLLUP_KIND_STATE_COUNT_OVER_TIME" => Some(Self::StateCountOverTime),
             "ROLLUP_KIND_RANGE_OVER_TIME" => Some(Self::RangeOverTime),
             "ROLLUP_KIND_INTEGRAL" => Some(Self::Integral),
+            "ROLLUP_KIND_ZSCORE_OVER_TIME" => Some(Self::ZscoreOverTime),
+            "ROLLUP_KIND_MODIFIED_ZSCORE_OVER_TIME" => Some(Self::ModifiedZscoreOverTime),
             _ => None,
         }
     }
