@@ -152,7 +152,8 @@ The evaluator supports scalar, instant-vector, and range-vector expressions, inc
   `changes`, `resets`, `predict_linear`, `avg_over_time`, `count_over_time`,
   `first_over_time`, `last_over_time`, `max_over_time`, `min_over_time`,
   `present_over_time`, `quantile_over_time`, `stddev_over_time`, `stdvar_over_time`,
-  `sum_over_time`, `integral` (experimental), and timestamp-of-extrema functions.
+  `sum_over_time`, `integral` and `correlation_over_time` (experimental), and
+  timestamp-of-extrema functions.
 - Math and date functions, including trigonometric, logarithmic, rounding, clamping,
   calendar, `time()`, and `timestamp()` functions.
 - Label and ordering helpers: `label_join`, `label_replace`, `sort`, `sort_desc`,
@@ -192,6 +193,56 @@ integral(hourly_cost[7d]) / 3600
 
 # Share of the last week a 0/1 metric was 1.
 integral(service_sla_ok[7d]) / (3600 * 24 * 7)
+```
+
+**`correlation_over_time(a range-vector, b range-vector, method="pearson" string, on="" string)`**
+— the correlation coefficient between each `a` series and the `b` series it pairs with, over
+the samples both windows hold at the same timestamps. It follows the experimental function
+proposed in [prometheus/prometheus#20572](https://github.com/prometheus/prometheus/pull/20572)
+and is available only when `ts-promql-enable-experimental-functions` is on.
+
+| `method`     | Coefficient                                    |
+|--------------|------------------------------------------------|
+| `"pearson"`  | Pearson product-moment (the default; also `""`) |
+| `"spearman"` | Spearman rank, tied values sharing their average rank |
+| `"kendall"`  | Kendall tau-b, which corrects for ties         |
+
+`on` sets the pairing key, like the binary-operator `on()` clause: `""` (the default) pairs on
+every label but `__name__`; a list such as `"job,instance"` (parentheses optional) pairs on
+exactly those labels; and `"()"` pairs on none, so every `a` series pairs with the one `b`
+series. `on` is positional, so give `method` too (`""` for the default).
+
+- Only samples at timestamps present in both windows are paired. If either window is empty
+  there is no answer; if fewer than two timestamps are shared, the answer is `NaN`.
+- The answer is `NaN` when either side is constant (for Kendall: every pair tied on a side),
+  or when any paired sample is `NaN`.
+- Each result keeps its `a` series' labels and drops `__name__`. An `a` series with no `b`
+  partner is left out. Several `a` series may share one `b` series, but if two `b` series
+  carry the same key, the pairing is ambiguous and those `a` series are left out.
+- Pearson is computed in two passes (deviations from the mean), so large, slowly varying
+  values don't lose precision. Kendall runs in O(n log n), not over all n² pairs.
+- An unknown `method` or a malformed `on` (such as `"(job"`) fails the query. Prometheus
+  returns an empty result with a warning instead. It also warns on an ambiguous pairing,
+  which this engine skips silently.
+- It is evaluated on the coordinator: in cluster mode the shards return both windows' raw
+  samples.
+
+```
+# Error-rate and latency series that moved together over the last hour.
+correlation_over_time(
+  rate(http_request_errors_total[1m])[1h:1m],
+  rate(http_request_duration_seconds_sum[1m])[1h:1m],
+  "pearson", "job,instance"
+) > 0.8
+
+# The five services whose error rate tracked p99 latency most closely.
+topk(5,
+  correlation_over_time(
+    sum by (service) (rate(http_request_errors_total[1m]))[6h:1m],
+    histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket[1m])))[6h:1m],
+    "spearman", "()"
+  )
+)
 ```
 
 ### Functions beyond Prometheus

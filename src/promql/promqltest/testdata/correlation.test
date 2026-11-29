@@ -1,0 +1,271 @@
+# correlation_over_time(a range-vector, b range-vector [, method string [, on string]])
+# The experimental function proposed in prometheus/prometheus#20572; the cases follow
+# that PR's functions.test. Where Prometheus answers an unknown method or a malformed
+# `on` with an empty result plus a warning, this engine fails the query (it has no
+# warning channel). An ambiguous pairing is left out silently.
+# Experimental: the promqltest harness enables experimental functions.
+
+# Perfectly correlated (r = 1).
+load 1m
+	corr_a{job="test"} 1 2 3 4 5
+	corr_b{job="test"} 10 20 30 40 50
+
+eval instant at 5m correlation_over_time(corr_a{job="test"}[5m], corr_b{job="test"}[5m])
+	{job="test"} 1
+
+# An explicit empty method behaves like omitting the argument (Pearson).
+eval instant at 5m correlation_over_time(corr_a{job="test"}[5m], corr_b{job="test"}[5m], "")
+	{job="test"} 1
+
+# The default is also selectable by name.
+eval instant at 5m correlation_over_time(corr_a{job="test"}[5m], corr_b{job="test"}[5m], "pearson")
+	{job="test"} 1
+
+# An unknown method name fails the query.
+eval instant at 5m correlation_over_time(corr_a{job="test"}[5m], corr_b{job="test"}[5m], "kendal")
+	expect fail
+
+eval instant at 5m correlation_over_time(corr_a{job="test"}[5m], corr_b{job="test"}[5m], "Pearson")
+	expect fail
+
+# So does a bad method when there is nothing to correlate.
+eval instant at 5m correlation_over_time(nothing[5m], corr_b{job="test"}[5m], "kendal")
+	expect fail
+
+clear
+
+# Perfectly anti-correlated (r = -1).
+load 1m
+	corr_up{job="test"} 90 80 70 60 50
+	corr_down{job="test"} 10 20 30 40 50
+
+eval instant at 5m correlation_over_time(corr_up{job="test"}[5m], corr_down{job="test"}[5m])
+	{job="test"} -1
+
+eval instant at 5m correlation_over_time(corr_up{job="test"}[5m], corr_down{job="test"}[5m], "spearman")
+	{job="test"} -1
+
+eval instant at 5m correlation_over_time(corr_up{job="test"}[5m], corr_down{job="test"}[5m], "kendall")
+	{job="test"} -1
+
+clear
+
+# A constant series yields NaN (zero variance), for every method.
+load 1m
+	corr_flat{job="test"} 5 5 5 5 5
+	corr_ramp{job="test"} 1 2 3 4 5
+
+eval instant at 5m correlation_over_time(corr_flat{job="test"}[5m], corr_ramp{job="test"}[5m])
+	{job="test"} NaN
+
+eval instant at 5m correlation_over_time(corr_flat{job="test"}[5m], corr_ramp{job="test"}[5m], "spearman")
+	{job="test"} NaN
+
+eval instant at 5m correlation_over_time(corr_flat{job="test"}[5m], corr_ramp{job="test"}[5m], "kendall")
+	{job="test"} NaN
+
+clear
+
+# Spearman on non-linear but monotonic data gives 1; Pearson does not.
+load 1m
+	corr_load{job="test"} 10 20 30 40 50
+	corr_lat{job="test"} 1 4 9 16 25
+
+eval instant at 5m correlation_over_time(corr_load{job="test"}[5m], corr_lat{job="test"}[5m], "spearman")
+	{job="test"} 1
+
+eval instant at 5m correlation_over_time(corr_load{job="test"}[5m], corr_lat{job="test"}[5m], "kendall")
+	{job="test"} 1
+
+eval instant at 5m correlation_over_time(corr_load{job="test"}[5m], corr_lat{job="test"}[5m]) < 1
+	{job="test"} 0.9919353522139877
+
+clear
+
+# Kendall on perfectly concordant data gives 1.
+load 1m
+	corr_x{job="test"} 1 2 3 4 5
+	corr_y{job="test"} 2 4 6 8 10
+
+eval instant at 5m correlation_over_time(corr_x{job="test"}[5m], corr_y{job="test"}[5m], "kendall")
+	{job="test"} 1
+
+clear
+
+# Ties. The window at 4m holds x = 1 2 2 3 4, y = 1 3 2 4 4.
+# Spearman: ranks x = 1 2.5 2.5 4 5, y = 1 3 2 4.5 4.5, rho = 9 / 9.5.
+# Kendall tau-b: 8 concordant, 0 discordant, one tie on each side: 8 / sqrt(9 * 9).
+load 1m
+	tie_x{job="test"} 1 2 2 3 4
+	tie_y{job="test"} 1 3 2 4 4
+
+eval instant at 4m correlation_over_time(tie_x{job="test"}[5m], tie_y{job="test"}[5m], "spearman")
+	{job="test"} 0.9473684210526315
+
+eval instant at 4m correlation_over_time(tie_x{job="test"}[5m], tie_y{job="test"}[5m], "kendall")
+	{job="test"} 0.8888888888888888
+
+clear
+
+# Fewer than 2 samples returns NaN.
+load 1m
+	corr_single_a{job="test"} 42
+	corr_single_b{job="test"} 99
+
+eval instant at 1m correlation_over_time(corr_single_a{job="test"}[2m], corr_single_b{job="test"}[2m])
+	{job="test"} NaN
+
+clear
+
+# Exactly 2 samples, the minimum for a defined correlation.
+load 1m
+	corr_two_a{job="test"} 1 2
+	corr_two_b{job="test"} 2 4
+
+eval instant at 1m correlation_over_time(corr_two_a{job="test"}[2m], corr_two_b{job="test"}[2m])
+	{job="test"} 1
+
+clear
+
+# Only samples at shared timestamps are paired. Here the two series never sample at the
+# same time: both windows hold samples, so the answer is NaN rather than nothing.
+load 1m
+	off_a{job="test"} 1 _ 3 _ 5
+	off_b{job="test"} _ 2 _ 4 _
+
+eval instant at 4m correlation_over_time(off_a{job="test"}[5m], off_b{job="test"}[5m])
+	{job="test"} NaN
+
+# One empty window gives no answer.
+eval instant at 4m correlation_over_time(off_a{job="test"}[5m], off_b{job="test"}[30s])
+
+clear
+
+# A NaN sample makes the answer NaN for every method.
+load 1m
+	nan_a{job="test"} 1 2 NaN 4 5
+	nan_b{job="test"} 1 2 3 4 5
+
+eval instant at 4m correlation_over_time(nan_a{job="test"}[5m], nan_b{job="test"}[5m])
+	{job="test"} NaN
+
+eval instant at 4m correlation_over_time(nan_a{job="test"}[5m], nan_b{job="test"}[5m], "spearman")
+	{job="test"} NaN
+
+eval instant at 4m correlation_over_time(nan_a{job="test"}[5m], nan_b{job="test"}[5m], "kendall")
+	{job="test"} NaN
+
+clear
+
+# Unpaired series: only series whose non-__name__ labels match in both selectors yield a
+# result. `only_a` and `only_b` are unpaired and silently skipped.
+load 1m
+	paired_a{job="test", endpoint="paired"} 1 2 3 4 5
+	paired_b{job="test", endpoint="paired"} 2 4 6 8 10
+	only_a{job="test", endpoint="orphan_a"}  1 2 3 4 5
+	only_b{job="test", endpoint="orphan_b"}  1 2 3 4 5
+
+eval instant at 5m correlation_over_time(paired_a[5m], paired_b[5m])
+	{job="test", endpoint="paired"} 1
+
+eval instant at 5m correlation_over_time(only_a[5m], only_b[5m])
+
+clear
+
+# Ambiguous pairing: two series in the second range vector share the same label
+# signature (all labels except __name__). The pair is skipped, not picked arbitrarily.
+load 1m
+	ambi_a{job="test"} 1 2 3 4 5
+	ambi_b{job="test"} 2 4 6 8 10
+	ambi_c{job="test"} 10 20 30 40 50
+
+eval instant at 5m correlation_over_time(ambi_a{job="test"}[5m], {__name__=~"ambi_b|ambi_c", job="test"}[5m])
+
+# Several first-argument series may pair with one second-argument series, but here the
+# two answers differ only in __name__, which the result drops: a duplicate label set.
+eval instant at 5m correlation_over_time({__name__=~"ambi_b|ambi_c", job="test"}[5m], ambi_a{job="test"}[5m], "", "()")
+	expect fail
+
+clear
+
+# Range-query mode: correlation evaluated at each step.
+load 1m
+	corr_range_a{job="test"} 1 2 3 4 5 6 7 8 9 10
+	corr_range_b{job="test"} 10 20 30 40 50 60 70 80 90 100
+
+eval range from 2m to 9m step 1m correlation_over_time(corr_range_a{job="test"}[5m], corr_range_b{job="test"}[5m])
+	{job="test"} 1 1 1 1 1 1 1 1
+
+# At 0 and 13m each window holds one sample (NaN); from 14m, none (no answer).
+eval range from 0 to 15m step 1m correlation_over_time(corr_range_a{job="test"}[5m], corr_range_b{job="test"}[5m])
+	{job="test"} NaN 1 1 1 1 1 1 1 1 1 1 1 1 NaN _ _
+
+clear
+
+# Either argument can be a subquery.
+load 1m
+	corr_sub_a{job="test"} 1 2 3 4 5
+	corr_sub_b{job="test"} 10 20 30 40 50
+
+eval instant at 5m correlation_over_time(corr_sub_a{job="test"}[5m], last_over_time(corr_sub_b{job="test"}[1m])[5m:1m])
+	{job="test"} 1
+
+# The subquery's 5m point (a looked-back 5) has no partner at that timestamp.
+eval instant at 5m correlation_over_time(corr_sub_a{job="test"}[5m:1m], corr_sub_b{job="test"}[5m])
+	{job="test"} 1
+
+clear
+
+# `on` narrows the matching key to exactly the given labels, so series with differing
+# extra labels still pair: errors carry "code", latency carries "quantile".
+load 1m
+	onc_errors{job="api", instance="i1", code="500"}       1 2 3 4 5
+	onc_latency{job="api", instance="i1", quantile="0.99"} 10 20 30 40 50
+
+eval instant at 5m correlation_over_time(onc_errors{job="api"}[5m], onc_latency{job="api"}[5m], "pearson", "job,instance")
+	{job="api", instance="i1", code="500"} 1
+
+eval instant at 5m correlation_over_time(onc_errors{job="api"}[5m], onc_latency{job="api"}[5m], "pearson", "(instance, job)")
+	{job="api", instance="i1", code="500"} 1
+
+# The default key would never pair them.
+eval instant at 5m correlation_over_time(onc_errors{job="api"}[5m], onc_latency{job="api"}[5m])
+
+clear
+
+# Ambiguous under `on`: two second-selector series share job/instance once `on` drops
+# the label ("code") that distinguished them. The pair is skipped.
+load 1m
+	onamb_a{job="api", instance="i1"}               1 2 3 4 5
+	onamb_b{job="api", instance="i1", code="200"}    2 4 6 8 10
+	onamb_b{job="api", instance="i1", code="500"}    3 6 9 12 15
+
+eval instant at 5m correlation_over_time(onamb_a{job="api"}[5m], onamb_b{job="api"}[5m], "", "job,instance")
+
+eval instant at 5m correlation_over_time(onamb_a{job="api"}[5m], onamb_b{job="api", code="500"}[5m], "", "job,instance")
+	{job="api", instance="i1"} 1
+
+clear
+
+# Leaderboard: on="()" keys every series on the empty label set, so one target series
+# ranks many candidates in a single call. Each result keeps its candidate's labels.
+load 1m
+	lb_candidate{svc="db"}     1 2 3 4 5
+	lb_candidate{svc="cache"}  5 4 3 2 1
+	lb_candidate{svc="queue"}  1 3 2 5 4
+	lb_target{alert="latency"} 10 20 30 40 50
+
+eval instant at 4m correlation_over_time(lb_candidate[5m], lb_target[5m], "pearson", "()")
+	{svc="db"} 1
+	{svc="cache"} -1
+	{svc="queue"} 0.8
+
+eval instant at 4m topk(1, correlation_over_time(lb_candidate[5m], lb_target[5m], "kendall", "()"))
+	{svc="db"} 1
+
+# A malformed `on` value fails the query.
+eval instant at 4m correlation_over_time(lb_candidate[5m], lb_target[5m], "pearson", "(svc")
+	expect fail
+
+eval instant at 4m correlation_over_time(lb_candidate[5m], lb_target[5m], "pearson", ",")
+	expect fail

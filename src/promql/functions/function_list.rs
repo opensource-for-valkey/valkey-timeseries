@@ -1,3 +1,4 @@
+use crate::promql::functions::correlation::CorrelationOverTimeFunction;
 use crate::promql::functions::date_functions::{
     DayOfMonthFunction, DayOfWeekFunction, DayOfYearFunction, DaysInMonthFunction, HourFunction,
     MinuteFunction, MonthFunction, TimeFunction, TimestampFunction, YearFunction,
@@ -261,6 +262,11 @@ macro_rules! promql_function_list {
             (AbsentOverTime, "absent_over_time", AbsentOverTimeFunction),
             (AvgOverTime, "avg_over_time", AvgOverTimeFunction),
             (Changes, "changes", ChangesFunction),
+            (
+                CorrelationOverTime,
+                "correlation_over_time",
+                CorrelationOverTimeFunction
+            ),
             (CountOverTime, "count_over_time", CountOverTimeFunction),
             (Delta, "delta", DeltaFunction),
             (Deriv, "deriv", DerivFunction),

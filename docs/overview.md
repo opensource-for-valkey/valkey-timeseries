@@ -344,7 +344,7 @@ Pushed down: the `*_over_time` family (`sum`, `count`, `avg`, `min`, `max`, `ran
 whose state or unit the function would reject stays on the coordinator, which reports the error). Three are evaluated coordinator-side by construction: `absent_over_time` (its answer
 depends on absence across the whole cluster, which no shard can observe), `predict_linear` (it predicts relative to
 the query's evaluation timestamp, which `@`/`offset` divorce from the window end a shard is told), and
-`double_exponential_smoothing` (two scalar parameters; the request carries one).
+`double_exponential_smoothing` (two scalar parameters; the request carries one). `correlation_over_time` is not a rollup of one series: it pairs two range vectors, whose raw windows the coordinator fetches and correlates.
 
 A rollup directly under a reducing aggregation is fused into the same request: `sum by (job) (rate(m[5m]))` has the
 shard reduce each series' windows *and* accumulate them into per-`(group, step)` partials, so a job with a thousand

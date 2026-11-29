@@ -1,3 +1,4 @@
+mod correlation;
 mod date_functions;
 mod deriv;
 mod function_list;
@@ -50,6 +51,7 @@ pub(crate) fn register_parser_functions() -> Result<(), String> {
             let mut functions = rollup_functions::get_extended_rollup_functions();
             functions.push(state::duration_parser_function());
             functions.push(state::count_parser_function());
+            functions.push(correlation::parser_function());
             promql_parser::parser::register_extra_functions(functions)
         })
         .clone()
