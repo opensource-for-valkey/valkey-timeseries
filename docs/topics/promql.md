@@ -152,8 +152,8 @@ The evaluator supports scalar, instant-vector, and range-vector expressions, inc
   `changes`, `resets`, `predict_linear`, `avg_over_time`, `count_over_time`,
   `first_over_time`, `last_over_time`, `max_over_time`, `min_over_time`,
   `present_over_time`, `quantile_over_time`, `stddev_over_time`, `stdvar_over_time`,
-  `sum_over_time`, `integral` and `correlation_over_time` (experimental), and
-  timestamp-of-extrema functions.
+  `sum_over_time`, `integral`, `correlation_over_time` and `time_to_threshold`
+  (experimental), and timestamp-of-extrema functions.
 - Math and date functions, including trigonometric, logarithmic, rounding, clamping,
   calendar, `time()`, and `timestamp()` functions.
 - Label and ordering helpers: `label_join`, `label_replace`, `sort`, `sort_desc`,
@@ -243,6 +243,28 @@ topk(5,
     "spearman", "()"
   )
 )
+```
+
+**`time_to_threshold(v range-vector, threshold scalar)`** — the number of seconds from the
+evaluation time until a linear-regression extrapolation of each series reaches `threshold`:
+the inverse of `predict_linear`, which answers "what value at now + t" where this answers
+"at what t does the value cross the threshold". It is exactly
+`(threshold - predict_linear(v, 0)) / deriv(v)`. It follows the experimental function
+proposed in [prometheus/prometheus#20575](https://github.com/prometheus/prometheus/pull/20575)
+and is available only when `ts-promql-enable-experimental-functions` is on.
+
+- A positive answer is in the future; a negative one means the fitted line had already
+  crossed `threshold` before the evaluation time.
+- A zero slope never crosses, so the answer is `NaN`, even when the flat value equals
+  `threshold`. A very small non-zero slope gives a very large ETA, as the linear model says.
+- A window with fewer than two samples gives no result; a `NaN` sample makes the answer
+  `NaN`. The result drops `__name__`. Use it on gauges.
+- Like `predict_linear`, it is evaluated on the coordinator: it is relative to the evaluation
+  time, which `@` and `offset` divorce from the window end a shard is told.
+
+```
+# Disks predicted to fill within the next 24 hours.
+time_to_threshold(node_filesystem_avail_bytes[1h], 0) < 86400
 ```
 
 ### Functions beyond Prometheus
