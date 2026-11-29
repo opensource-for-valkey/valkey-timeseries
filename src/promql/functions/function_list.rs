@@ -37,6 +37,7 @@ use crate::promql::functions::special_functions::{
     VectorFunction,
 };
 use crate::promql::functions::state::{StateCountOverTimeFunction, StateDurationOverTimeFunction};
+use crate::promql::functions::time_to_threshold::TimeToThresholdFunction;
 use std::fmt::Display;
 use strum_macros::EnumIter;
 use valkey_module::ValkeyError;
@@ -312,6 +313,11 @@ macro_rules! promql_function_list {
             (StddevOverTime, "stddev_over_time", StddevOverTimeFunction),
             (StdvarOverTime, "stdvar_over_time", StdvarOverTimeFunction),
             (SumOverTime, "sum_over_time", SumOverTimeFunction),
+            (
+                TimeToThreshold,
+                "time_to_threshold",
+                TimeToThresholdFunction
+            ),
             (
                 TsOfMaxOverTime,
                 "ts_of_max_over_time",

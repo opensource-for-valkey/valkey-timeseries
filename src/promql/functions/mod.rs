@@ -19,6 +19,7 @@ mod rollups;
 mod sort;
 mod special_functions;
 mod state;
+mod time_to_threshold;
 mod types;
 pub(crate) mod utils;
 
@@ -52,6 +53,7 @@ pub(crate) fn register_parser_functions() -> Result<(), String> {
             functions.push(state::duration_parser_function());
             functions.push(state::count_parser_function());
             functions.push(correlation::parser_function());
+            functions.push(time_to_threshold::parser_function());
             promql_parser::parser::register_extra_functions(functions)
         })
         .clone()

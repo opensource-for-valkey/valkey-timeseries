@@ -1,0 +1,88 @@
+# time_to_threshold(v range-vector, threshold scalar)
+# The experimental function proposed in prometheus/prometheus#20575; the float cases
+# follow that PR's functions.test. The histogram cases are left out: range vectors here
+# hold float samples only.
+# Experimental: the promqltest harness enables experimental functions.
+
+# Linear decrease: -10/s, intercept at t=40s is 600. Time to 0 = 60s.
+load 10s
+	metric 1000 900 800 700 600
+
+eval instant at 40s time_to_threshold(metric[50s], 0)
+	{} 60
+
+# Threshold above current => already crossed (negative dt).
+eval instant at 40s time_to_threshold(metric[50s], 800)
+	{} -20
+
+# Threshold equal to extrapolated value at now => dt=0.
+eval instant at 40s time_to_threshold(metric[50s], 600)
+	{} 0
+
+# The ETA is measured from the evaluation time, not the window's last sample.
+eval instant at 45s time_to_threshold(metric[50s], 0)
+	{} 55
+
+# Exactly (threshold - predict_linear(v, 0)) / deriv(v).
+eval instant at 45s (100 - predict_linear(metric[50s], 0)) / deriv(metric[50s])
+	{} 45
+
+eval instant at 45s time_to_threshold(metric[50s], 100)
+	{} 45
+
+# Constant series => slope=0 => NaN.
+clear
+load 10s
+	metric 500 500 500 500 500
+
+eval instant at 40s time_to_threshold(metric[50s], 0)
+	{} NaN
+
+eval instant at 40s time_to_threshold(metric[50s], 500)
+	{} NaN
+
+# Single sample => insufficient data => empty.
+clear
+load 10s
+	metric 42
+
+eval instant at 0s time_to_threshold(metric[10s], 0)
+
+# A NaN sample poisons the regression.
+clear
+load 10s
+	metric 1000 900 NaN 700 600
+
+eval instant at 40s time_to_threshold(metric[50s], 0)
+	{} NaN
+
+# Per-series: each filesystem its own ETA.
+clear
+load 10s
+	disk_free{mount="/"}     1000 900 800 700 600
+	disk_free{mount="/var"}  1000 950 900 850 800
+	disk_free{mount="/data"} 1000 1100 1200 1300 1400
+
+# /: slope=-10, intercept=600, dt = 60.
+# /var: slope=-5, intercept=800, dt = 160.
+# /data: slope=+10, intercept=1400, dt = -140 (already crossed in the past).
+eval instant at 40s time_to_threshold(disk_free[50s], 0)
+	{mount="/"} 60
+	{mount="/var"} 160
+	{mount="/data"} -140
+
+# A range query: the ETA shrinks by one second per second along a steady line.
+eval range from 20s to 40s step 10s time_to_threshold(disk_free{mount="/"}[30s], 0)
+	{mount="/"} 80 70 60
+
+# Operational example: predict disk-fill ETA across nodes.
+# node-1 drops 512 MiB every 30s (-1 GiB/min) from 20 GiB; at t=10m the last sample is
+# 10 GiB, so the linear time to 0 is 600s. node-2 is constant => slope=0 => NaN, which
+# `< 86400` filters out.
+clear
+load 30s
+	node_filesystem_avail_bytes{node="node-1"} 21474836480-536870912x20
+	node_filesystem_avail_bytes{node="node-2"} 53687091200+0x20
+
+eval instant at 10m round(time_to_threshold(node_filesystem_avail_bytes[10m], 0), 1) < 86400
+	{node="node-1"} 600

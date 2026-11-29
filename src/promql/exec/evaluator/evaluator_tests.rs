@@ -4227,6 +4227,7 @@ mod tests {
             "changes(metric[1m])",
             "resets(metric[1m])",
             "predict_linear(metric[1m], 60)",
+            "time_to_threshold(metric[1m], 0)",
             "state_duration_over_time(metric[1m], 12)",
             "state_duration_over_time(metric[1m], 12, \"1m\")",
             "state_count_over_time(metric[1m], 12)",
@@ -4263,8 +4264,8 @@ mod tests {
         }
     }
 
-    /// The state functions and `range_over_time` are registered as
-    /// experimental, so they must be refused unless the request enables
+    /// The state functions, `range_over_time`, `integral` and
+    /// `time_to_threshold` are registered as experimental, so they must be refused unless the request enables
     /// experimental functions.
     #[test]
     fn extension_functions_are_experimental() {
@@ -4279,6 +4280,7 @@ mod tests {
             ("state_count_over_time", ", 12"),
             ("range_over_time", ""),
             ("integral", ""),
+            ("time_to_threshold", ", 0"),
         ] {
             let err = parse_and_evaluate(
                 &evaluator,
