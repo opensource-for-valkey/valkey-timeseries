@@ -393,7 +393,8 @@ fn esd_test_with(
 
         candidates.push(Candidate {
             index: step.index,
-            value: step.value,
+            // The active set may hold the values rescaled; report the observation itself.
+            value: data[step.index],
             signal,
             stat: step.stat,
             lambda: critical_value,
@@ -499,20 +500,36 @@ enum ActiveSet {
 
 impl ActiveSet {
     fn new(data: &[f64], estimator: EsdEstimator, allow_window: bool) -> Self {
-        let points: Vec<(usize, f64)> = data.iter().copied().enumerate().collect();
-        // `TS.OUTLIERS` leaves non-finite values out before detection; the window's ordering
-        // of deviations needs them gone, and its tree stores positions as `u32`.
-        if allow_window
-            && estimator.is_hybrid()
-            && data.len() < u32::MAX as usize
-            && data.iter().all(|v| v.is_finite())
-        {
+        let mut points: Vec<(usize, f64)> = data.iter().copied().enumerate().collect();
+        let refit = |points| ActiveSet::Points {
+            points,
+            scratch: Vec::new(),
+        };
+        if !estimator.is_hybrid() {
+            return refit(points);
+        }
+        // The largest magnitude, compared by bits: NaN's bits sort above infinity's, so this
+        // is non-finite exactly when some value is. `TS.OUTLIERS` leaves non-finite values
+        // out before detection; the window's ordering of deviations needs them gone.
+        let max_abs = data
+            .iter()
+            .map(|v| v.to_bits() & !(1 << 63))
+            .max()
+            .map_or(0.0, f64::from_bits);
+        if !max_abs.is_finite() {
+            return refit(points);
+        }
+        let factor = hybrid_rescale(max_abs, data.len());
+        if factor != 1.0 {
+            for point in &mut points {
+                point.1 *= factor;
+            }
+        }
+        // The tree stores positions as `u32`.
+        if allow_window && data.len() < u32::MAX as usize {
             ActiveSet::Window(SortedWindow::new(points))
         } else {
-            ActiveSet::Points {
-                points,
-                scratch: Vec::new(),
-            }
+            refit(points)
         }
     }
 
@@ -570,6 +587,23 @@ impl ActiveSet {
     }
 }
 
+/// A power of two to multiply a finite Hybrid sample by so that its arithmetic stays finite,
+/// given the sample's largest magnitude `max_abs` and its size `n`.
+///
+/// A deviation from the median is at most `2·max_abs`, the scale at most 1.5× a deviation,
+/// and the zero-MAD fallback sums at most `n` deviations, so below `f64::MAX / 4n` nothing
+/// overflows and the factor is 1: ordinary samples keep their arithmetic bit for bit. Above it, halving
+/// is exact and the statistic is scale-invariant, so the test still sees the same sample;
+/// only values the halving pushes into the subnormal range lose precision.
+fn hybrid_rescale(max_abs: f64, n: usize) -> f64 {
+    let limit = f64::MAX / (4.0 * n as f64);
+    let mut factor = 1.0;
+    while max_abs * factor > limit {
+        factor *= 0.5;
+    }
+    factor
+}
+
 /// The Hybrid active set as a window of the sample sorted once.
 ///
 /// The point farthest from any location is the smallest or the largest, so removals come off
@@ -609,8 +643,11 @@ struct SortedWindow {
 /// whose deviation is at least every other's, so while the location holds, the nonzero
 /// deviations still active are the smallest of those present when this was built, and their
 /// ascending sum is a prefix sum.
+///
+/// The location is compared by value, not by bits: a median alternating between `-0.0` and
+/// `0.0` bounds the same points and leaves every deviation the same.
 struct ZeroMadSums {
-    loc_bits: u64,
+    loc: f64,
     /// Sorted positions bounding the points equal to the location.
     equal_start: usize,
     equal_end: usize,
@@ -697,11 +734,7 @@ impl SortedWindow {
             rank(half)
         };
 
-        if self
-            .zero_mad
-            .as_ref()
-            .is_some_and(|sums| sums.loc_bits != loc.to_bits())
-        {
+        if self.zero_mad.as_ref().is_some_and(|sums| sums.loc != loc) {
             self.zero_mad = None;
         }
         let scale = robust_scale_from_mad(mad, || self.mean_abs_dev(loc));
@@ -755,7 +788,7 @@ impl SortedWindow {
             prefix.push(sum);
         }
         ZeroMadSums {
-            loc_bits: loc.to_bits(),
+            loc,
             equal_start,
             equal_end,
             prefix,
@@ -1300,31 +1333,92 @@ mod tests {
         }
     }
 
-    /// The two middle values sum past `f64::MAX`. Averaging them used to give an infinite
-    /// median, every deviation became infinite or NaN, and nothing was flagged. The sample
-    /// must flag what the same sample scaled down flags, on both paths.
+    /// Samples near `f64::MAX` must flag what the same sample at unit scale flags, on both
+    /// paths, and report the observations themselves.
+    /// - The two middle values sum past `f64::MAX`: averaging them gave an infinite median and
+    ///   nothing was flagged.
+    /// - The median is finite but `-0.9e308 - 1e308` overflows: the infinite deviation flagged
+    ///   a point whose statistic is about 1.71, under a cutoff of about 1.89.
+    /// - The MAD is zero and the two deviations sum past `f64::MAX`: the infinite scale zeroed
+    ///   the spike's statistic of about 3.99.
     #[test]
-    fn hybrid_median_near_f64_max_does_not_overflow() {
-        let shape = [1.00, 1.01, 1.02, 1.03, 1.04, 1.05, 1.06, 0.0];
-        let flagged = |scale: f64, allow_window: bool| {
-            let data: Vec<f64> = shape.iter().map(|v| v * scale).collect();
-            let (anomalies, scores) =
-                esd_test_with(&data, 0.05, EsdEstimator::Hybrid, 3, allow_window).unwrap();
-            assert!(scores.iter().all(|s| s.is_finite()), "{scores:?}");
-            anomalies
-                .iter()
-                .map(|a| (a.index, a.signal))
-                .collect::<Vec<_>>()
-        };
-        let expected = flagged(1.0, false);
-        assert_eq!(expected, [(7, AnomalySignal::Negative)]);
-        for allow_window in [false, true] {
-            assert_eq!(
-                flagged(1e308, allow_window),
-                expected,
-                "window: {allow_window}"
-            );
+    fn hybrid_samples_near_f64_max_do_not_overflow() {
+        // (shape, MAX_OUTLIERS, expected flags)
+        type Fixture = (&'static [f64], usize, &'static [(usize, AnomalySignal)]);
+        let fixtures: &[Fixture] = &[
+            (
+                &[1.00, 1.01, 1.02, 1.03, 1.04, 1.05, 1.06, 0.0],
+                3,
+                &[(7, AnomalySignal::Negative)],
+            ),
+            (&[-0.9, -0.9, 0.95, 1.05, 1.75, 1.75], 1, &[]),
+            (
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+                1,
+                &[(9, AnomalySignal::Positive)],
+            ),
+        ];
+        for &(shape, max_out, expected) in fixtures {
+            let flagged = |scale: f64, allow_window: bool| {
+                let data: Vec<f64> = shape.iter().map(|v| v * scale).collect();
+                let (anomalies, scores) =
+                    esd_test_with(&data, 0.05, EsdEstimator::Hybrid, max_out, allow_window)
+                        .unwrap();
+                assert!(scores.iter().all(|s| s.is_finite()), "{scores:?}");
+                for anomaly in &anomalies {
+                    assert_eq!(anomaly.value.to_bits(), data[anomaly.index].to_bits());
+                }
+                anomalies
+                    .iter()
+                    .map(|a| (a.index, a.signal))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(flagged(1.0, false), expected, "{shape:?}");
+            for allow_window in [false, true] {
+                assert_eq!(
+                    flagged(1e308, allow_window),
+                    expected,
+                    "{shape:?}, window: {allow_window}"
+                );
+            }
         }
+    }
+
+    /// A sample whose largest magnitude stays under the limit is not rescaled at all.
+    #[test]
+    fn hybrid_rescale_leaves_ordinary_samples_alone() {
+        assert_eq!(hybrid_rescale(1e300, 20_000), 1.0);
+        assert_eq!(hybrid_rescale(0.0, 0), 1.0);
+        let factor = hybrid_rescale(f64::MAX, 10);
+        assert!(factor < 1.0 && factor.log2().fract() == 0.0);
+        assert!(f64::MAX * factor <= f64::MAX / 40.0);
+    }
+
+    /// A median alternating between `-0.0` and `0.0` keeps the zero-MAD sums: the highest-index
+    /// tie removes `1.0` and `-1.0` in turn, and the middle of the window moves between the
+    /// two zeros. Rebuilding the sums would leave fewer nonzero deviations in them.
+    #[test]
+    fn signed_zero_medians_share_the_zero_mad_sums() {
+        let mut data = vec![-0.0; 600];
+        data.extend([0.0; 600]);
+        for _ in 0..400 {
+            data.extend([-1.0, 1.0]);
+        }
+        let mut set = ActiveSet::new(&data, EsdEstimator::Hybrid, true);
+        let prefix_len = |set: &ActiveSet| match set {
+            ActiveSet::Window(window) => window.zero_mad.as_ref().map(|sums| sums.prefix.len()),
+            ActiveSet::Points { .. } => panic!("Hybrid on finite values runs on the window"),
+        };
+        let mut locs = Vec::new();
+        let mut built = None;
+        for _ in 0..20 {
+            let step = set.step(EsdEstimator::Hybrid).unwrap();
+            locs.push(step.loc.to_bits());
+            set.remove(step.removal);
+            let len = prefix_len(&set).expect("the MAD is zero throughout");
+            assert_eq!(*built.get_or_insert(len), len);
+        }
+        assert!(locs.contains(&0.0f64.to_bits()) && locs.contains(&(-0.0f64).to_bits()));
     }
 
     /// Run `steps` Hybrid steps and report whether the window needed its tree.
@@ -1363,11 +1457,16 @@ mod tests {
     }
 
     /// `1e16 - 1.0` rounds to `1e16`, so 0.0 and 1.0 tie on deviation and the tie goes to
-    /// the higher index, which is not at the end of the window.
+    /// the higher index: 1.0, which is not at the end of the window.
     #[test]
     fn rounding_ties_move_the_window_to_its_tree() {
-        let data = [1e16, 1e16, 1e16, 1e16, 1.0, 0.0, 2.0];
+        let data = [1e16, 1e16, 1e16, 1e16, 0.0, 1.0, 2.0];
         assert!(window_builds_tree(&data, 1));
+        let mut set = ActiveSet::new(&data, EsdEstimator::Hybrid, true);
+        let step = set.step(EsdEstimator::Hybrid).unwrap();
+        assert_eq!((step.index, step.value), (5, 1.0));
+        // Sorted positions: 0.0, 1.0, 2.0, then the plateau.
+        assert!(matches!(step.removal, Removal::At(1)));
         let (anomalies, _) = esd_test(&data, 0.05, EsdEstimator::Hybrid, 2).unwrap();
         let (expected, _) = esd_test_with(&data, 0.05, EsdEstimator::Hybrid, 2, false).unwrap();
         let indices = |a: &[Anomaly]| a.iter().map(|a| a.index).collect::<Vec<_>>();
