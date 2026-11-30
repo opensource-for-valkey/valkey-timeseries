@@ -79,7 +79,8 @@ impl HyndmanFanType {
         match self {
             HyndmanFanType::Type1 => get_value((h - 0.5).ceil() as usize),
             HyndmanFanType::Type2 => {
-                (get_value((h - 0.5).ceil() as usize) + get_value((h + 0.5).floor() as usize)) / 2.0
+                // `midpoint`: the two order statistics can sum past `f64::MAX`.
+                get_value((h - 0.5).ceil() as usize).midpoint(get_value((h + 0.5).floor() as usize))
             }
             HyndmanFanType::Type3 => {
                 let idx = h.round() as usize;
@@ -191,5 +192,22 @@ impl QuantileEstimator for HyndmanFanQuantileEstimator {
 
     fn supports_weighted_samples(&self) -> bool {
         self.typ.supports_weighted_samples()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Type 2 averages two order statistics; two near `f64::MAX` used to sum to infinity.
+    #[test]
+    fn type2_averages_huge_order_statistics_without_overflow() {
+        let estimator = HyndmanFanQuantileEstimator::new(HyndmanFanType::Type2);
+        let sample = Samples::new_unweighted(vec![1.0, f64::MAX, f64::MAX, f64::MAX]);
+        assert_eq!(estimator.quantile(&sample, 0.5), f64::MAX);
+
+        let big = 2f64.powi(1023);
+        let sample = Samples::new_unweighted(vec![0.0, big, 1.5 * big, 1.75 * big]);
+        assert_eq!(estimator.quantile(&sample, 0.5), 1.25 * big);
     }
 }

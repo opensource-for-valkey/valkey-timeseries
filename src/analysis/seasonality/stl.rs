@@ -393,8 +393,9 @@ impl Stl {
         // Compute median absolute deviation
         let mut sorted = abs_remainder.clone();
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        // `midpoint`: the two middle values can sum past `f64::MAX`.
         let median = if n.is_multiple_of(2) {
-            (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+            sorted[n / 2 - 1].midpoint(sorted[n / 2])
         } else {
             sorted[n / 2]
         };
@@ -408,7 +409,13 @@ impl Stl {
                 if h < 1e-10 {
                     return 1.0;
                 }
-                let u = r.abs() / h;
+                // Past `f64::MAX / 6` the scale itself overflows, and every `u` would be 0: full
+                // weight for every point, robustness off. Divide in two steps there instead.
+                let u = if h.is_finite() {
+                    r.abs() / h
+                } else {
+                    r.abs() / 6.0 / median
+                };
                 if u < 1.0 { (1.0 - u * u).powi(2) } else { 0.0 }
             })
             .collect()
@@ -434,6 +441,26 @@ mod tests {
                 trend + seasonal
             })
             .collect()
+    }
+
+    /// Remainders near `f64::MAX` get the weights the same remainders scaled down get. The two
+    /// middle values used to sum to an infinite median, and six times a finite median still
+    /// overflows; either way every weight came out 1.
+    #[test]
+    fn robustness_weights_survive_remainders_near_f64_max() {
+        let shape = [1.0, -2.0, 6.0, -7.0, 7.5, 7.9];
+        let stl = Stl::new(12);
+        let expected = stl.compute_robustness_weights(&shape);
+        assert!(expected.iter().any(|&w| w < 0.99), "{expected:?}");
+
+        // A power of two, so the shape scales exactly: the middle pair sums to 13 * 2^1021
+        // and the scale to 39 * 2^1021, both past `f64::MAX`.
+        let scale = 2f64.powi(1021);
+        let huge: Vec<f64> = shape.iter().map(|r| r * scale).collect();
+        let weights = stl.compute_robustness_weights(&huge);
+        for (w, e) in weights.iter().zip(&expected) {
+            assert!((w - e).abs() < 1e-12, "{weights:?} vs {expected:?}");
+        }
     }
 
     #[test]
