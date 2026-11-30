@@ -1904,6 +1904,14 @@ fn parse_promql_query(query: &str) -> ValkeyResult<Expr> {
     crate::promql::engine::query_cache::prepare_cached(query, prepare_promql_query)
 }
 
+/// Check and parse a PromQL query as `TS.QUERY` does, bypassing the query cache, for
+/// `TS._DEBUG OPTIMIZE_PROMQL`. Runs on the caller's thread: the operator-chain and length
+/// checks bound the parse, and the debug surface is off by default.
+pub(crate) fn parse_promql_query_uncached(query: &str) -> ValkeyResult<Expr> {
+    check_promql_query_text(query, &crate::promql::engine::promql_config())?;
+    prepare_promql_query(query)
+}
+
 /// What [`parse_promql_query`] does for a query that is not cached.
 fn prepare_promql_query(query: &str) -> ValkeyResult<Expr> {
     // Before parsing: the parser compiles every regex matcher without a size limit.

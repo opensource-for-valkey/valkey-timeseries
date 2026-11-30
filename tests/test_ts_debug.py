@@ -35,6 +35,7 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
         assert b'TS._DEBUG INFLIGHT' in commands
         assert b'TS._DEBUG REFRESH_CLUSTERMAP' in commands
         assert b'TS._DEBUG PEER_REQUESTS [VERBOSE]' in commands
+        assert b'TS._DEBUG OPTIMIZE_PROMQL <query> [RANGE]' in commands
         # Every advertised subcommand is implemented: HELP once listed a SHOW_INFO that wasn't,
         # and LIST_CONFIGS arguments it rejects.
         assert not any(b'SHOW_INFO' in cmd for cmd in commands)
@@ -44,6 +45,55 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
         """Test TS._DEBUG HELP rejects extra arguments"""
         with pytest.raises(ResponseError, match="wrong number of arguments"):
             self.client.execute_command('TS._DEBUG', 'HELP', 'extra')
+
+    def _optimize_promql(self, *args):
+        return self.client.execute_command('TS._DEBUG', 'OPTIMIZE_PROMQL', *args)
+
+    def _set_config(self, name, value):
+        self.client.execute_command('CONFIG', 'SET', name, value)
+
+    def test_debug_optimize_promql(self):
+        """OPTIMIZE_PROMQL replies with the rewrite evaluation applies under the live config"""
+        self.set_debug_mode()
+        query = 'foo{x="y"} + baz{a="b"} * (1 + 2)'
+        pushed = b'foo{a="b",x="y"} + baz{a="b",x="y"} * 3'
+        folded = b'foo{x="y"} + baz{a="b"} * 3'
+        try:
+            # The optimizer is off by default: the query comes back as parsed, nothing folded.
+            self._set_config('ts.ts-promql-optimize-queries', 'no')
+            unchanged = self._optimize_promql(query)
+            assert unchanged == self._optimize_promql(query, 'RANGE')
+            assert b'1 + 2' in unchanged
+
+            self._set_config('ts.ts-promql-optimize-queries', 'yes')
+            # An instant query pushes the filters down across the binary operation.
+            assert self._optimize_promql(query) == pushed
+            # A range query leaves that to the data-derived pass while it is on...
+            self._set_config('ts.ts-promql-derived-filter-pushdown', 'yes')
+            assert self._optimize_promql(query, 'RANGE') == folded
+            # ...and pushes them statically, as an instant query does, while it is off.
+            self._set_config('ts.ts-promql-derived-filter-pushdown', 'no')
+            assert self._optimize_promql(query, 'range') == pushed
+        finally:
+            self._set_config('ts.ts-promql-optimize-queries', 'no')
+            self._set_config('ts.ts-promql-derived-filter-pushdown', 'yes')
+
+    def test_debug_optimize_promql_rejects_bad_input(self):
+        """A missing or unparseable query, or a stray argument, is an error reply"""
+        self.set_debug_mode()
+        with pytest.raises(ResponseError, match="wrong number of arguments"):
+            self._optimize_promql()
+        with pytest.raises(ResponseError, match="wrong number of arguments"):
+            self._optimize_promql('up', 'RANGE', 'extra')
+        with pytest.raises(ResponseError, match="expected RANGE"):
+            self._optimize_promql('up', 'INSTANT')
+        # Parsed as TS.QUERY parses, so refused with its error.
+        with pytest.raises(ResponseError, match="could not be parsed"):
+            self._optimize_promql('foo{')
+
+        self.set_debug_mode(False)
+        with pytest.raises(ResponseError, match="debug"):
+            self._optimize_promql('up')
 
     def test_debug_stringpoolstats(self):
         """Test TS._DEBUG STRINGPOOLSTATS subcommand"""
@@ -122,7 +172,8 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
         """Each subcommand writes its own reply; the handler must not add a Null after it"""
         self.set_debug_mode()
         for args in (('STRINGPOOLSTATS',), ('STRINGPOOLSTATS', 2), ('HELP',), ('LIST_CONFIGS',),
-                     ('METRICS',), ('METRICS', 'rdb', 'VERBOSE'), ('METRICS', 'RESET')):
+                     ('METRICS',), ('METRICS', 'rdb', 'VERBOSE'), ('METRICS', 'RESET'),
+                     ('OPTIMIZE_PROMQL', 'up'), ('OPTIMIZE_PROMQL', 'up', 'RANGE')):
             self.client.execute_command('TS._DEBUG', *args)
             # A stray Null would be read as the reply to the next command.
             assert self.client.execute_command('PING') is True, args
