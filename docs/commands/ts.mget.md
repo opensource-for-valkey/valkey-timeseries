@@ -8,6 +8,7 @@ Get the last sample (or latest compacted sample) matching one or more label filt
 TS.MGET
     [LATEST]
     [WITHLABELS | SELECTED_LABELS label...]
+    [HASHTAG hash_tag,... | LOCAL]
     FILTER selector...
 ```
 
@@ -48,6 +49,20 @@ SELECTED_LABELS sensor_id region
 ```
 
 **Note:** Cannot be used with `WITHLABELS`.
+
+### HASHTAG hash_tag,...
+
+In cluster mode, restricts the fan-out to the nodes owning one or more of the comma-separated
+hash tags. It only selects cluster nodes: it does not filter series by their labels or key
+names, and has no effect on a standalone server.
+
+### LOCAL
+
+In cluster mode, answers from the series held by the node that receives the command, without
+fanning out to the other shards. `LOCAL` and `HASHTAG` are mutually exclusive. It has no effect
+on a standalone server.
+
+`HASHTAG` and `LOCAL` may also follow the `FILTER` list, which ends at them.
 
 ## Return Value
 
@@ -133,7 +148,7 @@ O(n) where n is the number of time series that match the filter(s).
 - All filter selectors must match for a series to be included (logical AND)
 - Label names and values are **case-sensitive**; command keywords are case-insensitive
 - Returns only series that exist and match the filters
-- For clustered deployments, the command fans out to all shards automatically
+- For clustered deployments, the command fans out to all shards automatically, unless `HASHTAG` or `LOCAL` narrows it
 - The `LATEST` option is particularly useful when you have compaction rules and want the most recent aggregated value
   without querying the compacted series directly
 

@@ -617,6 +617,7 @@ impl TryFrom<&MultiRangeRequest> for MRangeOptions {
             reply_reverse: false,
             exclude_empty: value.exclude_empty,
             tags: vec![],
+            local: false,
         })
     }
 }
@@ -652,6 +653,7 @@ impl TryFrom<MultiRangeRequest> for MRangeOptions {
             reply_reverse: false,
             exclude_empty: value.exclude_empty,
             tags: vec![],
+            local: false,
         })
     }
 }

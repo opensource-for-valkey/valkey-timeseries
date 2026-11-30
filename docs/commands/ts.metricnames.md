@@ -15,7 +15,7 @@ TS.METRICNAMES
   [SORTBY <value|score|cardinality> [ASC|DESC]]
   [FILTER_BY_RANGE [NOT] fromTimestamp toTimestamp]
   [LIMIT limit]
-  [HASHTAG hash_tag,...]
+  [HASHTAG hash_tag,... | LOCAL]
   [FILTER selector ...]
 ```
 
@@ -46,8 +46,10 @@ TS.METRICNAMES
 - `LIMIT` bounds the number of results returned.
 - `HASHTAG` restricts cluster fan-out to the nodes owning the comma-separated hash tags. It has no effect on standalone
   servers and only selects cluster nodes; it does not filter metric names or series keys.
+- `LOCAL` answers from the series held by the node that receives the command, without fanning out. It is mutually
+  exclusive with `HASHTAG` and has no effect on standalone servers.
 - `FILTER` applies one or more series selectors.
-- In cluster mode this command fans out to all shards and merges results.
+- In cluster mode this command fans out to all shards and merges results, unless `HASHTAG` or `LOCAL` narrows it.
 
 ### Notes
 

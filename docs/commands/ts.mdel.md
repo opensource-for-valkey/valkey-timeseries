@@ -5,7 +5,7 @@ Delete samples from multiple time series matching label filters.
 ## Syntax
 
 ```
-TS.MDEL [fromTimestamp toTimestamp] [HASHTAG hash_tag,...] FILTER ...
+TS.MDEL [fromTimestamp toTimestamp] [HASHTAG hash_tag,... | LOCAL] FILTER ... [HASHTAG hash_tag,... | LOCAL]
 ```
 
 ## Required arguments
@@ -18,8 +18,18 @@ Label filters to select time series. At least one filter is required.
 
 ### HASHTAG hash_tag,...
 
-In cluster mode, restricts the fan-out to the primary nodes owning the specified hash tags. `HASHTAG` must appear before
-`FILTER`. It has no effect on standalone servers.
+In cluster mode, restricts the fan-out to the primary nodes owning the specified hash tags. It has no effect on
+standalone servers.
+
+### LOCAL
+
+In cluster mode, deletes only from the node that receives the command, without fanning out to the other shards. Send it
+to a primary: a replica refuses writes. `LOCAL` and `HASHTAG` are mutually exclusive, and `LOCAL` has no effect on
+standalone servers.
+
+`HASHTAG` and `LOCAL` go after the time range, if one is given, and either before `FILTER` or after its list, which
+ends at them. When they follow the list, nothing may come after them. Each may be given once: a second `HASHTAG`, on
+either side of `FILTER`, is refused (`TSDB: HASHTAG specified more than once`) rather than replacing the first list.
 
 ### fromTimestamp toTimestamp
 
@@ -66,8 +76,8 @@ Deletes all api latency time series that have both `region=us-west` and `status=
 ## Notes
 
 - The command automatically replicates to replicas and AOF
-- In cluster mode, without `HASHTAG`, the operation fans out to one primary node per shard. With `HASHTAG`, it targets
-  only the primary nodes that own the supplied tags.
+- In cluster mode, without `HASHTAG` or `LOCAL`, the operation fans out to one primary node per shard. With `HASHTAG`,
+  it targets only the primary nodes that own the supplied tags. With `LOCAL`, it deletes on the receiving node only.
 - Deleted samples trigger compaction on the affected series
 - Keyspace events are emitted for each modified series (`ts.del`)
 - Use with caution – overly broad filters may delete more data than intended

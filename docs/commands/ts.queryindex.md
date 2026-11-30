@@ -7,7 +7,9 @@ Return the keys of time series that match one or more label selectors.
 ```
 TS.QUERYINDEX
   [FILTER_BY_RANGE [NOT] start end]
+  [HASHTAG hash_tag,... | LOCAL]
   selector [selector ...]
+  [HASHTAG hash_tag,... | LOCAL]
 ```
 
 Unlike `TS.MRANGE` and related commands, `TS.QUERYINDEX` does not use a
@@ -23,6 +25,22 @@ the inclusive timestamp range from `start` to `end`.
 With `NOT`, the condition is inverted: series with no samples in the range
 are returned. Timestamps are milliseconds since the Unix epoch. Range values
 may use the usual timestamp forms such as `-` and `+` where supported.
+
+### `HASHTAG hash_tag,...`
+
+In cluster mode, restricts the fan-out to the nodes owning one or more of the comma-separated
+hash tags. It only selects cluster nodes and has no effect on a standalone server.
+
+### `LOCAL`
+
+In cluster mode, answers from the receiving node's own index, without fanning out to the other
+shards. `LOCAL` and `HASHTAG` are mutually exclusive, and it has no effect on a standalone
+server.
+
+`FILTER_BY_RANGE` must come before the first selector, since there is no `FILTER` keyword to
+separate it from the list. `HASHTAG` and `LOCAL` may come before the selectors or after them:
+they end the list, so a metric literally named `LOCAL` or `HASHTAG` must be written as
+`{__name__="LOCAL"}`. Nothing may follow a trailing `HASHTAG` / `LOCAL`.
 
 ### `selector`
 

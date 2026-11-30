@@ -13,7 +13,7 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValu
 
 acl_categories!(TS_CARD, "ts.card", "read timeseries");
 ///
-/// TS.CARD [FILTER_BY_RANGE fromTimestamp toTimestamp] [HASHTAG hash_tag,...] [FILTER filter...]
+/// TS.CARD [FILTER_BY_RANGE fromTimestamp toTimestamp] [HASHTAG hash_tag,... | LOCAL] [FILTER filter...]
 ///
 /// returns the number of unique time series that match a certain label set.
 #[valkey_module_macros::command({
@@ -27,9 +27,9 @@ acl_categories!(TS_CARD, "ts.card", "read timeseries");
 })]
 pub fn ts_card_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let mut args = args.into_iter().skip(1).peekable();
-    let (options, tags) = parse_metadata_command_args(&mut args, false)?;
+    let (options, tags, local) = parse_metadata_command_args(&mut args, false)?;
 
-    if is_clustered(ctx) {
+    if is_clustered(ctx) && !local {
         if options.matchers.is_empty() {
             return Err(ValkeyError::Str(
                 "TS.CARD in cluster mode requires at least one matcher",

@@ -330,7 +330,13 @@ class TestTsQueryIndex(ValkeyTimeSeriesTestCaseBase):
         with pytest.raises(ResponseError, match="please provide at least one matcher"):
             self.client.execute_command('TS.QUERYINDEX', 'HASHTAG', 'name=cpu')
 
-        # Trailing HASHTAG is a selector position: `HASHTAG` and `tag` are read as bare
-        # metric-name selectors (__name__="HASHTAG" and __name__="tag"), which no series
-        # matches, so the query silently returns nothing instead of scoping a fanout.
-        assert self.client.execute_command('TS.QUERYINDEX', 'name=cpu', 'HASHTAG', 'tag') == []
+        # A trailing HASHTAG ends the selector list rather than reading as the bare metric-name
+        # selectors __name__="HASHTAG" and __name__="tag" (which would silently match nothing).
+        # On a standalone server it scopes nothing, so the answer is the unscoped one.
+        expected = sorted(self.client.execute_command('TS.QUERYINDEX', 'name=cpu'))
+        assert expected
+        assert sorted(self.client.execute_command('TS.QUERYINDEX', 'name=cpu', 'HASHTAG', 'tag')) == expected
+
+        # Nothing may follow the trailing tag list.
+        with pytest.raises(ResponseError, match="invalid argument"):
+            self.client.execute_command('TS.QUERYINDEX', 'name=cpu', 'HASHTAG', 'tag', 'name=mem')

@@ -12,7 +12,7 @@ use valkey_module::ValkeyError::WrongArity;
 use valkey_module::{Context, ValkeyResult, ValkeyString, ValkeyValue};
 
 acl_categories!(TS_QUERYLABELS, "ts.querylabels", "read timeseries");
-/// TS.QUERYLABELS <LABELS | VALUES label> [HASHTAG hash_tag,...] [FILTER filterExpr [filterExpr ...]]
+/// TS.QUERYLABELS <LABELS | VALUES label> [HASHTAG hash_tag,... | LOCAL] [FILTER filterExpr [filterExpr ...]]
 ///
 /// Returns the distinct label names (with `LABELS`) or the distinct values of a single
 /// label (with `VALUES label`) across the time series matching the optional `FILTER`
@@ -37,7 +37,7 @@ pub fn ts_querylabels_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResul
     }
     let options = parse_query_labels_command_args(&mut args.into_iter().skip(1).peekable())?;
 
-    if is_clustered(ctx) {
+    if is_clustered(ctx) && !options.local {
         let operation = QueryLabelsFanoutCommand::new(options);
         return operation.exec(ctx);
     }

@@ -15,7 +15,7 @@ TS.LABELNAMES
   [INCLUDE_METADATA]
   [SORTBY <value|score|cardinality> [ASC|DESC]]
   [LIMIT limit]
-  [HASHTAG hash_tag,...]
+  [HASHTAG hash_tag,... | LOCAL]
   [FILTER selector ...]
 ```
 
@@ -48,12 +48,12 @@ TS.LABELNAMES
 - `LIMIT` limits the number of results returned.
 - `HASHTAG` restricts cluster fan-out to the nodes owning the comma-separated hash tags. It is ignored on standalone
   servers and only selects cluster nodes; it does not filter labels or series keys.
+- `LOCAL` answers from the series held by the node that receives the command, without fanning out. It is mutually
+  exclusive with `HASHTAG` and ignored on standalone servers.
 - `FILTER` is a repeated series selector argument that selects the series to search for matching label names. This
-  argument is optional; if omitted, the command performs unscoped discovery across all series. In cluster mode, the
-  command fans out to all shards (or, if `HASHTAG` is specified, only the shards owning the given hash tags) and
-  merges results.
-- In cluster mode this command fans out to all shards and merges results, unless `HASHTAG` is specified, in which case
-  it fans out only to the shards owning the given hash tags.
+  argument is optional; if omitted, the command performs unscoped discovery across all series.
+- In cluster mode, unless `LOCAL` is given, this command fans out to all shards (or, with `HASHTAG`, only to the shards
+  owning the given hash tags) and merges results.
 
 ### Notes
 
@@ -69,8 +69,8 @@ TS.LABELNAMES
 - A label name's `cardinality` (reported with `INCLUDE_METADATA`, and ranked by `SORTBY cardinality`) is the
   number of series carrying it: of every series in the database without `FILTER`, and of the selected series with
   `FILTER` (and `FILTER_BY_RANGE`). In cluster mode it is summed over the shards.
-- In cluster mode this command fans out to all shards and merges results, unless `HASHTAG` is specified, in which case
-  it fans out only to the shards owning the given hash tags.
+- In cluster mode, unless `LOCAL` is given, this command fans out to all shards (or, with `HASHTAG`, only to the shards
+  owning the given hash tags) and merges results.
 
 ### Return
 

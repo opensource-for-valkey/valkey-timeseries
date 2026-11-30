@@ -12,7 +12,7 @@ TS.LABELVALUES label
   [IGNORE_CASE]
   [SORTBY <value|score|cardinality> [ASC|DESC]]
   [LIMIT limit]
-  [HASHTAG hash_tag,...]
+  [HASHTAG hash_tag,... | LOCAL]
   [FILTER selector ...]
 ```
 
@@ -42,6 +42,11 @@ have data in the date range [`fromTimestamp` .. `toTimestamp`]
 <details open><summary><code>HASHTAG hash_tag,...</code></summary>
 In cluster mode, restricts fan-out to the nodes owning the comma-separated hash tags. It has no effect on a
 standalone server and does not filter label values or series keys.
+</details>
+
+<details open><summary><code>LOCAL</code></summary>
+In cluster mode, answers from the series held by the node that receives the command, without fanning out. Mutually
+exclusive with `HASHTAG`; no effect on a standalone server.
 </details>
 
 ### Notes

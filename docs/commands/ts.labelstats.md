@@ -5,7 +5,7 @@ Returns label cardinality statistics about the timeseries data.
 ## Syntax
 
 ```
-TS.LABELSTATS [LABEL <label-name>] [LIMIT <n>] [HASHTAG <hash_tag,...>] [FILTER selector [selector ...]]
+TS.LABELSTATS [LABEL <label-name>] [LIMIT <n>] [HASHTAG <hash_tag,...> | LOCAL] [FILTER selector [selector ...]]
 ```
 
 ## Description
@@ -45,11 +45,15 @@ instead of over the whole index.
   In cluster mode, restricts fan-out to the nodes owning the comma-separated hash tags. It has no effect on standalone
   servers and only selects cluster nodes; it does not filter labels or series keys.
 
+- `LOCAL`
+  In cluster mode, reports on the series held by the node that receives the command, without fanning out. Mutually
+  exclusive with `HASHTAG`; no effect on standalone servers. `HASHTAG` and `LOCAL` are the only options that may follow
+  the `FILTER` list.
+
 - `FILTER <selector> [selector ...]`  
   Restricts the report to the series matching every listed selector. See
-  [filter syntax](../topics/filter-syntax.md). Because the list is variadic it consumes the rest
-  of the argument list, so `FILTER` must be the last option given; `LABEL` and `LIMIT` have to
-  precede it. At least one selector must follow `FILTER`, and the list must contain at least one
+  [filter syntax](../topics/filter-syntax.md). The list is variadic and ends only at `HASHTAG`,
+  `LOCAL` or the end of the arguments, so `LABEL` and `LIMIT` have to precede `FILTER`. At least one selector must follow `FILTER`, and the list must contain at least one
   positive matcher — a list of only negative matchers such as `region!=us` is rejected with
   `TSDB: please provide at least one matcher`.
 

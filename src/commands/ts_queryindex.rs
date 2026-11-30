@@ -14,7 +14,7 @@ use valkey_module::ValkeyError::WrongArity;
 use valkey_module::{Context, ValkeyResult, ValkeyString, ValkeyValue};
 
 acl_categories!(TS_QUERYINDEX, "ts.queryindex", "read timeseries");
-/// TS.QUERYINDEX [FILTER_BY_RANGE [NOT] fromTimestamp toTimestamp] [HASHTAG hash_tag,...] selector [selector ...]
+/// TS.QUERYINDEX [FILTER_BY_RANGE [NOT] fromTimestamp toTimestamp] [HASHTAG hash_tag,... | LOCAL] selector [selector ...]
 ///
 /// Returns the keys of the time series matching every supplied selector. Selectors are bare
 /// (there is no `FILTER` keyword), so `FILTER_BY_RANGE` and `HASHTAG` must come before the first
@@ -37,11 +37,11 @@ pub fn ts_queryindex_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
     }
     let mut args = args.into_iter().skip(1).peekable();
 
-    let (options, tags) = parse_query_index_command_args(&mut args)?;
+    let (options, tags, local) = parse_query_index_command_args(&mut args)?;
 
-    if is_clustered(ctx) {
+    if is_clustered(ctx) && !local {
         // in cluster mode, we need to send the request to all nodes (or, with HASHTAG,
-        // only the nodes owning the given tags)
+        // only the nodes owning the given tags). LOCAL answers from this node's index alone.
         let operation = QueryIndexFanoutCommand::new(options, tags);
         return operation.exec(ctx);
     }

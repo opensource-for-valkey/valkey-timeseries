@@ -50,6 +50,7 @@ impl FanoutClientCommand for MGetFanoutCommand {
             selected_labels: req.selected_labels,
             latest: req.latest,
             tags: vec![],
+            local: false,
         };
 
         Ok(MultiGetResponse {

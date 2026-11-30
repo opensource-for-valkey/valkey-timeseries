@@ -11,7 +11,7 @@ TS.MRANGE fromTimestamp toTimestamp
     [FILTER_BY_VALUE min max]
     [WITHLABELS | SELECTED_LABELS label...]
     [COUNT count]
-    [HASHTAG hash_tag,...]
+    [HASHTAG hash_tag,... | LOCAL]
     [[ALIGN align] AGGREGATION aggregator[(op value)][,aggregator[(op value)]...] bucketDuration [BUCKETTIMESTAMP bt] [EMPTY]]
     FILTER selector...
     [GROUPBY label REDUCE reducer[(op value)]]
@@ -128,6 +128,19 @@ appear with the other optional arguments.
 
 ```
 TS.MRANGE - + HASHTAG tenant-a,tenant-b FILTER metric_type=temperature
+```
+
+### LOCAL
+
+In cluster mode, answers from the series held by the node that receives the command, without
+fanning out to the other shards. Sent to a replica, it reads that replica's copy of its shard.
+`LOCAL` and `HASHTAG` are mutually exclusive. It has no effect on a standalone server, and may
+appear with the other optional arguments, including after the `FILTER` list.
+
+**Example:**
+
+```
+TS.MRANGE - + FILTER metric_type=temperature LOCAL
 ```
 
 ### ALIGN align
@@ -426,7 +439,7 @@ O(n×m×k) where:
 ## Notes
 
 - All filter selectors must match for a series to be included (logical AND)
-- For clustered deployments, the command fans out to all shards automatically
+- For clustered deployments, the command fans out to all shards automatically, unless `HASHTAG` or `LOCAL` narrows it
 - `EXCLUDEEMPTY` is applied on every shard and again on the coordinator, so a
   series is omitted regardless of which shard owns it
 - When using `GROUPBY`, series are grouped by the specified label value

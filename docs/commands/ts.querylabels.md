@@ -4,7 +4,8 @@ Returns the distinct label names, or the distinct values of a single label, acro
 series matching a filter list.
 
 ```
-TS.QUERYLABELS <LABELS | VALUES label> [HASHTAG hash_tag,...] [FILTER selector [selector ...]]
+TS.QUERYLABELS <LABELS | VALUES label> [HASHTAG hash_tag,... | LOCAL]
+  [FILTER selector [selector ...] [HASHTAG hash_tag,... | LOCAL]]
 ```
 
 `LABELS` returns the distinct label names carried by the matching series. `VALUES label`
@@ -27,9 +28,15 @@ the distinct values of the single label name given as the next argument.
 ### Optional arguments
 
 <details open><summary><code>HASHTAG hash_tag,...</code></summary>
-In cluster mode, restricts fan-out to the nodes owning the comma-separated hash tags. It must
-come before `FILTER`. It has no effect on a standalone server and does not filter label names,
-values or series keys.
+In cluster mode, restricts fan-out to the nodes owning the comma-separated hash tags. It goes
+before `FILTER` or after its selector list, which ends at it. It has no effect on a standalone
+server and does not filter label names, values or series keys.
+</details>
+
+<details open><summary><code>LOCAL</code></summary>
+In cluster mode, answers from the series held by the node that receives the command, without
+fanning out. It goes where `HASHTAG` may, and is mutually exclusive with it. It has no effect
+on a standalone server.
 </details>
 
 <details open><summary><code>selector</code></summary>
@@ -50,8 +57,10 @@ Returns an error reply in the following cases:
 - The subtype is missing or is neither `LABELS` nor `VALUES` —
   `TSDB: unknown subtype, must be one of LABELS|VALUES`.
 - `VALUES` is given without a label name — wrong number of arguments.
-- A token other than `HASHTAG` or `FILTER` follows the subtype, or a token other than `FILTER`
-  follows the `HASHTAG` list — `TSDB: unknown argument, expected FILTER`.
+- A token other than `HASHTAG`, `LOCAL` or `FILTER` follows the subtype, or a token other than
+  `FILTER` follows `HASHTAG` / `LOCAL` there — `TSDB: unknown argument, expected FILTER`.
+- Anything follows a `HASHTAG` / `LOCAL` given after the selector list — `TSDB: invalid argument`.
+- `LOCAL` and `HASHTAG` are both given — `TSDB: LOCAL and HASHTAG are mutually exclusive`.
 - `FILTER` is given with no selectors —
   `TSDB: FILTER given with no filter expressions`.
 - A selector is malformed — `TSDB: series selector is invalid`.

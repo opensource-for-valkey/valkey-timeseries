@@ -6,7 +6,7 @@ counts the number of distinct series.
 ```
 TS.CARD
   [FILTER_BY_RANGE [NOT] rangeStart rangeEnd]
-  [HASHTAG hash_tag,...]
+  [HASHTAG hash_tag,... | LOCAL]
   [FILTER selector...]
 ```
 returns the number of unique time series that match a certain label set.
@@ -51,6 +51,11 @@ End timestamp, inclusive.
 - HASHTAG hash_tag,...
 In cluster mode, restricts fan-out to the nodes owning the comma-separated hash tags. It has no effect on standalone
 servers and only selects cluster nodes; it does not filter series keys or labels.
+
+- LOCAL
+In cluster mode, counts only the series held by the node that receives the command, without fanning out. Unlike a
+fanned-out count it needs no matcher: `TS.CARD LOCAL` counts every series on that node. Mutually exclusive with
+`HASHTAG`; no effect on standalone servers.
 
 #### Return
 

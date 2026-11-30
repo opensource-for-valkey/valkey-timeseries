@@ -142,9 +142,9 @@ fn refresh_clustermap(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyRes
 ///
 /// TS._DEBUG QUERYINDEX <filter> [<filter> ...]
 fn local_query_index(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
-    // HASHTAG is accepted by the shared parser but meaningless here: this path never
-    // fans out, so the tags are discarded.
-    let (options, _tags) = parse_query_index_command_args(args)?;
+    // HASHTAG and LOCAL are accepted by the shared parser but meaningless here: this path
+    // never fans out, so they are discarded.
+    let (options, _tags, _local) = parse_query_index_command_args(args)?;
     let mut keys = series_keys_by_selectors(ctx, &options.matchers, options.date_range)?;
     keys.sort_unstable();
 
