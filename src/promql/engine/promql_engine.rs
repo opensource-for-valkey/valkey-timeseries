@@ -45,11 +45,22 @@ fn optimize_statement(stmt: &mut EvalStmt, options: &QueryOptions, push_down_fil
         // Keep this at the shared evaluation boundary so command handlers and
         // the convenience API apply precisely the same optional rewrites.
         let expr = std::mem::replace(&mut stmt.expr, promql_parser::parser::Expr::from(0.0));
-        stmt.expr = if push_down_filters {
-            optimize_expr(expr)
-        } else {
-            simplify_expr(expr)
-        };
+        stmt.expr = optimized_expr(expr, options, push_down_filters);
+    }
+}
+
+/// `expr` as [`optimize_statement`] rewrites it: unchanged when the optimizer is
+/// off. An instant query pushes filters down; a range query does only while
+/// the data-derived pass is off, so pass `!options.derived_filter_pushdown`
+/// for one. Shared with `TS._DEBUG OPTIMIZE_PROMQL`, so what that command shows
+/// is what a query is evaluated as.
+pub(crate) fn optimized_expr(expr: Expr, options: &QueryOptions, push_down_filters: bool) -> Expr {
+    if !options.optimize_queries {
+        expr
+    } else if push_down_filters {
+        optimize_expr(expr)
+    } else {
+        simplify_expr(expr)
     }
 }
 
@@ -470,6 +481,33 @@ mod tests {
         }
 
         PromqlQuerier::with_query_reader(Arc::new(querier))
+    }
+
+    /// What `TS._DEBUG OPTIMIZE_PROMQL` shows: nothing when the optimizer is off, the filter
+    /// push-down only when asked for, and the static rewrites either way.
+    #[test]
+    fn optimized_expr_applies_the_configured_rewrite() {
+        let rewrite = |query: &str, optimize_queries: bool, push_down_filters: bool| {
+            let options = QueryOptions {
+                optimize_queries,
+                ..QueryOptions::default()
+            };
+            let expr = parse_query(query).unwrap();
+            optimized_expr(expr, &options, push_down_filters).to_string()
+        };
+        let query = r#"foo{x="y"} + baz{a="b"} * (1 + 2)"#;
+        assert_eq!(
+            rewrite(query, false, true),
+            parse_query(query).unwrap().to_string()
+        );
+        assert_eq!(
+            rewrite(query, true, true),
+            r#"foo{a="b",x="y"} + baz{a="b",x="y"} * 3"#
+        );
+        assert_eq!(
+            rewrite(query, true, false),
+            r#"foo{x="y"} + baz{a="b"} * 3"#
+        );
     }
 
     #[test]

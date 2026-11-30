@@ -2,6 +2,7 @@ use super::configs::list_configs_cmd;
 use super::ensure_debug_enabled;
 use super::index_memory::index_memory;
 use super::metrics::metrics_cmd;
+use super::optimize_promql::optimize_promql;
 use super::query_cache::clear_query_cache;
 use super::string_pool_stats::string_pool_stats;
 use crate::commands::CommandArgIterator;
@@ -175,6 +176,10 @@ fn help_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
             "Rebuild this node's cluster map from CLUSTER NODES now and report the result (cluster mode only)",
         ),
         (
+            "TS._DEBUG OPTIMIZE_PROMQL <query> [RANGE]",
+            "Show a PromQL query as the optimizer rewrites it before evaluation (RANGE: as a range query's)",
+        ),
+        (
             "TS._DEBUG PANIC_NEXT_EVALUATION",
             "Make the next PromQL evaluation panic (tests that a failed query still answers)",
         ),
@@ -255,6 +260,7 @@ pub fn ts_debug_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         "INFLIGHT" => inflight(ctx, &mut itr),
         "PEER_REQUESTS" => peer_requests_cmd(ctx, &mut itr),
         "REFRESH_CLUSTERMAP" => refresh_clustermap(ctx, &mut itr),
+        "OPTIMIZE_PROMQL" => optimize_promql(ctx, &mut itr),
         "HELP" => help_cmd(ctx, &mut itr),
         "LIST_CONFIGS" => list_configs_cmd(ctx, &mut itr),
         "PANIC_NEXT_EVALUATION" => {

@@ -10,6 +10,7 @@ mod index_memory;
 mod index_memory_fanout_command;
 mod metrics;
 mod metrics_fanout_command;
+mod optimize_promql;
 mod query_cache;
 mod query_cache_fanout_command;
 mod string_pool_stats;
