@@ -493,6 +493,8 @@ enum ActiveSet {
     Points {
         points: Vec<(usize, f64)>,
         scratch: Vec<f64>,
+        /// `points` rescaled by [`hybrid_rescale`], on the steps that need it.
+        scaled: Vec<(usize, f64)>,
     },
     /// Hybrid on finite values: sorted once, then shrunk.
     Window(SortedWindow),
@@ -500,36 +502,21 @@ enum ActiveSet {
 
 impl ActiveSet {
     fn new(data: &[f64], estimator: EsdEstimator, allow_window: bool) -> Self {
-        let mut points: Vec<(usize, f64)> = data.iter().copied().enumerate().collect();
-        let refit = |points| ActiveSet::Points {
-            points,
-            scratch: Vec::new(),
-        };
-        if !estimator.is_hybrid() {
-            return refit(points);
-        }
-        // The largest magnitude, compared by bits: NaN's bits sort above infinity's, so this
-        // is non-finite exactly when some value is. `TS.OUTLIERS` leaves non-finite values
-        // out before detection; the window's ordering of deviations needs them gone.
-        let max_abs = data
-            .iter()
-            .map(|v| v.to_bits() & !(1 << 63))
-            .max()
-            .map_or(0.0, f64::from_bits);
-        if !max_abs.is_finite() {
-            return refit(points);
-        }
-        let factor = hybrid_rescale(max_abs, data.len());
-        if factor != 1.0 {
-            for point in &mut points {
-                point.1 *= factor;
-            }
-        }
-        // The tree stores positions as `u32`.
-        if allow_window && data.len() < u32::MAX as usize {
+        let points: Vec<(usize, f64)> = data.iter().copied().enumerate().collect();
+        // `TS.OUTLIERS` leaves non-finite values out before detection; the window's ordering
+        // of deviations needs them gone, and its tree stores positions as `u32`.
+        if allow_window
+            && estimator.is_hybrid()
+            && data.len() < u32::MAX as usize
+            && data.iter().all(|v| v.is_finite())
+        {
             ActiveSet::Window(SortedWindow::new(points))
         } else {
-            refit(points)
+            ActiveSet::Points {
+                points,
+                scratch: Vec::new(),
+                scaled: Vec::new(),
+            }
         }
     }
 
@@ -542,7 +529,12 @@ impl ActiveSet {
 
     fn step(&mut self, estimator: EsdEstimator) -> Option<Step> {
         match self {
-            ActiveSet::Points { points, scratch } => {
+            ActiveSet::Points {
+                points,
+                scratch,
+                scaled,
+            } => {
+                let points = rescaled_points(points, estimator, scaled);
                 let (loc, scale) = loc_and_scale(points, estimator, scratch)?;
                 let (stat, pos) = calc_test_statistic(points, loc, scale);
                 let (index, value) = points[pos];
@@ -572,7 +564,12 @@ impl ActiveSet {
 
     fn score_remaining(&mut self, estimator: EsdEstimator, lambda: f64, scores: &mut [f64]) {
         match self {
-            ActiveSet::Points { points, scratch } => {
+            ActiveSet::Points {
+                points,
+                scratch,
+                scaled,
+            } => {
+                let points = rescaled_points(points, estimator, scaled);
                 if let Some((loc, scale)) = loc_and_scale(points, estimator, scratch) {
                     score_points(points.iter().copied(), loc, scale, lambda, scores);
                 }
@@ -580,22 +577,59 @@ impl ActiveSet {
             ActiveSet::Window(window) => {
                 if window.len > 0 {
                     let (loc, scale) = window.fit();
-                    score_points(window.active(), loc, scale, lambda, scores);
+                    let factor = window.factor;
+                    let active = window
+                        .active()
+                        .map(move |(index, value)| (index, value * factor));
+                    score_points(active, loc, scale, lambda, scores);
                 }
             }
         }
     }
 }
 
-/// A power of two to multiply a finite Hybrid sample by so that its arithmetic stays finite,
-/// given the sample's largest magnitude `max_abs` and its size `n`.
+/// The refit's active points as this step fits them: rescaled by [`hybrid_rescale`] into
+/// `scaled` when Hybrid needs it, and `points` itself otherwise. Positions match.
+fn rescaled_points<'a>(
+    points: &'a [(usize, f64)],
+    estimator: EsdEstimator,
+    scaled: &'a mut Vec<(usize, f64)>,
+) -> &'a [(usize, f64)] {
+    if !estimator.is_hybrid() {
+        return points;
+    }
+    // Compared by bits, NaN sorts above infinity, and either keeps the factor at 1.
+    let max_abs = points
+        .iter()
+        .map(|p| p.1.to_bits() & !(1 << 63))
+        .max()
+        .map_or(0.0, f64::from_bits);
+    let factor = hybrid_rescale(max_abs, points.len());
+    if factor == 1.0 {
+        return points;
+    }
+    scaled.clear();
+    scaled.extend(points.iter().map(|&(index, value)| (index, value * factor)));
+    scaled
+}
+
+/// A power of two to multiply the active Hybrid points by so that a step's arithmetic stays
+/// finite, given their largest magnitude `max_abs` and their number `n`.
 ///
 /// A deviation from the median is at most `2·max_abs`, the scale at most 1.5× a deviation,
 /// and the zero-MAD fallback sums at most `n` deviations, so below `f64::MAX / 4n` nothing
-/// overflows and the factor is 1: ordinary samples keep their arithmetic bit for bit. Above it, halving
-/// is exact and the statistic is scale-invariant, so the test still sees the same sample;
-/// only values the halving pushes into the subnormal range lose precision.
+/// overflows and the factor is 1: ordinary samples keep their arithmetic bit for bit. Above
+/// it, halving is exact and the statistic is scale-invariant, so the step still sees the same
+/// sample. Values the halving pushes into the subnormal range lose precision, but only while a
+/// value near `f64::MAX` is active: the factor is chosen afresh at each step, from the
+/// original values, so it returns to 1 once those values are removed. Non-finite input is
+/// left alone.
 fn hybrid_rescale(max_abs: f64, n: usize) -> f64 {
+    // `4n < 2^66` for any `usize`, so below this nothing can overflow, without dividing by `n`.
+    const ALWAYS_SAFE: f64 = f64::MAX / (1u128 << 66) as f64;
+    if max_abs <= ALWAYS_SAFE || !max_abs.is_finite() {
+        return 1.0;
+    }
     let limit = f64::MAX / (4.0 * n as f64);
     let mut factor = 1.0;
     while max_abs * factor > limit {
@@ -622,6 +656,10 @@ fn hybrid_rescale(max_abs: f64, n: usize) -> f64 {
 /// first time that happens the window builds an [`ActiveTree`] over its sorted positions and
 /// removes points wherever they are. Ranks then come from the tree, so a step costs
 /// `O(log² n)` instead of `O(log n)`, and the test never refits from scratch.
+///
+/// The window keeps the original values, sorted and grouped into runs by them, and each step
+/// reads them multiplied by its [`hybrid_rescale`] factor, as the refit does. Halving can tie
+/// distinct values, so a tie can cross runs; the checks for one already compare deviations.
 struct SortedWindow {
     points: Vec<(usize, f64)>,
     /// Sorted positions bounding the active points; both ends are active.
@@ -635,6 +673,8 @@ struct SortedWindow {
     /// Which positions in `[lo, hi)` are still active, once a tie needed an interior point.
     tree: Option<ActiveTree>,
     zero_mad: Option<ZeroMadSums>,
+    /// The current step's [`hybrid_rescale`] factor, set by [`SortedWindow::fit`].
+    factor: f64,
 }
 
 /// The ascending sums the zero-MAD fallback needs, for one location.
@@ -645,9 +685,10 @@ struct SortedWindow {
 /// ascending sum is a prefix sum.
 ///
 /// The location is compared by value, not by bits: a median alternating between `-0.0` and
-/// `0.0` bounds the same points and leaves every deviation the same.
+/// `0.0` bounds the same points and leaves every deviation the same. A new factor rebuilds them.
 struct ZeroMadSums {
     loc: f64,
+    factor: f64,
     /// Sorted positions bounding the points equal to the location.
     equal_start: usize,
     equal_end: usize,
@@ -674,6 +715,7 @@ impl SortedWindow {
             low_run_end: 0,
             tree: None,
             zero_mad: None,
+            factor: 1.0,
         }
     }
 
@@ -707,11 +749,19 @@ impl SortedWindow {
             .map(|pos| self.points[pos])
     }
 
-    /// The fit of [`loc_and_scale`]'s Hybrid arm, on a nonempty window.
+    /// The fit of [`loc_and_scale`]'s Hybrid arm, on a nonempty window, in values scaled by
+    /// the step's factor, which it sets.
     fn fit(&mut self) -> (f64, f64) {
         let len = self.len;
         let half = len / 2;
-        let value = |rank: usize| self.points[self.position(rank)].1;
+        // Both ends are active, and the largest magnitude is at one of them.
+        let max_abs = self.points[self.lo]
+            .1
+            .abs()
+            .max(self.points[self.hi - 1].1.abs());
+        let factor = hybrid_rescale(max_abs, len);
+        self.factor = factor;
+        let value = |rank: usize| self.points[self.position(rank)].1 * factor;
         let loc = if len.is_multiple_of(2) {
             value(half - 1).midpoint(value(half))
         } else {
@@ -734,7 +784,11 @@ impl SortedWindow {
             rank(half)
         };
 
-        if self.zero_mad.as_ref().is_some_and(|sums| sums.loc != loc) {
+        if self
+            .zero_mad
+            .as_ref()
+            .is_some_and(|sums| sums.loc != loc || sums.factor != factor)
+        {
             self.zero_mad = None;
         }
         let scale = robust_scale_from_mad(mad, || self.mean_abs_dev(loc));
@@ -754,10 +808,11 @@ impl SortedWindow {
     }
 
     fn zero_mad_sums(&self, loc: f64) -> ZeroMadSums {
+        let factor = self.factor;
         let window = &self.points[self.lo..self.hi];
-        let equal_start = self.lo + window.partition_point(|p| p.1 < loc);
-        let equal_end = self.lo + window.partition_point(|p| p.1 <= loc);
-        let dev = |pos: usize| (self.points[pos].1 - loc).abs();
+        let equal_start = self.lo + window.partition_point(|p| p.1 * factor < loc);
+        let equal_end = self.lo + window.partition_point(|p| p.1 * factor <= loc);
+        let dev = |pos: usize| (self.points[pos].1 * factor - loc).abs();
 
         // Merge the deviations outwards from the points equal to `loc`: both sides grow away
         // from it, so the merge is ascending.
@@ -789,6 +844,7 @@ impl SortedWindow {
         }
         ZeroMadSums {
             loc,
+            factor,
             equal_start,
             equal_end,
             prefix,
@@ -812,7 +868,8 @@ impl SortedWindow {
             self.prepare_low_run();
         }
         let (loc, scale) = self.fit();
-        let dev = |pos: usize| (self.points[pos].1 - loc).abs();
+        let factor = self.factor;
+        let dev = |pos: usize| (self.points[pos].1 * factor - loc).abs();
         let max_dev = dev(self.lo).max(dev(self.hi - 1));
 
         let pick = match self.pick_from_ends(loc, max_dev) {
@@ -833,7 +890,8 @@ impl SortedWindow {
             loc,
             stat,
             index: pick.index,
-            value: pick.value,
+            // Scaled like `loc`, which it is compared with.
+            value: pick.value * factor,
             removal: pick.removal,
         }
     }
@@ -846,7 +904,8 @@ impl SortedWindow {
         }
         let (lo, hi) = (self.lo, self.hi);
         let points = &self.points;
-        let dev = |pos: usize| (points[pos].1 - loc).abs();
+        let factor = self.factor;
+        let dev = |pos: usize| (points[pos].1 * factor - loc).abs();
         let (low_dev, high_dev) = (dev(lo), dev(hi - 1));
         let low_run_end = self.low_run_end.min(hi);
         let high_value = points[hi - 1].1;
@@ -886,15 +945,16 @@ impl SortedWindow {
         let tree = self.tree.as_ref().expect("built before picking from it");
         let (lo, hi) = (self.lo, self.hi);
         let points = &self.points;
-        let dev = |p: &(usize, f64)| (p.1 - loc).abs();
+        let factor = self.factor;
+        let dev = |p: &(usize, f64)| (p.1 * factor - loc).abs();
         let best = if max_dev == 0.0 {
             tree.best(points, lo, hi)
         } else {
             // Deviations fall from `lo` up to the points equal to `loc` and rise from there to
             // `hi`, so the points tied on `max_dev` are a prefix of the first stretch and a
             // suffix of the second. Removed positions keep their place in both.
-            let below = lo + points[lo..hi].partition_point(|p| p.1 < loc);
-            let above = lo + points[lo..hi].partition_point(|p| p.1 <= loc);
+            let below = lo + points[lo..hi].partition_point(|p| p.1 * factor < loc);
+            let above = lo + points[lo..hi].partition_point(|p| p.1 * factor <= loc);
             let low_ties = lo + points[lo..below].partition_point(|p| dev(p) == max_dev);
             let high_ties = above + points[above..hi].partition_point(|p| dev(p) < max_dev);
             ActiveTree::higher(
@@ -1388,10 +1448,37 @@ mod tests {
     #[test]
     fn hybrid_rescale_leaves_ordinary_samples_alone() {
         assert_eq!(hybrid_rescale(1e300, 20_000), 1.0);
+        // Past the constant fast path, the largest halving under `f64::MAX / 4n`.
+        let limit = f64::MAX / 80_000.0;
+        let factor = hybrid_rescale(1e306, 20_000);
+        assert!(1e306 * factor <= limit && 1e306 * factor * 2.0 > limit);
         assert_eq!(hybrid_rescale(0.0, 0), 1.0);
+        assert_eq!(hybrid_rescale(f64::INFINITY, 10), 1.0);
+        assert_eq!(hybrid_rescale(f64::NAN, 10), 1.0);
         let factor = hybrid_rescale(f64::MAX, 10);
         assert!(factor < 1.0 && factor.log2().fract() == 0.0);
         assert!(f64::MAX * factor <= f64::MAX / 40.0);
+    }
+
+    /// The factor follows the active points, not the whole sample. Scaled for `f64::MAX`, the
+    /// subnormal value rounds to zero; once `f64::MAX` is removed, the next step must see it
+    /// again and flag it beside eight zeros.
+    #[test]
+    fn rescaling_ends_with_the_values_that_needed_it() {
+        let mut data = vec![0.0; 8];
+        data.extend([f64::from_bits(20), f64::MAX]);
+        for allow_window in [false, true] {
+            let (anomalies, scores) =
+                esd_test_with(&data, 0.05, EsdEstimator::Hybrid, 2, allow_window).unwrap();
+            let flagged: Vec<_> = anomalies.iter().map(|a| (a.index, a.signal)).collect();
+            assert_eq!(
+                flagged,
+                [(9, AnomalySignal::Positive), (8, AnomalySignal::Positive)],
+                "window: {allow_window}"
+            );
+            assert_eq!(anomalies[1].value.to_bits(), 20);
+            assert!(scores.iter().all(|s| s.is_finite()), "{scores:?}");
+        }
     }
 
     /// A median alternating between `-0.0` and `0.0` keeps the zero-MAD sums: the highest-index
