@@ -5,6 +5,8 @@ use crate::analysis::outliers::{
 };
 use crate::analysis::{TimeSeriesAnalysisError, TimeSeriesAnalysisResult};
 use statrs::distribution::{ContinuousCDF, StudentsT};
+use statrs::function::{beta::beta_reg, gamma::ln_gamma};
+use std::f64::consts::PI;
 
 /// How many outliers ESD searches for when `max_outliers` is not given, upper-bounded
 /// by `n / 2`. `Classic` re-fits the whole sample at each step, so an `n / 2` default made
@@ -204,6 +206,109 @@ impl Candidate {
     }
 }
 
+/// Rosner's critical values for the steps of one test, in order.
+///
+/// Step `i` needs `λ = (n − 1)·t / sqrt((n − 2 + t²)·n)`, where `t` is the Student-t quantile
+/// with `n − 2` degrees of freedom whose upper tail is `alpha / (2n)`. Inverting the t
+/// distribution costs about 2 µs, most of a step once the fit is logarithmic. Consecutive
+/// steps differ by one observation, so the last two quantiles, extrapolated, start within about
+/// 1e-6 of the next one, and Halley's method on the upper tail finishes it in about two tail
+/// evaluations (~0.3 µs each). `StudentsT::inverse_cdf` seeds the first step and is the
+/// fallback.
+///
+/// The tail comes from `statrs`' regularized incomplete beta, which loses about 1e-10 of
+/// relative accuracy at large degrees of freedom (its prefactor subtracts two large
+/// `ln_gamma` values). That bounds both methods; the iteration stops on a step below 1e-9 of
+/// `t`, whose tail then matches `alpha / (2n)` to about 1e-10, where `inverse_cdf`, handed
+/// `1 − alpha / (2n)`, misses it by up to 1e-8.
+struct CriticalValues {
+    alpha: f64,
+    /// The last two `(n, t)` pairs, most recent last.
+    previous: [Option<(f64, f64)>; 2],
+}
+
+impl CriticalValues {
+    fn new(alpha: f64) -> Self {
+        CriticalValues {
+            alpha,
+            previous: [None, None],
+        }
+    }
+
+    /// The critical value for a step with `n > 2` observations still active.
+    fn lambda(&mut self, n: f64) -> TimeSeriesAnalysisResult<f64> {
+        let t = self.quantile(n)?;
+        self.previous = [self.previous[1], Some((n, t))];
+        Ok(((n - 1.0) * t) / (n * n - 2.0 * n + n * t * t).sqrt())
+    }
+
+    fn quantile(&self, n: f64) -> TimeSeriesAnalysisResult<f64> {
+        let nu = n - 2.0;
+        let tail = self.alpha / (2.0 * n);
+        let guess = match self.previous {
+            [Some((n2, t2)), Some((n1, t1))] if n1 == n + 1.0 && n2 == n + 2.0 => {
+                Some(2.0 * t1 - t2)
+            }
+            [_, Some((n1, t1))] if n1 == n + 1.0 => Some(t1),
+            _ => None,
+        };
+        if let Some(t) = guess.and_then(|guess| refine_t_quantile(nu, tail, guess)) {
+            return Ok(t);
+        }
+        let seed = t_quantile_by_inversion(self.alpha, n)?;
+        Ok(refine_t_quantile(nu, tail, seed).unwrap_or(seed))
+    }
+}
+
+/// The Student-t quantile with `n − 2` degrees of freedom and upper tail `alpha / (2n)`, by
+/// inverting the distribution.
+fn t_quantile_by_inversion(alpha: f64, n: f64) -> TimeSeriesAnalysisResult<f64> {
+    // A valid alpha/n pair already produces a value in this interval. Clamp
+    // as a final guard against future changes or floating-point edge cases:
+    // `StudentsT::inverse_cdf` asserts rather than returning an error for a
+    // probability outside its closed input range.
+    let prob = (1.0 - alpha / (2.0 * n)).clamp(f64::MIN_POSITIVE, 1.0 - f64::EPSILON);
+    let student_t = StudentsT::new(0.0, 1.0, n - 2.0).map_err(|e| {
+        TimeSeriesAnalysisError::InvalidParameter {
+            name: "df".to_string(),
+            message: format!("Failed to create t-distribution: {}", e),
+        }
+    })?;
+    Ok(student_t.inverse_cdf(prob))
+}
+
+/// The upper tail of the Student-t distribution with `nu` degrees of freedom at `t > 0`.
+fn t_upper_tail(nu: f64, t: f64) -> f64 {
+    0.5 * beta_reg(nu / 2.0, 0.5, nu / (nu + t * t))
+}
+
+/// Refine `guess` to the `t > 0` whose upper tail with `nu` degrees of freedom is `tail`, by
+/// Halley's method. `None` when it does not settle within a few steps or leaves `t > 0`.
+fn refine_t_quantile(nu: f64, tail: f64, guess: f64) -> Option<f64> {
+    if !(guess.is_finite() && guess > 0.0) {
+        return None;
+    }
+    // log of the density's normalizing constant.
+    let ln_norm = ln_gamma((nu + 1.0) / 2.0) - ln_gamma(nu / 2.0) - 0.5 * (nu * PI).ln();
+    let mut t = guess;
+    for _ in 0..8 {
+        let density = (ln_norm - (nu + 1.0) / 2.0 * (t * t / nu).ln_1p()).exp();
+        // Newton's step on `tail − upper_tail(t)`, then Halley's correction for its curvature:
+        // the density's log-derivative is `−(nu + 1)·t / (nu + t²)`.
+        let newton = (tail - t_upper_tail(nu, t)) / density;
+        let step = newton / (1.0 + newton * (nu + 1.0) * t / (2.0 * (nu + t * t)));
+        let next = t - step;
+        if !(next.is_finite() && next > 0.0) {
+            return None;
+        }
+        if step.abs() <= 1e-9 * next {
+            return Some(next);
+        }
+        t = next;
+    }
+    None
+}
+
 /// Perform the Extreme Studentized Deviate (ESD) test to detect potential outliers in the data.
 ///
 /// - `data`: slice of f64 values (original data)
@@ -257,6 +362,7 @@ fn esd_test_with(
 
     // track the last computed lambda to score remaining points consistently
     let mut last_lambda: Option<f64> = None;
+    let mut critical_values = CriticalValues::new(alpha);
 
     for _ in 0..max_out {
         if active.len() < 3 {
@@ -271,27 +377,10 @@ fn esd_test_with(
 
         // compute critical value using the current active count
         let n = active.len() as f64;
-        let df = n - 2.0;
-        if df <= 0.0 {
+        if n - 2.0 <= 0.0 {
             break;
         }
-
-        // A valid alpha/n pair already produces a value in this interval. Clamp
-        // as a final guard against future changes or floating-point edge cases:
-        // `StudentsT::inverse_cdf` asserts rather than returning an error for a
-        // probability outside its closed input range.
-        let prob = (1.0 - alpha / (2.0 * n)).clamp(f64::MIN_POSITIVE, 1.0 - f64::EPSILON);
-        let student_t = StudentsT::new(0.0, 1.0, df).map_err(|e| {
-            TimeSeriesAnalysisError::InvalidParameter {
-                name: "df".to_string(),
-                message: format!("Failed to create t-distribution: {}", e),
-            }
-        })?;
-        let t_value = student_t.inverse_cdf(prob);
-
-        let n_sq = n * n;
-        let t_sq = t_value * t_value;
-        let critical_value = ((n - 1.0) * t_value) / (n_sq - 2.0 * n + n * t_sq).sqrt();
+        let critical_value = critical_values.lambda(n)?;
 
         // remember latest lambda
         last_lambda = Some(critical_value);
@@ -1573,6 +1662,44 @@ mod tests {
         assert!(indices.contains(&53)); // 6.01
         assert!(indices.contains(&52)); // 5.42
         assert!(indices.contains(&51)); // 5.34
+    }
+
+    /// The refined quantiles agree with `StudentsT::inverse_cdf` to its own accuracy, and their
+    /// upper tail matches `alpha / (2n)` far more closely than its answer's does.
+    #[test]
+    fn critical_values_match_inversion_and_hit_the_tail() {
+        for alpha in [1e-6, 0.01, 0.05, 0.5, 0.999] {
+            for start in [3usize, 4, 5, 10, 54, 1_000, 20_000, 1_000_000] {
+                let mut chain = CriticalValues::new(alpha);
+                for n in (3..=start).rev().take(300) {
+                    let n = n as f64;
+                    let lambda = chain.lambda(n).unwrap();
+                    let (_, t) = chain.previous[1].unwrap();
+
+                    let tail = alpha / (2.0 * n);
+                    let miss = |t: f64| ((t_upper_tail(n - 2.0, t) - tail) / tail).abs();
+                    assert!(
+                        miss(t) < 1e-9,
+                        "alpha {alpha} n {n}: tail missed by {:e}",
+                        miss(t)
+                    );
+
+                    // Inversion is handed `1 − tail`, which keeps only `eps / tail` of the
+                    // tail's precision, so it is the less accurate of the two.
+                    let by_inversion = t_quantile_by_inversion(alpha, n).unwrap();
+                    assert!(miss(t) <= miss(by_inversion) + 1e-10, "alpha {alpha} n {n}");
+                    let gap = ((t - by_inversion) / by_inversion).abs();
+                    assert!(gap < 1e-4, "alpha {alpha} n {n}: {t} vs {by_inversion}");
+
+                    // Warm-started or cold, the iteration settles on the same root.
+                    let cold = CriticalValues::new(alpha).lambda(n).unwrap();
+                    assert!(
+                        ((lambda - cold) / cold).abs() < 1e-10,
+                        "alpha {alpha} n {n}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

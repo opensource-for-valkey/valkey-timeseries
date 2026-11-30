@@ -1,6 +1,7 @@
 import math
 import select
 import socket
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import List, Any
 
@@ -217,15 +218,22 @@ class TestOutliersMethods(ValkeyTimeSeriesTestCaseBase):
         fillers = []
 
         def fill_lane_until_it_refuses():
-            # More than the queue holds. The first reply on these connections is a refusal, since
-            # an admitted job takes far longer to answer.
+            # More than the queue holds. Refusals start only once the queue is full, which takes
+            # about as long as an admitted job, so read replies until one is a refusal.
             batch = [socket.create_connection((self.server.bind_ip, self.server.port))
                      for _ in range(300)]
             fillers.extend(batch)
             for filler in batch:
                 filler.sendall(slow_job)
-            readable, _, _ = select.select(batch, [], [], 30)
-            assert any(b'too many queued' in filler.recv(200) for filler in readable)
+            pending = list(batch)
+            deadline = time.monotonic() + 30
+            while pending and time.monotonic() < deadline:
+                readable, _, _ = select.select(pending, [], [], deadline - time.monotonic())
+                for filler in readable:
+                    pending.remove(filler)
+                    if b'too many queued' in filler.recv(200):
+                        return
+            raise AssertionError('the analysis lane never refused a filler')
 
         def wide_is_refused_and_narrow_runs():
             fill_lane_until_it_refuses()

@@ -36,11 +36,11 @@ fn method_cost(samples: usize, options: &AnomalyOptions) -> f64 {
                 .as_ref()
                 .map_or(EsdEstimator::default(), |esd| esd.estimator);
             match estimator {
-                // One sort, then each step: a Student-t quantile (~2 µs) and a fit that is
-                // O(log n), or O(log² n) once rounding ties move the window to its tree.
-                // Fitted to `outliers_esd_plateaus/rounding_ties`, the worst case, with about
-                // 2x headroom over `outliers/esd_*`.
-                EsdEstimator::Hybrid => n * log_n / 400.0 + k * (3.0 + log_n * log_n / 50.0),
+                // One sort, then each step: a Student-t quantile refined from the last step's
+                // (~0.5 µs) and a fit that is O(log n), or O(log² n) once rounding ties move the
+                // window to its tree. Fitted to `outliers_esd_plateaus/rounding_ties`, the worst
+                // case, with 2-4x headroom over `outliers/esd_*`.
+                EsdEstimator::Hybrid => n * log_n / 400.0 + k * (1.0 + log_n * log_n / 50.0),
                 // Refits the whole range at each step.
                 EsdEstimator::Classic => n * k * log_n / 500.0,
             }
@@ -134,7 +134,7 @@ mod tests {
     }
 
     /// Hybrid sorts once, so its steps no longer scale with the range: the default (about
-    /// 0.2 ms measured on 1,000 samples) stays inline, while the full step cap does not.
+    /// 0.08 ms measured on 1,000 samples) stays inline, while the full step cap does not.
     #[test]
     fn hybrid_esd_stays_inline_on_a_short_range() {
         assert_eq!(
