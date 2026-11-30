@@ -1,6 +1,7 @@
 mod correlation;
 mod date_functions;
 mod deriv;
+mod ewma;
 mod function_list;
 mod functions_tests;
 mod go_compat;
@@ -55,6 +56,7 @@ pub(crate) fn register_parser_functions() -> Result<(), String> {
             functions.push(state::count_parser_function());
             functions.push(correlation::parser_function());
             functions.push(time_to_threshold::parser_function());
+            functions.push(ewma::parser_function());
             functions.extend(zscore::parser_functions());
             promql_parser::parser::register_extra_functions(functions)
         })

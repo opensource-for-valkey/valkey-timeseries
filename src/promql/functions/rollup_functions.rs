@@ -5,6 +5,7 @@ use crate::promql::functions::PromQLArg;
 use crate::promql::functions::PromQLFunction;
 use crate::promql::functions::PromqlFunctionKind;
 use crate::promql::functions::deriv::rollup_deriv;
+use crate::promql::functions::ewma::{is_valid_alpha, rollup_ewma};
 use crate::promql::functions::idelta::rollup_idelta;
 use crate::promql::functions::integral::{IntegralStrategy, rollup_integral};
 use crate::promql::functions::irate::rollup_irate;
@@ -108,6 +109,7 @@ rollup_kinds! {
     Integral,
     ZscoreOverTime,
     ModifiedZscoreOverTime,
+    EwmaOverTime,
 }
 
 /// How a rollup reduces one window, mirroring the shapes the local evaluation
@@ -169,6 +171,7 @@ impl RollupKind {
     pub(in crate::promql) fn test_params(self) -> (Option<f64>, Option<i64>) {
         match self {
             RollupKind::QuantileOverTime => (Some(0.9), None),
+            RollupKind::EwmaOverTime => (Some(0.5), None),
             RollupKind::StateDurationOverTime => (Some(1.0), Some(60_000)),
             RollupKind::StateCountOverTime => (Some(1.0), None),
             _ => (None, None),
@@ -205,6 +208,11 @@ impl RollupKind {
         }
         if self == RollupKind::Integral && IntegralStrategy::from_param(param).is_none() {
             return Err(format!("{self:?} needs a strategy of 0, 1 or 2"));
+        }
+        // An invalid alpha answers NaN locally; keeping it local also keeps a
+        // NaN out of the grid request and its preload key.
+        if self == RollupKind::EwmaOverTime && !param.is_some_and(is_valid_alpha) {
+            return Err(format!("{self:?} needs an alpha in (0, 1]"));
         }
         Ok(())
     }
@@ -255,6 +263,7 @@ impl RollupKind {
             RollupKind::Integral => RollupImpl::Windowed(rollup_integral),
             RollupKind::ZscoreOverTime => RollupImpl::Windowed(rollup_zscore),
             RollupKind::ModifiedZscoreOverTime => RollupImpl::Windowed(rollup_modified_zscore),
+            RollupKind::EwmaOverTime => RollupImpl::Windowed(rollup_ewma),
         }
     }
 
@@ -981,5 +990,19 @@ mod tests {
         assert!(SumOverTime.check_params(None, Some(1_000)).is_err());
         assert!(QuantileOverTime.check_params(Some(0.9), None).is_ok());
         assert!(Rate.check_params(None, None).is_ok());
+    }
+
+    /// Only an alpha in (0, 1] is shipped; anything else stays local, where
+    /// it answers NaN. A shard refuses one outright.
+    #[test]
+    fn ewma_params_need_an_alpha_in_the_unit_interval() {
+        let kind = RollupKind::EwmaOverTime;
+        for alpha in [0.1, 0.5, 1.0] {
+            assert!(kind.check_params(Some(alpha), None).is_ok(), "{alpha}");
+        }
+        for alpha in [None, Some(0.0), Some(-0.1), Some(1.5), Some(f64::NAN)] {
+            assert!(kind.check_params(alpha, None).is_err(), "{alpha:?}");
+        }
+        assert!(kind.check_params(Some(0.5), Some(60_000)).is_err());
     }
 }

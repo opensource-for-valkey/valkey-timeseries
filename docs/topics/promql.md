@@ -153,7 +153,7 @@ The evaluator supports scalar, instant-vector, and range-vector expressions, inc
   `first_over_time`, `last_over_time`, `max_over_time`, `min_over_time`,
   `present_over_time`, `quantile_over_time`, `stddev_over_time`, `stdvar_over_time`,
   `sum_over_time`, `integral`, `correlation_over_time`, `time_to_threshold`,
-  `zscore_over_time` and `modified_zscore_over_time` (experimental), and
+  `zscore_over_time`, `modified_zscore_over_time` and `ewma_over_time` (experimental), and
   timestamp-of-extrema functions.
 - Math and date functions, including trigonometric, logarithmic, rounding, clamping,
   calendar, `time()`, and `timestamp()` functions.
@@ -267,6 +267,32 @@ and is available only when `ts-promql-enable-experimental-functions` is on.
 ```
 # Disks predicted to fill within the next 24 hours.
 time_to_threshold(node_filesystem_avail_bytes[1h], 0) < 86400
+```
+
+**`ewma_over_time(v range-vector, alpha scalar)`** — the exponentially-weighted moving
+average of each series' window, for a smoothing factor `alpha` in `(0, 1]`. It follows the
+experimental function proposed in
+[prometheus/prometheus#20573](https://github.com/prometheus/prometheus/pull/20573) and is
+available only when `ts-promql-enable-experimental-functions` is on.
+
+```
+s[0] = x[0]
+s[i] = alpha * x[i] + (1 - alpha) * s[i-1]
+```
+
+- A higher `alpha` follows the latest samples more closely; a lower one smooths more, and
+  `alpha = 1` answers the window's last sample. Unlike `avg_over_time`, recent samples weigh
+  more, so it tracks a gradual drift while damping per-sample noise. Unlike
+  `double_exponential_smoothing`, it has no trend term.
+- An `alpha` outside `(0, 1]`, or `NaN`, answers `NaN` for every series with samples in its
+  window. Prometheus also adds a warning annotation, which this engine does not report.
+- A `NaN` sample makes the answer `NaN`. The result drops `__name__`.
+- It depends on one series' window alone, so it is pushed down to the shards in cluster
+  mode when `alpha` is a literal.
+
+```
+# Request latency with per-scrape noise damped.
+ewma_over_time(http_request_duration_seconds[30m], 0.2)
 ```
 
 **`zscore(v instant-vector)`**, **`zscore_over_time(v range-vector)`**,

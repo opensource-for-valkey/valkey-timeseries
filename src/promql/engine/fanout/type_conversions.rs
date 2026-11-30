@@ -399,6 +399,7 @@ wire_enum_map! {
     Integral => Integral,
     ZscoreOverTime => ZscoreOverTime,
     ModifiedZscoreOverTime => ModifiedZscoreOverTime,
+    EwmaOverTime => EwmaOverTime,
 }
 
 impl From<&LabelModifier> for ProtoAggregationGrouping {
