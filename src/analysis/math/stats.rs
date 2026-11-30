@@ -84,7 +84,9 @@ pub fn calculate_median_sorted(sorted: &[f64]) -> f64 {
     // Assumes `sorted` contains only finite values and is sorted ascending.
     let half = n / 2;
     if n.is_multiple_of(2) {
-        (sorted[half - 1] + sorted[half]) / 2.0
+        // `midpoint` equals `(a + b) / 2` unless a value is above `f64::MAX / 2`, where the sum
+        // would overflow.
+        sorted[half - 1].midpoint(sorted[half])
     } else {
         sorted[half]
     }
@@ -135,6 +137,18 @@ pub fn quantile_sorted(sorted_data: &[f64], q: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn median_of_two_huge_middles_does_not_overflow() {
+        assert_eq!(calculate_median_sorted(&[f64::MAX, f64::MAX]), f64::MAX);
+        assert_eq!(calculate_median_sorted(&[-f64::MAX, -f64::MAX]), -f64::MAX);
+        assert_eq!(calculate_median_sorted(&[-f64::MAX, f64::MAX]), 0.0);
+        let big = 2f64.powi(1023);
+        assert_eq!(
+            calculate_median_sorted(&[1.0, big, 1.5 * big, f64::MAX]),
+            1.25 * big
+        );
+    }
 
     #[test]
     fn quantile_basic_and_interpolate() {

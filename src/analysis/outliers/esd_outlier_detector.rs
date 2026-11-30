@@ -244,8 +244,7 @@ fn esd_test_with(
 
     let n_total = data.len();
 
-    // A finite constant Hybrid sample produces zero scores at every step,
-    // including when averaging the two middle values overflows.
+    // A finite constant Hybrid sample scores zero at every step, so skip the loop.
     if estimator.is_hybrid() && data.first().is_some_and(|v| v.is_finite()) && is_constant(data) {
         return Ok((Vec::new(), vec![0.0; n_total]));
     }
@@ -545,7 +544,7 @@ impl SortedWindow {
         let len = window.len();
         let half = len / 2;
         let loc = if len.is_multiple_of(2) {
-            (window[half - 1].1 + window[half].1) / 2.0
+            window[half - 1].1.midpoint(window[half].1)
         } else {
             window[half].1
         };
@@ -561,7 +560,7 @@ impl SortedWindow {
             )
         };
         let mad = if len.is_multiple_of(2) {
-            (rank(half - 1) + rank(half)) / 2.0
+            rank(half - 1).midpoint(rank(half))
         } else {
             rank(half)
         };
@@ -813,7 +812,7 @@ fn select_median(values: &mut [f64]) -> f64 {
     let (lower, middle, _) = values.select_nth_unstable_by(n / 2, f64::total_cmp);
     if n.is_multiple_of(2) {
         let lower_middle = lower.iter().copied().max_by(f64::total_cmp).unwrap();
-        (lower_middle + *middle) / 2.0
+        lower_middle.midpoint(*middle)
     } else {
         *middle
     }
@@ -952,6 +951,33 @@ mod tests {
             assert!(result.anomalies.is_empty());
             assert_eq!(result.scores, [0.0; 8]);
             assert_eq!(result.threshold, 4.0);
+        }
+    }
+
+    /// The two middle values sum past `f64::MAX`. Averaging them used to give an infinite
+    /// median, every deviation became infinite or NaN, and nothing was flagged. The sample
+    /// must flag what the same sample scaled down flags, on both paths.
+    #[test]
+    fn hybrid_median_near_f64_max_does_not_overflow() {
+        let shape = [1.00, 1.01, 1.02, 1.03, 1.04, 1.05, 1.06, 0.0];
+        let flagged = |scale: f64, allow_window: bool| {
+            let data: Vec<f64> = shape.iter().map(|v| v * scale).collect();
+            let (anomalies, scores) =
+                esd_test_with(&data, 0.05, EsdEstimator::Hybrid, 3, allow_window).unwrap();
+            assert!(scores.iter().all(|s| s.is_finite()), "{scores:?}");
+            anomalies
+                .iter()
+                .map(|a| (a.index, a.signal))
+                .collect::<Vec<_>>()
+        };
+        let expected = flagged(1.0, false);
+        assert_eq!(expected, [(7, AnomalySignal::Negative)]);
+        for allow_window in [false, true] {
+            assert_eq!(
+                flagged(1e308, allow_window),
+                expected,
+                "window: {allow_window}"
+            );
         }
     }
 
