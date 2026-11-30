@@ -45,8 +45,8 @@ def get_server_version(client: Valkey) -> tuple:
 class TestAtomicSlotMigration(ValkeyTimeSeriesClusterTestCaseDebugMode):
     """Test Atomic Slot Migration index consistency.
 
-    Runs with debug-mode enabled: these tests use TS._DEBUG QUERYINDEX to inspect a single
-    node's local index, and that command surface is gated on debug-mode.
+    Runs with debug-mode enabled. A single node's local index is inspected with
+    `TS.QUERYINDEX ... LOCAL`.
     """
 
     # Use 3 shards with 1 replica each for comprehensive migration testing
@@ -182,9 +182,9 @@ class TestAtomicSlotMigration(ValkeyTimeSeriesClusterTestCaseDebugMode):
 
         TS.QUERYINDEX fans out to all shards, so it cannot observe a single node's local index
         state (e.g. that a source node cleared its index after a migration, since the destination
-        still holds the keys). TS._DEBUG QUERYINDEX runs against the local index only.
+        still holds the keys). With LOCAL it answers from the receiving node's index alone.
         """
-        result = client.execute_command("TS._DEBUG", "QUERYINDEX", label_filter)  # type: ignore[union-attr]
+        result = client.execute_command("TS.QUERYINDEX", "LOCAL", label_filter)  # type: ignore[union-attr]
         return set(result)  # type: ignore[arg-type]
 
     def _assert_local_queryindex_empty(self, client: Valkey, label_filter: str):
@@ -1168,7 +1168,7 @@ class TestAtomicSlotMigrationProductionMode(ValkeyTimeSeriesClusterTestCase):
 
         # Debug mode really is off: the debug surface is rejected.
         with pytest.raises(ResponseError):
-            target_client.execute_command("TS._DEBUG", "QUERYINDEX", "x=y")
+            target_client.execute_command("TS._DEBUG", "HELP")
 
         hash_tag = self._find_hash_tag_for_shard(source_client, "asm_prod", shard_index=0)
         keys = [f"ts:{{{hash_tag}}}:s{i}" for i in range(n)]
