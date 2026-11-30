@@ -6,7 +6,6 @@ use super::query_cache::clear_query_cache;
 use super::string_pool_stats::string_pool_stats;
 use crate::commands::CommandArgIterator;
 use crate::commands::analysis_runner::panic_next_analysis_job;
-use crate::commands::command_parser::parse_query_index_command_args;
 use crate::common::replies::*;
 use crate::fanout::{
     ClusterMapRefresh, hold_request_lane, inflight_requests, is_clustered, peer_request_count,
@@ -14,7 +13,6 @@ use crate::fanout::{
 };
 use crate::promql::engine::query_workers::panic_next_evaluation;
 use crate::promql::engine::selector_batch_executor::panic_next_selector_batch;
-use crate::series::index::series_keys_by_selectors;
 use std::time::Duration;
 use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
@@ -143,26 +141,6 @@ fn refresh_clustermap(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyRes
     Ok(())
 }
 
-/// Runs a query against this node's *local* index only, bypassing the cluster fanout that
-/// `TS.QUERYINDEX` performs. This is primarily used by tests to assert per-node index state (for
-/// example, that a source node's index was cleared after an atomic slot migration, which a
-/// fanned-out `TS.QUERYINDEX` cannot observe because peers may still hold the keys).
-///
-/// TS._DEBUG QUERYINDEX <filter> [<filter> ...]
-fn local_query_index(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
-    // HASHTAG and LOCAL are accepted by the shared parser but meaningless here: this path
-    // never fans out, so they are discarded.
-    let (options, _tags, _local) = parse_query_index_command_args(args)?;
-    let mut keys = series_keys_by_selectors(ctx, &options.matchers, options.date_range)?;
-    keys.sort_unstable();
-
-    reply_with_array(ctx, keys.len());
-    for key in keys.iter() {
-        reply_with_slice(ctx, key);
-    }
-    Ok(())
-}
-
 /// Displays help text for the TS._DEBUG command.
 fn help_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
     args.done()?;
@@ -195,10 +173,6 @@ fn help_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
         (
             "TS._DEBUG REFRESH_CLUSTERMAP",
             "Rebuild this node's cluster map from CLUSTER NODES now and report the result (cluster mode only)",
-        ),
-        (
-            "TS._DEBUG QUERYINDEX <filter> [<filter> ...]",
-            "Query this node's local index only (no cluster fanout)",
         ),
         (
             "TS._DEBUG PANIC_NEXT_EVALUATION",
@@ -280,7 +254,6 @@ pub fn ts_debug_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         "INDEXMEMORY" => index_memory(ctx, &mut itr),
         "INFLIGHT" => inflight(ctx, &mut itr),
         "PEER_REQUESTS" => peer_requests_cmd(ctx, &mut itr),
-        "QUERYINDEX" => local_query_index(ctx, &mut itr),
         "REFRESH_CLUSTERMAP" => refresh_clustermap(ctx, &mut itr),
         "HELP" => help_cmd(ctx, &mut itr),
         "LIST_CONFIGS" => list_configs_cmd(ctx, &mut itr),
