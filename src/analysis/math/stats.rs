@@ -60,12 +60,20 @@ pub fn calculate_variance(values: &[f64]) -> f64 {
 /// normal-consistent (Iglewicz & Hoaglin's fallback for the modified z-score). Only a
 /// perfectly constant input still has a zero scale.
 pub fn robust_scale_from_sorted_abs_devs(sorted_abs_devs: &[f64]) -> f64 {
-    let mad = calculate_median_sorted(sorted_abs_devs);
-    if mad > 0.0 || sorted_abs_devs.is_empty() {
-        return mad * 1.4826;
+    if sorted_abs_devs.is_empty() {
+        return 0.0;
     }
-    let mean_abs_dev = sorted_abs_devs.iter().sum::<f64>() / sorted_abs_devs.len() as f64;
-    mean_abs_dev * 1.253314
+    robust_scale_from_mad(calculate_median_sorted(sorted_abs_devs), || {
+        sorted_abs_devs.iter().sum::<f64>() / sorted_abs_devs.len() as f64
+    })
+}
+
+pub(crate) fn robust_scale_from_mad(mad: f64, mean_abs_dev: impl FnOnce() -> f64) -> f64 {
+    if mad > 0.0 {
+        mad * 1.4826
+    } else {
+        mean_abs_dev() * 1.253314
+    }
 }
 
 pub fn calculate_median_sorted(sorted: &[f64]) -> f64 {

@@ -31,6 +31,9 @@ fn method_cost(samples: usize, options: &AnomalyOptions) -> f64 {
         AnomalyDetectionMethodOptions::Esd(esd) => {
             let explicit = esd.as_ref().and_then(|esd| esd.max_outliers);
             let k = effective_max_outliers(samples, explicit) as f64;
+            // Hybrid usually costs O(n log n + k log n), but rounding ties hand it to the
+            // per-step refit, whose zero-MAD fallback sorts. The range's values are unknown
+            // when we choose where to run the request, so this charges that worst case.
             n * k * n.log2().max(1.0) / 500.0
         }
         AnomalyDetectionMethodOptions::Rcf(rcf) => {

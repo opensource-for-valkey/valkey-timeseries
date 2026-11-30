@@ -45,7 +45,7 @@ scan until the next source write.
 - [`TS.MREVRANGE`](commands/ts.mrevrange.md)
 - [`TS.NRANGE`](commands/ts.nrange.md)
 - [`TS.NREVRANGE`](commands/ts.nrevrange.md)
-- [`TS.OUTLIERS`](commands/ts.outliers.md)
+- [`TS.OUTLIERS`](commands/ts.outliers.md) (Hybrid ESD sorts the range once)
 - [`TS.QUERYINDEX`](commands/ts.queryindex.md)
 - [`TS.QUERYLABELS`](commands/ts.querylabels.md)
 - [`TS.RANGE`](commands/ts.range.md)

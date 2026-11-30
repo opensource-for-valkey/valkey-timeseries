@@ -1,4 +1,4 @@
-use crate::analysis::math::{calculate_median_sorted, robust_scale_from_sorted_abs_devs};
+use crate::analysis::math::{is_constant, robust_scale_from_mad};
 use crate::analysis::outliers::utils::normalize_evidence;
 use crate::analysis::outliers::{
     Anomaly, AnomalyDetector, AnomalyMethod, AnomalyResult, AnomalySignal,
@@ -7,8 +7,8 @@ use crate::analysis::{TimeSeriesAnalysisError, TimeSeriesAnalysisResult};
 use statrs::distribution::{ContinuousCDF, StudentsT};
 
 /// How many outliers ESD searches for when `max_outliers` is not given, upper-bounded
-/// by `n / 2`. Each step re-fits and re-sorts the sample, so an `n / 2` default made the
-/// cost quadratic in the sample size.
+/// by `n / 2`. `Classic`, and `Hybrid` after a rounding tie, re-fit the whole sample at each
+/// step, so an `n / 2` default made the cost at least quadratic in the sample size.
 pub const ESD_DEFAULT_MAX_OUTLIERS: usize = 100;
 
 /// The largest explicit `max_outliers` ESD accepts. Bounds the number of step-down
@@ -220,6 +220,18 @@ fn esd_test(
     estimator: EsdEstimator,
     max_out: usize,
 ) -> TimeSeriesAnalysisResult<(Vec<Anomaly>, Vec<f64>)> {
+    esd_test_with(data, alpha, estimator, max_out, true)
+}
+
+/// [`esd_test`], with `allow_window = false` forcing the per-step refit so tests can hold
+/// the sorted window to it bit for bit.
+fn esd_test_with(
+    data: &[f64],
+    alpha: f64,
+    estimator: EsdEstimator,
+    max_out: usize,
+    allow_window: bool,
+) -> TimeSeriesAnalysisResult<(Vec<Anomaly>, Vec<f64>)> {
     // This is normally enforced by the command parser, but ESD is also used
     // through the analysis API. Keeping the invariant here prevents invalid
     // quantiles from reaching `statrs`, which asserts its CDF input range.
@@ -232,10 +244,13 @@ fn esd_test(
 
     let n_total = data.len();
 
-    // The observations still under test, as (original index, value). Each step removes
-    // the chosen point with `swap_remove`, so the order of this vector is arbitrary and
-    // nothing here may depend on it.
-    let mut active: Vec<(usize, f64)> = data.iter().copied().enumerate().collect();
+    // A finite constant Hybrid sample produces zero scores at every step,
+    // including when averaging the two middle values overflows.
+    if estimator.is_hybrid() && data.first().is_some_and(|v| v.is_finite()) && is_constant(data) {
+        return Ok((Vec::new(), vec![0.0; n_total]));
+    }
+
+    let mut active = ActiveSet::new(data, estimator, allow_window);
     let mut candidates: Vec<Candidate> = Vec::new();
 
     // per-observation scores (original ordering)
@@ -251,11 +266,9 @@ fn esd_test(
         }
 
         // One fit per step: the statistic is studentized against this same loc/scale.
-        let Some((loc, scale)) = loc_and_scale(&active, estimator) else {
+        let Some(step) = active.step(estimator) else {
             break;
         };
-
-        let (test_stat, test_pos) = calc_test_statistic(&active, loc, scale);
 
         // compute critical value using the current active count
         let n = active.len() as f64;
@@ -284,22 +297,21 @@ fn esd_test(
         // remember latest lambda
         last_lambda = Some(critical_value);
 
-        let (test_idx, value) = active[test_pos];
-        let signal = if value > loc {
+        let signal = if step.value > step.loc {
             AnomalySignal::Positive
         } else {
             AnomalySignal::Negative
         };
 
         candidates.push(Candidate {
-            index: test_idx,
-            value,
+            index: step.index,
+            value: step.value,
             signal,
-            stat: test_stat,
+            stat: step.stat,
             lambda: critical_value,
         });
 
-        active.swap_remove(test_pos);
+        active.remove(step.removal);
     }
 
     // Rosner's step-down rule: find the largest k whose statistic beats its own
@@ -357,9 +369,341 @@ fn esd_test(
     // largest surviving statistic puts the most extreme of them exactly on 0.5
     // and the rest below, which keeps them ranked instead of clamping them into
     // a tie.
-    score_active_points(&active, estimator, last_lambda.unwrap_or(0.0), &mut scores);
+    active.score_remaining(estimator, last_lambda.unwrap_or(0.0), &mut scores);
 
     Ok((anomalies, scores))
+}
+
+/// One step-down iteration's fit and its most extreme observation.
+struct Step {
+    loc: f64,
+    stat: f64,
+    index: usize,
+    value: f64,
+    removal: Removal,
+}
+
+/// Where the chosen observation sits in its [`ActiveSet`].
+#[derive(Clone, Copy)]
+enum Removal {
+    /// Position in [`ActiveSet::Points`].
+    At(usize),
+    /// The low end of [`ActiveSet::Window`].
+    Low,
+    /// The high end of [`ActiveSet::Window`].
+    High,
+}
+
+/// The observations still under test. Both forms produce the same fit and the same choice at
+/// every step, bit for bit.
+enum ActiveSet {
+    /// `(original index, value)` in arbitrary order, refitted from scratch at each step. Each
+    /// step removes the chosen point with `swap_remove`, so nothing may depend on the order.
+    Points {
+        points: Vec<(usize, f64)>,
+        scratch: Vec<f64>,
+    },
+    /// Hybrid on finite values: sorted once, then shrunk from its ends.
+    Window(SortedWindow),
+}
+
+impl ActiveSet {
+    fn new(data: &[f64], estimator: EsdEstimator, allow_window: bool) -> Self {
+        let points: Vec<(usize, f64)> = data.iter().copied().enumerate().collect();
+        if allow_window && estimator.is_hybrid() && data.iter().all(|v| v.is_finite()) {
+            ActiveSet::Window(SortedWindow::new(points))
+        } else {
+            ActiveSet::points(points)
+        }
+    }
+
+    fn points(points: Vec<(usize, f64)>) -> Self {
+        ActiveSet::Points {
+            points,
+            scratch: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            ActiveSet::Points { points, .. } => points.len(),
+            ActiveSet::Window(window) => window.hi - window.lo,
+        }
+    }
+
+    fn step(&mut self, estimator: EsdEstimator) -> Option<Step> {
+        if let ActiveSet::Window(window) = self {
+            if let Some(step) = window.step() {
+                return Some(step);
+            }
+            // A tie the window cannot follow. The rest of the test runs on the points.
+            let remaining = window.remaining().to_vec();
+            *self = ActiveSet::points(remaining);
+        }
+        let ActiveSet::Points { points, scratch } = self else {
+            unreachable!("the window was converted above");
+        };
+        let (loc, scale) = loc_and_scale(points, estimator, scratch)?;
+        let (stat, pos) = calc_test_statistic(points, loc, scale);
+        let (index, value) = points[pos];
+        Some(Step {
+            loc,
+            stat,
+            index,
+            value,
+            removal: Removal::At(pos),
+        })
+    }
+
+    fn remove(&mut self, removal: Removal) {
+        match (self, removal) {
+            (ActiveSet::Points { points, .. }, Removal::At(pos)) => {
+                points.swap_remove(pos);
+            }
+            (ActiveSet::Window(window), Removal::Low) => window.lo += 1,
+            (ActiveSet::Window(window), Removal::High) => window.hi -= 1,
+            _ => unreachable!("a removal always comes from the set's own step"),
+        }
+    }
+
+    fn score_remaining(&mut self, estimator: EsdEstimator, lambda: f64, scores: &mut [f64]) {
+        match self {
+            ActiveSet::Points { points, scratch } => {
+                if let Some((loc, scale)) = loc_and_scale(points, estimator, scratch) {
+                    score_points(points, loc, scale, lambda, scores);
+                }
+            }
+            ActiveSet::Window(window) => {
+                if window.hi > window.lo {
+                    let (loc, scale) = window.fit();
+                    score_points(window.remaining(), loc, scale, lambda, scores);
+                }
+            }
+        }
+    }
+}
+
+/// The Hybrid active set as a window of the sample sorted once.
+///
+/// The point farthest from any location is the smallest or the largest, so every removal comes
+/// off an end and the active set stays contiguous. The median is then the middle of the window,
+/// and the MAD an order statistic of two sorted runs of deviations (those below the median
+/// grow leftwards, those above grow rightwards), found by binary search. Each value and each
+/// deviation is computed exactly as the per-step refit computes it, so both produce the same
+/// bits.
+///
+/// Ties go to the highest original index, as in [`calc_test_statistic`]. Points are sorted by
+/// value, then by index, so the high end already holds the highest index of its run of equal
+/// values. The run at the low end is reversed when it becomes the low end, for the same reason.
+/// Rounding can also tie distinct values on their deviation, when the values are closer than
+/// the median's precision; following that would need an interior point, so [`Self::step`]
+/// refuses and the test carries on with [`ActiveSet::Points`].
+struct SortedWindow {
+    points: Vec<(usize, f64)>,
+    lo: usize,
+    hi: usize,
+    /// End of the run of equal values at `lo`, already reversed to descending index.
+    low_run_end: usize,
+    zero_mad: Option<ZeroMadSums>,
+}
+
+/// The ascending sums the zero-MAD fallback needs, for one location.
+///
+/// A zero MAD means more than half the window equals the location. Each step removes a point
+/// whose deviation is at least every other's, so while the location holds, the nonzero
+/// deviations still active are the smallest of those present when this was built, and their
+/// ascending sum is a prefix sum.
+struct ZeroMadSums {
+    loc_bits: u64,
+    /// Absolute positions bounding the points equal to the location.
+    equal_start: usize,
+    equal_end: usize,
+    /// `prefix[i]` is the ascending sum of the `i` smallest nonzero deviations.
+    prefix: Vec<f64>,
+}
+
+impl SortedWindow {
+    fn new(mut points: Vec<(usize, f64)>) -> Self {
+        points.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        let hi = points.len();
+        SortedWindow {
+            points,
+            lo: 0,
+            hi,
+            low_run_end: 0,
+            zero_mad: None,
+        }
+    }
+
+    fn remaining(&self) -> &[(usize, f64)] {
+        &self.points[self.lo..self.hi]
+    }
+
+    /// The fit of [`loc_and_scale`]'s Hybrid arm, on a nonempty window.
+    fn fit(&mut self) -> (f64, f64) {
+        let window = self.remaining();
+        let len = window.len();
+        let half = len / 2;
+        let loc = if len.is_multiple_of(2) {
+            (window[half - 1].1 + window[half].1) / 2.0
+        } else {
+            window[half].1
+        };
+
+        let dev = |pos: usize| (window[pos].1 - loc).abs();
+        let rank = |k: usize| {
+            kth_of_two_sorted(
+                |i| dev(half - 1 - i),
+                half,
+                |j| dev(half + j),
+                len - half,
+                k,
+            )
+        };
+        let mad = if len.is_multiple_of(2) {
+            (rank(half - 1) + rank(half)) / 2.0
+        } else {
+            rank(half)
+        };
+
+        if self
+            .zero_mad
+            .as_ref()
+            .is_some_and(|sums| sums.loc_bits != loc.to_bits())
+        {
+            self.zero_mad = None;
+        }
+        let scale = robust_scale_from_mad(mad, || self.mean_abs_dev(loc));
+        (loc, scale)
+    }
+
+    /// The zero-MAD fallback of [`loc_and_scale`]: the ascending sum of the nonzero deviations,
+    /// over the window's length.
+    fn mean_abs_dev(&mut self, loc: f64) -> f64 {
+        let (lo, hi) = (self.lo, self.hi);
+        let points = &self.points;
+        let sums = self.zero_mad.get_or_insert_with(|| {
+            let window = &points[lo..hi];
+            let dev = |pos: usize| (window[pos].1 - loc).abs();
+            let below = window.partition_point(|p| p.1 < loc);
+            let above = window.partition_point(|p| p.1 <= loc);
+            let mut prefix = Vec::with_capacity(below + window.len() - above + 1);
+            let (mut left, mut right, mut sum) = (below, above, 0.0);
+            prefix.push(sum);
+            while left > 0 || right < window.len() {
+                let take_left = right == window.len() || (left > 0 && dev(left - 1) <= dev(right));
+                let d = if take_left {
+                    left -= 1;
+                    dev(left)
+                } else {
+                    right += 1;
+                    dev(right - 1)
+                };
+                sum += d;
+                prefix.push(sum);
+            }
+            ZeroMadSums {
+                loc_bits: loc.to_bits(),
+                equal_start: lo + below,
+                equal_end: lo + above,
+                prefix,
+            }
+        });
+        let nonzero = sums.equal_start.saturating_sub(lo) + hi.saturating_sub(sums.equal_end);
+        sums.prefix[nonzero] / (hi - lo) as f64
+    }
+
+    /// Reverse the run of equal values at `lo` the first time it is the low end.
+    fn prepare_low_run(&mut self) {
+        if self.lo < self.low_run_end {
+            return;
+        }
+        let value = self.points[self.lo].1;
+        let run = self.points[self.lo..self.hi].partition_point(|p| p.1.total_cmp(&value).is_le());
+        self.low_run_end = self.lo + run;
+        self.points[self.lo..self.low_run_end].reverse();
+    }
+
+    /// One step on a window of at least two points, or `None` when the most extreme deviation
+    /// is tied by a point inside the window.
+    fn step(&mut self) -> Option<Step> {
+        self.prepare_low_run();
+        let (loc, scale) = self.fit();
+        let (lo, hi) = (self.lo, self.hi);
+        let points = &self.points;
+        let dev = |pos: usize| (points[pos].1 - loc).abs();
+
+        let (low_dev, high_dev) = (dev(lo), dev(hi - 1));
+        let max_dev = low_dev.max(high_dev);
+        let low_run_end = self.low_run_end.min(hi);
+        let high_value = points[hi - 1].1;
+        let high_run_start =
+            lo + points[lo..hi].partition_point(|p| p.1.total_cmp(&high_value).is_lt());
+        // Deviations fall towards the median from either end, so a tie past an end's run of
+        // equal values shows on the first point past it.
+        if low_dev == max_dev && low_run_end < high_run_start && dev(low_run_end) == max_dev {
+            return None;
+        }
+        if high_dev == max_dev && high_run_start > low_run_end && dev(high_run_start - 1) == max_dev
+        {
+            return None;
+        }
+
+        // Each end holds the highest index of its run. When the window is one run, it is
+        // reversed, so `lo` holds the highest and the comparison still picks it.
+        let take_low = match low_dev.total_cmp(&high_dev) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => points[lo].0 > points[hi - 1].0,
+        };
+        let ((index, value), removal) = if take_low {
+            (points[lo], Removal::Low)
+        } else {
+            (points[hi - 1], Removal::High)
+        };
+        let stat = if scale == 0.0 || scale.is_nan() {
+            0.0
+        } else {
+            max_dev / scale
+        };
+        Some(Step {
+            loc,
+            stat,
+            index,
+            value,
+            removal,
+        })
+    }
+}
+
+/// The `k`-th smallest (from 0) of two ascending sequences of non-NaN values, read through `a`
+/// and `b`, in `O(log(a_len + b_len))`.
+fn kth_of_two_sorted(
+    a: impl Fn(usize) -> f64,
+    a_len: usize,
+    b: impl Fn(usize) -> f64,
+    b_len: usize,
+    k: usize,
+) -> f64 {
+    debug_assert!(k < a_len + b_len);
+    // Take `i` from `a` and `take - i` from `b` so that together they are the `take` smallest.
+    let take = k + 1;
+    let (mut low, mut high) = (take.saturating_sub(b_len), take.min(a_len));
+    loop {
+        let i = low + (high - low) / 2;
+        let j = take - i;
+        if i > 0 && j < b_len && a(i - 1) > b(j) {
+            high = i - 1;
+        } else if j > 0 && i < a_len && b(j - 1) > a(i) {
+            low = i + 1;
+        } else {
+            return match (i, j) {
+                (0, _) => b(j - 1),
+                (_, 0) => a(i - 1),
+                _ => a(i - 1).max(b(j - 1)),
+            };
+        }
+    }
 }
 
 /// The studentized statistic of the most extreme observation in `values`, against a `loc`/`scale`
@@ -388,7 +732,11 @@ fn calc_test_statistic(values: &[(usize, f64)], loc: f64, scale: f64) -> (f64, u
 }
 
 /// Compute the location and scale used by the ESD detector.
-fn loc_and_scale(values: &[(usize, f64)], estimator: EsdEstimator) -> Option<(f64, f64)> {
+fn loc_and_scale(
+    values: &[(usize, f64)],
+    estimator: EsdEstimator,
+    scratch: &mut Vec<f64>,
+) -> Option<(f64, f64)> {
     if values.is_empty() {
         return None;
     }
@@ -400,13 +748,22 @@ fn loc_and_scale(values: &[(usize, f64)], estimator: EsdEstimator) -> Option<(f6
             Some((loc, scale))
         }
         EsdEstimator::Hybrid => {
-            let loc = median_values(values);
-            let mut abs_devs: Vec<f64> = values.iter().map(|(_, x)| (x - loc).abs()).collect();
-            abs_devs.sort_by(f64::total_cmp);
-            // MAD * 1.4826 is a consistent estimator for the standard deviation of a normal
-            // distribution; with a zero MAD this falls back to the mean absolute deviation, or
-            // a flat series with one spike could never reject anything.
-            Some((loc, robust_scale_from_sorted_abs_devs(&abs_devs)))
+            scratch.clear();
+            scratch.extend(values.iter().map(|&(_, value)| value));
+            let loc = select_median(scratch);
+            for value in scratch.iter_mut() {
+                *value = (*value - loc).abs();
+            }
+            let mad = select_median(scratch);
+            let scale = robust_scale_from_mad(mad, || {
+                // Keep the ascending sum for the fallback. Zero deviations
+                // contribute only to the denominator.
+                scratch.retain(|&dev| dev != 0.0);
+                scratch.sort_unstable_by(f64::total_cmp);
+                let sum = scratch.iter().fold(0.0, |sum, &dev| sum + dev);
+                sum / values.len() as f64
+            });
+            Some((loc, scale))
         }
     }
 }
@@ -418,29 +775,19 @@ fn loc_and_scale(values: &[(usize, f64)], estimator: EsdEstimator) -> Option<(f6
 /// them may score above 0.5 — but `max_outliers` can halt the loop while genuine
 /// outliers are still active, and those would otherwise beat the last critical
 /// value. Widening rather than clamping keeps the ordering among them intact.
-fn score_active_points(
-    values: &[(usize, f64)],
-    estimator: EsdEstimator,
-    lambda: f64,
-    scores: &mut [f64],
-) {
-    let Some((loc, scale)) = loc_and_scale(values, estimator) else {
-        return;
-    };
-
+fn score_points(values: &[(usize, f64)], loc: f64, scale: f64, lambda: f64, scores: &mut [f64]) {
     if scale <= 0.0 || !scale.is_finite() {
         return;
     }
 
-    let stats: Vec<(usize, f64)> = values
+    let stat = |value: f64| (value - loc).abs() / scale;
+    let boundary = values
         .iter()
-        .map(|(idx, val)| (*idx, (val - loc).abs() / scale))
-        .collect();
+        .map(|&(_, value)| stat(value))
+        .fold(lambda, f64::max);
 
-    let boundary = stats.iter().map(|(_, stat)| *stat).fold(lambda, f64::max);
-
-    for (idx, stat) in stats {
-        scores[idx] = normalize_evidence(stat, boundary);
+    for &(idx, value) in values {
+        scores[idx] = normalize_evidence(stat(value), boundary);
     }
 }
 
@@ -460,16 +807,23 @@ fn std_sample_values(values: &[(usize, f64)], mean: f64) -> f64 {
     (sum_sq / (n as f64 - 1.0)).sqrt()
 }
 
-/// Helper: median for unsorted values (Vec<(idx,f64)>)
-fn median_values(values: &[(usize, f64)]) -> f64 {
-    let mut v: Vec<f64> = values.iter().map(|(_, x)| *x).collect();
-    v.sort_by(f64::total_cmp);
-    calculate_median_sorted(&v)
+/// Select the median of a nonempty slice in linear time.
+fn select_median(values: &mut [f64]) -> f64 {
+    let n = values.len();
+    let (lower, middle, _) = values.select_nth_unstable_by(n / 2, f64::total_cmp);
+    if n.is_multiple_of(2) {
+        let lower_middle = lower.iter().copied().max_by(f64::total_cmp).unwrap();
+        (lower_middle + *middle) / 2.0
+    } else {
+        *middle
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::math::{calculate_median_sorted, robust_scale_from_sorted_abs_devs};
+    use proptest::prelude::*;
 
     /// The active observations as the step-down loop holds them: `(original index, value)`.
     fn points(data: &[f64]) -> Vec<(usize, f64)> {
@@ -481,7 +835,7 @@ mod tests {
         // simple data with an outlier at index 4
         let data = [1.0, 1.1, 0.9, 1.05, 10.0];
         let values = points(&data);
-        let (loc, scale) = loc_and_scale(&values, EsdEstimator::Hybrid).unwrap();
+        let (loc, scale) = loc_and_scale(&values, EsdEstimator::Hybrid, &mut Vec::new()).unwrap();
         let (stat, pos) = calc_test_statistic(&values, loc, scale);
         assert_eq!(pos, 4);
         assert!(stat > 0.0);
@@ -521,8 +875,11 @@ mod tests {
         let data = [-20.0, 1.0, 1.1, 0.9, 1.05, 1.2];
         let values = points(&data);
 
-        let (hybrid_loc, _) = loc_and_scale(&values, EsdEstimator::Hybrid).unwrap();
-        let (classic_loc, classic_scale) = loc_and_scale(&values, EsdEstimator::Classic).unwrap();
+        let mut scratch = Vec::new();
+        let (hybrid_loc, hybrid_scale) =
+            loc_and_scale(&values, EsdEstimator::Hybrid, &mut scratch).unwrap();
+        let (classic_loc, classic_scale) =
+            loc_and_scale(&values, EsdEstimator::Classic, &mut scratch).unwrap();
 
         let expected_median = 1.025; // mean of the two middle values, 1.0 and 1.05
         assert!(
@@ -541,11 +898,157 @@ mod tests {
 
         // Classic's scale is the sample standard deviation, which the outlier
         // inflates far beyond a MAD-based scale.
-        let (_, hybrid_scale) = loc_and_scale(&values, EsdEstimator::Hybrid).unwrap();
         assert!(
             classic_scale > hybrid_scale,
             "the outlier must inflate Classic's scale ({classic_scale}) past Hybrid's ({hybrid_scale})"
         );
+    }
+
+    #[test]
+    fn hybrid_fit_matches_the_sorted_fit() {
+        let tiny = f64::from_bits(1);
+        let fixtures: &[&[f64]] = &[
+            &[3.0, -10.0, 5.0, 2.0, 1.0],
+            &[3.0, -10.0, 5.0, 2.0, 1.0, 1.0],
+            &[1e16, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
+            &[0.0, tiny, 2.0 * tiny, 0.0],
+            &[-0.0, 0.0, -0.0],
+        ];
+        let mut scratch = Vec::new();
+        for &data in fixtures {
+            let mut sorted = data.to_vec();
+            sorted.sort_by(f64::total_cmp);
+            let expected_loc = calculate_median_sorted(&sorted);
+            for value in &mut sorted {
+                *value = (*value - expected_loc).abs();
+            }
+            sorted.sort_by(f64::total_cmp);
+            let expected_scale = robust_scale_from_sorted_abs_devs(&sorted);
+
+            let (loc, scale) =
+                loc_and_scale(&points(data), EsdEstimator::Hybrid, &mut scratch).unwrap();
+            assert_eq!(loc.to_bits(), expected_loc.to_bits(), "{data:?}");
+            assert_eq!(scale.to_bits(), expected_scale.to_bits(), "{data:?}");
+        }
+    }
+
+    #[test]
+    fn hybrid_removes_the_highest_index_first_on_a_tie() {
+        let data = [-20.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0];
+        let (anomalies, scores) = esd_test(&data, 0.05, EsdEstimator::Hybrid, 2).unwrap();
+        let indices: Vec<usize> = anomalies.iter().map(|anomaly| anomaly.index).collect();
+        assert_eq!(indices, [3, 0]);
+        assert!(scores[3] > 0.5 && scores[0] > 0.5);
+    }
+
+    #[test]
+    fn constant_hybrid_samples_have_zero_scores() {
+        for data in [
+            [1.0; 8],
+            [f64::MAX; 8],
+            [0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0],
+        ] {
+            let result = detect_anomalies_esd(&data, 0.05, EsdEstimator::Hybrid, None).unwrap();
+            assert!(result.anomalies.is_empty());
+            assert_eq!(result.scores, [0.0; 8]);
+            assert_eq!(result.threshold, 4.0);
+        }
+    }
+
+    /// Run `steps` Hybrid steps and report whether the sorted window followed all of them.
+    fn window_follows(data: &[f64], steps: usize) -> bool {
+        let mut set = ActiveSet::new(data, EsdEstimator::Hybrid, true);
+        assert!(matches!(set, ActiveSet::Window(_)));
+        for _ in 0..steps {
+            let step = set.step(EsdEstimator::Hybrid).unwrap();
+            set.remove(step.removal);
+        }
+        matches!(set, ActiveSet::Window(_))
+    }
+
+    #[test]
+    fn window_follows_plateaus_and_tied_ends() {
+        let zero_mad: Vec<f64> = (0..2_000)
+            .map(|i| {
+                if i % 4 == 0 {
+                    ((i * 7919) % 8191) as f64
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        assert!(window_follows(&zero_mad, 100));
+        assert!(window_follows(&[-20.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0], 2));
+        assert!(window_follows(&[2.0, 2.0, 1.0, 2.0, 0.0, 2.0, 2.0, 1.0], 3));
+    }
+
+    /// `1e16 - 1.0` rounds to `1e16`, so 0.0 and 1.0 tie on deviation and the tie goes to
+    /// the higher index, which is not at the end of the window.
+    #[test]
+    fn window_hands_rounding_ties_to_the_points() {
+        let data = [1e16, 1e16, 1e16, 1e16, 1.0, 0.0, 2.0];
+        assert!(!window_follows(&data, 1));
+        let (anomalies, _) = esd_test(&data, 0.05, EsdEstimator::Hybrid, 1).unwrap();
+        let (expected, _) = esd_test_with(&data, 0.05, EsdEstimator::Hybrid, 1, false).unwrap();
+        assert_eq!(anomalies.len(), expected.len());
+    }
+
+    fn esd_sample() -> impl Strategy<Value = (Vec<f64>, usize, f64)> {
+        let any_finite = any::<f64>().prop_filter("finite", |v| v.is_finite());
+        let value = prop_oneof![
+            6 => (-3i32..=3).prop_map(f64::from),
+            2 => Just(0.0),
+            1 => Just(-0.0),
+            1 => (0u64..4).prop_map(f64::from_bits),
+            1 => prop_oneof![Just(1e6), Just(-1e6), Just(f64::MAX), Just(-f64::MAX)],
+            1 => (0i32..4).prop_map(|k| 1e16 + f64::from(k)),
+            2 => any_finite,
+        ];
+        // Mostly zeros, so that more than half the sample often sits on the median.
+        let plateau = prop_oneof![8 => Just(0.0), 1 => (-50i32..50).prop_map(f64::from)];
+        // Small values beside a median of ±1e16 tie on deviation by rounding.
+        let rounding =
+            (prop_oneof![Just(1e16), Just(-1e16)], -3i32..=3).prop_flat_map(|(median, offset)| {
+                prop::collection::vec(
+                    prop_oneof![
+                        3 => Just(median),
+                        2 => (-3i32..=3).prop_map(f64::from),
+                        1 => Just(median + 2.0 * f64::from(offset)),
+                    ],
+                    3..60,
+                )
+            });
+        let alpha = prop_oneof![Just(0.05), Just(0.5), Just(0.95)];
+        prop_oneof![
+            prop::collection::vec(value, 3..120),
+            prop::collection::vec(plateau, 3..120),
+            rounding,
+        ]
+        .prop_flat_map(move |data| {
+            let max_out = 1..=data.len() / 2 + 1;
+            (Just(data), max_out, alpha.clone())
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+        /// The sorted window must reproduce the per-step refit bit for bit: same candidates in
+        /// the same order, same scores.
+        #[test]
+        fn window_matches_the_per_step_refit((data, max_out, alpha) in esd_sample()) {
+            let (anomalies, scores) =
+                esd_test_with(&data, alpha, EsdEstimator::Hybrid, max_out, true).unwrap();
+            let (expected, expected_scores) =
+                esd_test_with(&data, alpha, EsdEstimator::Hybrid, max_out, false).unwrap();
+
+            let key = |a: &Anomaly| (a.index, a.value.to_bits(), a.score.to_bits(), a.signal);
+            let got: Vec<_> = anomalies.iter().map(key).collect();
+            let want: Vec<_> = expected.iter().map(key).collect();
+            prop_assert_eq!(got, want);
+            let bits = |s: &[f64]| s.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            prop_assert_eq!(bits(&scores), bits(&expected_scores));
+        }
     }
 
     /// The default must be the robust variant, so `METHOD ESD` with no estimator
