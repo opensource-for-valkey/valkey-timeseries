@@ -67,6 +67,10 @@ struct MDelArgs {
 
 /// Consumes `[HASHTAG hash_tag,... | LOCAL]` at the current position, in either order, and says
 /// whether either was given.
+///
+/// Each option may be given once per command, counting both sides of `FILTER`. A second
+/// `HASHTAG` is refused rather than replacing the first: a delete that kept only the last list
+/// would quietly skip the shards the earlier one named.
 fn parse_mdel_scope(
     args: &mut CommandArgIterator,
     tags: &mut Vec<String>,
@@ -79,6 +83,12 @@ fn parse_mdel_scope(
         2,
         |token, args| {
             match token {
+                CommandArgToken::HashTag if !tags.is_empty() => {
+                    return Err(ValkeyError::Str(error_consts::HASHTAG_REPEATED));
+                }
+                CommandArgToken::Local if *local => {
+                    return Err(ValkeyError::Str(error_consts::LOCAL_REPEATED));
+                }
                 CommandArgToken::HashTag => *tags = parse_hash_tags(args)?,
                 CommandArgToken::Local => *local = true,
                 _ => unreachable!("parse_optional_token_block yields only HASHTAG and LOCAL"),

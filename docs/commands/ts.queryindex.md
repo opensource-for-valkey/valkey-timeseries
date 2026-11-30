@@ -9,6 +9,7 @@ TS.QUERYINDEX
   [FILTER_BY_RANGE [NOT] start end]
   [HASHTAG hash_tag,... | LOCAL]
   selector [selector ...]
+  [HASHTAG hash_tag,... | LOCAL]
 ```
 
 Unlike `TS.MRANGE` and related commands, `TS.QUERYINDEX` does not use a
@@ -36,8 +37,10 @@ In cluster mode, answers from the receiving node's own index, without fanning ou
 shards. `LOCAL` and `HASHTAG` are mutually exclusive, and it has no effect on a standalone
 server.
 
-`FILTER_BY_RANGE`, `HASHTAG` and `LOCAL` must all come before the first selector, in any order,
-since there is no `FILTER` keyword to separate them from it.
+`FILTER_BY_RANGE` must come before the first selector, since there is no `FILTER` keyword to
+separate it from the list. `HASHTAG` and `LOCAL` may come before the selectors or after them:
+they end the list, so a metric literally named `LOCAL` or `HASHTAG` must be written as
+`{__name__="LOCAL"}`. Nothing may follow a trailing `HASHTAG` / `LOCAL`.
 
 ### `selector`
 

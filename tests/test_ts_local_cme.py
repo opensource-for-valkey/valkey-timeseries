@@ -70,9 +70,10 @@ class TestTimeSeriesLocalCluster(ValkeyTimeSeriesClusterTestCase):
                 rows = client.execute_command(cmd, '-', '+', 'LOCAL', 'WITHLABELS', 'FILTER', 'scope=local')
                 assert sorted(r[0] for r in rows) == local_keys
 
-            # TS.QUERYINDEX: LOCAL leads the bare selectors.
+            # TS.QUERYINDEX: LOCAL leads the bare selectors or ends them.
             assert len(client.execute_command('TS.QUERYINDEX', 'scope=local')) == all_count
             assert sorted(client.execute_command('TS.QUERYINDEX', 'LOCAL', 'scope=local')) == local_keys
+            assert sorted(client.execute_command('TS.QUERYINDEX', 'scope=local', 'LOCAL')) == local_keys
 
             # TS.CARD, with and without a matcher. Without one, cluster mode refuses the
             # fan-out, but LOCAL counts this node's series.
@@ -85,8 +86,9 @@ class TestTimeSeriesLocalCluster(ValkeyTimeSeriesClusterTestCase):
             # TS.QUERYLABELS.
             values = client.execute_command('TS.QUERYLABELS', 'VALUES', 'shard', 'FILTER', 'scope=local')
             assert len(values) == all_count
-            values = client.execute_command('TS.QUERYLABELS', 'VALUES', 'shard', 'LOCAL', 'FILTER', 'scope=local')
-            assert list(values) == [shard]
+            for args in (('LOCAL', 'FILTER', 'scope=local'), ('FILTER', 'scope=local', 'LOCAL')):
+                values = client.execute_command('TS.QUERYLABELS', 'VALUES', 'shard', *args)
+                assert list(values) == [shard]
 
             # TS.LABELSTATS, LOCAL before and after FILTER.
             stats = parse_stats_response(client.execute_command('TS.LABELSTATS', 'FILTER', 'scope=local'))
@@ -146,6 +148,8 @@ class TestTimeSeriesLocalCluster(ValkeyTimeSeriesClusterTestCase):
             ('TS.MDEL', 0, 10, 'HASHTAG', tag, 'LOCAL', 'FILTER', 'scope=local'),
             ('TS.MDEL', 'HASHTAG', tag, 'FILTER', 'scope=local', 'LOCAL'),
             ('TS.QUERYINDEX', 'HASHTAG', tag, 'LOCAL', 'scope=local'),
+            ('TS.QUERYINDEX', 'HASHTAG', tag, 'scope=local', 'LOCAL'),
+            ('TS.QUERYLABELS', 'LABELS', 'HASHTAG', tag, 'FILTER', 'scope=local', 'LOCAL'),
             ('TS.CARD', 'LOCAL', 'HASHTAG', tag, 'FILTER', 'scope=local'),
             ('TS.QUERYLABELS', 'LABELS', 'LOCAL', 'HASHTAG', tag, 'FILTER', 'scope=local'),
             ('TS.LABELSTATS', 'HASHTAG', tag, 'FILTER', 'scope=local', 'LOCAL'),

@@ -1160,6 +1160,45 @@ pub(super) fn check_local_and_hashtag(local: bool, tags: &[String]) -> ValkeyRes
     Ok(())
 }
 
+/// The options that end a selector list and may follow it: `HASHTAG` and `LOCAL`.
+pub(super) const SCOPE_TOKENS: [CommandArgToken; 2] =
+    [CommandArgToken::HashTag, CommandArgToken::Local];
+
+/// Reads selectors up to a [`SCOPE_TOKENS`] option or the end of the arguments.
+///
+/// Without the stop, a trailing `LOCAL` would parse as the metric-name selector
+/// `__name__="LOCAL"` and the command would fan out with a matcher that matches nothing.
+fn parse_selectors_until_scope(args: &mut CommandArgIterator) -> ValkeyResult<Vec<SeriesSelector>> {
+    let mut matchers = Vec::with_capacity(4);
+    while args.peek().is_some() {
+        if peek_token(args).is_some_and(|token| SCOPE_TOKENS.contains(&token)) {
+            break;
+        }
+        matchers.push(parse_series_selector(args.next_str()?)?);
+    }
+    Ok(matchers)
+}
+
+/// Parses `[HASHTAG hash_tag,... | LOCAL]` after a selector list; nothing may follow it.
+fn parse_trailing_scope(
+    args: &mut CommandArgIterator,
+    tags: &mut Vec<String>,
+    local: &mut bool,
+) -> ValkeyResult<()> {
+    parse_optional_token_block(args, &SCOPE_TOKENS, SCOPE_TOKENS.len(), |token, args| {
+        match token {
+            CommandArgToken::HashTag => *tags = parse_hash_tags(args)?,
+            CommandArgToken::Local => *local = true,
+            _ => unreachable!("parse_optional_token_block yields only SCOPE_TOKENS"),
+        }
+        Ok(())
+    })?;
+    if args.peek().is_some() {
+        return Err(ValkeyError::Str(error_consts::INVALID_ARGUMENT));
+    }
+    Ok(())
+}
+
 pub(super) fn parse_mrange_options(args: &mut CommandArgIterator) -> ValkeyResult<MRangeOptions> {
     // Tokens that end a variable-length argument list (FILTER, SELECTED_LABELS,
     // FILTER_BY_TS).
@@ -1505,15 +1544,15 @@ pub(crate) fn parse_metadata_command_args(
     ))
 }
 
-/// Parses `TS.QUERYINDEX [FILTER_BY_RANGE [NOT] <from> <to>] [HASHTAG hash_tag,... | LOCAL] selector [selector ...]`.
+/// Parses `TS.QUERYINDEX [FILTER_BY_RANGE [NOT] <from> <to>] [HASHTAG hash_tag,... | LOCAL] selector [selector ...] [HASHTAG hash_tag,... | LOCAL]`.
 ///
 /// Returns the match options plus the options that scope only the cluster fan-out: the hash
 /// tags, and whether `LOCAL` was given.
 ///
 /// Unlike the `FILTER`-keyed metadata commands, `TS.QUERYINDEX` takes bare selectors, so the
-/// leading options are not separable from the selector list by a keyword: `FILTER_BY_RANGE`,
-/// `HASHTAG` and `LOCAL` must precede the first selector (in any order) or they would be read as
-/// selector expressions.
+/// options are not separable from the selector list by a keyword. `FILTER_BY_RANGE` must
+/// precede the first selector or it would be read as a selector expression. `HASHTAG` and
+/// `LOCAL` may go before the selectors or after them, since they end the list.
 pub(super) fn parse_query_index_command_args(
     args: &mut CommandArgIterator,
 ) -> ValkeyResult<(MatchFilterOptions, Vec<String>, bool)> {
@@ -1545,23 +1584,18 @@ pub(super) fn parse_query_index_command_args(
         },
     )?;
 
-    // everything else are filters
-
-    let mut matchers = Vec::with_capacity(4);
-    while let Ok(arg) = args.next_str() {
-        // The `?` surfaces the parser's detailed diagnostic (e.g. `parse error:
-        // unexpected token "["`), a deliberate feature — see
-        // tests/test_queryindex_prometheus.py. It differs in wording from RTS's
-        // "failed parsing labels"; the compat suite pins that per-engine.
-        let selector = parse_series_selector(arg)?;
-        matchers.push(selector);
-    }
+    // Everything up to a trailing HASHTAG / LOCAL is a selector. A selector parse error keeps
+    // the parser's detailed diagnostic (e.g. `parse error: unexpected token "["`), a deliberate
+    // feature — see tests/test_queryindex_prometheus.py. It differs in wording from RTS's
+    // "failed parsing labels"; the compat suite pins that per-engine.
+    let matchers = parse_selectors_until_scope(args)?;
 
     if matchers.is_empty() {
         return Err(ValkeyError::Str(error_consts::MISSING_FILTER));
     }
 
     validate_selector_list(&matchers)?;
+    parse_trailing_scope(args, &mut tags, &mut local)?;
     check_local_and_hashtag(local, &tags)?;
 
     Ok((
@@ -1588,7 +1622,7 @@ pub struct QueryLabelsOptions {
     pub local: bool,
 }
 
-/// Parses `TS.QUERYLABELS <LABELS | VALUES label> [HASHTAG hash_tag,... | LOCAL] [FILTER filterExpr [filterExpr ...]]`.
+/// Parses `TS.QUERYLABELS <LABELS | VALUES label> [HASHTAG hash_tag,... | LOCAL] [FILTER filterExpr [filterExpr ...] [HASHTAG hash_tag,... | LOCAL]]`.
 ///
 /// Mirrors the RedisTimeSeries 8.10 surface: the `FILTER` keyword is explicit (unlike
 /// `TS.QUERYINDEX`, whose selectors are bare), `LABELS`/`VALUES` are case-insensitive,
@@ -1632,20 +1666,19 @@ pub(super) fn parse_query_labels_command_args(
     )?;
     check_local_and_hashtag(local, &tags)?;
 
-    // [FILTER filterExpr [filterExpr ...]]
-    let mut matchers = Vec::with_capacity(4);
+    // [FILTER filterExpr [filterExpr ...] [HASHTAG hash_tag,... | LOCAL]]
+    let mut matchers = Vec::new();
     if let Some(token) = peek_token(args)
         && token == CommandArgToken::Filter
     {
         args.next(); // consume FILTER
-        while let Ok(arg) = args.next_str() {
-            let selector = parse_series_selector(arg)?;
-            matchers.push(selector);
-        }
+        matchers = parse_selectors_until_scope(args)?;
         if matchers.is_empty() {
             return Err(ValkeyError::Str(error_consts::FILTER_WITH_NO_EXPRESSIONS));
         }
         validate_selector_list(&matchers)?;
+        parse_trailing_scope(args, &mut tags, &mut local)?;
+        check_local_and_hashtag(local, &tags)?;
     } else if args.peek().is_some() {
         // Anything other than FILTER after the subtype is rejected.
         return Err(ValkeyError::Str(error_consts::QUERY_LABELS_EXPECTED_FILTER));

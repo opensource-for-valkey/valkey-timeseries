@@ -216,3 +216,5 @@ pub const QUERY_LABELS_EXPECTED_FILTER: &str = "TSDB: unknown argument, expected
 pub const FILTER_WITH_NO_EXPRESSIONS: &str = "TSDB: FILTER given with no filter expressions";
 pub const MISSING_HASHTAG: &str = "TSDB: missing HASHTAG argument";
 pub const LOCAL_WITH_HASHTAG: &str = "TSDB: LOCAL and HASHTAG are mutually exclusive";
+pub const HASHTAG_REPEATED: &str = "TSDB: HASHTAG specified more than once";
+pub const LOCAL_REPEATED: &str = "TSDB: LOCAL specified more than once";

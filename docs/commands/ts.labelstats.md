@@ -52,9 +52,8 @@ instead of over the whole index.
 
 - `FILTER <selector> [selector ...]`  
   Restricts the report to the series matching every listed selector. See
-  [filter syntax](../topics/filter-syntax.md). Because the list is variadic it consumes the rest
-  of the argument list, so `FILTER` must be the last option given; `LABEL` and `LIMIT` have to
-  precede it. At least one selector must follow `FILTER`, and the list must contain at least one
+  [filter syntax](../topics/filter-syntax.md). The list is variadic and ends only at `HASHTAG`,
+  `LOCAL` or the end of the arguments, so `LABEL` and `LIMIT` have to precede `FILTER`. At least one selector must follow `FILTER`, and the list must contain at least one
   positive matcher — a list of only negative matchers such as `region!=us` is rejected with
   `TSDB: please provide at least one matcher`.
 

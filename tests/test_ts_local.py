@@ -52,6 +52,32 @@ class TestTimeSeriesLocal(ValkeyTimeSeriesTestCaseBase):
         # A bare `LOCAL` selector would be `__name__="LOCAL"`, and match nothing.
         assert len(self.client.execute_command('TS.MGET', 'FILTER', 'scope=local', 'LOCAL')) == 3
         assert len(self.client.execute_command('TS.MRANGE', '-', '+', 'FILTER', 'scope=local', 'LOCAL')) == 3
+        # TS.QUERYINDEX's bare selector list and TS.QUERYLABELS' FILTER list end at LOCAL too.
+        assert len(self.client.execute_command('TS.QUERYINDEX', 'scope=local', 'LOCAL')) == 3
+        assert len(self.client.execute_command('TS.QUERYINDEX', 'scope=local', 'HASHTAG', 't')) == 3
+        values = self.client.execute_command('TS.QUERYLABELS', 'VALUES', 'shard', 'FILTER', 'scope=local', 'LOCAL')
+        assert sorted(values) == [b'0', b'1', b'2']
+        # Nothing may follow the trailing scope option.
+        for args in (('TS.QUERYINDEX', 'scope=local', 'LOCAL', 'shard=1'),
+                     ('TS.QUERYLABELS', 'LABELS', 'FILTER', 'scope=local', 'LOCAL', 'shard=1')):
+            with pytest.raises(ResponseError, match='invalid argument'):
+                self.client.execute_command(*args)
+
+    def test_mdel_scope_options_once_each(self):
+        """A second HASHTAG would replace the first list and skip the shards it named."""
+        self.setup_data()
+        cases = [
+            (('TS.MDEL', 'HASHTAG', 'a', 'FILTER', 'scope=local', 'HASHTAG', 'b'), 'HASHTAG specified more than once'),
+            (('TS.MDEL', 'HASHTAG', 'a', 'HASHTAG', 'b', 'FILTER', 'scope=local'), 'HASHTAG specified more than once'),
+            (('TS.MDEL', 0, 10, 'HASHTAG', 'a', 'FILTER', 'scope=local', 'HASHTAG', 'b'),
+             'HASHTAG specified more than once'),
+            (('TS.MDEL', 'LOCAL', 'FILTER', 'scope=local', 'LOCAL'), 'LOCAL specified more than once'),
+            (('TS.MDEL', 0, 10, 'LOCAL', 'LOCAL', 'FILTER', 'scope=local'), 'LOCAL specified more than once'),
+        ]
+        for args, message in cases:
+            with pytest.raises(ResponseError, match=message):
+                self.client.execute_command(*args)
+        assert len(self.client.execute_command('TS.QUERYINDEX', 'scope=local')) == 3
 
     def test_local_and_hashtag_are_mutually_exclusive(self):
         self.setup_data()

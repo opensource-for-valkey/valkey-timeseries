@@ -439,7 +439,7 @@ O(n×m×k) where:
 ## Notes
 
 - All filter selectors must match for a series to be included (logical AND)
-- For clustered deployments, the command fans out to all shards automatically
+- For clustered deployments, the command fans out to all shards automatically, unless `HASHTAG` or `LOCAL` narrows it
 - `EXCLUDEEMPTY` is applied on every shard and again on the coordinator, so a
   series is omitted regardless of which shard owns it
 - When using `GROUPBY`, series are grouped by the specified label value

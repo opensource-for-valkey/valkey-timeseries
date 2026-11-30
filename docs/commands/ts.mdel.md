@@ -28,7 +28,8 @@ to a primary: a replica refuses writes. `LOCAL` and `HASHTAG` are mutually exclu
 standalone servers.
 
 `HASHTAG` and `LOCAL` go after the time range, if one is given, and either before `FILTER` or after its list, which
-ends at them. Nothing may follow them.
+ends at them. When they follow the list, nothing may come after them. Each may be given once: a second `HASHTAG`, on
+either side of `FILTER`, is refused (`TSDB: HASHTAG specified more than once`) rather than replacing the first list.
 
 ### fromTimestamp toTimestamp
 
@@ -75,8 +76,8 @@ Deletes all api latency time series that have both `region=us-west` and `status=
 ## Notes
 
 - The command automatically replicates to replicas and AOF
-- In cluster mode, without `HASHTAG`, the operation fans out to one primary node per shard. With `HASHTAG`, it targets
-  only the primary nodes that own the supplied tags.
+- In cluster mode, without `HASHTAG` or `LOCAL`, the operation fans out to one primary node per shard. With `HASHTAG`,
+  it targets only the primary nodes that own the supplied tags. With `LOCAL`, it deletes on the receiving node only.
 - Deleted samples trigger compaction on the affected series
 - Keyspace events are emitted for each modified series (`ts.del`)
 - Use with caution – overly broad filters may delete more data than intended
