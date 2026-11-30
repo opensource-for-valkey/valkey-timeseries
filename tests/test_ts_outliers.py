@@ -1,6 +1,7 @@
 import math
 import select
 import socket
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import List, Any
 
@@ -193,7 +194,7 @@ class TestOutliersMethods(ValkeyTimeSeriesTestCaseBase):
             # less to say; no wait can rule that out.
             queued = pool.submit(
                 other.execute_command,
-                'TS.OUTLIERS', key, '-', '+', 'METHOD', 'esd', 'MAX_OUTLIERS', 1000)
+                'TS.OUTLIERS', key, '-', '+', 'METHOD', 'esd', 'MAX_OUTLIERS', 1000, 'CLASSIC')
             wait_for_true(lambda: queued.done()
                           or self.client.info('clients')['blocked_clients'] > 0)
             self.client.execute_command('CONFIG', 'SET', MAX_SAMPLES_CONFIG, 1000)
@@ -210,19 +211,29 @@ class TestOutliersMethods(ValkeyTimeSeriesTestCaseBase):
         lane has no room, while a range that does need the lane is refused."""
         key = 'test:outliers:lane:full'
         create_dense_chunk_series(self.client, key)
-        slow_job = resp_command('TS.OUTLIERS', key, '-', '+', 'METHOD', 'esd', 'MAX_OUTLIERS', 1000)
+        # CLASSIC refits the whole range at each of its 1000 steps; HYBRID sorts once and is
+        # too quick to keep the lane full.
+        slow_job = resp_command(
+            'TS.OUTLIERS', key, '-', '+', 'METHOD', 'esd', 'MAX_OUTLIERS', 1000, 'CLASSIC')
         fillers = []
 
         def fill_lane_until_it_refuses():
-            # More than the queue holds. The first reply on these connections is a refusal, since
-            # an admitted job takes far longer to answer.
+            # More than the queue holds. Refusals start only once the queue is full, which takes
+            # about as long as an admitted job, so read replies until one is a refusal.
             batch = [socket.create_connection((self.server.bind_ip, self.server.port))
                      for _ in range(300)]
             fillers.extend(batch)
             for filler in batch:
                 filler.sendall(slow_job)
-            readable, _, _ = select.select(batch, [], [], 30)
-            assert any(b'too many queued' in filler.recv(200) for filler in readable)
+            pending = list(batch)
+            deadline = time.monotonic() + 30
+            while pending and time.monotonic() < deadline:
+                readable, _, _ = select.select(pending, [], [], deadline - time.monotonic())
+                for filler in readable:
+                    pending.remove(filler)
+                    if b'too many queued' in filler.recv(200):
+                        return
+            raise AssertionError('the analysis lane never refused a filler')
 
         def wide_is_refused_and_narrow_runs():
             fill_lane_until_it_refuses()
@@ -255,6 +266,21 @@ class TestOutliersMethods(ValkeyTimeSeriesTestCaseBase):
                 'TS.OUTLIERS', 'test:outliers:esd:alpha', '-', '+',
                 'METHOD', 'esd', 'ALPHA', 13,
             )
+
+    def test_esd_hybrid_retains_the_later_tied_spike(self):
+        key = 'test:outliers:esd:tied_spikes'
+        for timestamp, value in enumerate((-20, 0, 'nan', 0, 20, 0, 0, 0)):
+            self.client.execute_command('TS.ADD', key, timestamp, value)
+
+        result = TSOutliersFullResult.parse(self.client.execute_command(
+            'TS.OUTLIERS', key, '-', '+', 'METHOD', 'esd', 'MAX_OUTLIERS', 1, 'OUTPUT', 'full',
+        ))
+
+        assert result.method == AnomalyMethod.ESD
+        assert [sample.timestamp for sample in result.samples if sample.signal != 0] == [4]
+        assert result.samples[4].signal == 1 and result.samples[4].score > 0.5
+        assert result.samples[0].score == 0.5
+        assert math.isnan(result.samples[2].score)
 
     def test_option_validation_rejects_out_of_range_values(self):
         """EWMA/ESD alpha, integer options and RCF decay are validated at parse time."""

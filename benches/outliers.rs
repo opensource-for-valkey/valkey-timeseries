@@ -94,6 +94,42 @@ fn bench_outliers(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_esd_plateaus(c: &mut Criterion) {
+    let mut group = c.benchmark_group("outliers_esd_plateaus");
+    let options = method(AnomalyDetectionMethodOptions::Esd(None));
+    let n = 20_000usize;
+    let zero_mad: Vec<f64> = (0..n)
+        .map(|i| {
+            if i.is_multiple_of(4) {
+                ((i * 7919) % 8191) as f64
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    // Distinct values in [0, 1) beside a 1e16 plateau: `1e16 - x` rounds to 1e16 for all of
+    // them, so every step's most extreme deviation is tied by thousands of interior points.
+    let rounding_ties: Vec<f64> = (0..n)
+        .map(|i| {
+            if i.is_multiple_of(4) {
+                ((i * 7919) % 8191) as f64 / 8192.0
+            } else {
+                1e16
+            }
+        })
+        .collect();
+    for (name, values) in [
+        ("zero_mad", zero_mad),
+        ("rounding_ties", rounding_ties),
+        ("constant", vec![1.0; n]),
+    ] {
+        group.bench_with_input(BenchmarkId::new(name, n), &values, |b, values| {
+            b.iter(|| detect_anomalies(black_box(values), &options).unwrap());
+        });
+    }
+    group.finish();
+}
+
 /// `(NUM_TREES, SAMPLE_SIZE, SHINGLE_SIZE, samples)`. A range cannot be shorter than its
 /// shingle, so the shingled cases run on exactly that many samples.
 const RCF_FORESTS: [(usize, usize, usize, usize); 15] = [
@@ -136,6 +172,6 @@ criterion_group! {
     name = benches;
     // 10 samples: MSTL at 20k takes ~11 s per iteration, so the default 100 would run ~20 minutes.
     config = Criterion::default().measurement_time(Duration::from_secs(5)).sample_size(10);
-    targets = bench_outliers, bench_rcf_forests
+    targets = bench_outliers, bench_esd_plateaus, bench_rcf_forests
 }
 criterion_main!(benches);

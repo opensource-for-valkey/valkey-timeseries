@@ -5,8 +5,8 @@
 //! magnitude for the same sample count.
 
 use crate::analysis::outliers::{
-    AnomalyDetectionMethodOptions, AnomalyOptions, MIN_DETECTION_SAMPLES, RCF_DEFAULT_NUM_TREES,
-    RCF_DEFAULT_SAMPLE_SIZE, effective_max_outliers,
+    AnomalyDetectionMethodOptions, AnomalyOptions, EsdEstimator, MIN_DETECTION_SAMPLES,
+    RCF_DEFAULT_NUM_TREES, RCF_DEFAULT_SAMPLE_SIZE, effective_max_outliers,
 };
 use crate::analysis::seasonality::{MAX_SEASONALITY_PERIODS, Seasonality};
 
@@ -31,7 +31,19 @@ fn method_cost(samples: usize, options: &AnomalyOptions) -> f64 {
         AnomalyDetectionMethodOptions::Esd(esd) => {
             let explicit = esd.as_ref().and_then(|esd| esd.max_outliers);
             let k = effective_max_outliers(samples, explicit) as f64;
-            n * k * n.log2().max(1.0) / 500.0
+            let log_n = n.log2().max(1.0);
+            let estimator = esd
+                .as_ref()
+                .map_or(EsdEstimator::default(), |esd| esd.estimator);
+            match estimator {
+                // One sort, then each step: a Student-t quantile refined from the last step's
+                // (~0.5 µs) and a fit that is O(log n), or O(log² n) once rounding ties move the
+                // window to its tree. Fitted to `outliers_esd_plateaus/rounding_ties`, the worst
+                // case, with 2-4x headroom over `outliers/esd_*`.
+                EsdEstimator::Hybrid => n * log_n / 400.0 + k * (1.0 + log_n * log_n / 50.0),
+                // Refits the whole range at each step.
+                EsdEstimator::Classic => n * k * log_n / 500.0,
+            }
         }
         AnomalyDetectionMethodOptions::Rcf(rcf) => {
             // Detection refuses this range before it builds a forest.
@@ -67,7 +79,10 @@ fn seasonality_cost(n: f64, options: &AnomalyOptions) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::outliers::{AnomalyDetectionMethodOptions, AnomalyOptions, RCFOptions};
+    use crate::analysis::outliers::{
+        AnomalyDetectionMethodOptions, AnomalyOptions, ESD_MAX_ITERATIONS, ESDOutlierOptions,
+        RCFOptions,
+    };
     use crate::analysis::seasonality::Seasonality;
 
     fn esd_default() -> AnomalyOptions {
@@ -100,10 +115,36 @@ mod tests {
         assert!(estimated_cost_micros(500, &o) > INLINE_COST_BUDGET_MICROS);
     }
 
+    fn esd(estimator: EsdEstimator, max_outliers: Option<usize>) -> AnomalyOptions {
+        AnomalyOptions {
+            options: AnomalyDetectionMethodOptions::Esd(Some(ESDOutlierOptions {
+                estimator,
+                max_outliers,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn esd_and_rcf_leave_the_main_thread_early() {
-        assert!(estimated_cost_micros(1_000, &esd_default()) > INLINE_COST_BUDGET_MICROS);
+    fn rcf_and_classic_esd_leave_the_main_thread_early() {
         assert!(estimated_cost_micros(200, &rcf_default()) > INLINE_COST_BUDGET_MICROS);
+        let classic = esd(EsdEstimator::Classic, None);
+        assert!(estimated_cost_micros(1_000, &classic) > INLINE_COST_BUDGET_MICROS);
+    }
+
+    /// Hybrid sorts once, so its steps no longer scale with the range: the default (about
+    /// 0.08 ms measured on 1,000 samples) stays inline, while the full step cap does not.
+    #[test]
+    fn hybrid_esd_stays_inline_on_a_short_range() {
+        assert_eq!(
+            estimated_cost_micros(1_000, &esd_default()),
+            estimated_cost_micros(1_000, &esd(EsdEstimator::Hybrid, None))
+        );
+        assert!(estimated_cost_micros(1_000, &esd_default()) <= INLINE_COST_BUDGET_MICROS);
+        assert!(estimated_cost_micros(5_000, &esd_default()) > INLINE_COST_BUDGET_MICROS);
+        let capped = esd(EsdEstimator::Hybrid, Some(ESD_MAX_ITERATIONS));
+        assert!(estimated_cost_micros(1_000, &capped) > INLINE_COST_BUDGET_MICROS);
     }
 
     fn rcf(samples: usize, num_trees: usize, sample_size: usize) -> u64 {

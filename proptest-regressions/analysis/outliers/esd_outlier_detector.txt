@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b4cc9fc4ff53c1f2addcfd99af701f43dde3861eecd1d6362291de0dcfc3bc35 # shrinks to (data, max_out, alpha) = ([2.0, -2.0, 0.0, -3.588853318668598e-65, 1.0000000000000002e16], 2, 0.05)
+cc 4e3828baca4eb4fa05966d4e53b4b923c23f2d5e5331b5f78520c804406219d8 # shrinks to (data, max_out, alpha) = ([-33.0, 24.0, 0.0, 0.0, 0.0], 1, 0.05)
+cc b627a9773e6373b01c9f237ab4ffb28bd0279d340e76612d9676a2ecc699ed12 # shrinks to (data, max_out, alpha) = ([1.0, -1e16, -1e16, -1e16, 0.0, 2.0], 2, 0.05)
+cc 48dc07ef952c433a3f0d40c2ebb5ba510a7dbd982efada3ba9221c17c5f11242 # shrinks to (data, max_out, alpha) = ([-1.0, 1e16, 9999999999999994.0, 0.0, -3.0, 9999999999999994.0, -2.0, 1e16, 0.0, 1e16, 1e16, 1.0, 1e16, 1e16, 1e16, 1e16, 1e16, 3.0], 4, 0.05)
+cc 097afac058d9b5cef68ddc2ea69562097b7414d7be8c0c97688b16b29f116337 # shrinks to (data, max_out, alpha) = ([5e-324, 1.7976931348623157e308, 0.0, -1.0], 1, 0.05)
