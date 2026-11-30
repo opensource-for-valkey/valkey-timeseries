@@ -389,8 +389,8 @@ N is the number of samples in the range.
 * Fence-based methods: O(N log N)
 * ESD: O(N log N + MAX_OUTLIERS × log N) for `HYBRID`, which sorts the range once and removes each outlier from an
   end; O(N × MAX_OUTLIERS) for `CLASSIC`. When values are closer together than the median's precision (for example
-  0 and 1 beside a median of 1e16), rounding can tie them on their deviation, and `HYBRID` refits the sample at each
-  remaining step instead, a worst case of O(N log N × MAX_OUTLIERS).
+  0 and 1 beside a median of 1e16), rounding can tie them on their deviation and the outlier to remove may sit inside
+  the range; `HYBRID` then tracks removals in a tree, at O(N log N + MAX_OUTLIERS × log² N).
 * RCF: O(N × NUM_TREES × log(SAMPLE_SIZE))
 * Multi-period `SEASONALITY`: O(N²)
 

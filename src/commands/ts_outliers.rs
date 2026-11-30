@@ -68,7 +68,7 @@ acl_categories!(TS_OUTLIERS, "ts.outliers", "read timeseries");
     name: "ts.outliers",
     flags: [ReadOnly],
     summary: "Detect outlier samples in a time series over a timestamp range.",
-    complexity: "O(N log N) for the fence-based methods. ESD HYBRID O(N log N+MAX_OUTLIERS*log N), worst-case O(N log N*MAX_OUTLIERS) on rounding ties; CLASSIC O(N*MAX_OUTLIERS). RCF O(N*NUM_TREES*log(SAMPLE_SIZE)). Multi-period SEASONALITY O(N^2).",
+    complexity: "O(N log N) for the fence-based methods. ESD HYBRID O(N log N+MAX_OUTLIERS*log N), worst-case O(N log N+MAX_OUTLIERS*log^2 N) on rounding ties; CLASSIC O(N*MAX_OUTLIERS). RCF O(N*NUM_TREES*log(SAMPLE_SIZE)). Multi-period SEASONALITY O(N^2).",
     since: "1.0.0",
     arity: -4,
     key_spec: [{

@@ -107,7 +107,22 @@ fn bench_esd_plateaus(c: &mut Criterion) {
             }
         })
         .collect();
-    for (name, values) in [("zero_mad", zero_mad), ("constant", vec![1.0; n])] {
+    // Distinct values in [0, 1) beside a 1e16 plateau: `1e16 - x` rounds to 1e16 for all of
+    // them, so every step's most extreme deviation is tied by thousands of interior points.
+    let rounding_ties: Vec<f64> = (0..n)
+        .map(|i| {
+            if i.is_multiple_of(4) {
+                ((i * 7919) % 8191) as f64 / 8192.0
+            } else {
+                1e16
+            }
+        })
+        .collect();
+    for (name, values) in [
+        ("zero_mad", zero_mad),
+        ("rounding_ties", rounding_ties),
+        ("constant", vec![1.0; n]),
+    ] {
         group.bench_with_input(BenchmarkId::new(name, n), &values, |b, values| {
             b.iter(|| detect_anomalies(black_box(values), &options).unwrap());
         });

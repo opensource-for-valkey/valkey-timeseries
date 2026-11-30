@@ -7,8 +7,8 @@ use crate::analysis::{TimeSeriesAnalysisError, TimeSeriesAnalysisResult};
 use statrs::distribution::{ContinuousCDF, StudentsT};
 
 /// How many outliers ESD searches for when `max_outliers` is not given, upper-bounded
-/// by `n / 2`. `Classic`, and `Hybrid` after a rounding tie, re-fit the whole sample at each
-/// step, so an `n / 2` default made the cost at least quadratic in the sample size.
+/// by `n / 2`. `Classic` re-fits the whole sample at each step, so an `n / 2` default made
+/// the cost at least quadratic in the sample size.
 pub const ESD_DEFAULT_MAX_OUTLIERS: usize = 100;
 
 /// The largest explicit `max_outliers` ESD accepts. Bounds the number of step-down
@@ -385,7 +385,8 @@ struct Step {
 /// Where the chosen observation sits in its [`ActiveSet`].
 #[derive(Clone, Copy)]
 enum Removal {
-    /// Position in [`ActiveSet::Points`].
+    /// Position in [`ActiveSet::Points`], or a sorted position in [`ActiveSet::Window`] once
+    /// it tracks removals in its tree.
     At(usize),
     /// The low end of [`ActiveSet::Window`].
     Low,
@@ -398,70 +399,68 @@ enum Removal {
 enum ActiveSet {
     /// `(original index, value)` in arbitrary order, refitted from scratch at each step. Each
     /// step removes the chosen point with `swap_remove`, so nothing may depend on the order.
+    /// Serves `Classic`, and `Hybrid` on input the window does not take.
     Points {
         points: Vec<(usize, f64)>,
         scratch: Vec<f64>,
     },
-    /// Hybrid on finite values: sorted once, then shrunk from its ends.
+    /// Hybrid on finite values: sorted once, then shrunk.
     Window(SortedWindow),
 }
 
 impl ActiveSet {
     fn new(data: &[f64], estimator: EsdEstimator, allow_window: bool) -> Self {
         let points: Vec<(usize, f64)> = data.iter().copied().enumerate().collect();
-        if allow_window && estimator.is_hybrid() && data.iter().all(|v| v.is_finite()) {
+        // `TS.OUTLIERS` leaves non-finite values out before detection; the window's ordering
+        // of deviations needs them gone, and its tree stores positions as `u32`.
+        if allow_window
+            && estimator.is_hybrid()
+            && data.len() < u32::MAX as usize
+            && data.iter().all(|v| v.is_finite())
+        {
             ActiveSet::Window(SortedWindow::new(points))
         } else {
-            ActiveSet::points(points)
-        }
-    }
-
-    fn points(points: Vec<(usize, f64)>) -> Self {
-        ActiveSet::Points {
-            points,
-            scratch: Vec::new(),
+            ActiveSet::Points {
+                points,
+                scratch: Vec::new(),
+            }
         }
     }
 
     fn len(&self) -> usize {
         match self {
             ActiveSet::Points { points, .. } => points.len(),
-            ActiveSet::Window(window) => window.hi - window.lo,
+            ActiveSet::Window(window) => window.len,
         }
     }
 
     fn step(&mut self, estimator: EsdEstimator) -> Option<Step> {
-        if let ActiveSet::Window(window) = self {
-            if let Some(step) = window.step() {
-                return Some(step);
+        match self {
+            ActiveSet::Points { points, scratch } => {
+                let (loc, scale) = loc_and_scale(points, estimator, scratch)?;
+                let (stat, pos) = calc_test_statistic(points, loc, scale);
+                let (index, value) = points[pos];
+                Some(Step {
+                    loc,
+                    stat,
+                    index,
+                    value,
+                    removal: Removal::At(pos),
+                })
             }
-            // A tie the window cannot follow. The rest of the test runs on the points.
-            let remaining = window.remaining().to_vec();
-            *self = ActiveSet::points(remaining);
+            ActiveSet::Window(window) => Some(window.step()),
         }
-        let ActiveSet::Points { points, scratch } = self else {
-            unreachable!("the window was converted above");
-        };
-        let (loc, scale) = loc_and_scale(points, estimator, scratch)?;
-        let (stat, pos) = calc_test_statistic(points, loc, scale);
-        let (index, value) = points[pos];
-        Some(Step {
-            loc,
-            stat,
-            index,
-            value,
-            removal: Removal::At(pos),
-        })
     }
 
     fn remove(&mut self, removal: Removal) {
-        match (self, removal) {
-            (ActiveSet::Points { points, .. }, Removal::At(pos)) => {
+        match self {
+            ActiveSet::Points { points, .. } => {
+                let Removal::At(pos) = removal else {
+                    unreachable!("a removal always comes from the set's own step");
+                };
                 points.swap_remove(pos);
             }
-            (ActiveSet::Window(window), Removal::Low) => window.lo += 1,
-            (ActiveSet::Window(window), Removal::High) => window.hi -= 1,
-            _ => unreachable!("a removal always comes from the set's own step"),
+            ActiveSet::Window(window) => window.remove(removal),
         }
     }
 
@@ -469,13 +468,13 @@ impl ActiveSet {
         match self {
             ActiveSet::Points { points, scratch } => {
                 if let Some((loc, scale)) = loc_and_scale(points, estimator, scratch) {
-                    score_points(points, loc, scale, lambda, scores);
+                    score_points(points.iter().copied(), loc, scale, lambda, scores);
                 }
             }
             ActiveSet::Window(window) => {
-                if window.hi > window.lo {
+                if window.len > 0 {
                     let (loc, scale) = window.fit();
-                    score_points(window.remaining(), loc, scale, lambda, scores);
+                    score_points(window.active(), loc, scale, lambda, scores);
                 }
             }
         }
@@ -484,25 +483,34 @@ impl ActiveSet {
 
 /// The Hybrid active set as a window of the sample sorted once.
 ///
-/// The point farthest from any location is the smallest or the largest, so every removal comes
-/// off an end and the active set stays contiguous. The median is then the middle of the window,
-/// and the MAD an order statistic of two sorted runs of deviations (those below the median
-/// grow leftwards, those above grow rightwards), found by binary search. Each value and each
+/// The point farthest from any location is the smallest or the largest, so removals come off
+/// the ends and the active set stays contiguous. The median is then the middle of the window,
+/// and the MAD an order statistic of two sorted runs of deviations (those below the median grow
+/// leftwards, those above grow rightwards), found by binary search. Each value and each
 /// deviation is computed exactly as the per-step refit computes it, so both produce the same
 /// bits.
 ///
 /// Ties go to the highest original index, as in [`calc_test_statistic`]. Points are sorted by
 /// value, then by index, so the high end already holds the highest index of its run of equal
 /// values. The run at the low end is reversed when it becomes the low end, for the same reason.
-/// Rounding can also tie distinct values on their deviation, when the values are closer than
-/// the median's precision; following that would need an interior point, so [`Self::step`]
-/// refuses and the test carries on with [`ActiveSet::Points`].
+///
+/// Rounding can also tie distinct values on their deviation, when they are closer together
+/// than the median's precision, and then the highest index may sit inside the window. The
+/// first time that happens the window builds an [`ActiveTree`] over its sorted positions and
+/// removes points wherever they are. Ranks then come from the tree, so a step costs
+/// `O(log² n)` instead of `O(log n)`, and the test never refits from scratch.
 struct SortedWindow {
     points: Vec<(usize, f64)>,
+    /// Sorted positions bounding the active points; both ends are active.
     lo: usize,
     hi: usize,
-    /// End of the run of equal values at `lo`, already reversed to descending index.
+    /// The number of active points.
+    len: usize,
+    /// End of the run of equal values at `lo`, already reversed to descending index. Unused
+    /// once `tree` exists.
     low_run_end: usize,
+    /// Which positions in `[lo, hi)` are still active, once a tie needed an interior point.
+    tree: Option<ActiveTree>,
     zero_mad: Option<ZeroMadSums>,
 }
 
@@ -514,11 +522,18 @@ struct SortedWindow {
 /// ascending sum is a prefix sum.
 struct ZeroMadSums {
     loc_bits: u64,
-    /// Absolute positions bounding the points equal to the location.
+    /// Sorted positions bounding the points equal to the location.
     equal_start: usize,
     equal_end: usize,
     /// `prefix[i]` is the ascending sum of the `i` smallest nonzero deviations.
     prefix: Vec<f64>,
+}
+
+/// What a step chose: the point, and how to remove it.
+struct Pick {
+    index: usize,
+    value: f64,
+    removal: Removal,
 }
 
 impl SortedWindow {
@@ -529,27 +544,55 @@ impl SortedWindow {
             points,
             lo: 0,
             hi,
+            len: hi,
             low_run_end: 0,
+            tree: None,
             zero_mad: None,
         }
     }
 
-    fn remaining(&self) -> &[(usize, f64)] {
-        &self.points[self.lo..self.hi]
+    /// The sorted position of the active point of rank `rank`.
+    fn position(&self, rank: usize) -> usize {
+        match &self.tree {
+            Some(tree) => tree.select(rank),
+            None => self.lo + rank,
+        }
+    }
+
+    /// The number of active points in sorted positions `[start, end)`.
+    fn active_in(&self, start: usize, end: usize) -> usize {
+        if start >= end {
+            return 0;
+        }
+        match &self.tree {
+            Some(tree) => tree.count(start, end),
+            None => end - start,
+        }
+    }
+
+    fn is_active(&self, pos: usize) -> bool {
+        self.tree.as_ref().is_none_or(|tree| tree.is_active(pos))
+    }
+
+    /// The active points, in sorted order.
+    fn active(&self) -> impl Iterator<Item = (usize, f64)> + Clone + '_ {
+        (self.lo..self.hi)
+            .filter(|&pos| self.is_active(pos))
+            .map(|pos| self.points[pos])
     }
 
     /// The fit of [`loc_and_scale`]'s Hybrid arm, on a nonempty window.
     fn fit(&mut self) -> (f64, f64) {
-        let window = self.remaining();
-        let len = window.len();
+        let len = self.len;
         let half = len / 2;
+        let value = |rank: usize| self.points[self.position(rank)].1;
         let loc = if len.is_multiple_of(2) {
-            window[half - 1].1.midpoint(window[half].1)
+            value(half - 1).midpoint(value(half))
         } else {
-            window[half].1
+            value(half)
         };
 
-        let dev = |pos: usize| (window[pos].1 - loc).abs();
+        let dev = |rank: usize| (value(rank) - loc).abs();
         let rank = |k: usize| {
             kth_of_two_sorted(
                 |i| dev(half - 1 - i),
@@ -577,39 +620,57 @@ impl SortedWindow {
     }
 
     /// The zero-MAD fallback of [`loc_and_scale`]: the ascending sum of the nonzero deviations,
-    /// over the window's length.
+    /// over the number of active points.
     fn mean_abs_dev(&mut self, loc: f64) -> f64 {
-        let (lo, hi) = (self.lo, self.hi);
-        let points = &self.points;
-        let sums = self.zero_mad.get_or_insert_with(|| {
-            let window = &points[lo..hi];
-            let dev = |pos: usize| (window[pos].1 - loc).abs();
-            let below = window.partition_point(|p| p.1 < loc);
-            let above = window.partition_point(|p| p.1 <= loc);
-            let mut prefix = Vec::with_capacity(below + window.len() - above + 1);
-            let (mut left, mut right, mut sum) = (below, above, 0.0);
+        if self.zero_mad.is_none() {
+            self.zero_mad = Some(self.zero_mad_sums(loc));
+        }
+        let sums = self.zero_mad.as_ref().expect("built above");
+        let nonzero = self.active_in(self.lo, sums.equal_start)
+            + self.active_in(sums.equal_end.max(self.lo), self.hi);
+        sums.prefix[nonzero] / self.len as f64
+    }
+
+    fn zero_mad_sums(&self, loc: f64) -> ZeroMadSums {
+        let window = &self.points[self.lo..self.hi];
+        let equal_start = self.lo + window.partition_point(|p| p.1 < loc);
+        let equal_end = self.lo + window.partition_point(|p| p.1 <= loc);
+        let dev = |pos: usize| (self.points[pos].1 - loc).abs();
+
+        // Merge the deviations outwards from the points equal to `loc`: both sides grow away
+        // from it, so the merge is ascending.
+        let mut left = (self.lo..equal_start)
+            .rev()
+            .filter(|&pos| self.is_active(pos));
+        let mut right = (equal_end..self.hi).filter(|&pos| self.is_active(pos));
+        let (mut next_left, mut next_right) = (left.next(), right.next());
+        let mut prefix = vec![0.0];
+        let mut sum = 0.0;
+        loop {
+            let take_left = match (next_left, next_right) {
+                (None, None) => break,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (Some(l), Some(r)) => dev(l) <= dev(r),
+            };
+            let d = if take_left {
+                let d = dev(next_left.expect("matched above"));
+                next_left = left.next();
+                d
+            } else {
+                let d = dev(next_right.expect("matched above"));
+                next_right = right.next();
+                d
+            };
+            sum += d;
             prefix.push(sum);
-            while left > 0 || right < window.len() {
-                let take_left = right == window.len() || (left > 0 && dev(left - 1) <= dev(right));
-                let d = if take_left {
-                    left -= 1;
-                    dev(left)
-                } else {
-                    right += 1;
-                    dev(right - 1)
-                };
-                sum += d;
-                prefix.push(sum);
-            }
-            ZeroMadSums {
-                loc_bits: loc.to_bits(),
-                equal_start: lo + below,
-                equal_end: lo + above,
-                prefix,
-            }
-        });
-        let nonzero = sums.equal_start.saturating_sub(lo) + hi.saturating_sub(sums.equal_end);
-        sums.prefix[nonzero] / (hi - lo) as f64
+        }
+        ZeroMadSums {
+            loc_bits: loc.to_bits(),
+            equal_start,
+            equal_end,
+            prefix,
+        }
     }
 
     /// Reverse the run of equal values at `lo` the first time it is the low end.
@@ -623,17 +684,48 @@ impl SortedWindow {
         self.points[self.lo..self.low_run_end].reverse();
     }
 
-    /// One step on a window of at least two points, or `None` when the most extreme deviation
-    /// is tied by a point inside the window.
-    fn step(&mut self) -> Option<Step> {
-        self.prepare_low_run();
+    /// One step on a window of at least two active points.
+    fn step(&mut self) -> Step {
+        if self.tree.is_none() {
+            self.prepare_low_run();
+        }
         let (loc, scale) = self.fit();
+        let dev = |pos: usize| (self.points[pos].1 - loc).abs();
+        let max_dev = dev(self.lo).max(dev(self.hi - 1));
+
+        let pick = match self.pick_from_ends(loc, max_dev) {
+            Some(pick) => pick,
+            None => {
+                if self.tree.is_none() {
+                    self.tree = Some(ActiveTree::new(&self.points, self.lo, self.hi));
+                }
+                self.pick_from_tree(loc, max_dev)
+            }
+        };
+        let stat = if scale == 0.0 || scale.is_nan() {
+            0.0
+        } else {
+            max_dev / scale
+        };
+        Step {
+            loc,
+            stat,
+            index: pick.index,
+            value: pick.value,
+            removal: pick.removal,
+        }
+    }
+
+    /// The pick when every point tied on `max_dev` sits in an end's run of equal values, which
+    /// is the common case; `None` without a tree otherwise, or once there is one.
+    fn pick_from_ends(&self, loc: f64, max_dev: f64) -> Option<Pick> {
+        if self.tree.is_some() {
+            return None;
+        }
         let (lo, hi) = (self.lo, self.hi);
         let points = &self.points;
         let dev = |pos: usize| (points[pos].1 - loc).abs();
-
         let (low_dev, high_dev) = (dev(lo), dev(hi - 1));
-        let max_dev = low_dev.max(high_dev);
         let low_run_end = self.low_run_end.min(hi);
         let high_value = points[hi - 1].1;
         let high_run_start =
@@ -660,18 +752,177 @@ impl SortedWindow {
         } else {
             (points[hi - 1], Removal::High)
         };
-        let stat = if scale == 0.0 || scale.is_nan() {
-            0.0
-        } else {
-            max_dev / scale
-        };
-        Some(Step {
-            loc,
-            stat,
+        Some(Pick {
             index,
             value,
             removal,
         })
+    }
+
+    /// The pick among every active point tied on `max_dev`, wherever it sits.
+    fn pick_from_tree(&self, loc: f64, max_dev: f64) -> Pick {
+        let tree = self.tree.as_ref().expect("built before picking from it");
+        let (lo, hi) = (self.lo, self.hi);
+        let points = &self.points;
+        let dev = |p: &(usize, f64)| (p.1 - loc).abs();
+        let best = if max_dev == 0.0 {
+            tree.best(points, lo, hi)
+        } else {
+            // Deviations fall from `lo` up to the points equal to `loc` and rise from there to
+            // `hi`, so the points tied on `max_dev` are a prefix of the first stretch and a
+            // suffix of the second. Removed positions keep their place in both.
+            let below = lo + points[lo..hi].partition_point(|p| p.1 < loc);
+            let above = lo + points[lo..hi].partition_point(|p| p.1 <= loc);
+            let low_ties = lo + points[lo..below].partition_point(|p| dev(p) == max_dev);
+            let high_ties = above + points[above..hi].partition_point(|p| dev(p) < max_dev);
+            ActiveTree::higher(
+                points,
+                tree.best(points, lo, low_ties),
+                tree.best(points, high_ties, hi),
+            )
+        };
+        let pos = best.expect("an end of the window always ties on max_dev");
+        let (index, value) = points[pos];
+        Pick {
+            index,
+            value,
+            removal: Removal::At(pos),
+        }
+    }
+
+    fn remove(&mut self, removal: Removal) {
+        self.len -= 1;
+        match (&mut self.tree, removal) {
+            (None, Removal::Low) => self.lo += 1,
+            (None, Removal::High) => self.hi -= 1,
+            (Some(tree), Removal::At(pos)) => {
+                tree.remove(&self.points, pos);
+                while self.lo < self.hi && !tree.is_active(self.lo) {
+                    self.lo += 1;
+                }
+                while self.hi > self.lo && !tree.is_active(self.hi - 1) {
+                    self.hi -= 1;
+                }
+            }
+            _ => unreachable!("a removal always comes from the window's own step"),
+        }
+    }
+}
+
+/// A segment tree over sorted positions: how many are active in a range, for selecting by
+/// rank, and which active position holds the highest original index, for breaking ties.
+struct ActiveTree {
+    /// Leaves, a power of two at least the number of positions.
+    size: usize,
+    count: Vec<u32>,
+    /// One more than the position with the highest original index in the node; 0 for none.
+    best: Vec<u32>,
+}
+
+impl ActiveTree {
+    /// A tree with positions `[lo, hi)` active.
+    fn new(points: &[(usize, f64)], lo: usize, hi: usize) -> Self {
+        let size = points.len().next_power_of_two();
+        let mut count = vec![0; 2 * size];
+        let mut best = vec![0; 2 * size];
+        for pos in lo..hi {
+            count[size + pos] = 1;
+            best[size + pos] = pos as u32 + 1;
+        }
+        let mut tree = ActiveTree { size, count, best };
+        for node in (1..size).rev() {
+            tree.pull(points, node);
+        }
+        tree
+    }
+
+    fn pull(&mut self, points: &[(usize, f64)], node: usize) {
+        let (left, right) = (2 * node, 2 * node + 1);
+        self.count[node] = self.count[left] + self.count[right];
+        self.best[node] = Self::higher_encoded(points, self.best[left], self.best[right]);
+    }
+
+    fn higher_encoded(points: &[(usize, f64)], a: u32, b: u32) -> u32 {
+        match (a, b) {
+            (0, _) => b,
+            (_, 0) => a,
+            _ if points[a as usize - 1].0 >= points[b as usize - 1].0 => a,
+            _ => b,
+        }
+    }
+
+    /// Of two positions, the one with the higher original index.
+    fn higher(points: &[(usize, f64)], a: Option<usize>, b: Option<usize>) -> Option<usize> {
+        let encode = |pos: Option<usize>| pos.map_or(0, |pos| pos as u32 + 1);
+        let best = Self::higher_encoded(points, encode(a), encode(b));
+        (best != 0).then(|| best as usize - 1)
+    }
+
+    fn is_active(&self, pos: usize) -> bool {
+        self.count[self.size + pos] != 0
+    }
+
+    fn remove(&mut self, points: &[(usize, f64)], pos: usize) {
+        let mut node = self.size + pos;
+        self.count[node] = 0;
+        self.best[node] = 0;
+        while node > 1 {
+            node /= 2;
+            self.pull(points, node);
+        }
+    }
+
+    /// The number of active positions in `[start, end)`.
+    fn count(&self, start: usize, end: usize) -> usize {
+        let (mut l, mut r) = (start + self.size, end + self.size);
+        let mut total = 0;
+        while l < r {
+            if l % 2 == 1 {
+                total += self.count[l] as usize;
+                l += 1;
+            }
+            if r % 2 == 1 {
+                r -= 1;
+                total += self.count[r] as usize;
+            }
+            l /= 2;
+            r /= 2;
+        }
+        total
+    }
+
+    /// The active position in `[start, end)` with the highest original index.
+    fn best(&self, points: &[(usize, f64)], start: usize, end: usize) -> Option<usize> {
+        let (mut l, mut r) = (start + self.size, end + self.size);
+        let mut best = 0;
+        while l < r {
+            if l % 2 == 1 {
+                best = Self::higher_encoded(points, best, self.best[l]);
+                l += 1;
+            }
+            if r % 2 == 1 {
+                r -= 1;
+                best = Self::higher_encoded(points, best, self.best[r]);
+            }
+            l /= 2;
+            r /= 2;
+        }
+        (best != 0).then(|| best as usize - 1)
+    }
+
+    /// The position of the active point of rank `rank`, counting from the lowest position.
+    fn select(&self, mut rank: usize) -> usize {
+        let mut node = 1;
+        while node < self.size {
+            let left = self.count[2 * node] as usize;
+            if rank < left {
+                node *= 2;
+            } else {
+                rank -= left;
+                node = 2 * node + 1;
+            }
+        }
+        node - self.size
     }
 }
 
@@ -774,18 +1025,24 @@ fn loc_and_scale(
 /// them may score above 0.5 — but `max_outliers` can halt the loop while genuine
 /// outliers are still active, and those would otherwise beat the last critical
 /// value. Widening rather than clamping keeps the ordering among them intact.
-fn score_points(values: &[(usize, f64)], loc: f64, scale: f64, lambda: f64, scores: &mut [f64]) {
+fn score_points(
+    values: impl Iterator<Item = (usize, f64)> + Clone,
+    loc: f64,
+    scale: f64,
+    lambda: f64,
+    scores: &mut [f64],
+) {
     if scale <= 0.0 || !scale.is_finite() {
         return;
     }
 
     let stat = |value: f64| (value - loc).abs() / scale;
     let boundary = values
-        .iter()
-        .map(|&(_, value)| stat(value))
+        .clone()
+        .map(|(_, value)| stat(value))
         .fold(lambda, f64::max);
 
-    for &(idx, value) in values {
+    for (idx, value) in values {
         scores[idx] = normalize_evidence(stat(value), boundary);
     }
 }
@@ -981,19 +1238,21 @@ mod tests {
         }
     }
 
-    /// Run `steps` Hybrid steps and report whether the sorted window followed all of them.
-    fn window_follows(data: &[f64], steps: usize) -> bool {
+    /// Run `steps` Hybrid steps and report whether the window needed its tree.
+    fn window_builds_tree(data: &[f64], steps: usize) -> bool {
         let mut set = ActiveSet::new(data, EsdEstimator::Hybrid, true);
-        assert!(matches!(set, ActiveSet::Window(_)));
         for _ in 0..steps {
             let step = set.step(EsdEstimator::Hybrid).unwrap();
             set.remove(step.removal);
         }
-        matches!(set, ActiveSet::Window(_))
+        let ActiveSet::Window(window) = set else {
+            panic!("Hybrid on finite values always runs on the window");
+        };
+        window.tree.is_some()
     }
 
     #[test]
-    fn window_follows_plateaus_and_tied_ends() {
+    fn plateaus_and_tied_ends_need_no_tree() {
         let zero_mad: Vec<f64> = (0..2_000)
             .map(|i| {
                 if i % 4 == 0 {
@@ -1003,20 +1262,59 @@ mod tests {
                 }
             })
             .collect();
-        assert!(window_follows(&zero_mad, 100));
-        assert!(window_follows(&[-20.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0], 2));
-        assert!(window_follows(&[2.0, 2.0, 1.0, 2.0, 0.0, 2.0, 2.0, 1.0], 3));
+        assert!(!window_builds_tree(&zero_mad, 100));
+        assert!(!window_builds_tree(
+            &[-20.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0],
+            2
+        ));
+        assert!(!window_builds_tree(
+            &[2.0, 2.0, 1.0, 2.0, 0.0, 2.0, 2.0, 1.0],
+            3
+        ));
     }
 
     /// `1e16 - 1.0` rounds to `1e16`, so 0.0 and 1.0 tie on deviation and the tie goes to
     /// the higher index, which is not at the end of the window.
     #[test]
-    fn window_hands_rounding_ties_to_the_points() {
+    fn rounding_ties_move_the_window_to_its_tree() {
         let data = [1e16, 1e16, 1e16, 1e16, 1.0, 0.0, 2.0];
-        assert!(!window_follows(&data, 1));
-        let (anomalies, _) = esd_test(&data, 0.05, EsdEstimator::Hybrid, 1).unwrap();
-        let (expected, _) = esd_test_with(&data, 0.05, EsdEstimator::Hybrid, 1, false).unwrap();
-        assert_eq!(anomalies.len(), expected.len());
+        assert!(window_builds_tree(&data, 1));
+        let (anomalies, _) = esd_test(&data, 0.05, EsdEstimator::Hybrid, 2).unwrap();
+        let (expected, _) = esd_test_with(&data, 0.05, EsdEstimator::Hybrid, 2, false).unwrap();
+        let indices = |a: &[Anomaly]| a.iter().map(|a| a.index).collect::<Vec<_>>();
+        assert_eq!(indices(&anomalies), indices(&expected));
+    }
+
+    /// The tree's ranks, counts and tie-breaks against a plain scan of the active positions.
+    #[test]
+    fn active_tree_matches_a_scan() {
+        let points: Vec<(usize, f64)> = [7, 3, 9, 1, 4, 8, 2, 6, 0, 5]
+            .iter()
+            .enumerate()
+            .map(|(pos, &index)| (index, pos as f64))
+            .collect();
+        let (lo, hi) = (1, 9);
+        let mut tree = ActiveTree::new(&points, lo, hi);
+        let mut active: Vec<usize> = (lo..hi).collect();
+        for pos in [4, 1, 8, 6] {
+            tree.remove(&points, pos);
+            active.retain(|&p| p != pos);
+            for (rank, &p) in active.iter().enumerate() {
+                assert_eq!(tree.select(rank), p);
+            }
+            for start in 0..=points.len() {
+                for end in start..=points.len() {
+                    let inside: Vec<usize> = active
+                        .iter()
+                        .copied()
+                        .filter(|p| (start..end).contains(p))
+                        .collect();
+                    assert_eq!(tree.count(start, end), inside.len());
+                    let best = inside.iter().copied().max_by_key(|&p| points[p].0);
+                    assert_eq!(tree.best(&points, start, end), best);
+                }
+            }
+        }
     }
 
     fn esd_sample() -> impl Strategy<Value = (Vec<f64>, usize, f64)> {
