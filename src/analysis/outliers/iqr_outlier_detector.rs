@@ -40,7 +40,8 @@ impl IQROutlierDetector {
         IQROutlierDetector {
             lower_fence,
             upper_fence,
-            center: (q1 + q3) / 2.0,
+            // `midpoint`: two huge quartiles of one sign can sum past `f64::MAX`.
+            center: q1.midpoint(q3),
             threshold,
         }
     }
@@ -175,6 +176,39 @@ mod tests {
             assert_eq!(detector.classify(2.5), AnomalySignal::None);
             assert_eq!(detector.classify(100.0), AnomalySignal::Positive);
             assert_eq!(detector.classify(-100.0), AnomalySignal::Negative);
+        }
+    }
+
+    /// Quartiles near `f64::MAX` used to sum to an infinite center, which scored every value
+    /// against infinity. The sample must flag and score what the same sample scaled down does.
+    #[test]
+    fn quartiles_near_f64_max_keep_a_finite_center() {
+        let shape = [0.0, 1.10, 1.12, 1.14, 1.16, 1.18, 1.20, 1.22, 1.24, 1.9];
+        let small = detect_anomalies_iqr(&shape, None).unwrap();
+        // A power of two, so the shape scales exactly; Q1 + Q3 is about 2.34 * 2^1023.
+        let scale = 2f64.powi(1023);
+        let huge: Vec<f64> = shape.iter().map(|v| v * scale).collect();
+        let big = detect_anomalies_iqr(&huge, None).unwrap();
+
+        let flagged = |result: &AnomalyResult| {
+            result
+                .anomalies
+                .iter()
+                .map(|a| (a.index, a.signal))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            flagged(&small),
+            [(0, AnomalySignal::Negative), (9, AnomalySignal::Positive)]
+        );
+        assert_eq!(flagged(&big), flagged(&small));
+        for (b, s) in big.scores.iter().zip(&small.scores) {
+            assert!(
+                (b - s).abs() < 1e-12,
+                "{:?} vs {:?}",
+                big.scores,
+                small.scores
+            );
         }
     }
 

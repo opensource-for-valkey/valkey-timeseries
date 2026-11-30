@@ -46,7 +46,8 @@ macro_rules! join_reducers {
 
 join_reducers! {
     AbsDiff   => "abs_diff",   |l, r| (l - r).abs();
-    Avg       => "avg",        |l, r| (l + r) / 2.0;
+    // `midpoint`, not `(l + r) / 2`: two values past `f64::MAX / 2` must not average to inf.
+    Avg       => "avg",        f64::midpoint;
     Cmp       => "cmp",        |l, r| strict(l, r, sign_of_difference);
     Coalesce  => "coalesce",   |l, r| if l.is_nan() { r } else { l };
     Div       => "div",        |l, r| if r == 0.0 { f64::NAN } else { l / r };
@@ -166,6 +167,18 @@ mod tests {
         check(Coalesce, 7.0, 2.0, 7.0);
         check(PctChange, 100.0, 150.0, 0.5);
         check(PctChange, 10.0, 5.0, -0.5);
+    }
+
+    #[test]
+    fn avg_of_huge_values_does_not_overflow() {
+        check(Avg, f64::MAX, f64::MAX, f64::MAX);
+        check(Avg, -f64::MAX, -f64::MAX, -f64::MAX);
+        check(Avg, -f64::MAX, f64::MAX, 0.0);
+        let big = 2f64.powi(1023);
+        check(Avg, big, 1.5 * big, 1.25 * big);
+        check(Avg, INF, 1.0, INF);
+        check(Avg, INF, -INF, NAN);
+        check(Avg, NAN, 1.0, NAN);
     }
 
     #[test]
