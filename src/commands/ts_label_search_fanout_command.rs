@@ -128,6 +128,7 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
             // Tags select target nodes at the coordinator and are not part of
             // the shard-local query.
             tags: Vec::new(),
+            local: false,
         };
 
         // Not under one lock hold: the search takes the lock a batch of matched series at a

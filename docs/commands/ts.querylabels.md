@@ -4,7 +4,7 @@ Returns the distinct label names, or the distinct values of a single label, acro
 series matching a filter list.
 
 ```
-TS.QUERYLABELS <LABELS | VALUES label> [HASHTAG hash_tag,...] [FILTER selector [selector ...]]
+TS.QUERYLABELS <LABELS | VALUES label> [HASHTAG hash_tag,... | LOCAL] [FILTER selector [selector ...]]
 ```
 
 `LABELS` returns the distinct label names carried by the matching series. `VALUES label`
@@ -30,6 +30,12 @@ the distinct values of the single label name given as the next argument.
 In cluster mode, restricts fan-out to the nodes owning the comma-separated hash tags. It must
 come before `FILTER`. It has no effect on a standalone server and does not filter label names,
 values or series keys.
+</details>
+
+<details open><summary><code>LOCAL</code></summary>
+In cluster mode, answers from the series held by the node that receives the command, without
+fanning out. It must come before `FILTER`, and is mutually exclusive with `HASHTAG`. It has no
+effect on a standalone server.
 </details>
 
 <details open><summary><code>selector</code></summary>

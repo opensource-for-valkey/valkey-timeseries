@@ -101,6 +101,7 @@ command_arg_tokens! {
     Latest => "LATEST",
     Left => "LEFT",
     Limit => "LIMIT",
+    Local => "LOCAL",
     Match => "MATCH",
     Metric => "METRIC",
     Method => "METHOD",
@@ -1148,6 +1149,17 @@ pub(super) fn parse_hash_tags(args: &mut CommandArgIterator) -> ValkeyResult<Vec
     Ok(tags)
 }
 
+/// Rejects `LOCAL` together with `HASHTAG`: one skips the cluster fan-out, the other narrows it.
+///
+/// Checked once both options are parsed, so the order they appear in does not matter. `tags` is
+/// non-empty exactly when `HASHTAG` was given, since [`parse_hash_tags`] refuses an empty list.
+pub(super) fn check_local_and_hashtag(local: bool, tags: &[String]) -> ValkeyResult<()> {
+    if local && !tags.is_empty() {
+        return Err(ValkeyError::Str(error_consts::LOCAL_WITH_HASHTAG));
+    }
+    Ok(())
+}
+
 pub(super) fn parse_mrange_options(args: &mut CommandArgIterator) -> ValkeyResult<MRangeOptions> {
     // Tokens that end a variable-length argument list (FILTER, SELECTED_LABELS,
     // FILTER_BY_TS).
@@ -1165,6 +1177,7 @@ pub(super) fn parse_mrange_options(args: &mut CommandArgIterator) -> ValkeyResul
         CommandArgToken::Reduce,
         CommandArgToken::SelectedLabels,
         CommandArgToken::HashTag,
+        CommandArgToken::Local,
         CommandArgToken::WithLabels,
     ];
 
@@ -1262,6 +1275,9 @@ pub(super) fn parse_mrange_options(args: &mut CommandArgIterator) -> ValkeyResul
                     options.tags = value;
                 }
             }
+            CommandArgToken::Local => {
+                options.local = true;
+            }
             CommandArgToken::WithLabels => {
                 options.with_labels = true;
             }
@@ -1282,6 +1298,8 @@ pub(super) fn parse_mrange_options(args: &mut CommandArgIterator) -> ValkeyResul
     if options.filters.is_empty() {
         return Err(ValkeyError::Str("TSDB: no FILTER given"));
     }
+
+    check_local_and_hashtag(options.local, &options.tags)?;
 
     validate_align_against_bounds(
         &options.range.date_range,
@@ -1427,17 +1445,19 @@ pub(super) fn parse_join_args(
 pub(crate) fn parse_metadata_command_args(
     args: &mut CommandArgIterator,
     require_matchers: bool,
-) -> ValkeyResult<(MatchFilterOptions, Vec<String>)> {
-    const ARG_TOKENS: [CommandArgToken; 3] = [
+) -> ValkeyResult<(MatchFilterOptions, Vec<String>, bool)> {
+    const ARG_TOKENS: [CommandArgToken; 4] = [
         CommandArgToken::FilterByRange,
         CommandArgToken::Limit,
         CommandArgToken::HashTag,
+        CommandArgToken::Local,
     ];
 
     let mut matchers = Vec::with_capacity(4);
     let mut limit: Option<usize> = None;
     let mut date_range: Option<MetaDateRangeFilter> = None;
     let mut tags = Vec::new();
+    let mut local = false;
 
     while let Some(arg) = args.next() {
         let token = parse_command_arg_token(arg.as_slice()).unwrap_or_default();
@@ -1458,6 +1478,9 @@ pub(crate) fn parse_metadata_command_args(
             CommandArgToken::HashTag => {
                 tags = parse_hash_tags(args)?;
             }
+            CommandArgToken::Local => {
+                local = true;
+            }
             _ => {
                 let msg = "TSDB: invalid argument";
                 return Err(ValkeyError::Str(msg));
@@ -1469,6 +1492,8 @@ pub(crate) fn parse_metadata_command_args(
         return Err(ValkeyError::Str(error_consts::MISSING_FILTER));
     }
 
+    check_local_and_hashtag(local, &tags)?;
+
     Ok((
         MatchFilterOptions {
             matchers,
@@ -1476,25 +1501,31 @@ pub(crate) fn parse_metadata_command_args(
             date_range,
         },
         tags,
+        local,
     ))
 }
 
-/// Parses `TS.QUERYINDEX [FILTER_BY_RANGE [NOT] <from> <to>] [HASHTAG hash_tag,...] selector [selector ...]`.
+/// Parses `TS.QUERYINDEX [FILTER_BY_RANGE [NOT] <from> <to>] [HASHTAG hash_tag,... | LOCAL] selector [selector ...]`.
 ///
-/// Returns the match options plus the hash tags that scope only the cluster fan-out.
+/// Returns the match options plus the options that scope only the cluster fan-out: the hash
+/// tags, and whether `LOCAL` was given.
 ///
 /// Unlike the `FILTER`-keyed metadata commands, `TS.QUERYINDEX` takes bare selectors, so the
-/// leading options are not separable from the selector list by a keyword: both `FILTER_BY_RANGE`
-/// and `HASHTAG` must precede the first selector (in either order) or they would be read as
+/// leading options are not separable from the selector list by a keyword: `FILTER_BY_RANGE`,
+/// `HASHTAG` and `LOCAL` must precede the first selector (in any order) or they would be read as
 /// selector expressions.
 pub(super) fn parse_query_index_command_args(
     args: &mut CommandArgIterator,
-) -> ValkeyResult<(MatchFilterOptions, Vec<String>)> {
-    const LEADING_TOKENS: [CommandArgToken; 2] =
-        [CommandArgToken::FilterByRange, CommandArgToken::HashTag];
+) -> ValkeyResult<(MatchFilterOptions, Vec<String>, bool)> {
+    const LEADING_TOKENS: [CommandArgToken; 3] = [
+        CommandArgToken::FilterByRange,
+        CommandArgToken::HashTag,
+        CommandArgToken::Local,
+    ];
 
     let mut date_range: Option<MetaDateRangeFilter> = None;
     let mut tags = Vec::new();
+    let mut local = false;
 
     parse_optional_token_block(
         args,
@@ -1507,6 +1538,7 @@ pub(super) fn parse_query_index_command_args(
                     date_range = Some(parse_filter_by_range_options(args)?)
                 }
                 CommandArgToken::HashTag => tags = parse_hash_tags(args)?,
+                CommandArgToken::Local => local = true,
                 _ => unreachable!("parse_optional_token_block yields only LEADING_TOKENS"),
             }
             Ok(())
@@ -1530,6 +1562,7 @@ pub(super) fn parse_query_index_command_args(
     }
 
     validate_selector_list(&matchers)?;
+    check_local_and_hashtag(local, &tags)?;
 
     Ok((
         MatchFilterOptions {
@@ -1538,6 +1571,7 @@ pub(super) fn parse_query_index_command_args(
             limit: None,
         },
         tags,
+        local,
     ))
 }
 
@@ -1550,9 +1584,11 @@ pub struct QueryLabelsOptions {
     pub label: Option<String>,
     pub matchers: Vec<SeriesSelector>,
     pub tags: Vec<String>,
+    /// `LOCAL`: answer from this node alone, skipping the cluster fan-out.
+    pub local: bool,
 }
 
-/// Parses `TS.QUERYLABELS <LABELS | VALUES label> [FILTER filterExpr [filterExpr ...]]`.
+/// Parses `TS.QUERYLABELS <LABELS | VALUES label> [HASHTAG hash_tag,... | LOCAL] [FILTER filterExpr [filterExpr ...]]`.
 ///
 /// Mirrors the RedisTimeSeries 8.10 surface: the `FILTER` keyword is explicit (unlike
 /// `TS.QUERYINDEX`, whose selectors are bare), `LABELS`/`VALUES` are case-insensitive,
@@ -1577,14 +1613,24 @@ pub(super) fn parse_query_labels_command_args(
     };
 
     let mut tags = Vec::new();
+    let mut local = false;
 
-    // [HASHTAG hash_tag,...]
-    if let Some(token) = peek_token(args)
-        && token == CommandArgToken::HashTag
-    {
-        args.next(); // consume HASHTAG
-        tags = parse_hash_tags(args)?;
-    }
+    // [HASHTAG hash_tag,... | LOCAL], in either order when both are given (which is refused
+    // below, with the error that names the conflict rather than "expected FILTER").
+    parse_optional_token_block(
+        args,
+        &[CommandArgToken::HashTag, CommandArgToken::Local],
+        2,
+        |token, args| {
+            match token {
+                CommandArgToken::HashTag => tags = parse_hash_tags(args)?,
+                CommandArgToken::Local => local = true,
+                _ => unreachable!("parse_optional_token_block yields only HASHTAG and LOCAL"),
+            }
+            Ok(())
+        },
+    )?;
+    check_local_and_hashtag(local, &tags)?;
 
     // [FILTER filterExpr [filterExpr ...]]
     let mut matchers = Vec::with_capacity(4);
@@ -1609,6 +1655,7 @@ pub(super) fn parse_query_labels_command_args(
         label,
         matchers,
         tags,
+        local,
     })
 }
 
@@ -1622,12 +1669,15 @@ pub struct LabelStatsOptions {
     pub filters: Vec<SeriesSelector>,
     /// Optional hash tags that scope only the cluster fan-out.
     pub tags: Vec<String>,
+    /// `LOCAL`: answer from this node alone, skipping the cluster fan-out.
+    pub local: bool,
 }
 
-/// Parses `TS.LABELSTATS [LABEL <label>] [LIMIT <n>] [HASHTAG hash_tag,...] [FILTER filterExpr [filterExpr ...]]`.
+/// Parses `TS.LABELSTATS [LABEL <label>] [LIMIT <n>] [HASHTAG hash_tag,... | LOCAL] [FILTER filterExpr [filterExpr ...]]`.
 ///
-/// `FILTER` is variadic; `HASHTAG` is its sole terminating option so it may also appear after the
-/// filter list. `LABEL` or `LIMIT` after `FILTER` would be read as selector expressions.
+/// `FILTER` is variadic; `HASHTAG` and `LOCAL` are its only terminating options, so they may also
+/// appear after the filter list. `LABEL` or `LIMIT` after `FILTER` would be read as selector
+/// expressions.
 pub(super) fn parse_stats_command_args(
     args: &mut CommandArgIterator,
 ) -> ValkeyResult<LabelStatsOptions> {
@@ -1651,8 +1701,14 @@ pub(super) fn parse_stats_command_args(
             CommandArgToken::HashTag => {
                 options.tags = parse_hash_tags(args)?;
             }
+            CommandArgToken::Local => {
+                options.local = true;
+            }
             CommandArgToken::Filter => {
-                options.filters = parse_series_selector_list(args, &[CommandArgToken::HashTag])?;
+                options.filters = parse_series_selector_list(
+                    args,
+                    &[CommandArgToken::HashTag, CommandArgToken::Local],
+                )?;
             }
             _ => {
                 let msg = "TSDB: invalid argument";
@@ -1660,6 +1716,8 @@ pub(super) fn parse_stats_command_args(
             }
         };
     }
+
+    check_local_and_hashtag(options.local, &options.tags)?;
 
     Ok(options)
 }

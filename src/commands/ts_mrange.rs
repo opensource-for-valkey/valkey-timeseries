@@ -64,7 +64,7 @@ acl_categories!(TS_MRANGE, "ts.mrange", "read timeseries");
 //   [FILTER_BY_VALUE min max]
 //   [WITHLABELS | <SELECTED_LABELS label...>]
 //   [COUNT count]
-//   [HASHTAG hash_tag,...]
+//   [HASHTAG hash_tag,... | LOCAL]
 //   [[ALIGN align] AGGREGATION aggregator bucketDuration [CONDITION op value] [BUCKETTIMESTAMP bt] [EMPTY]]
 //   FILTER filterExpr...
 //   [GROUPBY label REDUCE reducer]
@@ -108,7 +108,7 @@ fn mrange_internal(ctx: &Context, args: Vec<ValkeyString>, reverse: bool) -> Val
 
     args.done()?;
 
-    if is_clustered(ctx) {
+    if is_clustered(ctx) && !options.local {
         let operation = MRangeFanoutCommand::new(options);
         return operation.exec(ctx);
     }

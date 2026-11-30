@@ -15,7 +15,7 @@ TS.LABELNAMES
   [INCLUDE_METADATA]
   [SORTBY <value|score|cardinality> [ASC|DESC]]
   [LIMIT limit]
-  [HASHTAG hash_tag,...]
+  [HASHTAG hash_tag,... | LOCAL]
   [FILTER selector ...]
 ```
 
@@ -48,6 +48,8 @@ TS.LABELNAMES
 - `LIMIT` limits the number of results returned.
 - `HASHTAG` restricts cluster fan-out to the nodes owning the comma-separated hash tags. It is ignored on standalone
   servers and only selects cluster nodes; it does not filter labels or series keys.
+- `LOCAL` answers from the series held by the node that receives the command, without fanning out. It is mutually
+  exclusive with `HASHTAG` and ignored on standalone servers.
 - `FILTER` is a repeated series selector argument that selects the series to search for matching label names. This
   argument is optional; if omitted, the command performs unscoped discovery across all series. In cluster mode, the
   command fans out to all shards (or, if `HASHTAG` is specified, only the shards owning the given hash tags) and

@@ -242,6 +242,15 @@ Query operations are performed by one node of each shard on its local index, and
 form a full command response. Query operations are subject to increasing overhead as the cluster shard count increases,
 meaning that query operations may scale sub-linearly with increasing shard count.
 
+## Scoping the fan-out: HASHTAG and LOCAL
+
+The commands that fan out (`TS.MGET`, `TS.MRANGE`, `TS.MREVRANGE`, `TS.MDEL`, `TS.QUERYINDEX`, `TS.CARD`,
+`TS.QUERYLABELS`, `TS.LABELSTATS`, `TS.LABELNAMES`, `TS.LABELVALUES`, `TS.METRICNAMES`) take two options that narrow
+which nodes answer. `HASHTAG tag[,tag...]` asks only the shards owning those hash tags' slots, so series grouped under a
+hash tag can be queried without visiting every shard. `LOCAL` asks no other node: the node that receives the command
+answers from its own series, as a standalone server would. The two are mutually exclusive, and neither filters series:
+they only choose nodes. Both have no effect on a standalone server.
+
 ## Aggregation push-down (TS.MRANGE / TS.MREVRANGE)
 
 Because each time series lives entirely on one shard, per-series `AGGREGATION` for `TS.MRANGE`/`TS.MREVRANGE` is

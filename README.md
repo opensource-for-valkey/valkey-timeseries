@@ -55,6 +55,10 @@ metrics are generally grouped by environment, you could use a key like
 `latency:api:{dev}` and `latency:frontend:{staging}`. If you are more likely to group by service, you could use
 `latency:{api}:dev` and `latency:{frontend}:staging`.
 
+Multi-series commands such as `TS.MRANGE` and `TS.MGET` can then pass `HASHTAG api` to query only the shard owning
+`{api}`, rather than every shard. `LOCAL` goes further and answers from the receiving node alone; the two options are
+mutually exclusive. See [Scoping the fan-out](docs/overview.md#scoping-the-fan-out-hashtag-and-local).
+
 
 https://tech.loveholidays.com/redis-cluster-multi-key-command-optimisation-with-hash-tags-8a2bd7ce12de
 

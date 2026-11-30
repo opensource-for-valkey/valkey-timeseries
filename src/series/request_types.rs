@@ -373,6 +373,8 @@ pub struct MRangeOptions {
     pub with_labels: bool,
     pub selected_labels: Vec<String>,
     pub tags: Vec<String>,
+    /// `LOCAL`: answer from this node alone, skipping the cluster fan-out.
+    pub local: bool,
     pub grouping: Option<RangeGroupingOptions>,
     pub is_reverse: bool,
     /// Set on a shard, whose `is_reverse` is cleared because it streams ascending for the
@@ -492,6 +494,8 @@ pub struct MGetRequest {
     /// only be sent to nodes that own at least one of the specified tags. If empty, the fanout
     /// will be sent to all nodes.
     pub tags: Vec<String>,
+    /// `LOCAL`: answer from this node alone, skipping the cluster fan-out.
+    pub local: bool,
 }
 
 pub struct MGetSeriesData {

@@ -215,3 +215,4 @@ pub const UNKNOWN_QUERY_LABELS_SUBTYPE: &str =
 pub const QUERY_LABELS_EXPECTED_FILTER: &str = "TSDB: unknown argument, expected FILTER";
 pub const FILTER_WITH_NO_EXPRESSIONS: &str = "TSDB: FILTER given with no filter expressions";
 pub const MISSING_HASHTAG: &str = "TSDB: missing HASHTAG argument";
+pub const LOCAL_WITH_HASHTAG: &str = "TSDB: LOCAL and HASHTAG are mutually exclusive";

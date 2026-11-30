@@ -12,7 +12,7 @@ acl_categories!(TS_METRICNAMES, "ts.metricnames", "read timeseries");
 /// [SORTBY <value|score|cardinality> [ASC|DESC]]
 /// [FILTER_BY_RANGE [NOT] fromTimestamp toTimestamp]
 /// [LIMIT limit]
-/// [HASHTAG hash_tag,...]
+/// [HASHTAG hash_tag,... | LOCAL]
 /// [FILTER seriesMatcher...]
 #[valkey_module_macros::command({
     name: "ts.metricnames",

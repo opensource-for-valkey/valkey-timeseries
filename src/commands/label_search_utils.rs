@@ -1,6 +1,6 @@
 use crate::commands::analysis_runner::{can_read_on_analysis_lane, run_read_on_analysis_lane};
 use crate::commands::command_parser::{
-    parse_filter_by_range_options, parse_hash_tags, validate_selector_list,
+    check_local_and_hashtag, parse_filter_by_range_options, parse_hash_tags, validate_selector_list,
 };
 use crate::commands::fanout_codec::LabelSearchType;
 use crate::commands::ts_label_search_fanout_command::LabelSearchFanoutCommand;
@@ -48,6 +48,8 @@ pub(crate) struct LabelNameSearchArgs {
     pub(crate) series_filter: MatchFilterOptions,
     /// Optional hash tags that scope only the cluster fan-out.
     pub(crate) tags: Vec<String>,
+    /// `LOCAL`: answer from this node alone, skipping the cluster fan-out.
+    pub(crate) local: bool,
 }
 
 impl Default for LabelNameSearchArgs {
@@ -64,6 +66,7 @@ impl Default for LabelNameSearchArgs {
             sort_order: SearchResultOrdering::ValueAsc,
             series_filter: Default::default(),
             tags: Vec::new(),
+            local: false,
         }
     }
 }
@@ -184,6 +187,7 @@ enum LabelNameSearchToken {
     Filter,
     FilterByRange,
     HashTag,
+    Local,
 }
 
 fn parse_label_name_search_token(value: &[u8]) -> Option<LabelNameSearchToken> {
@@ -202,6 +206,7 @@ fn parse_label_name_search_token(value: &[u8]) -> Option<LabelNameSearchToken> {
         "filter" => LabelNameSearchToken::Filter,
         "filter_by_range" => LabelNameSearchToken::FilterByRange,
         "hashtag" => LabelNameSearchToken::HashTag,
+        "local" => LabelNameSearchToken::Local,
     )
     .copied()
 }
@@ -385,8 +390,13 @@ pub(super) fn parse_label_name_search_args(
             LabelNameSearchToken::HashTag => {
                 parsed.tags = parse_hash_tags(&mut args)?;
             }
+            LabelNameSearchToken::Local => {
+                parsed.local = true;
+            }
         }
     }
+
+    check_local_and_hashtag(parsed.local, &parsed.tags)?;
 
     if !sorting_specified {
         // Without SORTBY, results are ordered by value, with or without a search, as in the
@@ -510,7 +520,7 @@ pub(super) fn run_label_search(
 ) -> ValkeyResult {
     let parsed = parse_label_name_search_args(args, cmd_type)?;
 
-    if is_clustered(ctx) {
+    if is_clustered(ctx) && !parsed.local {
         let operation = LabelSearchFanoutCommand::new(parsed)?;
         return operation.exec(ctx);
     }

@@ -1,5 +1,5 @@
 use super::ts_mget_fanout_command::MGetFanoutCommand;
-use crate::commands::command_parser::{CommandArgToken, parse_hash_tags};
+use crate::commands::command_parser::{CommandArgToken, check_local_and_hashtag, parse_hash_tags};
 use crate::commands::fanout_codec::{MGetValue, mget_value};
 use crate::commands::utils::reply_with_mget_values;
 use crate::commands::{parse_command_arg_token, parse_label_list, parse_series_selector_list};
@@ -23,7 +23,7 @@ acl_categories!(TS_MGET, "ts.mget", "read timeseries");
 /// TS.MGET
 ///   [LATEST]
 ///   [WITHLABELS | SELECTED_LABELS label...]
-///   [HASHTAG hash_tag,...]
+///   [HASHTAG hash_tag,... | LOCAL]
 ///   [FILTER filterExpr...]
 #[valkey_module_macros::command({
     name: "ts.mget",
@@ -41,7 +41,7 @@ pub fn ts_mget_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
     let options = parse_mget_options(args)?;
 
-    if is_clustered(ctx) {
+    if is_clustered(ctx) && !options.local {
         let operation = MGetFanoutCommand::new(options);
         return operation.exec(ctx);
     }
@@ -55,8 +55,8 @@ pub fn ts_mget_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     reply_with_mget_values(&ReplyContext::new(ctx.ctx), &mget_results)
 }
 
-/// Parses `TS.MGET [LATEST] [WITHLABELS | SELECTED_LABELS label...] [HASHTAG tags] FILTER
-/// filterExpr...`, walking the options in order.
+/// Parses `TS.MGET [LATEST] [WITHLABELS | SELECTED_LABELS label...] [HASHTAG tags | LOCAL]
+/// FILTER filterExpr...`, walking the options in order.
 ///
 /// The variadic lists (SELECTED_LABELS, FILTER) end at the next option token, so options may
 /// also follow the FILTER list (DIV-0056, matching TS.MRANGE's DIV-0050). This used to take
@@ -70,6 +70,7 @@ pub fn parse_mget_options(args: Vec<ValkeyString>) -> ValkeyResult<MGetRequest> 
         CommandArgToken::Latest,
         CommandArgToken::WithLabels,
         CommandArgToken::HashTag,
+        CommandArgToken::Local,
     ];
 
     let mut options = MGetRequest::default();
@@ -106,6 +107,9 @@ pub fn parse_mget_options(args: Vec<ValkeyString>) -> ValkeyResult<MGetRequest> 
                 }
                 options.tags = parse_hash_tags(&mut args)?;
             }
+            CommandArgToken::Local => {
+                options.local = true;
+            }
             CommandArgToken::Filter => {
                 // The reference rejects a second FILTER too.
                 if filter_seen {
@@ -130,6 +134,8 @@ pub fn parse_mget_options(args: Vec<ValkeyString>) -> ValkeyResult<MGetRequest> 
     if !filter_seen {
         return Err(ValkeyError::WrongArity);
     }
+
+    check_local_and_hashtag(options.local, &options.tags)?;
 
     if options.filters.is_empty() {
         return Err(ValkeyError::Str(error_consts::MISSING_FILTER));

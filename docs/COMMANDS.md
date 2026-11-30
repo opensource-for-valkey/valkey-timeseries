@@ -12,6 +12,10 @@ Without `SORTBY` they order results by value ascending, even with a search; `SOR
 Ranked label-value and metric-name searches apply `LIMIT` after ranking; equal scores or
 cardinalities are ordered by value ascending.
 
+In cluster mode, the commands that fan out take `HASHTAG tag[,tag...]` to ask only the shards owning those tags, or
+`LOCAL` to answer from the receiving node alone; the two are mutually exclusive. See
+[Scoping the fan-out](overview.md#scoping-the-fan-out-hashtag-and-local).
+
 `LATEST` on `TS.GET`, `TS.MGET`, `TS.RANGE`, `TS.REVRANGE`, `TS.MRANGE` and `TS.MREVRANGE`
 recomputes a dirty compaction rule's open bucket from retained source samples, including before
 the first write after load. Reads leave the saved rule state unchanged, so each one repeats the

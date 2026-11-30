@@ -5,7 +5,7 @@ Delete samples from multiple time series matching label filters.
 ## Syntax
 
 ```
-TS.MDEL [fromTimestamp toTimestamp] [HASHTAG hash_tag,...] FILTER ...
+TS.MDEL [fromTimestamp toTimestamp] [HASHTAG hash_tag,... | LOCAL] FILTER ... [HASHTAG hash_tag,... | LOCAL]
 ```
 
 ## Required arguments
@@ -18,8 +18,17 @@ Label filters to select time series. At least one filter is required.
 
 ### HASHTAG hash_tag,...
 
-In cluster mode, restricts the fan-out to the primary nodes owning the specified hash tags. `HASHTAG` must appear before
-`FILTER`. It has no effect on standalone servers.
+In cluster mode, restricts the fan-out to the primary nodes owning the specified hash tags. It has no effect on
+standalone servers.
+
+### LOCAL
+
+In cluster mode, deletes only from the node that receives the command, without fanning out to the other shards. Send it
+to a primary: a replica refuses writes. `LOCAL` and `HASHTAG` are mutually exclusive, and `LOCAL` has no effect on
+standalone servers.
+
+`HASHTAG` and `LOCAL` go after the time range, if one is given, and either before `FILTER` or after its list, which
+ends at them. Nothing may follow them.
 
 ### fromTimestamp toTimestamp
 

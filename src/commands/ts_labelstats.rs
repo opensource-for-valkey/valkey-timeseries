@@ -39,7 +39,7 @@ pub fn ts_labelstats_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
     // the same all-keys gate as TS.LABELNAMES / TS.LABELVALUES.
     check_metadata_permissions(ctx)?;
 
-    if is_clustered(ctx) {
+    if is_clustered(ctx) && !options.local {
         let operation = LabelStatsFanoutCommand::new(options);
         return operation.exec(ctx);
     }
