@@ -3,6 +3,7 @@ use crate::promql::functions::date_functions::{
     DayOfMonthFunction, DayOfWeekFunction, DayOfYearFunction, DaysInMonthFunction, HourFunction,
     MinuteFunction, MonthFunction, TimeFunction, TimestampFunction, YearFunction,
 };
+use crate::promql::functions::ewma::EwmaOverTimeFunction;
 use crate::promql::functions::histogram::{
     HistogramAvgFunction, HistogramFractionFunctions, HistogramQuantileFunction,
     HistogramQuantilesFunction, HistogramStddevFunction, HistogramStdvarFunction,
@@ -281,6 +282,7 @@ macro_rules! promql_function_list {
                 "double_exponential_smoothing",
                 DoubleExponentialSmoothingFunction
             ),
+            (EwmaOverTime, "ewma_over_time", EwmaOverTimeFunction),
             (FirstOverTime, "first_over_time", FirstOverTimeFunction),
             (HoltWinters, "holt_winters", HoltWintersFunction),
             (Integral, "integral", IntegralFunction),

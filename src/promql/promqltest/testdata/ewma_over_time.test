@@ -1,0 +1,96 @@
+# ewma_over_time(v range-vector, alpha scalar)
+# The experimental function proposed in prometheus/prometheus#20573; the float cases
+# follow that PR's functions.test. The histogram cases are left out: range vectors here
+# hold float samples only. An invalid alpha answers NaN as in Prometheus, without the
+# warning annotation, which this engine cannot report.
+# Experimental: the promqltest harness enables experimental functions.
+
+load 10s
+	metric 10 20 15 25 18
+
+# alpha=0.5, samples 10,20,15,25,18:
+# s0=10, s1=0.5*20+0.5*10=15, s2=0.5*15+0.5*15=15, s3=0.5*25+0.5*15=20, s4=0.5*18+0.5*20=19.
+eval instant at 40s ewma_over_time(metric[50s], 0.5)
+	{} 19
+
+# alpha=1: returns last sample (no smoothing).
+eval instant at 40s ewma_over_time(metric[50s], 1)
+	{} 18
+
+# The window decides where the recurrence starts: [30s] holds 15, 25, 18.
+# s0=15, s1=20, s2=19.
+eval instant at 40s ewma_over_time(metric[30s], 0.5)
+	{} 19
+
+# A range query reduces each step's window on its own.
+# 20s: 10,20,15 -> 15; 30s: 20,15,25 -> 21.25; 40s: 15,25,18 -> 19.
+eval range from 20s to 40s step 10s ewma_over_time(metric[30s], 0.5)
+	{} 15 21.25 19
+
+# A non-literal alpha is evaluated at each step.
+eval instant at 40s ewma_over_time(metric[50s], scalar(vector(0.5)))
+	{} 19
+
+# Single sample => s = x[0].
+clear
+load 10s
+	metric 42
+
+eval instant at 0s ewma_over_time(metric[10s], 0.3)
+	{} 42
+
+# Constant series => smoothed value = constant.
+clear
+load 10s
+	metric 7 7 7 7 7
+
+eval instant at 40s ewma_over_time(metric[50s], 0.3)
+	{} 7
+
+# alpha out of range (0, 1] => NaN.
+clear
+load 10s
+	metric 1 2 3
+
+eval instant at 20s ewma_over_time(metric[30s], 0)
+	{} NaN
+
+eval instant at 20s ewma_over_time(metric[30s], 1.5)
+	{} NaN
+
+eval instant at 20s ewma_over_time(metric[30s], -0.1)
+	{} NaN
+
+eval instant at 20s ewma_over_time(metric[30s], NaN)
+	{} NaN
+
+# An empty window still answers nothing, whatever alpha is.
+eval instant at 100s ewma_over_time(metric[30s], 0)
+
+# Labels are kept, __name__ is dropped, and each series is smoothed on its own.
+clear
+load 10s
+	m{job="a"} 0 10 20
+	m{job="b"} 100 100 100
+
+eval instant at 20s ewma_over_time(m[30s], 0.5)
+	{job="a"} 12.5
+	{job="b"} 100
+
+# Operational example: smoothing a noisy request-rate signal.
+# A jittery 1m-rate of http_requests_total bounces between 100 and 140 RPS
+# every 10s. The raw avg_over_time captures the bulk mean;
+# ewma_over_time with alpha=0.3 tracks the drift while damping the noise.
+clear
+load 10s
+	http_request_rate{service="api"} 100 140 100 140 100 140 100 140 100 140
+
+eval instant at 90s round(avg_over_time(http_request_rate[100s]), 1)
+	{service="api"} 120
+
+# EWMA with alpha=0.3 over the same data tends toward the mean but is
+# pulled toward the most recent (140) sample; computed iteratively:
+# 100, 112, 108.4, 117.88, 112.516, 120.7612, 114.53284, 122.17299,
+# 115.52109, 122.86476. round(0.01) for stable expectation.
+eval instant at 90s round(ewma_over_time(http_request_rate[100s], 0.3), 0.01)
+	{service="api"} 122.86
