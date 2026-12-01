@@ -1,12 +1,16 @@
 //! The series `TS.OUTLIERS` analyzes: exactly what `TS.RANGE` returns for the same key, range
 //! and options, oldest first.
 
+use crate::aggregators::EmptyFillBounds;
 use crate::commands::CommandArgToken;
 use crate::commands::command_parser::RANGE_OPTION_TOKENS;
 use crate::common::{Sample, Timestamp};
-use crate::iterators::{TimeSeriesRangeIterator, get_range_latest_sample};
-use crate::series::TimeSeries;
+use crate::iterators::{
+    TimeSeriesRangeIterator, create_range_iterator_from_snapshot, get_range_latest_sample,
+    range_empty_fill_bounds,
+};
 use crate::series::request_types::RangeOptions;
+use crate::series::{RangeSnapshot, SnapshotKeep, TimeSeries};
 use valkey_module::{Context, ValkeyError, ValkeyResult};
 
 /// The tokens that start an outlier clause.
@@ -137,7 +141,7 @@ pub(super) fn over_limit(limit: usize) -> ValkeyError {
     ))
 }
 
-/// Reads the analyzed series, refusing it once it holds more than `limit` samples.
+/// Reads the analyzed series now, refusing it once it holds more than `limit` samples.
 ///
 /// A raw read decodes the range in one go, and fails the command on a chunk it cannot load:
 /// an empty answer would read as a window with no data. Every other read is the `TS.RANGE`
@@ -151,15 +155,7 @@ pub(super) fn read_input(
     limit: usize,
 ) -> ValkeyResult<Vec<Sample>> {
     if is_raw_read(options) {
-        let samples = series.get_range(start, end).map_err(|e| {
-            ValkeyError::String(format!(
-                "TSDB: outlier detection: cannot read the range: {e}"
-            ))
-        })?;
-        if samples.len() > limit {
-            return Err(over_limit(limit));
-        }
-        return Ok(samples);
+        return capped(series.get_range(start, end).map_err(cannot_read)?, limit);
     }
 
     let latest = get_range_latest_sample(ctx, series, options);
@@ -167,13 +163,86 @@ pub(super) fn read_input(
     collect_capped(iter, expected, limit)
 }
 
+/// What reading the analyzed series needs of its series, copied out under the lock so the
+/// decode, and any aggregation, can run off the main thread.
+pub(super) struct SnapshotInput {
+    snapshot: RangeSnapshot,
+    latest: Option<Sample>,
+    empty_fill: EmptyFillBounds,
+}
+
+impl SnapshotInput {
+    /// Copies the chunks of `[start, end]` the read needs, and what the read would otherwise
+    /// ask of the live series. `None` when the read cannot run from a copy: `FILTER_BY_TS`
+    /// reads the series itself, and its list is short enough to read on the main thread.
+    pub(super) fn copy(
+        ctx: &Context,
+        series: &TimeSeries,
+        options: &RangeOptions,
+        (start, end): (Timestamp, Timestamp),
+    ) -> Option<Self> {
+        if options.timestamp_filter.is_some() {
+            return None;
+        }
+        // A COUNT over unfiltered samples reads only the oldest `count` of them.
+        let keep = match options.count {
+            Some(count) if options.aggregation.is_none() && options.value_filter.is_none() => {
+                SnapshotKeep::Oldest(count)
+            }
+            _ => SnapshotKeep::All,
+        };
+        Some(Self {
+            snapshot: series.snapshot_range_keeping(start, end, keep),
+            latest: get_range_latest_sample(ctx, series, options),
+            empty_fill: range_empty_fill_bounds(series, options, false, false),
+        })
+    }
+
+    /// [`read_input`] over the copy.
+    pub(super) fn read(
+        &self,
+        options: &RangeOptions,
+        expected: usize,
+        limit: usize,
+    ) -> ValkeyResult<Vec<Sample>> {
+        if is_raw_read(options) {
+            return capped(self.snapshot.read_range().map_err(cannot_read)?, limit);
+        }
+        let iter = create_range_iterator_from_snapshot(
+            &self.snapshot,
+            options,
+            self.latest,
+            false,
+            self.empty_fill,
+        );
+        collect_capped(iter, expected, limit)
+    }
+}
+
+fn cannot_read(err: impl std::fmt::Display) -> ValkeyError {
+    ValkeyError::String(format!(
+        "TSDB: outlier detection: cannot read the range: {err}"
+    ))
+}
+
+fn capped(samples: Vec<Sample>, limit: usize) -> ValkeyResult<Vec<Sample>> {
+    if samples.len() > limit {
+        return Err(over_limit(limit));
+    }
+    Ok(samples)
+}
+
+/// The most a read reserves before it has seen its samples: the bounds behind `expected` can
+/// be far above what a filtered read returns.
+const MAX_PREALLOCATED_SAMPLES: usize = 1 << 16;
+
 /// Collects `iter`, stopping as soon as it yields more than `limit` items.
 fn collect_capped(
     iter: impl Iterator<Item = Sample>,
     expected: usize,
     limit: usize,
 ) -> ValkeyResult<Vec<Sample>> {
-    let mut samples = Vec::with_capacity(expected.min(limit));
+    let mut samples = Vec::with_capacity(expected.min(limit).min(MAX_PREALLOCATED_SAMPLES));
     for sample in iter {
         if samples.len() == limit {
             return Err(over_limit(limit));
@@ -318,6 +387,25 @@ mod tests {
         options.latest = true;
         // Not a compaction destination: LATEST changes nothing.
         assert_eq!(bounds(&options, (90, 100)), (90, 100));
+    }
+
+    /// The lane decodes a raw read from a copy: it must return what the live read would.
+    #[test]
+    fn a_copied_raw_read_returns_what_the_live_read_does() {
+        let series = series();
+        for (start, end) in [
+            (0, 99_000),
+            (2_500, 40_000),
+            (98_000, 200_000),
+            (50_000, 10_000),
+        ] {
+            let copied = series.snapshot_range(start, end).read_range().unwrap();
+            assert_eq!(
+                copied,
+                series.get_range(start, end).unwrap(),
+                "[{start}, {end}]"
+            );
+        }
     }
 
     #[test]

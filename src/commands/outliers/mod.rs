@@ -14,9 +14,10 @@ mod spec;
 use crate::commands::analysis_runner::{reserve_analysis_slot, run_reserved_on_analysis_lane};
 use crate::commands::command_parser::RangeOptionParser;
 use crate::commands::{parse_command_arg_token, parse_timestamp_range};
-use crate::common::Timestamp;
 use crate::common::context::is_blocking_denied;
 use crate::common::replies::ReplyContext;
+use crate::common::threads::Reservation;
+use crate::common::{Sample, Timestamp};
 use crate::config::outliers_max_samples;
 use crate::series::request_types::RangeOptions;
 use crate::series::{TimeSeries, get_timeseries};
@@ -24,8 +25,8 @@ use cost::{INLINE_COST_BUDGET_MICROS, estimated_cost_micros};
 use detect::detect_series;
 use reply::{BucketEcho, reply_with_outliers};
 use source::{
-    FILTER_BY_TS_STOPS, RANGE_TOKENS, check_range_options, input_bounds, over_limit, read_input,
-    tracks_stored_samples,
+    FILTER_BY_TS_STOPS, RANGE_TOKENS, SnapshotInput, check_range_options, input_bounds, over_limit,
+    read_input, tracks_stored_samples,
 };
 use spec::{OutlierSpec, OutlierSpecParser, validate_rcf_budget};
 use valkey_module::{
@@ -90,6 +91,22 @@ pub fn ts_outliers_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     process_request(ctx, key, range, spec.finish())
 }
 
+/// Where a request runs, and what it has read so far.
+enum Routed {
+    /// On the main thread, with the analyzed series read.
+    Inline(Vec<Sample>),
+    /// On the analysis lane, in the place reserved for it.
+    Lane(Reservation, LaneInput),
+}
+
+/// What a request takes to the analysis lane.
+enum LaneInput {
+    /// The analyzed series, read on the main thread.
+    Read(Vec<Sample>),
+    /// A copy of the chunks it is read from, decoded on the lane.
+    Copied(SnapshotInput),
+}
+
 fn process_request(
     ctx: &Context,
     key: ValkeyString,
@@ -97,30 +114,39 @@ fn process_request(
     spec: OutlierSpec,
 ) -> ValkeyResult {
     let buckets = bucket_echo(&range);
+    // `ts-outliers-max-samples` counts the analyzed series, not the samples read for it.
+    let limit = outliers_max_samples();
 
     // Everything that can refuse without the samples runs before the read, which is the expensive
     // part on the main thread: the RCF budget, the sample cap and, for the lane, its queue place.
-    let (samples, lane_slot) = {
+    let (routed, expected) = {
         let series = get_timeseries(ctx, &key, Some(AclPermissions::ACCESS))?;
         let (start, end) = range.date_range.get_series_range(&series, None, false);
         validate_rcf_budget(&spec.options)?;
 
-        // `ts-outliers-max-samples` counts the analyzed series, not the samples read for it.
-        let limit = outliers_max_samples();
-        let leaves_main_thread =
-            |samples| estimated_cost_micros(samples, &spec.options) > INLINE_COST_BUDGET_MICROS;
-        let bounds = |raw| input_bounds(raw, &range, &series, start, end);
+        let tracks_stored = tracks_stored_samples(&range);
+        // The stored samples a read decodes: a COUNT over unfiltered samples stops early.
+        let read = |stored: usize| match range.count {
+            Some(count) if tracks_stored => stored.min(count),
+            _ => stored,
+        };
+        let bounds = |stored| input_bounds(stored, &range, &series, start, end);
+        let leaves_main_thread = |stored, analyzed| {
+            estimated_cost_micros(read(stored), analyzed, &spec.options) > INLINE_COST_BUDGET_MICROS
+        };
 
         // The chunk lengths usually settle both decisions. Counting exactly decodes the chunks at
         // the ends of the range, so it is only for when they cannot, and only for a series whose
         // length follows the stored samples': past filters or buckets, the read itself counts.
-        let (mut at_least, mut at_most) = bounds(series.sample_count_bounds(start, end));
-        if at_most > limit && tracks_stored_samples(&range) {
+        let mut stored = series.sample_count_bounds(start, end);
+        let (mut at_least, mut at_most) = bounds(stored);
+        if at_most > limit && tracks_stored {
             // Stops just past the cap, but the cap is exact: this is the one unbudgeted scan.
             let count = series
                 .count_samples_in_range(start, end, limit + 1, usize::MAX)
                 .unwrap_or(limit + 1);
-            (at_least, at_most) = bounds((count, count));
+            stored = (count, count);
+            (at_least, at_most) = bounds(stored);
             if at_least > limit {
                 return Err(over_limit(limit));
             }
@@ -128,14 +154,14 @@ fn process_request(
 
         // A deny-blocking client (MULTI, a script, an `RM_Call` without the K flag) runs inline
         // whatever the cost: the server asserts on blocking one.
-        let lane_slot = if leaves_main_thread(at_most) && !is_blocking_denied(ctx) {
+        let lane_slot = if leaves_main_thread(stored.1, at_most) && !is_blocking_denied(ctx) {
             match reserve_analysis_slot(ctx, "outlier detection") {
                 Ok(slot) => Some(slot),
                 // Only a full lane is worth a scan, to not refuse a range that would be cheap.
                 Err(_)
-                    if !leaves_main_thread(at_least)
+                    if !leaves_main_thread(stored.0, at_least)
                         && fits_inline_on_busy_lane(&series, start, end, |stored| {
-                            leaves_main_thread(bounds((stored, stored)).1)
+                            leaves_main_thread(stored, bounds((stored, stored)).1)
                         }) =>
                 {
                     None
@@ -146,18 +172,42 @@ fn process_request(
             None
         };
 
-        let samples = read_input(ctx, &series, &range, (start, end), at_most, limit)?;
-        (samples, lane_slot)
+        let window = (start, end);
+        let routed = match lane_slot {
+            None => Routed::Inline(read_input(ctx, &series, &range, window, at_most, limit)?),
+            // Copying the chunks is cheap next to decoding them, so the lane decodes.
+            Some(slot) => match SnapshotInput::copy(ctx, &series, &range, window) {
+                Some(copy) => Routed::Lane(slot, LaneInput::Copied(copy)),
+                None => {
+                    let samples = read_input(ctx, &series, &range, window, at_most, limit)?;
+                    Routed::Lane(slot, LaneInput::Read(samples))
+                }
+            },
+        };
+        (routed, at_most)
     };
 
-    let Some(lane_slot) = lane_slot else {
-        let result = detect_series(&samples, &spec.options)?;
-        let reply_ctx = ReplyContext::new(ctx.ctx);
-        reply_with_outliers(&reply_ctx, result, &samples, &spec, buckets.as_ref());
-        return Ok(ValkeyValue::NoReply);
+    let (lane_slot, input) = match routed {
+        Routed::Inline(samples) => {
+            let result = detect_series(&samples, &spec.options)?;
+            let reply_ctx = ReplyContext::new(ctx.ctx);
+            reply_with_outliers(&reply_ctx, result, &samples, &spec, buckets.as_ref());
+            return Ok(ValkeyValue::NoReply);
+        }
+        Routed::Lane(slot, input) => (slot, input),
     };
 
     run_reserved_on_analysis_lane(ctx, lane_slot, move |thread_ctx| {
+        let samples = match input {
+            LaneInput::Read(samples) => samples,
+            LaneInput::Copied(copy) => match copy.read(&range, expected, limit) {
+                Ok(samples) => samples,
+                Err(err) => {
+                    thread_ctx.reply(Err(err));
+                    return;
+                }
+            },
+        };
         match detect_series(&samples, &spec.options) {
             Err(err) => {
                 thread_ctx.reply(Err(err.into()));

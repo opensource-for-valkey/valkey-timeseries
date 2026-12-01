@@ -1183,6 +1183,33 @@ class TestOutliersLaneFailureStillReplies(ValkeyTimeSeriesTestCaseDebugMode):
         with pytest.raises(ResponseError, match='internal error'):
             client.execute_command('TS.OUTLIERS', key, 1000, 1000 + 99 * 1000, 'METHOD', 'zscore')
 
+    def test_a_long_read_into_few_buckets_leaves_the_main_thread(self):
+        """200,000 samples in a few dozen buckets is a cheap detection after an expensive read:
+        the read alone sends it to the lane, which decodes it from a copy of the chunks."""
+        client = self._client()
+        key = 'test:outliers:placement:bucketed'
+        client.execute_command('TS.CREATE', key)
+        pipe = client.pipeline(transaction=False)
+        for batch in range(200):
+            args = []
+            for i in range(batch * 1000, (batch + 1) * 1000):
+                args += [key, i * 10, math.sin(i * 0.001)]
+            pipe.execute_command('TS.MADD', *args)
+        pipe.execute()
+
+        command = ['TS.OUTLIERS', key, '-', '+', 'AGGREGATION', 'avg', 60000, 'METHOD', 'zscore']
+        expected = client.execute_command('TS.RANGE', key, '-', '+', 'AGGREGATION', 'avg', 60000)
+        full = TSOutliersFullResult.parse(client.execute_command(*command, 'OUTPUT', 'FULL'))
+        assert same_samples(expected, full.samples)
+
+        # A narrow window of the same series stays inline: the armed panic is not consumed.
+        client.execute_command('TS._DEBUG', 'PANIC_NEXT_ANALYSIS_JOB')
+        client.execute_command(
+            'TS.OUTLIERS', key, 0, 99_990, 'AGGREGATION', 'avg', 1000, 'METHOD', 'zscore')
+        # The whole range goes to the lane and consumes it.
+        with pytest.raises(ResponseError, match='internal error'):
+            client.execute_command(*command)
+
     def test_placement_follows_estimated_cost(self):
         client = self._client()
         key = 'test:outliers:placement'
