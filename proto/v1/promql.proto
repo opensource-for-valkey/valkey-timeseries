@@ -219,6 +219,8 @@ enum RollupKind {
   ROLLUP_KIND_MODIFIED_ZSCORE_OVER_TIME = 30;
   ROLLUP_KIND_EWMA_OVER_TIME = 31;
   ROLLUP_KIND_SHARE_GT_OVER_TIME = 32;
+  ROLLUP_KIND_SHARE_LE_OVER_TIME = 33;
+  ROLLUP_KIND_COUNT_GT_OVER_TIME = 34;
 }
 
 /// The range-vector function half of a grid query: `rate(m[5m])`'s `rate` and

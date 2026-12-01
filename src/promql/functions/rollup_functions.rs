@@ -14,8 +14,8 @@ use crate::promql::functions::rate::{RateKind, extrapolated_rate_window};
 use crate::promql::functions::rollups::{
     eval_series, rollup_series_over_grid, rollup_window_value, window_samples,
 };
-use crate::promql::functions::share::rollup_share_gt;
 use crate::promql::functions::state::{rollup_state_count, state_duration_window};
+use crate::promql::functions::threshold::{rollup_count_gt, rollup_share_gt, rollup_share_le};
 use crate::promql::functions::types::FunctionCallContext;
 use crate::promql::functions::types::RollupWindow;
 use crate::promql::functions::utils::{
@@ -112,6 +112,8 @@ rollup_kinds! {
     ModifiedZscoreOverTime,
     EwmaOverTime,
     ShareGtOverTime,
+    ShareLeOverTime,
+    CountGtOverTime,
 }
 
 /// How a rollup reduces one window, mirroring the shapes the local evaluation
@@ -174,7 +176,9 @@ impl RollupKind {
         match self {
             RollupKind::QuantileOverTime => (Some(0.9), None),
             RollupKind::EwmaOverTime => (Some(0.5), None),
-            RollupKind::ShareGtOverTime => (Some(1.0), None),
+            RollupKind::ShareGtOverTime
+            | RollupKind::ShareLeOverTime
+            | RollupKind::CountGtOverTime => (Some(1.0), None),
             RollupKind::StateDurationOverTime => (Some(1.0), Some(60_000)),
             RollupKind::StateCountOverTime => (Some(1.0), None),
             _ => (None, None),
@@ -219,7 +223,11 @@ impl RollupKind {
         }
         // A NaN threshold answers 0 locally; keeping it local also keeps a NaN
         // out of the grid request and its preload key.
-        if self == RollupKind::ShareGtOverTime && param.is_none_or(f64::is_nan) {
+        let takes_threshold = matches!(
+            self,
+            RollupKind::ShareGtOverTime | RollupKind::ShareLeOverTime | RollupKind::CountGtOverTime
+        );
+        if takes_threshold && param.is_none_or(f64::is_nan) {
             return Err(format!("{self:?} needs a threshold that is not NaN"));
         }
         Ok(())
@@ -273,6 +281,8 @@ impl RollupKind {
             RollupKind::ModifiedZscoreOverTime => RollupImpl::Windowed(rollup_modified_zscore),
             RollupKind::EwmaOverTime => RollupImpl::Windowed(rollup_ewma),
             RollupKind::ShareGtOverTime => RollupImpl::Windowed(rollup_share_gt),
+            RollupKind::ShareLeOverTime => RollupImpl::Windowed(rollup_share_le),
+            RollupKind::CountGtOverTime => RollupImpl::Windowed(rollup_count_gt),
         }
     }
 
@@ -1018,14 +1028,22 @@ mod tests {
     /// Any threshold but NaN is shipped; a NaN one stays local, where it
     /// answers 0. A shard refuses one outright.
     #[test]
-    fn share_gt_params_need_a_threshold() {
-        let kind = RollupKind::ShareGtOverTime;
-        for gt in [0.0, -1.5, 1e9, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(kind.check_params(Some(gt), None).is_ok(), "{gt}");
+    fn threshold_params_need_a_threshold() {
+        for kind in [
+            RollupKind::ShareGtOverTime,
+            RollupKind::ShareLeOverTime,
+            RollupKind::CountGtOverTime,
+        ] {
+            for gt in [0.0, -1.5, 1e9, f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(kind.check_params(Some(gt), None).is_ok(), "{kind:?} {gt}");
+            }
+            for gt in [None, Some(f64::NAN)] {
+                assert!(kind.check_params(gt, None).is_err(), "{kind:?} {gt:?}");
+            }
+            assert!(
+                kind.check_params(Some(0.0), Some(60_000)).is_err(),
+                "{kind:?}"
+            );
         }
-        for gt in [None, Some(f64::NAN)] {
-            assert!(kind.check_params(gt, None).is_err(), "{gt:?}");
-        }
-        assert!(kind.check_params(Some(0.0), Some(60_000)).is_err());
     }
 }

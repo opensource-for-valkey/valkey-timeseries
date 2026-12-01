@@ -31,7 +31,6 @@ use crate::promql::functions::rollup_functions::{
     TsOfLastOverTimeFunction, TsOfMaxOverTimeFunction, TsOfMinOverTimeFunction,
     ZscoreOverTimeFunction,
 };
-use crate::promql::functions::share::ShareGtOverTimeFunction;
 use crate::promql::functions::sort::{
     SortByLabelDescFunction, SortByLabelFunction, SortDescFunction, SortFunction,
 };
@@ -40,6 +39,9 @@ use crate::promql::functions::special_functions::{
     VectorFunction,
 };
 use crate::promql::functions::state::{StateCountOverTimeFunction, StateDurationOverTimeFunction};
+use crate::promql::functions::threshold::{
+    CountGtOverTimeFunction, ShareGtOverTimeFunction, ShareLeOverTimeFunction,
+};
 use crate::promql::functions::time_to_threshold::TimeToThresholdFunction;
 use crate::promql::functions::zscore::{ModifiedZscoreFunction, ZscoreFunction};
 use std::fmt::Display;
@@ -275,6 +277,11 @@ macro_rules! promql_function_list {
                 "correlation_over_time",
                 CorrelationOverTimeFunction
             ),
+            (
+                CountGtOverTime,
+                "count_gt_over_time",
+                CountGtOverTimeFunction
+            ),
             (CountOverTime, "count_over_time", CountOverTimeFunction),
             (Delta, "delta", DeltaFunction),
             (Deriv, "deriv", DerivFunction),
@@ -317,6 +324,11 @@ macro_rules! promql_function_list {
                 ShareGtOverTime,
                 "share_gt_over_time",
                 ShareGtOverTimeFunction
+            ),
+            (
+                ShareLeOverTime,
+                "share_le_over_time",
+                ShareLeOverTimeFunction
             ),
             (
                 StateCountOverTime,

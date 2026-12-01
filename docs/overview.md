@@ -340,7 +340,7 @@ from the response rather than carrying a NaN, because NaN is a legitimate rolled
 
 Pushed down: the `*_over_time` family (`sum`, `count`, `avg`, `min`, `max`, `range`, `stddev`, `stdvar`, `mad`,
 `present`, `first`, `last`, `quantile`), `ts_of_{first,last,min,max}_over_time`, `rate`, `increase`, `delta`, `irate`, `idelta`,
-`deriv`, `resets`, `changes`, `integral`, `zscore_over_time`, `modified_zscore_over_time`, `ewma_over_time` (its `alpha` travels as the grid's parameter; one outside `(0, 1]` stays on the coordinator, which answers `NaN`), `share_gt_over_time` (its `gt` travels as the grid's parameter; a `NaN` one stays on the coordinator, which answers `0`), `state_count_over_time` and `state_duration_over_time` (its `unit` travels resolved to milliseconds; a call
+`deriv`, `resets`, `changes`, `integral`, `zscore_over_time`, `modified_zscore_over_time`, `ewma_over_time` (its `alpha` travels as the grid's parameter; one outside `(0, 1]` stays on the coordinator, which answers `NaN`), `share_gt_over_time`, `share_le_over_time` and `count_gt_over_time` (the threshold travels as the grid's parameter; a `NaN` one stays on the coordinator, which answers `0`), `state_count_over_time` and `state_duration_over_time` (its `unit` travels resolved to milliseconds; a call
 whose state or unit the function would reject stays on the coordinator, which reports the error). Four are evaluated coordinator-side by construction: `absent_over_time` (its answer
 depends on absence across the whole cluster, which no shard can observe), `predict_linear` and the experimental `time_to_threshold` (both relative to
 the query's evaluation timestamp, which `@`/`offset` divorce from the window end a shard is told), and

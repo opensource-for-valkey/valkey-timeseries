@@ -1017,6 +1017,8 @@ pub enum RollupKind {
     ModifiedZscoreOverTime = 30,
     EwmaOverTime = 31,
     ShareGtOverTime = 32,
+    ShareLeOverTime = 33,
+    CountGtOverTime = 34,
 }
 impl RollupKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1058,6 +1060,8 @@ impl RollupKind {
             Self::ModifiedZscoreOverTime => "ROLLUP_KIND_MODIFIED_ZSCORE_OVER_TIME",
             Self::EwmaOverTime => "ROLLUP_KIND_EWMA_OVER_TIME",
             Self::ShareGtOverTime => "ROLLUP_KIND_SHARE_GT_OVER_TIME",
+            Self::ShareLeOverTime => "ROLLUP_KIND_SHARE_LE_OVER_TIME",
+            Self::CountGtOverTime => "ROLLUP_KIND_COUNT_GT_OVER_TIME",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1096,6 +1100,8 @@ impl RollupKind {
             "ROLLUP_KIND_MODIFIED_ZSCORE_OVER_TIME" => Some(Self::ModifiedZscoreOverTime),
             "ROLLUP_KIND_EWMA_OVER_TIME" => Some(Self::EwmaOverTime),
             "ROLLUP_KIND_SHARE_GT_OVER_TIME" => Some(Self::ShareGtOverTime),
+            "ROLLUP_KIND_SHARE_LE_OVER_TIME" => Some(Self::ShareLeOverTime),
+            "ROLLUP_KIND_COUNT_GT_OVER_TIME" => Some(Self::CountGtOverTime),
             _ => None,
         }
     }
