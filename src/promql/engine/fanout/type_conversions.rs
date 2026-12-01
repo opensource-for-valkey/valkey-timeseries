@@ -400,6 +400,7 @@ wire_enum_map! {
     ZscoreOverTime => ZscoreOverTime,
     ModifiedZscoreOverTime => ModifiedZscoreOverTime,
     EwmaOverTime => EwmaOverTime,
+    ShareGtOverTime => ShareGtOverTime,
 }
 
 impl From<&LabelModifier> for ProtoAggregationGrouping {
