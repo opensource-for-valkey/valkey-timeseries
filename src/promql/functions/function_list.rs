@@ -31,6 +31,7 @@ use crate::promql::functions::rollup_functions::{
     TsOfLastOverTimeFunction, TsOfMaxOverTimeFunction, TsOfMinOverTimeFunction,
     ZscoreOverTimeFunction,
 };
+use crate::promql::functions::share::ShareGtOverTimeFunction;
 use crate::promql::functions::sort::{
     SortByLabelDescFunction, SortByLabelFunction, SortDescFunction, SortFunction,
 };
@@ -312,6 +313,11 @@ macro_rules! promql_function_list {
             (Rate, "rate", RateFunction),
             (Increase, "increase", IncreaseFunction),
             (Resets, "resets", ResetsFunction),
+            (
+                ShareGtOverTime,
+                "share_gt_over_time",
+                ShareGtOverTimeFunction
+            ),
             (
                 StateCountOverTime,
                 "state_count_over_time",

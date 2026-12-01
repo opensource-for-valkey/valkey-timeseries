@@ -1,0 +1,90 @@
+# share_gt_over_time(v range-vector, gt scalar)
+# From VictoriaMetrics' MetricsQL: the share, in [0, 1], of each series' samples in the
+# window that are greater than gt. The comparison is strict. A NaN sample counts towards
+# the window's samples but is never greater than gt; a NaN gt answers 0.
+# Experimental: the promqltest harness enables experimental functions.
+
+# Availability: ten scrapes of `up`, two of them down.
+load 10s
+	up{job="api"} 1 1 0 1 0 1 1 1 1 1
+
+eval instant at 90s share_gt_over_time(up[100s], 0)
+	{job="api"} 0.8
+
+# The window decides which samples count: [50s] at 90s holds the last five, all up.
+eval instant at 90s share_gt_over_time(up[50s], 0)
+	{job="api"} 1
+
+# A range query reduces each step's window on its own.
+# 30s: 1,1,0,1 -> 0.75; 40s: 1,0,1,0 -> 0.5; 50s: 0,1,0,1 -> 0.5.
+eval range from 30s to 50s step 10s share_gt_over_time(up[40s], 0)
+	{job="api"} 0.75 0.5 0.5
+
+# As a percentage, the usual SLI form.
+eval instant at 90s share_gt_over_time(up[100s], 0) * 100
+	{job="api"} 80
+
+# The comparison is strict: a sample equal to gt does not count.
+clear
+load 10s
+	metric 5 10 15 20
+
+eval instant at 30s share_gt_over_time(metric[40s], 10)
+	{} 0.5
+
+eval instant at 30s share_gt_over_time(metric[40s], 20)
+	{} 0
+
+eval instant at 30s share_gt_over_time(metric[40s], 4)
+	{} 1
+
+eval instant at 30s share_gt_over_time(metric[40s], -1)
+	{} 1
+
+eval instant at 30s share_gt_over_time(metric[40s], Inf)
+	{} 0
+
+eval instant at 30s share_gt_over_time(metric[40s], -Inf)
+	{} 1
+
+# A non-literal gt is evaluated at each step.
+eval instant at 30s share_gt_over_time(metric[40s], scalar(vector(10)))
+	{} 0.5
+
+# Nothing is greater than NaN.
+eval instant at 30s share_gt_over_time(metric[40s], NaN)
+	{} 0
+
+# An empty window answers nothing, whatever gt is.
+eval instant at 200s share_gt_over_time(metric[40s], 0)
+
+# A NaN sample is one of the window's samples, but never greater than gt.
+clear
+load 10s
+	metric{s="nan_mid"} 1 NaN 3 5
+	metric{s="all_nan"} NaN NaN NaN NaN
+
+eval instant at 30s share_gt_over_time(metric[40s], 2)
+	{s="nan_mid"} 0.5
+	{s="all_nan"} 0
+
+# Labels are kept, __name__ is dropped, and each series is measured on its own.
+clear
+load 10s
+	latency_seconds{path="/a"} 0.1 0.2 0.9 0.3
+	latency_seconds{path="/b"} 0.6 0.7 0.8 0.9
+
+eval instant at 30s share_gt_over_time(latency_seconds[40s], 0.5)
+	{path="/a"} 0.25
+	{path="/b"} 1
+
+# Over a subquery: the share of steps where the per-second rate exceeded 1.
+clear
+load 10s
+	requests_total 0 5 10 15 20 40 60 80 100
+
+eval instant at 80s share_gt_over_time(rate(requests_total[20s])[40s:10s], 1)
+	{} 1
+
+eval instant at 80s share_gt_over_time(rate(requests_total[20s])[80s:10s], 1)
+	{} 0.5

@@ -153,8 +153,8 @@ The evaluator supports scalar, instant-vector, and range-vector expressions, inc
   `first_over_time`, `last_over_time`, `max_over_time`, `min_over_time`,
   `present_over_time`, `quantile_over_time`, `stddev_over_time`, `stdvar_over_time`,
   `sum_over_time`, `integral`, `correlation_over_time`, `time_to_threshold`,
-  `zscore_over_time`, `modified_zscore_over_time` and `ewma_over_time` (experimental), and
-  timestamp-of-extrema functions.
+  `zscore_over_time`, `modified_zscore_over_time` and `ewma_over_time` (experimental),
+  `share_gt_over_time` (experimental, from MetricsQL), and timestamp-of-extrema functions.
 - Math and date functions, including trigonometric, logarithmic, rounding, clamping,
   calendar, `time()`, and `timestamp()` functions.
 - Label and ordering helpers: `label_join`, `label_replace`, `sort`, `sort_desc`,
@@ -430,6 +430,27 @@ range_over_time(temperature_celsius[1h])
 
 # Series whose value moved by more than 10 in the last 5 minutes.
 range_over_time(queue_depth[5m]) > 10
+```
+
+**`share_gt_over_time(v range-vector, gt scalar)`** — the share, from `0` to `1`, of each
+series' samples in the window that are greater than `gt`, from VictoriaMetrics' MetricsQL.
+It suits SLIs: `share_gt_over_time(up[24h], 0)` is the fraction of the last day each target
+was up.
+
+- The comparison is strict: a sample equal to `gt` does not count.
+- A `NaN` sample counts towards the window's samples but is never greater than `gt`. A
+  `NaN` `gt` answers `0` for every series with samples.
+- A window with no samples gives no result, so "no data" stays distinct from `0`.
+- `gt` may be any scalar expression, evaluated at each step.
+- The result drops `__name__`. MetricsQL's `keep_metric_names` modifier is not supported.
+- In cluster mode it is pushed down to the shards when `gt` is a literal.
+
+```
+# Availability of each target over the last day, as a percentage.
+share_gt_over_time(up[24h], 0) * 100
+
+# Paths that answered in over 500 ms for more than 5% of the last hour's samples.
+share_gt_over_time(http_request_duration_seconds[1h], 0.5) > 0.05
 ```
 
 ### Classic histogram functions

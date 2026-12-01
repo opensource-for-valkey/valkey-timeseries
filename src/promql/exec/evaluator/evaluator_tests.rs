@@ -4231,6 +4231,7 @@ mod tests {
             "zscore_over_time(metric[1m])",
             "modified_zscore_over_time(metric[1m])",
             "ewma_over_time(metric[1m], 0.5)",
+            "share_gt_over_time(metric[1m], 12)",
             "state_duration_over_time(metric[1m], 12)",
             "state_duration_over_time(metric[1m], 12, \"1m\")",
             "state_count_over_time(metric[1m], 12)",
@@ -4268,7 +4269,7 @@ mod tests {
     }
 
     /// The state functions, `range_over_time`, `integral`,
-    /// `time_to_threshold`, `ewma_over_time` and the z-score functions are registered as
+    /// `time_to_threshold`, `ewma_over_time`, `share_gt_over_time` and the z-score functions are registered as
     /// experimental, so they must be refused unless the request enables
     /// experimental functions.
     #[test]
@@ -4290,6 +4291,7 @@ mod tests {
             ("modified_zscore", "metric"),
             ("modified_zscore_over_time", "metric[1m]"),
             ("ewma_over_time", "metric[1m], 0.5"),
+            ("share_gt_over_time", "metric[1m], 0"),
         ] {
             let err = parse_and_evaluate(
                 &evaluator,
@@ -5023,6 +5025,8 @@ mod tests {
             }
             RollupKind::StateCountOverTime => format!("state_count_over_time({selector}, 8)"),
             RollupKind::EwmaOverTime => format!("ewma_over_time({selector}, 0.3)"),
+            // 8 splits the gappy dataset: equal samples sit on the threshold.
+            RollupKind::ShareGtOverTime => format!("share_gt_over_time({selector}, 8)"),
             other => format!("{}({selector})", other.function_name()),
         }
     }

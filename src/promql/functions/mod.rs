@@ -17,6 +17,7 @@ mod range_vector_functions;
 mod rate;
 mod rollup_functions;
 mod rollups;
+mod share;
 mod sort;
 mod special_functions;
 mod state;
@@ -57,6 +58,7 @@ pub(crate) fn register_parser_functions() -> Result<(), String> {
             functions.push(correlation::parser_function());
             functions.push(time_to_threshold::parser_function());
             functions.push(ewma::parser_function());
+            functions.push(share::gt_parser_function());
             functions.extend(zscore::parser_functions());
             promql_parser::parser::register_extra_functions(functions)
         })
