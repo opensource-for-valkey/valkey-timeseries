@@ -90,6 +90,11 @@ impl<'a> ReplyContext<'a> {
         raw::reply_with_double(self.raw_ctx, value)
     }
 
+    /// Reply with a boolean value.
+    pub fn reply_with_bool(&self, value: bool) -> Status {
+        raw::reply_with_bool(self.raw_ctx, value.into())
+    }
+
     /// Reply with an error string.
     pub fn reply_error_string(&self, s: &str) -> Status {
         reply_error_string(self.raw_ctx, s)

@@ -1,26 +1,39 @@
 //! The `SIMPLE`, `FULL` and `CLEANED` replies for one series.
 
 use super::spec::{OutlierSpec, OutputFormat};
+use crate::aggregators::BucketTimestamp;
 use crate::analysis::outliers::{
     Anomaly, AnomalyDetectionMethodOptions, AnomalyDirection, AnomalyOptions, AnomalyResult,
     EWMA_DEFAULT_ALPHA, MethodInfo, RCF_DEFAULT_NUM_TREES, RCF_DEFAULT_SAMPLE_SIZE, RCFThreshold,
 };
 use crate::analysis::seasonality::Seasonality;
-use crate::common::Sample;
 use crate::common::hash::{IntMap, IntSet};
 use crate::common::replies::{ReplyContext, reply_with_counted_array, reply_with_sample};
+use crate::common::{Sample, Timestamp};
+
+/// How the analyzed series was bucketed, which `FULL` echoes as `aggregation`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BucketEcho {
+    pub aggregator: &'static str,
+    pub bucket_duration: u64,
+    pub bucket_timestamp: BucketTimestamp,
+    pub empty: bool,
+    /// The epoch the buckets are aligned to.
+    pub align: Timestamp,
+}
 
 /// Writes the reply `spec` asks for: `result` is detection over `samples`, and its indexes are
-/// positions in `samples`.
+/// positions in `samples`. `buckets` describes how `samples` were bucketed, if they were.
 pub(crate) fn reply_with_outliers(
     ctx: &ReplyContext,
     result: AnomalyResult,
     samples: &[Sample],
     spec: &OutlierSpec,
+    buckets: Option<&BucketEcho>,
 ) {
     match spec.output {
         OutputFormat::Full => {
-            reply_output_full(ctx, result, samples, spec.direction, &spec.options)
+            reply_output_full(ctx, result, samples, spec.direction, &spec.options, buckets)
         }
         OutputFormat::Simple => reply_with_anomalies(ctx, &result, samples, spec.direction),
         OutputFormat::Cleaned => {
@@ -81,12 +94,16 @@ fn reply_output_full(
     samples: &[Sample],
     direction: AnomalyDirection,
     options: &AnomalyOptions,
+    buckets: Option<&BucketEcho>,
 ) {
     let mut map_len = 4; // method, direction, samples, parameters
     if result.method_info.is_some() {
         map_len += 1;
     }
     if options.seasonality.is_some() {
+        map_len += 1;
+    }
+    if buckets.is_some() {
         map_len += 1;
     }
 
@@ -132,6 +149,11 @@ fn reply_output_full(
         }
     }
 
+    if let Some(buckets) = buckets {
+        ctx.reply_with_string("aggregation");
+        reply_with_buckets(ctx, buckets);
+    }
+
     // Add method-specific info if available
     if let Some(method_info) = result.method_info {
         ctx.reply_with_string("method_info");
@@ -171,6 +193,24 @@ fn reply_output_full(
             }
         }
     }
+}
+
+fn reply_with_buckets(ctx: &ReplyContext, buckets: &BucketEcho) {
+    ctx.reply_with_map(5);
+    ctx.reply_with_string("aggregator");
+    ctx.reply_with_string(buckets.aggregator);
+    ctx.reply_with_string("bucket_duration");
+    ctx.reply_with_integer(buckets.bucket_duration as i64);
+    ctx.reply_with_string("bucket_timestamp");
+    ctx.reply_with_string(match buckets.bucket_timestamp {
+        BucketTimestamp::Start => "start",
+        BucketTimestamp::Mid => "mid",
+        BucketTimestamp::End => "end",
+    });
+    ctx.reply_with_string("empty");
+    ctx.reply_with_bool(buckets.empty);
+    ctx.reply_with_string("align");
+    ctx.reply_with_integer(buckets.align);
 }
 
 fn reply_with_samples(ctx: &ReplyContext, samples: &[Sample]) {

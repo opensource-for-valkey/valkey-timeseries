@@ -1197,3 +1197,175 @@ class TestOutliersLaneFailureStillReplies(ValkeyTimeSeriesTestCaseDebugMode):
             client.execute_command('TS.OUTLIERS', key, '-', '+', 'METHOD', 'zscore', 'SEASONALITY', 24, 168)
         wait_for_true(lambda: self.server.verify_string_in_logfile(
             'job panicked: TS._DEBUG PANIC_NEXT_ANALYSIS_JOB'))
+
+
+RANGE_START = 1_000_000
+
+
+def same_samples(range_reply, full_samples):
+    """Whether TS.OUTLIERS FULL analyzed exactly the samples TS.RANGE returned."""
+    if len(range_reply) != len(full_samples):
+        return False
+    for (ts, value), sample in zip(range_reply, full_samples):
+        expected = float(value)
+        if int(ts) != sample.timestamp:
+            return False
+        if math.isnan(expected) != math.isnan(sample.value):
+            return False
+        if not math.isnan(expected) and expected != sample.value:
+            return False
+    return True
+
+
+class TestOutliersRangeOptions(ValkeyTimeSeriesTestCaseBase):
+    """TS.OUTLIERS analyzes exactly what TS.RANGE returns for the same range and options."""
+
+    START = RANGE_START
+
+    def create_irregular_series(self, key):
+        """300 one-second samples with a 50-second gap and two spikes."""
+        pipe = self.client.pipeline(transaction=False)
+        for i in range(300):
+            if 100 <= i < 150:
+                continue
+            value = 25.0 if i in (60, 220) else math.sin(i * 0.1)
+            pipe.execute_command('TS.ADD', key, self.START + i * 1000, value)
+        pipe.execute()
+
+    RANGE_OPTION_SETS = [
+        ['AGGREGATION', 'avg', 10000],
+        ['AGGREGATION', 'sum', 10000, 'EMPTY'],
+        ['ALIGN', 'start', 'AGGREGATION', 'max', 7000, 'BUCKETTIMESTAMP', 'mid'],
+        ['AGGREGATION', 'avg', 5000, 'EMPTY'],
+        ['FILTER_BY_VALUE', -0.5, 0.5],
+        ['FILTER_BY_TS'] + [RANGE_START + i * 1000 for i in range(0, 300, 7)],
+        ['COUNT', 50],
+        ['AGGREGATION', 'count', 5000, 'EMPTY', 'COUNT', 30],
+        ['FILTER_BY_VALUE', -0.9, 0.9, 'AGGREGATION', 'min', 15000],
+    ]
+
+    @pytest.mark.parametrize('method', [['METHOD', 'zscore'], ['METHOD', 'rcf']])
+    def test_analyzes_what_ts_range_returns(self, method):
+        """zscore runs these inline and rcf on the analysis lane: both see the TS.RANGE reply."""
+        key = 'test:outliers:range:contract'
+        self.create_irregular_series(key)
+        frm, to = self.START, self.START + 299 * 1000
+        for options in self.RANGE_OPTION_SETS:
+            expected = self.client.execute_command('TS.RANGE', key, frm, to, *options)
+            full = TSOutliersFullResult.parse(self.client.execute_command(
+                'TS.OUTLIERS', key, frm, to, *options, *method, 'OUTPUT', 'FULL'))
+            assert same_samples(expected, full.samples), options
+
+    def test_inline_inside_multi_matches(self):
+        key = 'test:outliers:range:multi'
+        self.create_irregular_series(key)
+        command = ['TS.OUTLIERS', key, '-', '+', 'AGGREGATION', 'avg', 5000, 'EMPTY',
+                   'METHOD', 'rcf', 'OUTPUT', 'FULL']
+        expected = self.client.execute_command(*command)
+        tx = self.client.pipeline(transaction=True)
+        tx.execute_command(*command)
+        [in_multi] = tx.execute()
+        assert in_multi == expected
+
+    def test_latest_includes_the_open_bucket(self):
+        src, dest = 'test:outliers:range:src', 'test:outliers:range:dest'
+        self.client.execute_command('TS.CREATE', src)
+        self.client.execute_command('TS.CREATE', dest)
+        self.client.execute_command('TS.CREATERULE', src, dest, 'AGGREGATION', 'avg', 10000)
+        for i in range(105):
+            self.client.execute_command('TS.ADD', src, self.START + i * 1000, i % 7)
+        expected = self.client.execute_command('TS.RANGE', dest, '-', '+', 'LATEST')
+        without = self.client.execute_command('TS.RANGE', dest, '-', '+')
+        assert len(expected) == len(without) + 1
+        full = TSOutliersFullResult.parse(self.client.execute_command(
+            'TS.OUTLIERS', dest, '-', '+', 'LATEST', 'OUTPUT', 'FULL'))
+        assert same_samples(expected, full.samples)
+
+    def test_options_may_come_in_any_order(self):
+        key = 'test:outliers:range:order'
+        self.create_irregular_series(key)
+        # Method options end at a range option, and FILTER_BY_TS ends at an outlier clause.
+        full = TSOutliersFullResult.parse(self.client.execute_command(
+            'TS.OUTLIERS', key, '-', '+', 'METHOD', 'esd', 'ALPHA', 0.01, 'COUNT', 40,
+            'OUTPUT', 'FULL'))
+        assert len(full.samples) == 40
+        assert float(full.parameters['alpha']) == 0.01
+        timestamps = [self.START + i * 1000 for i in range(10)]
+        full = TSOutliersFullResult.parse(self.client.execute_command(
+            'TS.OUTLIERS', key, '-', '+', 'FILTER_BY_TS', *timestamps, 'METHOD', 'zscore',
+            'OUTPUT', 'FULL'))
+        assert [s.timestamp for s in full.samples] == timestamps
+
+    def test_a_gap_in_counts_is_a_dip(self):
+        """`count` buckets with EMPTY report a gap as zeros, which detection sees."""
+        key = 'test:outliers:range:gap'
+        pipe = self.client.pipeline(transaction=False)
+        for i in range(200):
+            if not 100 <= i < 120:
+                pipe.execute_command('TS.ADD', key, self.START + i * 1000, 1.0)
+        pipe.execute()
+        outliers = convert_anomaly_entries(self.client.execute_command(
+            'TS.OUTLIERS', key, '-', '+', 'AGGREGATION', 'count', 5000, 'EMPTY', 'METHOD', 'iqr'))
+        gap = [self.START + i * 1000 for i in range(100, 120, 5)]
+        assert [entry.timestamp for entry in outliers] == gap
+        assert all(entry.value == 0.0 and entry.signal == -1 for entry in outliers)
+
+    def test_multiple_aggregators_are_refused(self):
+        key = 'test:outliers:range:multi-agg'
+        self.create_irregular_series(key)
+        with pytest.raises(ResponseError, match='single aggregator'):
+            self.client.execute_command('TS.OUTLIERS', key, '-', '+', 'AGGREGATION', 'avg,max', 10000)
+
+    def test_misplaced_options_are_refused(self):
+        key = 'test:outliers:range:misplaced'
+        self.create_irregular_series(key)
+        with pytest.raises(ResponseError, match='unknown option OUTLIERS EMPTY'):
+            self.client.execute_command(
+                'TS.OUTLIERS', key, '-', '+', 'AGGREGATION', 'avg', 1000, 'METHOD', 'iqr', 'EMPTY')
+        with pytest.raises(ResponseError):
+            self.client.execute_command('TS.OUTLIERS', key, '-', '+', 'COUNT', 0)
+
+    def test_the_cap_counts_the_analyzed_series(self):
+        """Buckets are what is analyzed: 6,000 samples in 60 s buckets fit a cap of 1,000,
+        while one-millisecond EMPTY buckets over the same data do not."""
+        key = 'test:outliers:range:cap'
+        create_background_sized_series(self.client, key)
+        self.client.execute_command('CONFIG', 'SET', MAX_SAMPLES_CONFIG, 1000)
+        try:
+            with pytest.raises(ResponseError, match='holds more than the limit of 1000 samples'):
+                self.client.execute_command('TS.OUTLIERS', key, '-', '+')
+            assert self.client.execute_command(
+                'TS.OUTLIERS', key, '-', '+', 'AGGREGATION', 'avg', 60000) is not None
+            with pytest.raises(ResponseError, match='holds more than the limit of 1000 samples'):
+                self.client.execute_command(
+                    'TS.OUTLIERS', key, '-', '+', 'AGGREGATION', 'count', 1, 'EMPTY')
+            # COUNT keeps an over-long raw range under the cap.
+            assert self.client.execute_command(
+                'TS.OUTLIERS', key, '-', '+', 'COUNT', 1000) is not None
+        finally:
+            self.client.execute_command('CONFIG', 'SET', MAX_SAMPLES_CONFIG, 1000000)
+
+    def test_full_reply_echoes_the_bucketing(self):
+        key = 'test:outliers:range:echo'
+        self.create_irregular_series(key)
+        frm = self.START + 3000
+
+        def as_dict(reply):
+            if isinstance(reply, dict):
+                return {k.decode() if isinstance(k, bytes) else k: v for k, v in reply.items()}
+            return {(k.decode() if isinstance(k, bytes) else k): v
+                    for k, v in zip(reply[::2], reply[1::2])}
+
+        full = as_dict(self.client.execute_command(
+            'TS.OUTLIERS', key, frm, '+', 'ALIGN', 'start', 'AGGREGATION', 'max', 7000,
+            'BUCKETTIMESTAMP', 'mid', 'EMPTY', 'OUTPUT', 'FULL'))
+        echo = {k: (v.decode() if isinstance(v, bytes) else v)
+                for k, v in as_dict(full['aggregation']).items()}
+        assert echo['aggregator'] == 'max'
+        assert echo['bucket_duration'] == 7000
+        assert echo['bucket_timestamp'] == 'mid'
+        assert echo['empty'] in (1, True)
+        assert echo['align'] == frm
+
+        raw = as_dict(self.client.execute_command('TS.OUTLIERS', key, '-', '+', 'OUTPUT', 'FULL'))
+        assert 'aggregation' not in raw

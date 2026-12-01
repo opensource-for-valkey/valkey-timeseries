@@ -1,0 +1,330 @@
+//! The series `TS.OUTLIERS` analyzes: exactly what `TS.RANGE` returns for the same key, range
+//! and options, oldest first.
+
+use crate::commands::CommandArgToken;
+use crate::commands::command_parser::RANGE_OPTION_TOKENS;
+use crate::common::{Sample, Timestamp};
+use crate::iterators::{TimeSeriesRangeIterator, get_range_latest_sample};
+use crate::series::TimeSeries;
+use crate::series::request_types::RangeOptions;
+use valkey_module::{Context, ValkeyError, ValkeyResult};
+
+/// The tokens that start an outlier clause.
+const SPEC_TOKENS: [CommandArgToken; 4] = [
+    CommandArgToken::Method,
+    CommandArgToken::Output,
+    CommandArgToken::Direction,
+    CommandArgToken::Seasonality,
+];
+
+const fn concat<const A: usize, const B: usize, const N: usize>(
+    a: [CommandArgToken; A],
+    b: [CommandArgToken; B],
+) -> [CommandArgToken; N] {
+    assert!(A + B == N);
+    let mut out = [CommandArgToken::Invalid; N];
+    let mut i = 0;
+    while i < A {
+        out[i] = a[i];
+        i += 1;
+    }
+    while i < N {
+        out[i] = b[i - A];
+        i += 1;
+    }
+    out
+}
+
+/// Where a `FILTER_BY_TS` list ends: at any range option or outlier clause.
+pub(super) static FILTER_BY_TS_STOPS: [CommandArgToken; 11] =
+    concat(RANGE_OPTION_TOKENS, SPEC_TOKENS);
+
+/// The range tokens a method's options end at. `EMPTY` is included although it only follows
+/// `AGGREGATION`, so a misplaced one gets the range parser's error rather than the method's.
+pub(super) static RANGE_TOKENS: [CommandArgToken; 8] =
+    concat(RANGE_OPTION_TOKENS, [CommandArgToken::Empty]);
+
+/// Refuses the range options detection has no single series for.
+pub(super) fn check_range_options(options: &RangeOptions) -> ValkeyResult<()> {
+    if options.aggregation.as_ref().is_some_and(|a| a.is_multi()) {
+        return Err(ValkeyError::Str(
+            "TSDB: TS.OUTLIERS takes a single aggregator",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the analyzed series is the stored samples of the range, unchanged: no option
+/// filters, aggregates, truncates or extends them.
+pub(super) fn is_raw_read(options: &RangeOptions) -> bool {
+    options.aggregation.is_none()
+        && options.value_filter.is_none()
+        && options.timestamp_filter.is_none()
+        && options.count.is_none()
+        && !options.latest
+}
+
+/// Whether the analyzed series is at least as long as the stored samples it is read from
+/// (up to `COUNT`), so counting those can refuse it: nothing filters or buckets them.
+pub(super) fn tracks_stored_samples(options: &RangeOptions) -> bool {
+    options.aggregation.is_none()
+        && options.value_filter.is_none()
+        && options.timestamp_filter.is_none()
+}
+
+/// Bounds on the length of the analyzed series, given bounds on the stored samples in
+/// `[start, end]` (the range clamped to the series). Decodes nothing.
+pub(super) fn input_bounds(
+    raw: (usize, usize),
+    options: &RangeOptions,
+    series: &TimeSeries,
+    start: Timestamp,
+    end: Timestamp,
+) -> (usize, usize) {
+    let (raw_lo, mut hi) = raw;
+    let filtered = options.value_filter.is_some() || options.timestamp_filter.is_some();
+    let mut lo = if filtered { 0 } else { raw_lo };
+
+    if let Some(filter) = &options.timestamp_filter {
+        hi = hi.min(filter.len());
+    }
+    if let Some(aggregation) = &options.aggregation {
+        let buckets = bucket_bound(series, start, end, aggregation.bucket_duration);
+        hi = if aggregation.report_empty {
+            buckets
+        } else {
+            hi.min(buckets)
+        };
+        // Every stored sample that passes falls in some bucket.
+        lo = lo.min(1);
+    }
+    if options.latest && series.is_compaction() {
+        // The compaction's still-open bucket, when the range reaches it.
+        hi = hi.saturating_add(1);
+    }
+    if let Some(count) = options.count {
+        lo = lo.min(count);
+        hi = hi.min(count);
+    }
+    (lo, hi)
+}
+
+/// At most how many buckets of `bucket_duration` hold data between `start` and `end`, under
+/// any alignment: the window clipped to the stored samples, plus a partial bucket at each end.
+fn bucket_bound(
+    series: &TimeSeries,
+    start: Timestamp,
+    end: Timestamp,
+    bucket_duration: u64,
+) -> usize {
+    if series.is_empty() {
+        return 0;
+    }
+    let start = start.max(series.visible_first_timestamp());
+    let end = end.min(series.last_timestamp());
+    if start > end || bucket_duration == 0 {
+        return 0;
+    }
+    let span = end.abs_diff(start) as u128;
+    let buckets = span / bucket_duration as u128 + 2;
+    usize::try_from(buckets).unwrap_or(usize::MAX)
+}
+
+/// The refusal for an analyzed series longer than `limit`.
+pub(super) fn over_limit(limit: usize) -> ValkeyError {
+    ValkeyError::String(format!(
+        "TSDB: outlier detection: range holds more than the limit of {limit} samples"
+    ))
+}
+
+/// Reads the analyzed series, refusing it once it holds more than `limit` samples.
+///
+/// A raw read decodes the range in one go, and fails the command on a chunk it cannot load:
+/// an empty answer would read as a window with no data. Every other read is the `TS.RANGE`
+/// pipeline, so it returns exactly what `TS.RANGE` would.
+pub(super) fn read_input(
+    ctx: &Context,
+    series: &TimeSeries,
+    options: &RangeOptions,
+    (start, end): (Timestamp, Timestamp),
+    expected: usize,
+    limit: usize,
+) -> ValkeyResult<Vec<Sample>> {
+    if is_raw_read(options) {
+        let samples = series.get_range(start, end).map_err(|e| {
+            ValkeyError::String(format!(
+                "TSDB: outlier detection: cannot read the range: {e}"
+            ))
+        })?;
+        if samples.len() > limit {
+            return Err(over_limit(limit));
+        }
+        return Ok(samples);
+    }
+
+    let latest = get_range_latest_sample(ctx, series, options);
+    let iter = TimeSeriesRangeIterator::new(series, options, latest, false);
+    collect_capped(iter, expected, limit)
+}
+
+/// Collects `iter`, stopping as soon as it yields more than `limit` items.
+fn collect_capped(
+    iter: impl Iterator<Item = Sample>,
+    expected: usize,
+    limit: usize,
+) -> ValkeyResult<Vec<Sample>> {
+    let mut samples = Vec::with_capacity(expected.min(limit));
+    for sample in iter {
+        if samples.len() == limit {
+            return Err(over_limit(limit));
+        }
+        samples.push(sample);
+    }
+    Ok(samples)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aggregators::AggregationType;
+    use crate::series::TimestampRange;
+    use crate::series::ValueFilter;
+    use crate::series::request_types::{AggregationOptions, AggregatorConfig};
+
+    /// Samples every second from 0 to 99 s.
+    fn series() -> TimeSeries {
+        let mut series = TimeSeries::default();
+        for i in 0..100 {
+            assert!(series.add(i * 1000, i as f64, None).is_ok());
+        }
+        series
+    }
+
+    fn range() -> RangeOptions {
+        RangeOptions {
+            date_range: TimestampRange::from_timestamps(0, 99_000).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    fn aggregation(types: &[AggregationType], bucket: u64, empty: bool) -> AggregationOptions {
+        AggregationOptions {
+            aggregations: types
+                .iter()
+                .map(|ty| AggregatorConfig::new(*ty, None).unwrap())
+                .collect(),
+            bucket_duration: bucket,
+            report_empty: empty,
+            ..Default::default()
+        }
+    }
+
+    fn bounds(options: &RangeOptions, raw: (usize, usize)) -> (usize, usize) {
+        input_bounds(raw, options, &series(), 0, 99_000)
+    }
+
+    #[test]
+    fn the_token_tables_hold_every_range_option() {
+        for token in RANGE_OPTION_TOKENS {
+            assert!(FILTER_BY_TS_STOPS.contains(&token), "{token:?}");
+            assert!(RANGE_TOKENS.contains(&token), "{token:?}");
+        }
+        for token in SPEC_TOKENS {
+            assert!(FILTER_BY_TS_STOPS.contains(&token), "{token:?}");
+        }
+        assert!(!FILTER_BY_TS_STOPS.contains(&CommandArgToken::Invalid));
+    }
+
+    #[test]
+    fn only_a_single_aggregator_is_accepted() {
+        let mut options = range();
+        options.aggregation = Some(aggregation(&[AggregationType::Avg], 10_000, false));
+        check_range_options(&options).expect("one aggregator");
+        options.aggregation = Some(aggregation(
+            &[AggregationType::Avg, AggregationType::Max],
+            10_000,
+            false,
+        ));
+        let err = check_range_options(&options).expect_err("two aggregators");
+        assert!(err.to_string().contains("single aggregator"), "{err}");
+    }
+
+    #[test]
+    fn a_raw_read_is_bounded_by_the_stored_samples() {
+        assert!(is_raw_read(&range()));
+        assert_eq!(bounds(&range(), (90, 100)), (90, 100));
+    }
+
+    #[test]
+    fn count_caps_both_bounds() {
+        let mut options = range();
+        options.count = Some(10);
+        assert!(!is_raw_read(&options));
+        assert_eq!(bounds(&options, (90, 100)), (10, 10));
+        options.count = Some(1_000);
+        assert_eq!(bounds(&options, (90, 100)), (90, 100));
+    }
+
+    #[test]
+    fn filters_lose_the_lower_bound() {
+        let mut options = range();
+        options.value_filter = Some(ValueFilter::new(0.0, 10.0).unwrap());
+        assert_eq!(bounds(&options, (90, 100)), (0, 100));
+
+        let mut options = range();
+        options.timestamp_filter = Some(vec![1000, 2000, 3000]);
+        assert_eq!(bounds(&options, (90, 100)), (0, 3));
+    }
+
+    #[test]
+    fn aggregation_is_bounded_by_the_buckets_the_data_spans() {
+        // 99 s of data in 10 s buckets: at most 11 buckets, however they are aligned.
+        let mut options = range();
+        options.aggregation = Some(aggregation(&[AggregationType::Avg], 10_000, false));
+        let (lo, hi) = bounds(&options, (90, 100));
+        assert_eq!(lo, 1);
+        assert!((10..=11).contains(&hi), "{hi}");
+
+        // Buckets wider than the samples are apart leave the sample count the tighter bound.
+        options.aggregation = Some(aggregation(&[AggregationType::Avg], 1, false));
+        assert_eq!(bounds(&options, (90, 100)).1, 100);
+    }
+
+    #[test]
+    fn empty_buckets_count_whether_or_not_they_hold_samples() {
+        let mut options = range();
+        options.aggregation = Some(aggregation(&[AggregationType::Count], 1, true));
+        // One bucket per millisecond across the 99 s the data spans.
+        assert_eq!(bounds(&options, (90, 100)).1, 99_002);
+    }
+
+    #[test]
+    fn a_window_beyond_the_data_holds_no_buckets() {
+        let mut options = range();
+        options.aggregation = Some(aggregation(&[AggregationType::Count], 1, true));
+        assert_eq!(
+            input_bounds((0, 0), &options, &series(), 200_000, 300_000),
+            (0, 0)
+        );
+        assert_eq!(
+            input_bounds((0, 0), &options, &TimeSeries::default(), 0, 99_000),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn latest_adds_the_open_bucket_only_on_a_compaction() {
+        let mut options = range();
+        options.latest = true;
+        // Not a compaction destination: LATEST changes nothing.
+        assert_eq!(bounds(&options, (90, 100)), (90, 100));
+    }
+
+    #[test]
+    fn collecting_stops_one_past_the_limit() {
+        let samples = (0..10).map(|i| Sample::new(i, i as f64));
+        assert_eq!(collect_capped(samples.clone(), 10, 10).unwrap().len(), 10);
+        let err = collect_capped(samples, 10, 9).expect_err("ten samples, limit nine");
+        assert!(err.to_string().contains("limit of 9 samples"), "{err}");
+    }
+}

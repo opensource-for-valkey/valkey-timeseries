@@ -8,18 +8,25 @@
 mod cost;
 mod detect;
 mod reply;
+mod source;
 mod spec;
 
 use crate::commands::analysis_runner::{reserve_analysis_slot, run_reserved_on_analysis_lane};
-use crate::commands::{CommandArgToken, parse_command_arg_token, parse_timestamp_range};
+use crate::commands::command_parser::RangeOptionParser;
+use crate::commands::{parse_command_arg_token, parse_timestamp_range};
 use crate::common::Timestamp;
 use crate::common::context::is_blocking_denied;
 use crate::common::replies::ReplyContext;
 use crate::config::outliers_max_samples;
-use crate::series::{TimeSeries, TimestampRange, get_timeseries};
+use crate::series::request_types::RangeOptions;
+use crate::series::{TimeSeries, get_timeseries};
 use cost::{INLINE_COST_BUDGET_MICROS, estimated_cost_micros};
 use detect::detect_series;
-use reply::reply_with_outliers;
+use reply::{BucketEcho, reply_with_outliers};
+use source::{
+    FILTER_BY_TS_STOPS, RANGE_TOKENS, check_range_options, input_bounds, over_limit, read_input,
+    tracks_stored_samples,
+};
 use spec::{OutlierSpec, OutlierSpecParser, validate_rcf_budget};
 use valkey_module::{
     AclPermissions, Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
@@ -30,11 +37,13 @@ use valkey_module::{
 /// of the default size stays well inside it.
 const BUSY_LANE_SCAN_BUDGET: usize = 1 << 17;
 
-/// `TS.OUTLIERS` has no options of its own beyond the outlier clauses.
-const HOST_TOKENS: &[CommandArgToken] = &[];
-
 acl_categories!(TS_OUTLIERS, "ts.outliers", "read timeseries");
 /// TS.OUTLIERS key fromTimestamp toTimestamp
+///     [LATEST]
+///     [FILTER_BY_TS ts...]
+///     [FILTER_BY_VALUE min max]
+///     [COUNT count]
+///     [[ALIGN align] AGGREGATION aggregator bucketDuration [BUCKETTIMESTAMP bt] [EMPTY]]
 ///     [METHOD <method> [method-specific-options]]
 ///     [OUTPUT <full|simple|cleaned>]
 ///     [DIRECTION <positive|negative|both>]
@@ -62,50 +71,59 @@ pub fn ts_outliers_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let key = args.next_arg()?;
     let date_range = parse_timestamp_range(&mut args)?;
 
-    let mut parser = OutlierSpecParser::new(HOST_TOKENS);
+    // Range options and outlier clauses may come in any order; each list of variable length
+    // ends at a token of either kind.
+    let mut range = RangeOptionParser::new(date_range, &FILTER_BY_TS_STOPS);
+    let mut spec = OutlierSpecParser::new(&RANGE_TOKENS);
     while let Some(arg) = args.next() {
         let token = parse_command_arg_token(arg.as_slice()).unwrap_or_default();
-        if !parser.parse_token(token, &mut args)? {
-            return Err(ValkeyError::String(format!(
-                "TSDB: unknown option OUTLIERS {arg}"
-            )));
+        if spec.parse_token(token, &mut args)? || range.parse_token(token, &mut args)? {
+            continue;
         }
+        return Err(ValkeyError::String(format!(
+            "TSDB: unknown option OUTLIERS {arg}"
+        )));
     }
+    let range = range.finish()?;
+    check_range_options(&range)?;
 
-    process_request(ctx, key, date_range, parser.finish())
+    process_request(ctx, key, range, spec.finish())
 }
 
 fn process_request(
     ctx: &Context,
     key: ValkeyString,
-    date_range: TimestampRange,
+    range: RangeOptions,
     spec: OutlierSpec,
 ) -> ValkeyResult {
+    let buckets = bucket_echo(&range);
+
     // Everything that can refuse without the samples runs before the read, which is the expensive
     // part on the main thread: the RCF budget, the sample cap and, for the lane, its queue place.
     let (samples, lane_slot) = {
         let series = get_timeseries(ctx, &key, Some(AclPermissions::ACCESS))?;
-        let (start, end) = date_range.get_series_range(&series, None, false);
+        let (start, end) = range.date_range.get_series_range(&series, None, false);
         validate_rcf_budget(&spec.options)?;
 
+        // `ts-outliers-max-samples` counts the analyzed series, not the samples read for it.
         let limit = outliers_max_samples();
         let leaves_main_thread =
             |samples| estimated_cost_micros(samples, &spec.options) > INLINE_COST_BUDGET_MICROS;
+        let bounds = |raw| input_bounds(raw, &range, &series, start, end);
 
         // The chunk lengths usually settle both decisions. Counting exactly decodes the chunks at
-        // the ends of the range, so it is only for when they cannot.
-        let (mut at_least, mut at_most) = series.sample_count_bounds(start, end);
-        if at_most > limit {
+        // the ends of the range, so it is only for when they cannot, and only for a series whose
+        // length follows the stored samples': past filters or buckets, the read itself counts.
+        let (mut at_least, mut at_most) = bounds(series.sample_count_bounds(start, end));
+        if at_most > limit && tracks_stored_samples(&range) {
             // Stops just past the cap, but the cap is exact: this is the one unbudgeted scan.
             let count = series
                 .count_samples_in_range(start, end, limit + 1, usize::MAX)
                 .unwrap_or(limit + 1);
-            if count > limit {
-                return Err(ValkeyError::String(format!(
-                    "TSDB: outlier detection: range holds more than the limit of {limit} samples"
-                )));
+            (at_least, at_most) = bounds((count, count));
+            if at_least > limit {
+                return Err(over_limit(limit));
             }
-            (at_least, at_most) = (count, count);
         }
 
         // A deny-blocking client (MULTI, a script, an `RM_Call` without the K flag) runs inline
@@ -116,7 +134,9 @@ fn process_request(
                 // Only a full lane is worth a scan, to not refuse a range that would be cheap.
                 Err(_)
                     if !leaves_main_thread(at_least)
-                        && fits_inline_on_busy_lane(&series, start, end, leaves_main_thread) =>
+                        && fits_inline_on_busy_lane(&series, start, end, |stored| {
+                            leaves_main_thread(bounds((stored, stored)).1)
+                        }) =>
                 {
                     None
                 }
@@ -126,19 +146,14 @@ fn process_request(
             None
         };
 
-        // A chunk the read cannot load fails the command: an empty answer would read as a
-        // window with no data.
-        let samples = series.get_range(start, end).map_err(|e| {
-            ValkeyError::String(format!(
-                "TSDB: outlier detection: cannot read the range: {e}"
-            ))
-        })?;
+        let samples = read_input(ctx, &series, &range, (start, end), at_most, limit)?;
         (samples, lane_slot)
     };
 
     let Some(lane_slot) = lane_slot else {
         let result = detect_series(&samples, &spec.options)?;
-        reply_with_outliers(&ReplyContext::new(ctx.ctx), result, &samples, &spec);
+        let reply_ctx = ReplyContext::new(ctx.ctx);
+        reply_with_outliers(&reply_ctx, result, &samples, &spec, buckets.as_ref());
         return Ok(ValkeyValue::NoReply);
     };
 
@@ -149,9 +164,22 @@ fn process_request(
             }
             Ok(result) => {
                 let ctx = thread_ctx.get_reply_context();
-                reply_with_outliers(&ctx, result, &samples, &spec);
+                reply_with_outliers(&ctx, result, &samples, &spec, buckets.as_ref());
             }
         }
+    })
+}
+
+/// How `range` buckets the analyzed series, for the `FULL` reply.
+fn bucket_echo(range: &RangeOptions) -> Option<BucketEcho> {
+    let aggregation = range.aggregation.as_ref()?;
+    let (start, end) = range.date_range.get_timestamps(None);
+    Some(BucketEcho {
+        aggregator: aggregation.primary().aggregation_name(),
+        bucket_duration: aggregation.bucket_duration,
+        bucket_timestamp: aggregation.timestamp_output,
+        empty: aggregation.report_empty,
+        align: aggregation.alignment.get_aligned_timestamp(start, end),
     })
 }
 
