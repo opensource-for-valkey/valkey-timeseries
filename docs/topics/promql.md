@@ -154,7 +154,8 @@ The evaluator supports scalar, instant-vector, and range-vector expressions, inc
   `present_over_time`, `quantile_over_time`, `stddev_over_time`, `stdvar_over_time`,
   `sum_over_time`, `integral`, `correlation_over_time`, `time_to_threshold`,
   `zscore_over_time`, `modified_zscore_over_time` and `ewma_over_time` (experimental),
-  `share_gt_over_time` (experimental, from MetricsQL), and timestamp-of-extrema functions.
+  `share_gt_over_time`, `share_le_over_time` and `count_gt_over_time` (experimental, from
+  MetricsQL), and timestamp-of-extrema functions.
 - Math and date functions, including trigonometric, logarithmic, rounding, clamping,
   calendar, `time()`, and `timestamp()` functions.
 - Label and ordering helpers: `label_join`, `label_replace`, `sort`, `sort_desc`,
@@ -432,18 +433,28 @@ range_over_time(temperature_celsius[1h])
 range_over_time(queue_depth[5m]) > 10
 ```
 
-**`share_gt_over_time(v range-vector, gt scalar)`** — the share, from `0` to `1`, of each
-series' samples in the window that are greater than `gt`, from VictoriaMetrics' MetricsQL.
-It suits SLIs: `share_gt_over_time(up[24h], 0)` is the fraction of the last day each target
-was up.
+**`share_gt_over_time(v range-vector, gt scalar)`**,
+**`share_le_over_time(v range-vector, le scalar)`**,
+**`count_gt_over_time(v range-vector, gt scalar)`** — how many of each series' samples in
+the window are past a threshold, from VictoriaMetrics' MetricsQL:
 
-- The comparison is strict: a sample equal to `gt` does not count.
-- A `NaN` sample counts towards the window's samples but is never greater than `gt`. A
-  `NaN` `gt` answers `0` for every series with samples.
+- `share_gt_over_time` answers the share, from `0` to `1`, of samples greater than `gt`. It
+  suits SLIs: `share_gt_over_time(up[24h], 0)` is the fraction of the last day each target
+  was up.
+- `share_le_over_time` answers the share of samples less than or equal to `le`.
+- `count_gt_over_time` answers the number of samples greater than `gt`.
+
+They share these rules:
+
+- `gt` is strict and `le` inclusive, so a sample equal to the threshold counts for
+  `share_le_over_time` alone. Without `NaN` samples, `share_gt_over_time(v, x)` and
+  `share_le_over_time(v, x)` add up to `1`.
+- A `NaN` sample counts towards the window's samples but satisfies neither comparison. A
+  `NaN` threshold answers `0` for every series with samples.
 - A window with no samples gives no result, so "no data" stays distinct from `0`.
-- `gt` may be any scalar expression, evaluated at each step.
+- The threshold may be any scalar expression, evaluated at each step.
 - The result drops `__name__`. MetricsQL's `keep_metric_names` modifier is not supported.
-- In cluster mode it is pushed down to the shards when `gt` is a literal.
+- In cluster mode they are pushed down to the shards when the threshold is a literal.
 
 ```
 # Availability of each target over the last day, as a percentage.
@@ -451,6 +462,12 @@ share_gt_over_time(up[24h], 0) * 100
 
 # Paths that answered in over 500 ms for more than 5% of the last hour's samples.
 share_gt_over_time(http_request_duration_seconds[1h], 0.5) > 0.05
+
+# How often memory stayed at or under 100 MB over the last day.
+share_le_over_time(process_resident_memory_bytes[24h], 100e6)
+
+# Scrapes in the last 10 minutes where the queue held more than 1000 items.
+count_gt_over_time(queue_depth[10m], 1000)
 ```
 
 ### Classic histogram functions

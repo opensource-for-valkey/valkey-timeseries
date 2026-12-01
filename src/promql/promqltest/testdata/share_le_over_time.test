@@ -1,0 +1,79 @@
+# share_le_over_time(v range-vector, le scalar)
+# From VictoriaMetrics' MetricsQL: the share, in [0, 1], of each series' samples in the
+# window that are less than or equal to le. A NaN sample counts towards the window's
+# samples but is never <= le; a NaN le answers 0.
+# Experimental: the promqltest harness enables experimental functions.
+
+# How often memory stayed at or under budget: 7 of 10 samples are <= 100.
+load 10s
+	memory_bytes{host="a"} 50 80 120 90 100 150 60 70 100 110
+
+eval instant at 90s share_le_over_time(memory_bytes[100s], 100)
+	{host="a"} 0.7
+
+# The window decides which samples count: [30s] at 90s holds 70, 100, 110.
+eval instant at 90s share_le_over_time(memory_bytes[30s], 100)
+	{host="a"} 0.6666666666666666
+
+# A range query reduces each step's window on its own.
+# 30s: 50,80,120,90 -> 0.75; 40s: 80,120,90,100 -> 0.75; 50s: 120,90,100,150 -> 0.5.
+eval range from 30s to 50s step 10s share_le_over_time(memory_bytes[40s], 100)
+	{host="a"} 0.75 0.75 0.5
+
+# The comparison is inclusive: a sample equal to le counts.
+clear
+load 10s
+	metric 5 10 15 20
+
+eval instant at 30s share_le_over_time(metric[40s], 10)
+	{} 0.5
+
+eval instant at 30s share_le_over_time(metric[40s], 20)
+	{} 1
+
+eval instant at 30s share_le_over_time(metric[40s], 4)
+	{} 0
+
+eval instant at 30s share_le_over_time(metric[40s], -1)
+	{} 0
+
+eval instant at 30s share_le_over_time(metric[40s], Inf)
+	{} 1
+
+eval instant at 30s share_le_over_time(metric[40s], -Inf)
+	{} 0
+
+# Without NaN samples it is share_gt_over_time's complement.
+eval instant at 30s share_gt_over_time(metric[40s], 10) + share_le_over_time(metric[40s], 10)
+	{} 1
+
+# A non-literal le is evaluated at each step.
+eval instant at 30s share_le_over_time(metric[40s], scalar(vector(10)))
+	{} 0.5
+
+# Nothing is <= NaN.
+eval instant at 30s share_le_over_time(metric[40s], NaN)
+	{} 0
+
+# An empty window answers nothing, whatever le is.
+eval instant at 200s share_le_over_time(metric[40s], 0)
+
+# A NaN sample is one of the window's samples, but never <= le.
+clear
+load 10s
+	metric{s="nan_mid"} 1 NaN 3 5
+	metric{s="all_nan"} NaN NaN NaN NaN
+
+eval instant at 30s share_le_over_time(metric[40s], 3)
+	{s="nan_mid"} 0.5
+	{s="all_nan"} 0
+
+# Labels are kept, __name__ is dropped, and each series is measured on its own.
+clear
+load 10s
+	latency_seconds{path="/a"} 0.1 0.2 0.9 0.3
+	latency_seconds{path="/b"} 0.6 0.7 0.8 0.9
+
+eval instant at 30s share_le_over_time(latency_seconds[40s], 0.5)
+	{path="/a"} 0.75
+	{path="/b"} 0
