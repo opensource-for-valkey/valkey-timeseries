@@ -52,8 +52,8 @@ acl_categories!(TS_OUTLIERS, "ts.outliers", "read timeseries");
 #[valkey_module_macros::command({
     name: "ts.outliers",
     flags: [ReadOnly],
-    summary: "Detect outlier samples in a time series over a timestamp range.",
-    complexity: "O(N log N) for the fence-based methods. ESD O(N log N+MAX_OUTLIERS*log N), worst-case O(N log N+MAX_OUTLIERS*log^2 N) on rounding ties. RCF O(N*NUM_TREES*log(SAMPLE_SIZE)). Multi-period SEASONALITY O(N^2).",
+    summary: "Detect outliers in what TS.RANGE returns for a time series, range and options.",
+    complexity: "N is the samples analyzed (buckets when aggregated), plus O(M) to read the M samples stored in the range. O(N log N) for the fence-based methods. ESD O(N log N+MAX_OUTLIERS*log N), worst-case O(N log N+MAX_OUTLIERS*log^2 N) on rounding ties. RCF O(N*NUM_TREES*log(SAMPLE_SIZE)). Multi-period SEASONALITY O(N^2).",
     since: "1.0.0",
     arity: -4,
     key_spec: [{
