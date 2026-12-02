@@ -70,6 +70,20 @@ class TestTSJoin(ValkeyTimeSeriesTestCaseBase):
             assert float(left_val) == expected_left
             assert float(right_val) == expected_right
 
+    def test_a_relative_end_after_minus_is_the_ts_range_window(self):
+        """`- +N` joins what `TS.RANGE - +N` returns: the offset counts from timestamp 0,
+        not from each series' first sample."""
+        left, right = 'join:relative-end:left', 'join:relative-end:right'
+        for i in range(20):
+            self.client.execute_command('TS.ADD', left, 10000 + i * 10, i)
+            self.client.execute_command('TS.ADD', right, 10000 + i * 10, -i)
+        expected = [int(ts) for ts, _ in
+                    self.client.execute_command('TS.RANGE', left, '-', '+10095ms')]
+        assert len(expected) == 10
+        rows = self.client.execute_command('TS.JOIN', left, right, '-', '+10095ms', 'INNER')
+        assert [int(row[0][0]) for row in rows] == expected
+        assert self.client.execute_command('TS.JOIN', left, right, '-', '+30ms', 'INNER') == []
+
     def test_left_join(self):
         """Test left-join operation"""
 
