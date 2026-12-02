@@ -117,10 +117,9 @@ impl Detector {
             AnomalyDetectionMethodOptions::Esd(options) => {
                 let ESDOutlierOptions {
                     alpha,
-                    estimator,
                     max_outliers,
                 } = options.clone().unwrap_or_default();
-                Detector::Esd(ESDOutlierDetector::new(alpha, estimator, max_outliers))
+                Detector::Esd(ESDOutlierDetector::new(alpha, max_outliers))
             }
         };
 

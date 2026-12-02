@@ -118,10 +118,11 @@ very regular series can report a long trailing run. CUSUM is a change detector, 
 
 #### ESD
 
-Generalized Extreme Studentized Deviate test (Rosner, 1983).
+Generalized Extreme Studentized Deviate test (Rosner, 1983), in its robust "hybrid" form: each test statistic is
+studentized against the median and a normal-consistent MAD rather than Rosner's mean and sample standard deviation.
 
 ```
-METHOD ESD [ALPHA alpha] [MAX_OUTLIERS max] [HYBRID | CLASSIC]
+METHOD ESD [ALPHA alpha] [MAX_OUTLIERS max]
 ```
 
 **Options:**
@@ -131,21 +132,18 @@ METHOD ESD [ALPHA alpha] [MAX_OUTLIERS max] [HYBRID | CLASSIC]
 * `MAX_OUTLIERS` - Upper bound on how many outliers to search for. Must be a positive integer, less than half the
   number of finite samples in the range, and at most `1000`. Default: `min(n/2, 100)`, where `n` is the number of
   finite samples in the range; pass a larger value explicitly if you expect more than 100 outliers.
-* `HYBRID` - Studentize against the median and a normal-consistent MAD. **Default.** Robust: the reference point barely
-  moves as outliers are removed.
-* `CLASSIC` - Studentize against the mean and sample standard deviation, as in Rosner's original procedure. Both are
-  themselves pulled by the outliers under test.
 
 Unlike the fence-based methods, ESD does not take a threshold. It works down from the most extreme observation,
 re-testing after each removal, and compares each test statistic against a critical value derived from `ALPHA` and the
 remaining sample size. The number of outliers is therefore an output of the test rather than a consequence of a
 threshold you picked — which makes ESD the method to reach for when you do not know how deviant "too deviant" is.
 
-`HYBRID` is preferred for most series. `CLASSIC` is available for reproducing published Rosner results and for data
-already known to be clean apart from the outliers being sought; on a series where the outliers are large, the mean and
-standard deviation are inflated by those same outliers and the test loses power against them (the masking effect).
+The median and MAD barely move as outliers are removed, whereas the mean and standard deviation are inflated by the
+very outliers under test, which costs the test power against them (the masking effect). Results therefore differ
+from Rosner's published procedure: on Rosner's own 54-value data set it reports his three outliers and also the next
+most extreme values at each end.
 
-When more than half the samples in the range share a single value, the MAD is zero. `HYBRID` then uses the mean
+When more than half the samples in the range share a single value, the MAD is zero. ESD then uses the mean
 absolute deviation from the median, scaled by `1.253314`, as its scale, so a lone spike on a flat series is still
 reported. A perfectly constant series has nothing to report.
 
@@ -387,10 +385,10 @@ actually tested. Scores are comparable across methods only when computed over th
 N is the number of samples in the range.
 
 * Fence-based methods: O(N log N)
-* ESD: O(N log N + MAX_OUTLIERS × log N) for `HYBRID`, which sorts the range once and removes each outlier from an
-  end; O(N × MAX_OUTLIERS) for `CLASSIC`. When values are closer together than the median's precision (for example
-  0 and 1 beside a median of 1e16), rounding can tie them on their deviation and the outlier to remove may sit inside
-  the range; `HYBRID` then tracks removals in a tree, at O(N log N + MAX_OUTLIERS × log² N).
+* ESD: O(N log N + MAX_OUTLIERS × log N): it sorts the range once and removes each outlier from an end. When values
+  are closer together than the median's precision (for example 0 and 1 beside a median of 1e16), rounding can tie
+  them on their deviation and the outlier to remove may sit inside the range; ESD then tracks removals in a tree, at
+  O(N log N + MAX_OUTLIERS × log² N).
 * RCF: O(N × NUM_TREES × log(SAMPLE_SIZE))
 * Multi-period `SEASONALITY`: O(N²)
 
@@ -530,14 +528,11 @@ Tighten the significance level and cap the search to report only the most extrem
 7) "parameters"
 8) 1) "alpha"
    2) "0.01"
-   3) "hybrid"
-   4) (integer) 1
-   5) "max_outliers"
-   6) (integer) 5
+   3) "max_outliers"
+   4) (integer) 5
 ```
 
-Note the absence of a `method_info` key, and that `parameters` reports `hybrid` as a flag rather than echoing an
-estimator name.
+Note the absence of a `method_info` key: ESD fits no fences or control limits.
 
 </details>
 

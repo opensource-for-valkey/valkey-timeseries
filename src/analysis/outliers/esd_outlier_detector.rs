@@ -9,54 +9,13 @@ use statrs::function::{beta::beta_reg, gamma::ln_gamma};
 use std::f64::consts::PI;
 
 /// How many outliers ESD searches for when `max_outliers` is not given, upper-bounded
-/// by `n / 2`. `Classic` re-fits the whole sample at each step, so an `n / 2` default made
-/// the cost at least quadratic in the sample size.
+/// by `n / 2`. Each step costs a fit, so the default keeps a long range from paying for
+/// `n / 2` of them.
 pub const ESD_DEFAULT_MAX_OUTLIERS: usize = 100;
 
 /// The largest explicit `max_outliers` ESD accepts. Bounds the number of step-down
 /// iterations, and with it the cost of one detection.
 pub const ESD_MAX_ITERATIONS: usize = 1_000;
-
-/// Which location/scale pair the studentized statistic is built from.
-///
-/// The distinction is the one the literature draws between Rosner's generalized
-/// ESD and the "hybrid" variant. Rosner's procedure studentizes against the
-/// mean and sample standard deviation; both are themselves pulled by the
-/// outliers under test, which is the masking effect ESD's step-down loop is
-/// trying to overcome. The hybrid form substitutes the median and a
-/// normal-consistent MAD, so the reference point barely moves as outliers are
-/// removed.
-///
-/// This was previously a `hybrid: bool` whose `true` arm selected *mean/std* —
-/// the opposite of what the name claims in Rosner and in Twitter's S-H-ESD.
-/// Naming the two variants removes the polarity that hid the inversion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum EsdEstimator {
-    /// Median and normal-consistent MAD. Robust, and the default.
-    #[default]
-    Hybrid,
-    /// Mean and sample standard deviation, as in Rosner (1983).
-    Classic,
-}
-
-impl EsdEstimator {
-    pub fn is_hybrid(&self) -> bool {
-        *self == EsdEstimator::Hybrid
-    }
-}
-
-impl std::fmt::Display for EsdEstimator {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                EsdEstimator::Hybrid => "hybrid",
-                EsdEstimator::Classic => "classic",
-            }
-        )
-    }
-}
 
 /// ESD (Extreme Studentized Deviate) anomaly detector
 /// https://www.itl.nist.gov/div898/handbook/eda/section3/eda35h3.htm
@@ -64,8 +23,6 @@ impl std::fmt::Display for EsdEstimator {
 pub struct ESDOutlierOptions {
     /// Significance level for the statistical test (e.g., 0.05)
     pub alpha: f64,
-    /// Location/scale pair backing the test statistic.
-    pub estimator: EsdEstimator,
     /// Maximum number of outliers to detect. Must be < n/2 and at most [`ESD_MAX_ITERATIONS`].
     /// If None, uses n/2, capped at [`ESD_DEFAULT_MAX_OUTLIERS`].
     pub max_outliers: Option<usize>,
@@ -75,7 +32,6 @@ impl Default for ESDOutlierOptions {
     fn default() -> Self {
         ESDOutlierOptions {
             alpha: 0.05,
-            estimator: EsdEstimator::Hybrid,
             max_outliers: None,
         }
     }
@@ -84,13 +40,16 @@ impl Default for ESDOutlierOptions {
 /// Outlier detector based on the Extreme Studentized Deviate (ESD) test. Used to detect one or more outliers in a
 /// univariate data set that follows an approximately normal distribution
 ///
+/// This is the "hybrid" variant: each step studentizes against the median and a normal-consistent
+/// MAD rather than Rosner's mean and sample standard deviation. Both of those are pulled by the
+/// outliers under test (the masking effect the step-down loop is fighting); the median and MAD
+/// barely move as outliers are removed.
+///
 /// Rosner, Bernard (May 1983), Percentage Points for a Generalized ESD Many-Outlier Procedure, Technometrics, 25(2), pp. 165-172.
 /// https://www.itl.nist.gov/div898/handbook/eda/section3/eda35h3.htm
 pub struct ESDOutlierDetector {
     /// Significance level for a hypothesis test. Lower alpha means more conservative (fewer outliers).
     alpha: f64,
-    /// Location/scale pair backing the test statistic.
-    estimator: EsdEstimator,
     /// Maximum number of outliers to detect. Must be < n/2 and at most [`ESD_MAX_ITERATIONS`].
     /// If None, uses n/2, capped at [`ESD_DEFAULT_MAX_OUTLIERS`].
     max_outliers: Option<usize>,
@@ -100,17 +59,15 @@ impl Default for ESDOutlierDetector {
     fn default() -> Self {
         ESDOutlierDetector {
             alpha: 0.05,
-            estimator: EsdEstimator::Hybrid,
             max_outliers: None,
         }
     }
 }
 
 impl ESDOutlierDetector {
-    pub fn new(alpha: f64, estimator: EsdEstimator, max_outliers: Option<usize>) -> Self {
+    pub fn new(alpha: f64, max_outliers: Option<usize>) -> Self {
         ESDOutlierDetector {
             alpha,
-            estimator,
             max_outliers,
         }
     }
@@ -126,7 +83,7 @@ impl AnomalyDetector for ESDOutlierDetector {
     }
 
     fn detect(&mut self, ts: &[f64]) -> TimeSeriesAnalysisResult<AnomalyResult> {
-        detect_anomalies_esd(ts, self.alpha, self.estimator, self.max_outliers)
+        detect_anomalies_esd(ts, self.alpha, self.max_outliers)
     }
 }
 
@@ -142,7 +99,6 @@ pub(crate) fn effective_max_outliers(n: usize, explicit: Option<usize>) -> usize
 fn detect_anomalies_esd(
     data: &[f64],
     alpha: f64,
-    estimator: EsdEstimator,
     max_outliers: Option<usize>,
 ) -> TimeSeriesAnalysisResult<AnomalyResult> {
     let n = data.len();
@@ -170,7 +126,7 @@ fn detect_anomalies_esd(
     let max_outliers = effective_max_outliers(n, max_outliers);
 
     // Perform ESD test
-    let (anomalies, scores) = esd_test(data, alpha, estimator, max_outliers)?;
+    let (anomalies, scores) = esd_test(data, alpha, max_outliers)?;
 
     Ok(AnomalyResult {
         anomalies,
@@ -313,7 +269,6 @@ fn refine_t_quantile(nu: f64, tail: f64, guess: f64) -> Option<f64> {
 ///
 /// - `data`: slice of f64 values (original data)
 /// - `alpha`: significance level (default 0.05)
-/// - `estimator`: location/scale pair backing the statistic — see [`EsdEstimator`]
 /// - `max_out`: the number of step-down iterations to run, already resolved by [`effective_max_outliers`]
 ///
 /// Returns a `TimeSeriesAnalysisResult<(Vec<Anomaly>, Vec<f64>)>` pair where `anomalies` contains
@@ -322,10 +277,9 @@ fn refine_t_quantile(nu: f64, tail: f64, guess: f64) -> Option<f64> {
 fn esd_test(
     data: &[f64],
     alpha: f64,
-    estimator: EsdEstimator,
     max_out: usize,
 ) -> TimeSeriesAnalysisResult<(Vec<Anomaly>, Vec<f64>)> {
-    esd_test_with(data, alpha, estimator, max_out, true)
+    esd_test_with(data, alpha, max_out, true)
 }
 
 /// [`esd_test`], with `allow_window = false` forcing the per-step refit so tests can hold
@@ -333,7 +287,6 @@ fn esd_test(
 fn esd_test_with(
     data: &[f64],
     alpha: f64,
-    estimator: EsdEstimator,
     max_out: usize,
     allow_window: bool,
 ) -> TimeSeriesAnalysisResult<(Vec<Anomaly>, Vec<f64>)> {
@@ -349,12 +302,12 @@ fn esd_test_with(
 
     let n_total = data.len();
 
-    // A finite constant Hybrid sample scores zero at every step, so skip the loop.
-    if estimator.is_hybrid() && data.first().is_some_and(|v| v.is_finite()) && is_constant(data) {
+    // A finite constant sample scores zero at every step, so skip the loop.
+    if data.first().is_some_and(|v| v.is_finite()) && is_constant(data) {
         return Ok((Vec::new(), vec![0.0; n_total]));
     }
 
-    let mut active = ActiveSet::new(data, estimator, allow_window);
+    let mut active = ActiveSet::new(data, allow_window);
     let mut candidates: Vec<Candidate> = Vec::new();
 
     // per-observation scores (original ordering)
@@ -371,7 +324,7 @@ fn esd_test_with(
         }
 
         // One fit per step: the statistic is studentized against this same loc/scale.
-        let Some(step) = active.step(estimator) else {
+        let Some(step) = active.step() else {
             break;
         };
 
@@ -458,7 +411,7 @@ fn esd_test_with(
     // largest surviving statistic puts the most extreme of them exactly on 0.5
     // and the rest below, which keeps them ranked instead of clamping them into
     // a tie.
-    active.score_remaining(estimator, last_lambda.unwrap_or(0.0), &mut scores);
+    active.score_remaining(last_lambda.unwrap_or(0.0), &mut scores);
 
     Ok((anomalies, scores))
 }
@@ -489,27 +442,23 @@ enum Removal {
 enum ActiveSet {
     /// `(original index, value)` in arbitrary order, refitted from scratch at each step. Each
     /// step removes the chosen point with `swap_remove`, so nothing may depend on the order.
-    /// Serves `Classic`, and `Hybrid` on input the window does not take.
+    /// Serves the input the window does not take.
     Points {
         points: Vec<(usize, f64)>,
         scratch: Vec<f64>,
         /// `points` rescaled by [`hybrid_rescale`], on the steps that need it.
         scaled: Vec<(usize, f64)>,
     },
-    /// Hybrid on finite values: sorted once, then shrunk.
+    /// Finite values: sorted once, then shrunk.
     Window(SortedWindow),
 }
 
 impl ActiveSet {
-    fn new(data: &[f64], estimator: EsdEstimator, allow_window: bool) -> Self {
+    fn new(data: &[f64], allow_window: bool) -> Self {
         let points: Vec<(usize, f64)> = data.iter().copied().enumerate().collect();
         // `TS.OUTLIERS` leaves non-finite values out before detection; the window's ordering
         // of deviations needs them gone, and its tree stores positions as `u32`.
-        if allow_window
-            && estimator.is_hybrid()
-            && data.len() < u32::MAX as usize
-            && data.iter().all(|v| v.is_finite())
-        {
+        if allow_window && data.len() < u32::MAX as usize && data.iter().all(|v| v.is_finite()) {
             ActiveSet::Window(SortedWindow::new(points))
         } else {
             ActiveSet::Points {
@@ -527,15 +476,15 @@ impl ActiveSet {
         }
     }
 
-    fn step(&mut self, estimator: EsdEstimator) -> Option<Step> {
+    fn step(&mut self) -> Option<Step> {
         match self {
             ActiveSet::Points {
                 points,
                 scratch,
                 scaled,
             } => {
-                let points = rescaled_points(points, estimator, scaled);
-                let (loc, scale) = loc_and_scale(points, estimator, scratch)?;
+                let points = rescaled_points(points, scaled);
+                let (loc, scale) = loc_and_scale(points, scratch)?;
                 let (stat, pos) = calc_test_statistic(points, loc, scale);
                 let (index, value) = points[pos];
                 Some(Step {
@@ -562,15 +511,15 @@ impl ActiveSet {
         }
     }
 
-    fn score_remaining(&mut self, estimator: EsdEstimator, lambda: f64, scores: &mut [f64]) {
+    fn score_remaining(&mut self, lambda: f64, scores: &mut [f64]) {
         match self {
             ActiveSet::Points {
                 points,
                 scratch,
                 scaled,
             } => {
-                let points = rescaled_points(points, estimator, scaled);
-                if let Some((loc, scale)) = loc_and_scale(points, estimator, scratch) {
+                let points = rescaled_points(points, scaled);
+                if let Some((loc, scale)) = loc_and_scale(points, scratch) {
                     score_points(points.iter().copied(), loc, scale, lambda, scores);
                 }
             }
@@ -589,15 +538,11 @@ impl ActiveSet {
 }
 
 /// The refit's active points as this step fits them: rescaled by [`hybrid_rescale`] into
-/// `scaled` when Hybrid needs it, and `points` itself otherwise. Positions match.
+/// `scaled` when needed, and `points` itself otherwise. Positions match.
 fn rescaled_points<'a>(
     points: &'a [(usize, f64)],
-    estimator: EsdEstimator,
     scaled: &'a mut Vec<(usize, f64)>,
 ) -> &'a [(usize, f64)] {
-    if !estimator.is_hybrid() {
-        return points;
-    }
     // Compared by bits, NaN sorts above infinity, and either keeps the factor at 1.
     let max_abs = points
         .iter()
@@ -613,7 +558,7 @@ fn rescaled_points<'a>(
     scaled
 }
 
-/// A power of two to multiply the active Hybrid points by so that a step's arithmetic stays
+/// A power of two to multiply the active points by so that a step's arithmetic stays
 /// finite, given their largest magnitude `max_abs` and their number `n`.
 ///
 /// A deviation from the median is at most `2·max_abs`, the scale at most 1.5× a deviation,
@@ -638,7 +583,7 @@ fn hybrid_rescale(max_abs: f64, n: usize) -> f64 {
     factor
 }
 
-/// The Hybrid active set as a window of the sample sorted once.
+/// The active set as a window of the sample sorted once.
 ///
 /// The point farthest from any location is the smallest or the largest, so removals come off
 /// the ends and the active set stays contiguous. The median is then the middle of the window,
@@ -749,7 +694,7 @@ impl SortedWindow {
             .map(|pos| self.points[pos])
     }
 
-    /// The fit of [`loc_and_scale`]'s Hybrid arm, on a nonempty window, in values scaled by
+    /// The fit of [`loc_and_scale`], on a nonempty window, in values scaled by
     /// the step's factor, which it sets.
     fn fit(&mut self) -> (f64, f64) {
         let len = self.len;
@@ -1163,41 +1108,29 @@ fn calc_test_statistic(values: &[(usize, f64)], loc: f64, scale: f64) -> (f64, u
     (max_dev / scale, pos)
 }
 
-/// Compute the location and scale used by the ESD detector.
-fn loc_and_scale(
-    values: &[(usize, f64)],
-    estimator: EsdEstimator,
-    scratch: &mut Vec<f64>,
-) -> Option<(f64, f64)> {
+/// The location and scale the ESD statistic is studentized against: the median and a
+/// normal-consistent MAD, or the scaled mean absolute deviation when the MAD is zero.
+fn loc_and_scale(values: &[(usize, f64)], scratch: &mut Vec<f64>) -> Option<(f64, f64)> {
     if values.is_empty() {
         return None;
     }
 
-    match estimator {
-        EsdEstimator::Classic => {
-            let loc = mean_values(values);
-            let scale = std_sample_values(values, loc);
-            Some((loc, scale))
-        }
-        EsdEstimator::Hybrid => {
-            scratch.clear();
-            scratch.extend(values.iter().map(|&(_, value)| value));
-            let loc = select_median(scratch);
-            for value in scratch.iter_mut() {
-                *value = (*value - loc).abs();
-            }
-            let mad = select_median(scratch);
-            let scale = robust_scale_from_mad(mad, || {
-                // Keep the ascending sum for the fallback. Zero deviations
-                // contribute only to the denominator.
-                scratch.retain(|&dev| dev != 0.0);
-                scratch.sort_unstable_by(f64::total_cmp);
-                let sum = scratch.iter().fold(0.0, |sum, &dev| sum + dev);
-                sum / values.len() as f64
-            });
-            Some((loc, scale))
-        }
+    scratch.clear();
+    scratch.extend(values.iter().map(|&(_, value)| value));
+    let loc = select_median(scratch);
+    for value in scratch.iter_mut() {
+        *value = (*value - loc).abs();
     }
+    let mad = select_median(scratch);
+    let scale = robust_scale_from_mad(mad, || {
+        // Keep the ascending sum for the fallback. Zero deviations
+        // contribute only to the denominator.
+        scratch.retain(|&dev| dev != 0.0);
+        scratch.sort_unstable_by(f64::total_cmp);
+        let sum = scratch.iter().fold(0.0, |sum, &dev| sum + dev);
+        sum / values.len() as f64
+    });
+    Some((loc, scale))
 }
 
 /// Score the observations the step-down loop never rejected.
@@ -1229,22 +1162,6 @@ fn score_points(
     }
 }
 
-/// Helper: compute mean from Vec<(idx, value)>
-fn mean_values(values: &[(usize, f64)]) -> f64 {
-    let sum: f64 = values.iter().map(|(_, v)| *v).sum();
-    sum / (values.len() as f64)
-}
-
-/// Helper: sample std dev (ddof=1)
-fn std_sample_values(values: &[(usize, f64)], mean: f64) -> f64 {
-    let n = values.len();
-    if n < 2 {
-        return 0.0;
-    }
-    let sum_sq = values.iter().map(|(_, v)| (v - mean).powi(2)).sum::<f64>();
-    (sum_sq / (n as f64 - 1.0)).sqrt()
-}
-
 /// Select the median of a nonempty slice in linear time.
 fn select_median(values: &mut [f64]) -> f64 {
     let n = values.len();
@@ -1273,7 +1190,7 @@ mod tests {
         // simple data with an outlier at index 4
         let data = [1.0, 1.1, 0.9, 1.05, 10.0];
         let values = points(&data);
-        let (loc, scale) = loc_and_scale(&values, EsdEstimator::Hybrid, &mut Vec::new()).unwrap();
+        let (loc, scale) = loc_and_scale(&values, &mut Vec::new()).unwrap();
         let (stat, pos) = calc_test_statistic(&values, loc, scale);
         assert_eq!(pos, 4);
         assert!(stat > 0.0);
@@ -1303,42 +1220,21 @@ mod tests {
         assert_eq!(calc_test_statistic(&reversed, 1.0, 2.0), (2.0, 4));
     }
 
-    /// `Hybrid` must studentize against median/MAD and `Classic` against
-    /// mean/std. The two were transposed behind a `hybrid: bool` whose `true`
-    /// arm selected mean/std — the opposite of the name. A single left-skewed
-    /// sample separates them: the mean is dragged below the median, so the two
-    /// locations cannot coincide.
+    /// The statistic is studentized against the median and a normal-consistent MAD, which a
+    /// single far outlier barely moves: on this left-skewed sample the mean would sit near
+    /// -2.5 and the standard deviation near 8.6.
     #[test]
-    fn estimator_selects_the_documented_location_and_scale() {
+    fn the_fit_is_the_median_and_a_normal_consistent_mad() {
         let data = [-20.0, 1.0, 1.1, 0.9, 1.05, 1.2];
-        let values = points(&data);
+        let (loc, scale) = loc_and_scale(&points(&data), &mut Vec::new()).unwrap();
 
-        let mut scratch = Vec::new();
-        let (hybrid_loc, hybrid_scale) =
-            loc_and_scale(&values, EsdEstimator::Hybrid, &mut scratch).unwrap();
-        let (classic_loc, classic_scale) =
-            loc_and_scale(&values, EsdEstimator::Classic, &mut scratch).unwrap();
-
-        let expected_median = 1.025; // mean of the two middle values, 1.0 and 1.05
+        // The mean of the two middle values, 1.0 and 1.05.
+        assert!((loc - 1.025).abs() < 1e-9, "location {loc}");
+        // Deviations 0.025, 0.025, 0.075, 0.125, 0.175, 21.025: a MAD of 0.1.
+        let expected = robust_scale_from_mad(0.1, || unreachable!("the MAD is not zero"));
         assert!(
-            (hybrid_loc - expected_median).abs() < 1e-9,
-            "Hybrid must locate at the median, got {hybrid_loc}"
-        );
-
-        let expected_mean = data.iter().sum::<f64>() / data.len() as f64;
-        assert!(
-            (classic_loc - expected_mean).abs() < 1e-9,
-            "Classic must locate at the mean, got {classic_loc}"
-        );
-
-        // The mean is dragged toward the outlier; the median is not.
-        assert!(classic_loc < hybrid_loc);
-
-        // Classic's scale is the sample standard deviation, which the outlier
-        // inflates far beyond a MAD-based scale.
-        assert!(
-            classic_scale > hybrid_scale,
-            "the outlier must inflate Classic's scale ({classic_scale}) past Hybrid's ({hybrid_scale})"
+            (scale - expected).abs() < 1e-9,
+            "scale {scale} vs {expected}"
         );
     }
 
@@ -1363,8 +1259,7 @@ mod tests {
             sorted.sort_by(f64::total_cmp);
             let expected_scale = robust_scale_from_sorted_abs_devs(&sorted);
 
-            let (loc, scale) =
-                loc_and_scale(&points(data), EsdEstimator::Hybrid, &mut scratch).unwrap();
+            let (loc, scale) = loc_and_scale(&points(data), &mut scratch).unwrap();
             assert_eq!(loc.to_bits(), expected_loc.to_bits(), "{data:?}");
             assert_eq!(scale.to_bits(), expected_scale.to_bits(), "{data:?}");
         }
@@ -1373,7 +1268,7 @@ mod tests {
     #[test]
     fn hybrid_removes_the_highest_index_first_on_a_tie() {
         let data = [-20.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0];
-        let (anomalies, scores) = esd_test(&data, 0.05, EsdEstimator::Hybrid, 2).unwrap();
+        let (anomalies, scores) = esd_test(&data, 0.05, 2).unwrap();
         let indices: Vec<usize> = anomalies.iter().map(|anomaly| anomaly.index).collect();
         assert_eq!(indices, [3, 0]);
         assert!(scores[3] > 0.5 && scores[0] > 0.5);
@@ -1386,7 +1281,7 @@ mod tests {
             [f64::MAX; 8],
             [0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0],
         ] {
-            let result = detect_anomalies_esd(&data, 0.05, EsdEstimator::Hybrid, None).unwrap();
+            let result = detect_anomalies_esd(&data, 0.05, None).unwrap();
             assert!(result.anomalies.is_empty());
             assert_eq!(result.scores, [0.0; 8]);
             assert_eq!(result.threshold, 4.0);
@@ -1422,8 +1317,7 @@ mod tests {
             let flagged = |scale: f64, allow_window: bool| {
                 let data: Vec<f64> = shape.iter().map(|v| v * scale).collect();
                 let (anomalies, scores) =
-                    esd_test_with(&data, 0.05, EsdEstimator::Hybrid, max_out, allow_window)
-                        .unwrap();
+                    esd_test_with(&data, 0.05, max_out, allow_window).unwrap();
                 assert!(scores.iter().all(|s| s.is_finite()), "{scores:?}");
                 for anomaly in &anomalies {
                     assert_eq!(anomaly.value.to_bits(), data[anomaly.index].to_bits());
@@ -1468,8 +1362,7 @@ mod tests {
         let mut data = vec![0.0; 8];
         data.extend([f64::from_bits(20), f64::MAX]);
         for allow_window in [false, true] {
-            let (anomalies, scores) =
-                esd_test_with(&data, 0.05, EsdEstimator::Hybrid, 2, allow_window).unwrap();
+            let (anomalies, scores) = esd_test_with(&data, 0.05, 2, allow_window).unwrap();
             let flagged: Vec<_> = anomalies.iter().map(|a| (a.index, a.signal)).collect();
             assert_eq!(
                 flagged,
@@ -1491,7 +1384,7 @@ mod tests {
         for _ in 0..400 {
             data.extend([-1.0, 1.0]);
         }
-        let mut set = ActiveSet::new(&data, EsdEstimator::Hybrid, true);
+        let mut set = ActiveSet::new(&data, true);
         let prefix_len = |set: &ActiveSet| match set {
             ActiveSet::Window(window) => window.zero_mad.as_ref().map(|sums| sums.prefix.len()),
             ActiveSet::Points { .. } => panic!("Hybrid on finite values runs on the window"),
@@ -1499,7 +1392,7 @@ mod tests {
         let mut locs = Vec::new();
         let mut built = None;
         for _ in 0..20 {
-            let step = set.step(EsdEstimator::Hybrid).unwrap();
+            let step = set.step().unwrap();
             locs.push(step.loc.to_bits());
             set.remove(step.removal);
             let len = prefix_len(&set).expect("the MAD is zero throughout");
@@ -1510,9 +1403,9 @@ mod tests {
 
     /// Run `steps` Hybrid steps and report whether the window needed its tree.
     fn window_builds_tree(data: &[f64], steps: usize) -> bool {
-        let mut set = ActiveSet::new(data, EsdEstimator::Hybrid, true);
+        let mut set = ActiveSet::new(data, true);
         for _ in 0..steps {
-            let step = set.step(EsdEstimator::Hybrid).unwrap();
+            let step = set.step().unwrap();
             set.remove(step.removal);
         }
         let ActiveSet::Window(window) = set else {
@@ -1549,13 +1442,13 @@ mod tests {
     fn rounding_ties_move_the_window_to_its_tree() {
         let data = [1e16, 1e16, 1e16, 1e16, 0.0, 1.0, 2.0];
         assert!(window_builds_tree(&data, 1));
-        let mut set = ActiveSet::new(&data, EsdEstimator::Hybrid, true);
-        let step = set.step(EsdEstimator::Hybrid).unwrap();
+        let mut set = ActiveSet::new(&data, true);
+        let step = set.step().unwrap();
         assert_eq!((step.index, step.value), (5, 1.0));
         // Sorted positions: 0.0, 1.0, 2.0, then the plateau.
         assert!(matches!(step.removal, Removal::At(1)));
-        let (anomalies, _) = esd_test(&data, 0.05, EsdEstimator::Hybrid, 2).unwrap();
-        let (expected, _) = esd_test_with(&data, 0.05, EsdEstimator::Hybrid, 2, false).unwrap();
+        let (anomalies, _) = esd_test(&data, 0.05, 2).unwrap();
+        let (expected, _) = esd_test_with(&data, 0.05, 2, false).unwrap();
         let indices = |a: &[Anomaly]| a.iter().map(|a| a.index).collect::<Vec<_>>();
         assert_eq!(indices(&anomalies), indices(&expected));
     }
@@ -1637,9 +1530,9 @@ mod tests {
         #[test]
         fn window_matches_the_per_step_refit((data, max_out, alpha) in esd_sample()) {
             let (anomalies, scores) =
-                esd_test_with(&data, alpha, EsdEstimator::Hybrid, max_out, true).unwrap();
+                esd_test_with(&data, alpha, max_out, true).unwrap();
             let (expected, expected_scores) =
-                esd_test_with(&data, alpha, EsdEstimator::Hybrid, max_out, false).unwrap();
+                esd_test_with(&data, alpha, max_out, false).unwrap();
 
             let key = |a: &Anomaly| (a.index, a.value.to_bits(), a.score.to_bits(), a.signal);
             let got: Vec<_> = anomalies.iter().map(key).collect();
@@ -1650,25 +1543,15 @@ mod tests {
         }
     }
 
-    /// The default must be the robust variant, so `METHOD ESD` with no estimator
-    /// token keeps studentizing against median/MAD.
-    #[test]
-    fn default_estimator_is_hybrid() {
-        assert_eq!(EsdEstimator::default(), EsdEstimator::Hybrid);
-        assert_eq!(ESDOutlierOptions::default().estimator, EsdEstimator::Hybrid);
-        assert!(ESDOutlierOptions::default().estimator.is_hybrid());
-    }
-
     #[test]
     fn test_esd_detects_outlier() {
         // index 4 (value 10.0) is a positive outlier
         let data = vec![1.0, 1.1, 0.9, 1.05, 10.0];
         // For n=5, alpha=0.05, max_outliers=2
-        // Mean = 2.81, Std = 4.02, max_dev = (10-2.81) = 7.19, R = 1.78
+        // Median = 1.05, MAD = 0.05, scale = 0.074, max_dev = (10-1.05) = 8.95, R = 121
         // t_crit (df=3, p=0.005) = 4.54, Lambda = (4*4.54)/sqrt(25-10+5*20.6) = 1.71
         // Since R > Lambda, index 4 is an outlier.
-        // The arithmetic above is mean/std, so this case is `Classic`.
-        let (anomalies, scores) = esd_test(&data, 0.05, EsdEstimator::Classic, 2).unwrap();
+        let (anomalies, scores) = esd_test(&data, 0.05, 2).unwrap();
 
         // outlier at index 4 should be detected
         assert!(anomalies.iter().any(|a| a.index == 4));
@@ -1700,7 +1583,7 @@ mod tests {
     #[test]
     fn invalid_alpha_returns_an_error_before_calling_statrs() {
         let data = [1.0, 1.1, 0.9, 1.05, 1.2, 1.0, 0.95, 1.1, 1.05, 10.0];
-        let err = detect_anomalies_esd(&data, 13.0, EsdEstimator::Classic, Some(1))
+        let err = detect_anomalies_esd(&data, 13.0, Some(1))
             .expect_err("an ESD alpha outside (0, 1) must be rejected");
 
         assert!(matches!(
@@ -1712,7 +1595,7 @@ mod tests {
     #[test]
     fn alpha_zero_is_rejected() {
         assert!(matches!(
-            detect_anomalies_esd(&[1.0, 2.0, 3.0, 9.0], 0.0, EsdEstimator::Hybrid, Some(1)),
+            detect_anomalies_esd(&[1.0, 2.0, 3.0, 9.0], 0.0, Some(1)),
             Err(TimeSeriesAnalysisError::InvalidParameter { ref name, .. }) if name == "alpha"
         ));
     }
@@ -1721,8 +1604,7 @@ mod tests {
     fn test_esd_detects_negative_outlier() {
         // index 0 (value -10.0) is below the median — should be Negative signal
         let data = vec![-10.0, 1.0, 1.1, 0.9, 1.05];
-        let (anomalies, scores) =
-            esd_test(&data, 0.05, EsdEstimator::Hybrid, data.len() / 2).unwrap();
+        let (anomalies, scores) = esd_test(&data, 0.05, data.len() / 2).unwrap();
 
         assert!(anomalies.iter().any(|a| a.index == 0));
         let outlier = anomalies.iter().find(|a| a.index == 0).unwrap();
@@ -1761,22 +1643,16 @@ mod tests {
             },
         ];
 
-        for (estimator, alpha) in [
-            (EsdEstimator::Classic, 0.05),
-            (EsdEstimator::Hybrid, 0.05),
-            (EsdEstimator::Classic, 0.2),
-            (EsdEstimator::Hybrid, 0.01),
-        ] {
+        for alpha in [0.05, 0.2, 0.01] {
             for data in &fixtures {
-                let result =
-                    detect_anomalies_esd(data, alpha, estimator, Some(data.len() / 4)).unwrap();
+                let result = detect_anomalies_esd(data, alpha, Some(data.len() / 4)).unwrap();
 
                 let flagged: Vec<usize> = result.anomalies.iter().map(|a| a.index).collect();
                 for (i, &score) in result.scores.iter().enumerate() {
                     assert_eq!(
                         score > 0.5,
                         flagged.contains(&i),
-                        "{estimator:?}/alpha={alpha}: score[{i}] = {score} disagrees with the verdict"
+                        "alpha={alpha}: score[{i}] = {score} disagrees with the verdict"
                     );
                 }
             }
@@ -1792,7 +1668,7 @@ mod tests {
         let mut data: Vec<f64> = (0..40).map(|i| 10.0 + (i % 5) as f64 * 0.1).collect();
         data.extend([60.0, 62.0, 64.0]);
 
-        let result = detect_anomalies_esd(&data, 0.05, EsdEstimator::Classic, Some(10)).unwrap();
+        let result = detect_anomalies_esd(&data, 0.05, Some(10)).unwrap();
 
         // The three planted outliers, and nothing else.
         let mut indices: Vec<usize> = result.anomalies.iter().map(|a| a.index).collect();
@@ -1809,7 +1685,7 @@ mod tests {
         data.extend([500.0, 400.0, 300.0, 200.0]);
 
         // Only one removal allowed, so three strong outliers survive the loop.
-        let result = detect_anomalies_esd(&data, 0.05, EsdEstimator::Classic, Some(1)).unwrap();
+        let result = detect_anomalies_esd(&data, 0.05, Some(1)).unwrap();
 
         let flagged: Vec<usize> = result.anomalies.iter().map(|a| a.index).collect();
         for (i, &score) in result.scores.iter().enumerate() {
@@ -1830,6 +1706,9 @@ mod tests {
         );
     }
 
+    /// Rosner's published mean/std procedure finds 3 outliers in this data at alpha = 0.05:
+    /// 6.01, 5.42 and 5.34. The median/MAD fit is not inflated by them, so it also rejects the
+    /// next most extreme points at both ends. Pinned so a change to the fit shows up here.
     #[test]
     fn test_esd_rosner_data() {
         // Data from Rosner (1983)
@@ -1840,14 +1719,11 @@ mod tests {
             2.92, 2.93, 3.21, 3.26, 3.30, 3.59, 3.68, 4.30, 4.64, 5.34, 5.42, 6.01,
         ];
 
-        // Rosner's published result is the mean/std procedure, i.e. `Classic`.
-        let result = detect_anomalies_esd(&data, 0.05, EsdEstimator::Classic, Some(10)).unwrap();
-        // Rosner's test on this data (with alpha=0.05) detects 3 outliers: 6.01, 5.42, 5.34
-        assert_eq!(result.anomalies.len(), 3);
-        let indices: Vec<usize> = result.anomalies.iter().map(|a| a.index).collect();
-        assert!(indices.contains(&53)); // 6.01
-        assert!(indices.contains(&52)); // 5.42
-        assert!(indices.contains(&51)); // 5.34
+        let result = detect_anomalies_esd(&data, 0.05, Some(10)).unwrap();
+        let mut indices: Vec<usize> = result.anomalies.iter().map(|a| a.index).collect();
+        indices.sort_unstable();
+        // -0.25, then 4.30, 4.64 and Rosner's three: 5.34, 5.42, 6.01.
+        assert_eq!(indices, vec![0, 49, 50, 51, 52, 53]);
     }
 
     /// The refined quantiles agree with `StudentsT::inverse_cdf` to its own accuracy, and their
@@ -1891,28 +1767,19 @@ mod tests {
     #[test]
     fn default_max_outliers_is_capped() {
         let v: Vec<f64> = (0..5000).map(|i| (i % 7) as f64).collect();
-        let r = detect_anomalies_esd(&v, 0.05, EsdEstimator::Hybrid, None).unwrap();
+        let r = detect_anomalies_esd(&v, 0.05, None).unwrap();
         assert_eq!(r.threshold, ESD_DEFAULT_MAX_OUTLIERS as f64);
     }
 
     #[test]
     fn explicit_max_outliers_above_the_iteration_cap_is_rejected() {
         let v: Vec<f64> = (0..5000).map(|i| (i % 7) as f64).collect();
-        assert!(
-            detect_anomalies_esd(&v, 0.05, EsdEstimator::Hybrid, Some(ESD_MAX_ITERATIONS + 1))
-                .is_err()
-        );
+        assert!(detect_anomalies_esd(&v, 0.05, Some(ESD_MAX_ITERATIONS + 1)).is_err());
     }
 
     #[test]
     fn smallest_legal_bound_terminates() {
-        let r = detect_anomalies_esd(
-            &[1.0, 1.1, 0.9, 1.05, 1.0, 10.0],
-            0.05,
-            EsdEstimator::Classic,
-            Some(2),
-        )
-        .unwrap();
+        let r = detect_anomalies_esd(&[1.0, 1.1, 0.9, 1.05, 1.0, 10.0], 0.05, Some(2)).unwrap();
         assert_eq!(
             r.anomalies.iter().map(|a| a.index).collect::<Vec<_>>(),
             vec![5]
@@ -1923,8 +1790,7 @@ mod tests {
     fn explicit_max_outliers_at_the_iteration_cap_is_accepted() {
         // n / 2 = 1001, so the cap, not the sample size, is the binding bound.
         let v: Vec<f64> = (0..2002).map(|i| (i % 7) as f64).collect();
-        let r = detect_anomalies_esd(&v, 0.05, EsdEstimator::Classic, Some(ESD_MAX_ITERATIONS))
-            .unwrap();
+        let r = detect_anomalies_esd(&v, 0.05, Some(ESD_MAX_ITERATIONS)).unwrap();
         assert_eq!(r.threshold, ESD_MAX_ITERATIONS as f64);
     }
 
@@ -1932,17 +1798,17 @@ mod tests {
     fn explicit_max_outliers_must_stay_below_half_the_sample() {
         let v = [1.0, 1.1, 0.9, 1.05, 1.0, 1.2, 0.95, 1.0, 1.1, 10.0];
         assert!(matches!(
-            detect_anomalies_esd(&v, 0.05, EsdEstimator::Classic, Some(5)),
+            detect_anomalies_esd(&v, 0.05, Some(5)),
             Err(TimeSeriesAnalysisError::InvalidParameter { ref name, .. }) if name == "max_outliers"
         ));
-        assert!(detect_anomalies_esd(&v, 0.05, EsdEstimator::Classic, Some(4)).is_ok());
+        assert!(detect_anomalies_esd(&v, 0.05, Some(4)).is_ok());
     }
 
     #[test]
     fn iteration_cap_rejection_names_max_outliers() {
         let v: Vec<f64> = (0..5000).map(|i| (i % 7) as f64).collect();
         assert!(matches!(
-            detect_anomalies_esd(&v, 0.05, EsdEstimator::Classic, Some(ESD_MAX_ITERATIONS + 1)),
+            detect_anomalies_esd(&v, 0.05, Some(ESD_MAX_ITERATIONS + 1)),
             Err(TimeSeriesAnalysisError::InvalidParameter { ref name, .. }) if name == "max_outliers"
         ));
     }
