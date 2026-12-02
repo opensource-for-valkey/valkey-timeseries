@@ -983,6 +983,37 @@ impl TimeSeries {
             series_extent: (!self.is_empty())
                 .then(|| (self.first_timestamp, self.last_timestamp())),
             series_total_samples: self.total_samples,
+            floor: self.get_min_timestamp(),
+            whole: false,
+        }
+    }
+
+    /// [`Self::snapshot_range`] that also copies every visible chunk outside the window, for
+    /// a reader that looks past it ([`RangeSnapshot::whole_series_samples`]). Reads of the
+    /// window seek to it, so the extra chunks cost them nothing.
+    pub(crate) fn snapshot_range_with_history(
+        &self,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> RangeSnapshot {
+        let floor = self.get_min_timestamp();
+        let chunks = if self.is_empty() {
+            Vec::new()
+        } else {
+            match self.get_chunk_index_bounds(floor, self.last_timestamp()) {
+                Some((first, last)) => self.chunks[first..=last].to_vec(),
+                None => Vec::new(),
+            }
+        };
+        RangeSnapshot {
+            start: start.max(floor),
+            end,
+            chunks,
+            series_extent: (!self.is_empty())
+                .then(|| (self.first_timestamp, self.last_timestamp())),
+            series_total_samples: self.total_samples,
+            floor,
+            whole: true,
         }
     }
 
@@ -1633,6 +1664,10 @@ pub struct RangeSnapshot {
     series_extent: Option<(Timestamp, Timestamp)>,
     /// Samples the series stored when it was copied.
     series_total_samples: usize,
+    /// The series' retention floor when it was copied: nothing older is visible.
+    floor: Timestamp,
+    /// Whether every visible chunk was copied, not just the window's.
+    whole: bool,
 }
 
 impl RangeSnapshot {
@@ -1673,6 +1708,25 @@ impl RangeSnapshot {
             floor.saturating_sub(1).min(self.end),
             true,
         )
+    }
+
+    /// The visible samples in `[from, to]`, in or out of the window, descending when
+    /// `is_reverse`. `None` unless every visible chunk was copied
+    /// ([`TimeSeries::snapshot_range_with_history`]).
+    pub(crate) fn whole_series_samples(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+        is_reverse: bool,
+    ) -> Option<SeriesSampleIterator<'_>> {
+        self.whole.then(|| {
+            SeriesSampleIterator::over_chunks(&self.chunks, from.max(self.floor), to, is_reverse)
+        })
+    }
+
+    /// Whether every visible chunk was copied, not just the window's.
+    pub(crate) fn holds_whole_series(&self) -> bool {
+        self.whole
     }
 
     /// The window's lower bound, clamped to the retention floor.

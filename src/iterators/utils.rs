@@ -8,6 +8,7 @@ use crate::series::request_types::{AggregationOptions, RangeOptions};
 use crate::series::{RangeSnapshot, SeriesSampleIterator, TimeSeries, ValueFilter};
 use itertools::Either;
 use smallvec::SmallVec;
+use std::cell::Cell;
 
 macro_rules! apply_iter_limit {
     ($iter:expr, $limit:expr) => {
@@ -44,67 +45,108 @@ fn is_empty_fill_data(sample: &Sample, value_filter: Option<ValueFilter>) -> boo
     !sample.value.is_nan() && value_filter.is_none_or(|filter| filter.is_match(sample.value))
 }
 
-/// Does any sample in `[from, to]` count as data for `EMPTY` under the query's
-/// `FILTER_BY_TS`/`FILTER_BY_VALUE`?
-///
-/// Used to look *outside* the queried window, which is why it takes the series rather than the
-/// (clipped) sample stream. `FILTER_BY_TS` looks up only the timestamps it names. Anything else
-/// scans, stopping at its first hit, which is normally the first sample it reads.
-fn has_passing_sample(
-    series: &TimeSeries,
-    options: &RangeOptions,
-    from: Timestamp,
-    to: Timestamp,
-) -> bool {
-    if from > to || series.is_empty() {
-        return false;
-    }
+/// Where `EMPTY`'s fill scans ([`fill_bounds_from`]) read. They look *outside* the queried
+/// window, so they take the series, or a copy of all of it, rather than the clipped stream.
+trait FillSource {
+    /// Does any sample in `[from, to]` count as data for `EMPTY` under the query's
+    /// `FILTER_BY_TS`/`FILTER_BY_VALUE`? `FILTER_BY_TS` looks up only the timestamps it names.
+    /// Anything else scans, stopping at its first hit, which is normally the first sample it
+    /// reads.
+    fn has_passing_sample(&self, options: &RangeOptions, from: Timestamp, to: Timestamp) -> bool;
 
-    // The earliest *visible* sample, not the retention floor: the floor is usually not a
-    // sample timestamp, and reading it as one invents data before the first sample.
-    let first = series.visible_first_timestamp();
-    let last = series.last_timestamp();
-    if to < first || from > last {
-        return false;
-    }
-
-    let value_filter = options.value_filter;
-    let is_data = |sample: Sample| is_empty_fill_data(&sample, value_filter);
-
-    if let Some(timestamps) = options.timestamp_filter.as_deref() {
-        return TimestampFilterIterator::new(series, timestamps, from, to, false).any(is_data);
-    }
-    // The last sample needs no chunk read, and is usually the hit when looking past the window.
-    if series
-        .last_sample
-        .is_some_and(|sample| sample.timestamp >= from && sample.timestamp <= to && is_data(sample))
-    {
-        return true;
-    }
-    SeriesSampleIterator::new(series, from.max(first), to, false).any(is_data)
+    /// The last sample before `to` that counts as data for `EMPTY` under the query's filters,
+    /// searching backwards from it. `None` when there is none.
+    fn last_passing_sample_before(&self, options: &RangeOptions, to: Timestamp) -> Option<Sample>;
 }
 
-/// The last sample before `to` that counts as data for `EMPTY` under the query's filters,
-/// searching backwards from it. `None` when there is none.
-fn last_passing_sample_before(
-    series: &TimeSeries,
-    options: &RangeOptions,
-    to: Timestamp,
-) -> Option<Sample> {
-    // The earliest *visible* sample, not the retention floor: the floor is usually not a
-    // sample timestamp, and reading it as one invents data before the first sample.
-    let first = series.visible_first_timestamp();
-    if series.is_empty() || to < first {
-        return None;
+/// A live series, every sample its scans read paid for with `spend`. Once `spend` refuses, a
+/// scan stops as if the samples had run out, so its answer is to be discarded.
+struct SeriesFill<'a, F: Fn() -> bool> {
+    series: &'a TimeSeries,
+    spend: F,
+}
+
+impl<F: Fn() -> bool> FillSource for SeriesFill<'_, F> {
+    fn has_passing_sample(&self, options: &RangeOptions, from: Timestamp, to: Timestamp) -> bool {
+        let series = self.series;
+        if from > to || series.is_empty() {
+            return false;
+        }
+
+        // The earliest *visible* sample, not the retention floor: the floor is usually not a
+        // sample timestamp, and reading it as one invents data before the first sample.
+        let first = series.visible_first_timestamp();
+        let last = series.last_timestamp();
+        if to < first || from > last {
+            return false;
+        }
+
+        let value_filter = options.value_filter;
+        let is_data = |sample: Sample| is_empty_fill_data(&sample, value_filter);
+
+        if let Some(timestamps) = options.timestamp_filter.as_deref() {
+            return TimestampFilterIterator::new(series, timestamps, from, to, false)
+                .take_while(|_| (self.spend)())
+                .any(is_data);
+        }
+        // The last sample needs no chunk read, and is usually the hit when looking past the
+        // window.
+        if series.last_sample.is_some_and(|sample| {
+            sample.timestamp >= from && sample.timestamp <= to && is_data(sample)
+        }) {
+            return true;
+        }
+        SeriesSampleIterator::new(series, from.max(first), to, false)
+            .take_while(|_| (self.spend)())
+            .any(is_data)
     }
 
-    let value_filter = options.value_filter;
-    let is_data = |sample: &Sample| is_empty_fill_data(sample, value_filter);
+    fn last_passing_sample_before(&self, options: &RangeOptions, to: Timestamp) -> Option<Sample> {
+        let series = self.series;
+        // The earliest *visible* sample, not the retention floor: the floor is usually not a
+        // sample timestamp, and reading it as one invents data before the first sample.
+        let first = series.visible_first_timestamp();
+        if series.is_empty() || to < first {
+            return None;
+        }
 
-    if let Some(timestamps) = options.timestamp_filter.as_deref() {
-        return TimestampFilterIterator::new(series, timestamps, first, to, true).find(is_data);
+        let value_filter = options.value_filter;
+        let is_data = |sample: &Sample| is_empty_fill_data(sample, value_filter);
+
+        if let Some(timestamps) = options.timestamp_filter.as_deref() {
+            return TimestampFilterIterator::new(series, timestamps, first, to, true)
+                .take_while(|_| (self.spend)())
+                .find(is_data);
+        }
+        SeriesSampleIterator::new(series, first, to, true)
+            .take_while(|_| (self.spend)())
+            .find(is_data)
     }
-    SeriesSampleIterator::new(series, first, to, true).find(is_data)
+}
+
+/// A copy of every visible chunk of a series ([`TimeSeries::snapshot_range_with_history`]),
+/// for scanning off the main thread. `FILTER_BY_TS` is not supported: its scans are lookups,
+/// cheap enough on the series itself.
+struct SnapshotFill<'a>(&'a RangeSnapshot);
+
+impl FillSource for SnapshotFill<'_> {
+    fn has_passing_sample(&self, options: &RangeOptions, from: Timestamp, to: Timestamp) -> bool {
+        debug_assert!(options.timestamp_filter.is_none());
+        let value_filter = options.value_filter;
+        self.0
+            .whole_series_samples(from, to, false)
+            .is_some_and(|mut samples| {
+                samples.any(|sample| is_empty_fill_data(&sample, value_filter))
+            })
+    }
+
+    fn last_passing_sample_before(&self, options: &RangeOptions, to: Timestamp) -> Option<Sample> {
+        debug_assert!(options.timestamp_filter.is_none());
+        let value_filter = options.value_filter;
+        self.0
+            .whole_series_samples(Timestamp::MIN, to, true)?
+            .find(|sample| is_empty_fill_data(sample, value_filter))
+    }
 }
 
 /// What a read starting at `read_floor` has to give the counter aggregators
@@ -175,13 +217,27 @@ fn empty_fill_bounds(
     carry_reverse: bool,
     tail_limit: Option<usize>,
 ) -> EmptyFillBounds {
+    let source = SeriesFill {
+        series,
+        spend: || true,
+    };
+    fill_bounds_from(&source, options, carry_reverse, tail_limit)
+}
+
+/// [`empty_fill_bounds`], reading what it needs from `source`.
+fn fill_bounds_from<S: FillSource>(
+    source: &S,
+    options: &RangeOptions,
+    carry_reverse: bool,
+    tail_limit: Option<usize>,
+) -> EmptyFillBounds {
     let Some(aggregation) = options.aggregation.as_ref().filter(|a| a.report_empty) else {
         return EmptyFillBounds::default();
     };
 
     let (start_ts, end_ts) = options.get_timestamp_range();
-    let leads = has_passing_sample(series, options, Timestamp::MIN, start_ts.saturating_sub(1));
-    let trails = has_passing_sample(series, options, end_ts.saturating_add(1), Timestamp::MAX);
+    let leads = source.has_passing_sample(options, Timestamp::MIN, start_ts.saturating_sub(1));
+    let trails = source.has_passing_sample(options, end_ts.saturating_add(1), Timestamp::MAX);
 
     // Nothing is filled where the window and the data extent do not overlap at all. With no
     // stored sample inside the window that needs passing data on *both* sides — the window is
@@ -189,7 +245,7 @@ fn empty_fill_bounds(
     // samples: `LATEST` can chain a compaction's still-open bucket into a window that lies
     // beyond everything the destination holds, and that sample is a bucket of its own, not a
     // reason to fill back towards data that ends before the window.
-    let overlaps = leads && trails || has_passing_sample(series, options, start_ts, end_ts);
+    let overlaps = leads && trails || source.has_passing_sample(options, start_ts, end_ts);
 
     let uses_last = aggregation
         .aggregations
@@ -204,10 +260,10 @@ fn empty_fill_bounds(
             .alignment
             .get_aligned_timestamp(start_ts, end_ts);
         let first_bucket = bucket_start_for(start_ts, aligned, aggregation.bucket_duration);
-        let lookback = last_passing_sample_before(series, options, start_ts.saturating_sub(1));
+        let lookback = source.last_passing_sample_before(options, start_ts.saturating_sub(1));
         let seed = match lookback {
             Some(sample) if sample.timestamp < first_bucket => Some(sample),
-            _ => last_passing_sample_before(series, options, first_bucket.saturating_sub(1)),
+            _ => source.last_passing_sample_before(options, first_bucket.saturating_sub(1)),
         };
         (
             seed.map_or(f64::NAN, |sample| sample.value),
@@ -576,6 +632,61 @@ pub(crate) fn range_empty_fill_bounds(
 ) -> EmptyFillBounds {
     let tail_limit = options.count.filter(|_| is_reverse);
     empty_fill_bounds(series, options, reply_reverse, tail_limit)
+}
+
+/// [`range_empty_fill_bounds`] that gives up once its scans have read `budget` samples, for a
+/// caller with somewhere cheaper to scan them ([`snapshot_empty_fill_bounds`]). Usually each
+/// scan stops at the first sample it reads; a `FILTER_BY_VALUE` that little outside the window
+/// passes, or a run of NaNs, can make one read most of the series.
+pub(crate) fn try_range_empty_fill_bounds(
+    series: &TimeSeries,
+    options: &RangeOptions,
+    is_reverse: bool,
+    reply_reverse: bool,
+    budget: usize,
+) -> Option<EmptyFillBounds> {
+    let left = Cell::new(budget);
+    let exceeded = Cell::new(false);
+    let spend = || match left.get().checked_sub(1) {
+        Some(rest) => {
+            left.set(rest);
+            true
+        }
+        None => {
+            exceeded.set(true);
+            false
+        }
+    };
+    let tail_limit = options.count.filter(|_| is_reverse);
+    let bounds = fill_bounds_from(
+        &SeriesFill { series, spend },
+        options,
+        reply_reverse,
+        tail_limit,
+    );
+    (!exceeded.get()).then_some(bounds)
+}
+
+/// [`range_empty_fill_bounds`] over a copy of the whole series
+/// ([`TimeSeries::snapshot_range_with_history`]), so the scans can run off the main thread.
+/// `None` for a copy of the window alone. `FILTER_BY_TS` is not supported.
+pub(crate) fn snapshot_empty_fill_bounds(
+    snapshot: &RangeSnapshot,
+    options: &RangeOptions,
+    is_reverse: bool,
+    reply_reverse: bool,
+) -> Option<EmptyFillBounds> {
+    debug_assert!(options.timestamp_filter.is_none());
+    if !snapshot.holds_whole_series() {
+        return None;
+    }
+    let tail_limit = options.count.filter(|_| is_reverse);
+    Some(fill_bounds_from(
+        &SnapshotFill(snapshot),
+        options,
+        reply_reverse,
+        tail_limit,
+    ))
 }
 
 /// [`range_empty_fill_bounds`] for a shard's newest-first COUNT
@@ -1231,6 +1342,95 @@ mod tests {
             report_empty: true,
             ..Default::default()
         }
+    }
+
+    /// The fill scans read past the window. Run off the main thread, over a copy of the whole
+    /// series, or under a budget that is never reached, they must give what the live read gives.
+    #[test]
+    fn test_empty_fill_from_a_whole_series_copy_matches_the_live_read() {
+        // Readings that no value filter below passes on both sides of the window, a NaN, and a
+        // short stretch the filters pass around the window's edges.
+        let mut samples: Vec<(i64, f64)> = (0..400).map(|i| (i * 10, 100.0)).collect();
+        samples.push((4_000, f64::NAN));
+        samples.extend((0..40).map(|i| (4_010 + i * 10, (i % 7) as f64)));
+        samples.extend((0..400).map(|i| (4_500 + i * 10, 100.0)));
+        let live = series_with(&samples);
+        let mut expired = series_with(&samples);
+        // Lazily trimmed: the samples before 2,000 stay stored but are no longer visible.
+        expired.retention = std::time::Duration::from_millis(6_490);
+
+        let aggregation = |ty: AggregationType, bucket| AggregationOptions {
+            aggregations: smallvec::smallvec![ty.into()],
+            bucket_duration: bucket,
+            report_empty: true,
+            ..Default::default()
+        };
+        let bits = |iter: Box<dyn Iterator<Item = Sample> + '_>| -> Vec<(i64, u64)> {
+            iter.map(|s| (s.timestamp, s.value.to_bits())).collect()
+        };
+
+        for series in [&live, &expired] {
+            for (start, end) in [(4_100, 4_300), (3_000, 4_200), (4_200, 6_000), (0, 9_000)] {
+                for ty in [AggregationType::Sum, AggregationType::Last] {
+                    for value_filter in [None, Some(ValueFilter::new(0.0, 10.0).unwrap())] {
+                        let options = RangeOptions {
+                            date_range: TimestampRange::from_timestamps(start, end).unwrap(),
+                            aggregation: Some(aggregation(ty, 70)),
+                            value_filter,
+                            ..Default::default()
+                        };
+                        let case = format!("[{start}, {end}] {ty:?} {value_filter:?}");
+                        let expected = bits(create_range_iterator(series, &options, None, false));
+
+                        let whole = series.snapshot_range_with_history(start, end);
+                        let fill = snapshot_empty_fill_bounds(&whole, &options, false, false)
+                            .expect("a copy of the whole series");
+                        let got = create_range_iterator_from_snapshot(
+                            &whole, &options, None, false, fill,
+                        );
+                        assert_eq!(bits(got), expected, "snapshot {case}");
+
+                        let fill =
+                            try_range_empty_fill_bounds(series, &options, false, false, usize::MAX)
+                                .expect("an unbounded budget");
+                        let window = series.snapshot_range(start, end);
+                        let got = create_range_iterator_from_snapshot(
+                            &window, &options, None, false, fill,
+                        );
+                        assert_eq!(bits(got), expected, "budgeted {case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_fill_scans_give_up_past_their_budget() {
+        let samples: Vec<(i64, f64)> = (0..1_000)
+            .map(|i| (i * 10, if (400..410).contains(&i) { 1.0 } else { 100.0 }))
+            .collect();
+        let series = series_with(&samples);
+        let mut options = RangeOptions {
+            date_range: TimestampRange::from_timestamps(4_000, 4_090).unwrap(),
+            aggregation: Some(sum_empty_buckets(10)),
+            ..Default::default()
+        };
+        // Unfiltered, each scan stops at its first sample.
+        assert!(try_range_empty_fill_bounds(&series, &options, false, false, 8).is_some());
+        // Nothing outside the window passes the filter, so the scans read all of it.
+        options.value_filter = Some(ValueFilter::new(0.0, 10.0).unwrap());
+        assert!(try_range_empty_fill_bounds(&series, &options, false, false, 100).is_none());
+        assert!(try_range_empty_fill_bounds(&series, &options, false, false, 2_000).is_some());
+        // A copy of the window alone cannot answer for the series.
+        assert!(
+            snapshot_empty_fill_bounds(
+                &series.snapshot_range(4_000, 4_090),
+                &options,
+                false,
+                false
+            )
+            .is_none()
+        );
     }
 
     /// FILTER_BY_TS selects within the query window: an entry outside it returns nothing.

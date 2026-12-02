@@ -26,7 +26,7 @@ use cost::{INLINE_COST_BUDGET_MICROS, estimated_cost_micros};
 use detect::detect_series;
 use reply::{BucketEcho, reply_with_outliers};
 use source::{
-    FILTER_BY_TS_STOPS, RANGE_TOKENS, SnapshotInput, check_range_options, input_bounds, over_limit,
+    FILTER_BY_TS_STOPS, LaneInput, RANGE_TOKENS, check_range_options, input_bounds, over_limit,
     read_input, tracks_stored_samples,
 };
 use spec::{OutlierSpec, OutlierSpecParser, validate_rcf_budget};
@@ -100,16 +100,8 @@ pub fn ts_outliers_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 enum Routed {
     /// On the main thread, with the analyzed series read.
     Inline(Vec<Sample>),
-    /// On the analysis lane, in the place reserved for it.
+    /// On the analysis lane, in the place reserved for it, with what reading it needs.
     Lane(Reservation, LaneInput),
-}
-
-/// What a request takes to the analysis lane.
-enum LaneInput {
-    /// The analyzed series, read on the main thread.
-    Read(Vec<Sample>),
-    /// A copy of the chunks it is read from, decoded on the lane.
-    Copied(SnapshotInput),
 }
 
 fn process_request(
@@ -186,14 +178,9 @@ fn process_request(
         let window = (start, end);
         let routed = match lane_slot {
             None => Routed::Inline(read_input(&series, &range, window, latest, at_most, limit)?),
-            // Copying the chunks is cheap next to decoding them, so the lane decodes.
-            Some(slot) => match SnapshotInput::copy(&series, &range, window, latest) {
-                Some(copy) => Routed::Lane(slot, LaneInput::Copied(copy)),
-                None => {
-                    let samples = read_input(&series, &range, window, latest, at_most, limit)?;
-                    Routed::Lane(slot, LaneInput::Read(samples))
-                }
-            },
+            // Copying the chunks is cheap next to decoding them, so the lane decodes, and
+            // aggregates and fills.
+            Some(slot) => Routed::Lane(slot, LaneInput::take(&series, &range, window, latest)),
         };
         (routed, at_most)
     };
@@ -209,15 +196,12 @@ fn process_request(
     };
 
     run_reserved_on_analysis_lane(ctx, lane_slot, move |thread_ctx| {
-        let samples = match input {
-            LaneInput::Read(samples) => samples,
-            LaneInput::Copied(copy) => match copy.read(&range, expected, limit) {
-                Ok(samples) => samples,
-                Err(err) => {
-                    thread_ctx.reply(Err(err));
-                    return;
-                }
-            },
+        let samples = match input.read(&range, expected, limit) {
+            Ok(samples) => samples,
+            Err(err) => {
+                thread_ctx.reply(Err(err));
+                return;
+            }
         };
         match detect_series(&samples, &spec.options) {
             Err(err) => {

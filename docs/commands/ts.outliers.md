@@ -664,8 +664,12 @@ delivers five samples a bucket shows its outage as negative outliers:
     * Reading counts on its own: a range of about 150,000 stored samples leaves the main thread however few buckets
       `AGGREGATION` turns it into.
     * A detection sent to the lane copies the compressed chunks of its range and decodes, filters and buckets them on
-      the lane, so the main thread pays only for the copy. With `FILTER_BY_TS`, whose list holds at most 128
-      timestamps, the samples are read on the main thread instead.
+      the lane. The main thread pays for the copy and, with `LATEST`, for reading the compaction's open bucket. With
+      `EMPTY` it also looks past the range for the data the fill may reach; that usually stops at the first sample it
+      reads, but a `FILTER_BY_VALUE` that little outside the range passes can keep it reading, so after about 4,000
+      samples it copies every chunk of the series instead and the lane finishes the search. With `FILTER_BY_TS`,
+      whose list holds at most 128 timestamps, the main thread looks up those samples, and the lane buckets and fills
+      them.
     * The lane queues up to 256 detections. When it is full the command is refused at once with
       `TSDB: outlier detection: too many queued jobs (limit 256)`; retry later.
     * The stored sample count here comes from chunk lengths, so a narrow range inside a large chunk can use the lane. When

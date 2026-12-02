@@ -1306,6 +1306,34 @@ class TestOutliersRangeOptions(ValkeyTimeSeriesTestCaseBase):
                 'TS.OUTLIERS', key, frm, to, *options, *method, 'OUTPUT', 'FULL'))
             assert same_samples(expected, full.samples), options
 
+    def test_empty_fill_on_the_lane_matches_ts_range(self):
+        """EMPTY's fill on the lane, from a FILTER_BY_TS list or past a value filter whose scan
+        outlasts the main thread's budget, analyzes what TS.RANGE returns."""
+        key = 'test:outliers:range:empty-lane'
+        pipe = self.client.pipeline(transaction=False)
+        # 20,000 samples outside the window that no value filter below passes.
+        for i in range(20_000):
+            pipe.execute_command('TS.ADD', key, self.START + i * 10, 100.0)
+        for i in range(50):
+            pipe.execute_command('TS.ADD', key, self.START + 300_000 + i * 1000, math.sin(i))
+        pipe.execute()
+        # Both go to the lane: the first for its 40,001 buckets, the second for its forest.
+        cheap = ['METHOD', 'zscore', 'OUTPUT', 'FULL']
+        forest = ['METHOD', 'rcf', 'NUM_TREES', 256, 'SAMPLE_SIZE', 4096, 'OUTPUT', 'FULL']
+        frm, to = self.START + 290_000, self.START + 360_000
+        cases = [
+            # Two timestamps 40 s apart, in 1 ms buckets: 40,001 buckets from two lookups.
+            (['FILTER_BY_TS', self.START + 300_000, self.START + 340_000,
+              'AGGREGATION', 'count', 1, 'EMPTY'], cheap),
+            (['FILTER_BY_VALUE', -2, 2, 'AGGREGATION', 'avg', 1000, 'EMPTY'], forest),
+            (['FILTER_BY_VALUE', -2, 2, 'AGGREGATION', 'last', 3000, 'EMPTY'], forest),
+        ]
+        for options, method in cases:
+            expected = self.client.execute_command('TS.RANGE', key, frm, to, *options)
+            full = TSOutliersFullResult.parse(self.client.execute_command(
+                'TS.OUTLIERS', key, frm, to, *options, *method))
+            assert same_samples(expected, full.samples), options
+
     def test_inline_inside_multi_matches(self):
         key = 'test:outliers:range:multi'
         self.create_irregular_series(key)
