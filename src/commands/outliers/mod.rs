@@ -127,9 +127,21 @@ fn process_request(
         validate_rcf_budget(&spec.options)?;
 
         let tracks_stored = tracks_stored_samples(&range);
-        // The stored samples a read decodes: a COUNT over unfiltered samples stops early.
-        let read = |stored: usize| match range.count {
-            Some(count) if tracks_stored => stored.min(count),
+        // `FILTER_BY_TS` decodes only the chunks holding a listed timestamp, wherever they are,
+        // and `EMPTY`'s fill looks them up a second time.
+        let named = range.timestamp_filter.as_deref().map(|timestamps| {
+            let fills = range
+                .aggregation
+                .as_ref()
+                .is_some_and(|agg| agg.report_empty);
+            series.named_decode_bound(timestamps) * if fills { 2 } else { 1 }
+        });
+        // The stored samples a read decodes: a COUNT over unfiltered samples stops early, but
+        // only after decoding its way into the chunk the range starts in.
+        let leading = series.leading_decode_bound(start, end);
+        let read = |stored: usize| match (named, range.count) {
+            (Some(named), _) => named,
+            (None, Some(count)) if tracks_stored => stored.min(count.saturating_add(leading)),
             _ => stored,
         };
         // LATEST's open bucket, read once: it is part of the analyzed series, and with `EMPTY`
@@ -137,12 +149,13 @@ fn process_request(
         let latest = get_range_latest_sample(ctx, &series, &range);
         let bounds = |stored| input_bounds(stored, &range, &series, (start, end), latest);
         // `EMPTY` looks past the range for the data its fill may reach. That usually stops at
-        // the first sample, but a value filter that only lets a few samples through can keep it reading, so it
-        // runs under a budget: past it, the request leaves the main thread like any other
-        // that reads too much.
+        // the first sample, but a value filter that only lets a few samples through can keep
+        // it reading, so it runs under a budget: past it, the request leaves the main thread
+        // like any other that reads too much. `FILTER_BY_TS`'s search is charged above.
         let empty_fill = budgeted_fill_bounds(&series, &range);
+        let fill_in_budget = named.is_some() || empty_fill.is_some();
         let leaves_main_thread = |stored, analyzed| {
-            empty_fill.is_none()
+            !fill_in_budget
                 || estimated_cost_micros(read(stored), analyzed, &spec.options)
                     > INLINE_COST_BUDGET_MICROS
         };

@@ -662,15 +662,17 @@ delivers five samples a bucket shows its outage as negative outliers:
       the cost; two-period seasonality leaves it from about 150. Past that point the detection runs on the analysis lane, a small pool of
       worker threads (`ts-num-threads`, clamped to 2–8), so the server keeps serving other clients meanwhile.
     * Reading counts on its own: a range of about 150,000 stored samples leaves the main thread however few buckets
-      `AGGREGATION` turns it into. So does `EMPTY`'s search past the range for data its fill may reach, when it
-      reads more than about 4,000 samples (see below).
+      `AGGREGATION` turns it into. A compressed chunk decodes from its start, so `COUNT` is charged for the samples
+      before the range in the chunk it starts in, and `FILTER_BY_TS` for every sample of each chunk holding a listed
+      timestamp. `EMPTY`'s search past the range for data its fill may reach counts too, when it decodes more than
+      about 32,000 samples (see below).
     * A detection sent to the lane copies the compressed chunks of its range and decodes, filters and buckets them on
       the lane. The main thread pays for the copy and, with `LATEST`, for reading the compaction's open bucket. With
       `EMPTY` it also looks past the range for the data the fill may reach; that usually stops at the first sample it
-      reads, but a `FILTER_BY_VALUE` that little outside the range passes can keep it reading, so after about 4,000
-      samples it copies every chunk of the series instead and the lane finishes the search. With `FILTER_BY_TS`,
-      whose list holds at most 128 timestamps, the main thread looks up those samples, and the lane buckets and fills
-      them.
+      reads, but a `FILTER_BY_VALUE` that little outside the range passes can keep it reading, so after about 32,000
+      decoded samples it copies every chunk of the series instead and the lane finishes the search. With
+      `FILTER_BY_TS`, the main thread copies the chunks holding a listed timestamp, found from their bounds alone, and
+      the lane looks the samples up, buckets and fills them.
     * The lane queues up to 256 detections. When it is full the command is refused at once with
       `TSDB: outlier detection: too many queued jobs (limit 256)`; retry later.
     * The stored sample count here comes from chunk lengths, so a narrow range inside a large chunk can use the lane. When

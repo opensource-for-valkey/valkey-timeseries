@@ -6,9 +6,8 @@ use crate::commands::CommandArgToken;
 use crate::commands::command_parser::RANGE_OPTION_TOKENS;
 use crate::common::{Sample, Timestamp};
 use crate::iterators::{
-    TimeSeriesRangeIterator, TimestampFilterIterator, create_range_iterator_from_base,
-    create_range_iterator_from_snapshot, range_empty_fill_bounds, snapshot_empty_fill_bounds,
-    try_range_empty_fill_bounds,
+    TimeSeriesRangeIterator, create_range_iterator_from_base, create_range_iterator_from_snapshot,
+    named_empty_fill_bounds, snapshot_empty_fill_bounds, try_range_empty_fill_bounds,
 };
 use crate::series::request_types::RangeOptions;
 use crate::series::{RangeSnapshot, SnapshotKeep, TimeSeries};
@@ -170,10 +169,10 @@ pub(super) fn read_input(
     collect_capped(iter, expected, limit)
 }
 
-/// Samples `EMPTY`'s fill scans may read on the main thread before the request copies the
-/// whole series for the lane to scan instead: about 20 µs of decoding. Each scan normally
-/// stops at the first sample it reads.
-const FILL_SCAN_BUDGET: usize = 1 << 12;
+/// Samples `EMPTY`'s fill scans may decode on the main thread before the request copies the
+/// whole series for the lane to scan instead: about 0.2 ms. Each scan normally stops at the
+/// first sample it reads, after decoding its way into the chunk it starts in.
+const FILL_SCAN_BUDGET: usize = 1 << 15;
 
 /// `EMPTY`'s fill bounds, from scans of `series` that stop after [`FILL_SCAN_BUDGET`]
 /// samples: `None` when they would read more, which leaves them for the lane.
@@ -196,8 +195,9 @@ pub(super) struct LaneInput {
 enum LaneSource {
     /// The chunks the read needs, or every visible chunk when the fill scans need them too.
     Chunks(RangeSnapshot),
-    /// The samples `FILTER_BY_TS` names: lookups, at most one per listed timestamp.
-    Named(Vec<Sample>),
+    /// The chunks holding a sample `FILTER_BY_TS` names, in or out of the window: its reads
+    /// and fill scans look at nothing else.
+    Named(RangeSnapshot),
 }
 
 impl LaneInput {
@@ -213,17 +213,11 @@ impl LaneInput {
         empty_fill: Option<EmptyFillBounds>,
     ) -> Self {
         if let Some(timestamps) = options.timestamp_filter.as_deref() {
-            // TS.RANGE's own `FILTER_BY_TS` base read, which the pipeline then runs over. Its
-            // fill scans are lookups of the same timestamps.
-            let named =
-                TimestampFilterIterator::new(series, timestamps, start, end, false).collect();
-            // At most two lookups per listed timestamp: never past the budget, but cheap if so.
-            let empty_fill = empty_fill
-                .unwrap_or_else(|| range_empty_fill_bounds(series, options, false, false));
+            // Finding the chunks reads their bounds only: the lookups decode them, on the lane.
             return Self {
-                source: LaneSource::Named(named),
+                source: LaneSource::Named(series.snapshot_named_chunks(start, end, timestamps)),
                 latest,
-                empty_fill: Some(empty_fill),
+                empty_fill: None,
             };
         }
         let snapshot = if empty_fill.is_some() {
@@ -270,16 +264,24 @@ impl LaneInput {
                 );
                 collect_capped(iter, expected, limit)
             }
-            LaneSource::Named(samples) => {
-                // As TS.RANGE runs it after its `FILTER_BY_TS` read.
+            LaneSource::Named(snapshot) => {
+                // TS.RANGE's `FILTER_BY_TS` read: look the samples up, fill from what they
+                // hold, and run the pipeline over those in the window.
+                let named =
+                    snapshot.named_samples(options.timestamp_filter.as_deref().unwrap_or_default());
+                let empty_fill = named_empty_fill_bounds(&named, options, false, false);
+                let (start, end) = options.get_timestamp_range();
+                let window = named
+                    .iter()
+                    .copied()
+                    .filter(|sample| (start..=end).contains(&sample.timestamp));
                 let options = RangeOptions {
                     timestamp_filter: None,
                     latest: false,
                     ..options.clone()
                 };
-                let empty_fill = self.empty_fill.unwrap_or_default();
                 let iter = create_range_iterator_from_base(
-                    samples.iter().copied(),
+                    window,
                     &options,
                     self.latest,
                     false,
@@ -508,21 +510,27 @@ mod tests {
     fn the_lane_reads_what_the_main_thread_would() {
         // Readings no filter below passes, then a stretch it does inside the window.
         let mut series = TimeSeries::default();
-        for i in 0..10_000 {
-            let value = if (5_000..5_050).contains(&i) {
+        // More than the fill budget, so the last case's scans cannot finish on the main thread.
+        for i in 0..60_000 {
+            let value = if (30_000..30_050).contains(&i) {
                 (i % 5) as f64
             } else {
                 100.0
             };
             assert!(series.add(i * 10, value, None).is_ok());
         }
-        let window = (49_000, 51_000);
+        let window = (299_000, 301_000);
         let empty = |ty, bucket| Some(aggregation(&[ty], bucket, true));
         let cases = [
-            // Two lookups, filled across 1 ms buckets.
+            // Two lookups in the window and two the fill reaches out to, across 1 ms buckets.
             RangeOptions {
-                timestamp_filter: Some(vec![50_000, 50_400]),
+                timestamp_filter: Some(vec![500_000, 300_400, 100, 300_000, 300_400]),
                 aggregation: empty(AggregationType::Count, 1),
+                ..Default::default()
+            },
+            // The same lookups, unbucketed.
+            RangeOptions {
+                timestamp_filter: Some(vec![500_000, 300_400, 100, 300_000]),
                 ..Default::default()
             },
             // Scans that stop at once: the window's chunks are enough.
@@ -545,7 +553,11 @@ mod tests {
             let input = LaneInput::take(&series, &options, window, None, fill);
             let whole = match &input.source {
                 LaneSource::Chunks(snapshot) => snapshot.holds_whole_series(),
-                LaneSource::Named(_) => false,
+                LaneSource::Named(snapshot) => {
+                    // Only the chunks a lookup decodes, not the window's.
+                    assert!(snapshot.estimated_samples() < series.total_samples / 2);
+                    false
+                }
             };
             assert_eq!(whole, options.value_filter.is_some(), "{options:?}");
             let got = input.read(&options, 0, usize::MAX).unwrap();

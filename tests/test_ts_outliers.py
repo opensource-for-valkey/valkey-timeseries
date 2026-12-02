@@ -1201,23 +1201,50 @@ class TestOutliersLaneFailureStillReplies(ValkeyTimeSeriesTestCaseDebugMode):
         client = self._client()
         key = 'test:outliers:placement:fill-scan'
         pipe = client.pipeline(transaction=False)
-        # 20,000 readings before the range that the filter below rejects.
-        for i in range(20_000):
-            pipe.execute_command('TS.ADD', key, i * 10, 100.0)
+        # 50,000 readings before the range that the filter below rejects: past the scan budget.
+        for i in range(50_000):
+            pipe.execute_command('TS.ADD', key, i * 5, 100.0)
         for i in range(50):
             pipe.execute_command('TS.ADD', key, 300_000 + i * 1000, math.sin(i))
         pipe.execute()
         frm, to = 290_000, 360_000
         options = ['AGGREGATION', 'avg', 1000, 'EMPTY', 'METHOD', 'zscore']
 
-        # Unfiltered, the scans stop at once: the armed panic is not consumed.
+        # Unfiltered, the scans stop at once: the armed panic is not consumed. Nor is it by
+        # FILTER_BY_TS, whose fill reads only the chunks holding the timestamps it lists.
         client.execute_command('TS._DEBUG', 'PANIC_NEXT_ANALYSIS_JOB')
         client.execute_command('TS.OUTLIERS', key, frm, to, *options)
+        client.execute_command('TS.OUTLIERS', key, frm, to, 'FILTER_BY_TS', 100,
+                               *[300_000 + i * 1000 for i in range(0, 50, 2)], *options)
 
         # Filtered, they read every sample before the range: the lane runs it and consumes it.
         with pytest.raises(ResponseError, match='internal error'):
             client.execute_command(
                 'TS.OUTLIERS', key, frm, to, 'FILTER_BY_VALUE', -2, 2, *options)
+
+    def test_placement_counts_what_count_decodes_to_reach_the_range(self):
+        """COUNT stops a read early, but a compressed chunk decodes from its start: a few samples
+        near the end of a long chunk still cost the whole prefix."""
+        client = self._client()
+        key = 'test:outliers:placement:count-prefix'
+        client.execute_command('TS.CREATE', key, 'CHUNK_SIZE', 1048576)
+        for batch in range(20):
+            pipe = client.pipeline(transaction=False)
+            for i in range(batch * 10_000, (batch + 1) * 10_000):
+                pipe.execute_command('TS.ADD', key, 1000 + i * 1000, float(i % 5))
+            pipe.execute()
+        info = client.execute_command('TS.INFO', key)
+        fields = dict(zip(info[::2], info[1::2]))
+        assert fields.get(b'chunkCount', fields.get('chunkCount')) == 1
+
+        # The first 100 samples of the chunk stay inline: the armed panic is not consumed.
+        client.execute_command('TS._DEBUG', 'PANIC_NEXT_ANALYSIS_JOB')
+        client.execute_command('TS.OUTLIERS', key, '-', '+', 'COUNT', 100, 'METHOD', 'zscore')
+
+        # 100 samples near its end decode 190,000 before them: the lane runs it and consumes it.
+        frm = 1000 + 190_000 * 1000
+        with pytest.raises(ResponseError, match='internal error'):
+            client.execute_command('TS.OUTLIERS', key, frm, '+', 'COUNT', 100, 'METHOD', 'zscore')
 
     def test_placement_uses_chunk_lengths_while_the_lane_has_room(self):
         """The chunk lengths decide while the lane has room: counting exactly would cost more
@@ -1335,9 +1362,10 @@ class TestOutliersRangeOptions(ValkeyTimeSeriesTestCaseBase):
         outlasts the main thread's budget, analyzes what TS.RANGE returns."""
         key = 'test:outliers:range:empty-lane'
         pipe = self.client.pipeline(transaction=False)
-        # 20,000 samples outside the window that no value filter below passes.
-        for i in range(20_000):
-            pipe.execute_command('TS.ADD', key, self.START + i * 10, 100.0)
+        # 50,000 samples outside the window that no value filter below passes: past the scan
+        # budget.
+        for i in range(50_000):
+            pipe.execute_command('TS.ADD', key, self.START + i * 5, 100.0)
         for i in range(50):
             pipe.execute_command('TS.ADD', key, self.START + 300_000 + i * 1000, math.sin(i))
         pipe.execute()
@@ -1346,8 +1374,9 @@ class TestOutliersRangeOptions(ValkeyTimeSeriesTestCaseBase):
         forest = ['METHOD', 'rcf', 'NUM_TREES', 256, 'SAMPLE_SIZE', 4096, 'OUTPUT', 'FULL']
         frm, to = self.START + 290_000, self.START + 360_000
         cases = [
-            # Two timestamps 40 s apart, in 1 ms buckets: 40,001 buckets from two lookups.
-            (['FILTER_BY_TS', self.START + 300_000, self.START + 340_000,
+            # Two timestamps 40 s apart, in 1 ms buckets: 40,001 buckets from two lookups, and
+            # one before the window that only the fill reads.
+            (['FILTER_BY_TS', self.START + 100, self.START + 300_000, self.START + 340_000,
               'AGGREGATION', 'count', 1, 'EMPTY'], cheap),
             (['FILTER_BY_VALUE', -2, 2, 'AGGREGATION', 'avg', 1000, 'EMPTY'], forest),
             (['FILTER_BY_VALUE', -2, 2, 'AGGREGATION', 'last', 3000, 'EMPTY'], forest),
