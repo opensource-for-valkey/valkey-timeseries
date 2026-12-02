@@ -41,6 +41,20 @@ class TestTsDel(ValkeyTimeSeriesTestCaseBase):
         assert 170 not in timestamps
         assert len(result) == 5  # 5 points should remain
 
+    def test_a_relative_end_after_minus_is_the_ts_range_window(self):
+        """`- +N` deletes what `TS.RANGE - +N` returns: the offset counts from timestamp 0,
+        not from the series' first sample."""
+        key = 'ts:del:relative-end'
+        for i in range(20):
+            self.client.execute_command('TS.ADD', key, 10000 + i * 10, i)
+        assert self.client.execute_command('TS.RANGE', key, '-', '+30ms') == []
+        assert self.client.execute_command('TS.DEL', key, '-', '+30ms') == 0
+        in_range = self.client.execute_command('TS.RANGE', key, '-', '+10095ms')
+        assert len(in_range) == 10
+        assert self.client.execute_command('TS.DEL', key, '-', '+10095ms') == 10
+        left = self.client.execute_command('TS.RANGE', key, '-', '+')
+        assert [int(ts) for ts, _ in left] == [10100 + i * 10 for i in range(10)]
+
     def test_del_empty_range(self):
         """Test deleting an empty range (no points in range)"""
         # Create a time series with points outside the delete range

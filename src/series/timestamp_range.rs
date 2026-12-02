@@ -247,8 +247,9 @@ impl TimestampRange {
     }
 
     /// Resolves the bounds against `series`: `-` and `+` are its first and last
-    /// timestamps. A relative end is an offset from the resolved start, as in
-    /// [`Self::get_timestamps`], taken before the retention clamp.
+    /// timestamps. A relative end is an offset from the start, taken before the retention
+    /// clamp, and from 0 after `-`, as in [`Self::get_timestamps`]: the window selects the
+    /// samples the range commands read for the same bounds.
     pub fn get_series_range(
         &self,
         series: &TimeSeries,
@@ -259,7 +260,14 @@ impl TimestampRange {
 
         let mut start_timestamp = self.start.as_series_timestamp(series, now);
         let end_timestamp = if let Relative(delta) = self.end {
-            start_timestamp.saturating_add(delta)
+            // Measured from `-` as the range commands read it, timestamp 0, so `- +30ms` holds
+            // the samples `TS.RANGE - +30ms` returns. `+` keeps the series' last sample: from the
+            // largest timestamp, `+ -1h` would end after the start and reach that sample.
+            let from = match self.start {
+                Earliest => self.start.as_timestamp(now),
+                _ => start_timestamp,
+            };
+            from.saturating_add(delta)
         } else {
             self.end.as_series_timestamp(series, now)
         };
@@ -855,7 +863,8 @@ mod tests {
         assert_eq!((start, end), (now - 6 * HOUR, now - 9 * HOUR));
         assert!(start > end);
 
-        // From `-`, the offset counts from the series' first sample.
+        // From `-`, the offset counts from timestamp 0, as in the range commands, although `-`
+        // itself resolves to the series' first sample.
         let series = TimeSeries {
             first_timestamp: 10 * HOUR,
             last_sample: Some(Sample {
@@ -868,7 +877,16 @@ mod tests {
             TimestampRange::new(TimestampValue::Earliest, TimestampValue::Relative(HOUR)).unwrap();
         assert_eq!(
             range.get_series_range(&series, Some(now), false),
-            (10 * HOUR, 11 * HOUR)
+            (10 * HOUR, HOUR)
+        );
+        let range = TimestampRange::new(
+            TimestampValue::Earliest,
+            TimestampValue::Relative(15 * HOUR),
+        )
+        .unwrap();
+        assert_eq!(
+            range.get_series_range(&series, Some(now), false),
+            (10 * HOUR, 15 * HOUR)
         );
     }
 
