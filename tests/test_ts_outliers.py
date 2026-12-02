@@ -1172,6 +1172,29 @@ class TestOutliersLaneFailureStillReplies(ValkeyTimeSeriesTestCaseDebugMode):
             client.execute_command(
                 'TS.OUTLIERS', key, '-', '+', 'METHOD', 'rcf', 'NUM_TREES', 256, 'SAMPLE_SIZE', 4096)
 
+    def test_placement_counts_the_buckets_empty_fills_up_to_the_open_one(self):
+        """LATEST's open bucket can lie far past the stored ones, and EMPTY fills the gap."""
+        client = self._client()
+        src, dest = 'test:outliers:placement:open:src', 'test:outliers:placement:open:dest'
+        client.execute_command('TS.CREATE', src)
+        client.execute_command('TS.CREATE', dest)
+        client.execute_command('TS.CREATERULE', src, dest, 'AGGREGATION', 'avg', 10000)
+        # Three stored buckets, then an open one 6,000 buckets later.
+        for ts, value in [(0, 1.0), (10000, 2.0), (20000, 4.0), (60_100_000, 3.0)]:
+            client.execute_command('TS.ADD', src, ts, value)
+        assert len(client.execute_command('TS.RANGE', dest, '-', '+')) == 3
+        options = ['AGGREGATION', 'avg', 10000, 'EMPTY', 'METHOD', 'zscore']
+        assert len(client.execute_command(
+            'TS.RANGE', dest, '-', '+', 'LATEST', *options[:4])) == 6011
+
+        # Without LATEST, three buckets stay inline: the armed panic is not consumed.
+        client.execute_command('TS._DEBUG', 'PANIC_NEXT_ANALYSIS_JOB')
+        client.execute_command('TS.OUTLIERS', dest, '-', '+', *options)
+
+        # With it, 6,011 buckets go to the lane and consume it.
+        with pytest.raises(ResponseError, match='internal error'):
+            client.execute_command('TS.OUTLIERS', dest, '-', '+', 'LATEST', *options)
+
     def test_placement_uses_chunk_lengths_while_the_lane_has_room(self):
         """The chunk lengths decide while the lane has room: counting exactly would cost more
         than the hand-off, so a narrow range inside a long chunk runs on the lane."""

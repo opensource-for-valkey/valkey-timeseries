@@ -19,6 +19,7 @@ use crate::common::replies::ReplyContext;
 use crate::common::threads::Reservation;
 use crate::common::{Sample, Timestamp};
 use crate::config::outliers_max_samples;
+use crate::iterators::get_range_latest_sample;
 use crate::series::request_types::RangeOptions;
 use crate::series::{TimeSeries, TimestampRange, get_timeseries};
 use cost::{INLINE_COST_BUDGET_MICROS, estimated_cost_micros};
@@ -137,7 +138,10 @@ fn process_request(
             Some(count) if tracks_stored => stored.min(count),
             _ => stored,
         };
-        let bounds = |stored| input_bounds(stored, &range, &series, start, end);
+        // LATEST's open bucket, read once: it is part of the analyzed series, and with `EMPTY`
+        // the buckets filled up to it can far outnumber the stored ones.
+        let latest = get_range_latest_sample(ctx, &series, &range);
+        let bounds = |stored| input_bounds(stored, &range, &series, (start, end), latest);
         let leaves_main_thread = |stored, analyzed| {
             estimated_cost_micros(read(stored), analyzed, &spec.options) > INLINE_COST_BUDGET_MICROS
         };
@@ -181,12 +185,12 @@ fn process_request(
 
         let window = (start, end);
         let routed = match lane_slot {
-            None => Routed::Inline(read_input(ctx, &series, &range, window, at_most, limit)?),
+            None => Routed::Inline(read_input(&series, &range, window, latest, at_most, limit)?),
             // Copying the chunks is cheap next to decoding them, so the lane decodes.
-            Some(slot) => match SnapshotInput::copy(ctx, &series, &range, window) {
+            Some(slot) => match SnapshotInput::copy(&series, &range, window, latest) {
                 Some(copy) => Routed::Lane(slot, LaneInput::Copied(copy)),
                 None => {
-                    let samples = read_input(ctx, &series, &range, window, at_most, limit)?;
+                    let samples = read_input(&series, &range, window, latest, at_most, limit)?;
                     Routed::Lane(slot, LaneInput::Read(samples))
                 }
             },

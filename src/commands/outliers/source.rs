@@ -6,12 +6,11 @@ use crate::commands::CommandArgToken;
 use crate::commands::command_parser::RANGE_OPTION_TOKENS;
 use crate::common::{Sample, Timestamp};
 use crate::iterators::{
-    TimeSeriesRangeIterator, create_range_iterator_from_snapshot, get_range_latest_sample,
-    range_empty_fill_bounds,
+    TimeSeriesRangeIterator, create_range_iterator_from_snapshot, range_empty_fill_bounds,
 };
 use crate::series::request_types::RangeOptions;
 use crate::series::{RangeSnapshot, SnapshotKeep, TimeSeries};
-use valkey_module::{Context, ValkeyError, ValkeyResult};
+use valkey_module::{ValkeyError, ValkeyResult};
 
 /// The tokens that start an outlier clause.
 const SPEC_TOKENS: [CommandArgToken; 4] = [
@@ -77,13 +76,13 @@ pub(super) fn tracks_stored_samples(options: &RangeOptions) -> bool {
 }
 
 /// Bounds on the length of the analyzed series, given bounds on the stored samples in
-/// `[start, end]` (the range clamped to the series). Decodes nothing.
+/// `[start, end]` and `LATEST`'s open bucket, when the read includes one. Decodes nothing.
 pub(super) fn input_bounds(
     raw: (usize, usize),
     options: &RangeOptions,
     series: &TimeSeries,
-    start: Timestamp,
-    end: Timestamp,
+    (start, end): (Timestamp, Timestamp),
+    latest: Option<Sample>,
 ) -> (usize, usize) {
     let (raw_lo, mut hi) = raw;
     let filtered = options.value_filter.is_some() || options.timestamp_filter.is_some();
@@ -93,7 +92,9 @@ pub(super) fn input_bounds(
         hi = hi.min(filter.len());
     }
     if let Some(aggregation) = &options.aggregation {
-        let buckets = bucket_bound(series, start, end, aggregation.bucket_duration);
+        // `EMPTY` fills every bucket up to the open one, however far past the stored ones.
+        let last = latest.map(|sample| sample.timestamp);
+        let buckets = bucket_bound(series, start, end, last, aggregation.bucket_duration);
         hi = if aggregation.report_empty {
             buckets
         } else {
@@ -102,8 +103,8 @@ pub(super) fn input_bounds(
         // Every stored sample that passes falls in some bucket.
         lo = lo.min(1);
     }
-    if options.latest && series.is_compaction() {
-        // The compaction's still-open bucket, when the range reaches it.
+    if latest.is_some() {
+        // The compaction's still-open bucket.
         hi = hi.saturating_add(1);
     }
     if let Some(count) = options.count {
@@ -114,18 +115,23 @@ pub(super) fn input_bounds(
 }
 
 /// At most how many buckets of `bucket_duration` hold data between `start` and `end`, under
-/// any alignment: the window clipped to the stored samples, plus a partial bucket at each end.
+/// any alignment: the window clipped to the stored samples and the open bucket at `open`, if
+/// any, plus a partial bucket at each end.
 fn bucket_bound(
     series: &TimeSeries,
     start: Timestamp,
     end: Timestamp,
+    open: Option<Timestamp>,
     bucket_duration: u64,
 ) -> usize {
     if series.is_empty() {
         return 0;
     }
     let start = start.max(series.visible_first_timestamp());
-    let end = end.min(series.last_timestamp());
+    let last = open.map_or(series.last_timestamp(), |open| {
+        open.max(series.last_timestamp())
+    });
+    let end = end.min(last);
     if start > end || bucket_duration == 0 {
         return 0;
     }
@@ -147,10 +153,10 @@ pub(super) fn over_limit(limit: usize) -> ValkeyError {
 /// an empty answer would read as a window with no data. Every other read is the `TS.RANGE`
 /// pipeline, so it returns exactly what `TS.RANGE` would.
 pub(super) fn read_input(
-    ctx: &Context,
     series: &TimeSeries,
     options: &RangeOptions,
     (start, end): (Timestamp, Timestamp),
+    latest: Option<Sample>,
     expected: usize,
     limit: usize,
 ) -> ValkeyResult<Vec<Sample>> {
@@ -158,7 +164,6 @@ pub(super) fn read_input(
         return capped(series.get_range(start, end).map_err(cannot_read)?, limit);
     }
 
-    let latest = get_range_latest_sample(ctx, series, options);
     let iter = TimeSeriesRangeIterator::new(series, options, latest, false);
     collect_capped(iter, expected, limit)
 }
@@ -176,10 +181,10 @@ impl SnapshotInput {
     /// ask of the live series. `None` when the read cannot run from a copy: `FILTER_BY_TS`
     /// reads the series itself, and its list is short enough to read on the main thread.
     pub(super) fn copy(
-        ctx: &Context,
         series: &TimeSeries,
         options: &RangeOptions,
         (start, end): (Timestamp, Timestamp),
+        latest: Option<Sample>,
     ) -> Option<Self> {
         if options.timestamp_filter.is_some() {
             return None;
@@ -193,7 +198,7 @@ impl SnapshotInput {
         };
         Some(Self {
             snapshot: series.snapshot_range_keeping(start, end, keep),
-            latest: get_range_latest_sample(ctx, series, options),
+            latest,
             empty_fill: range_empty_fill_bounds(series, options, false, false),
         })
     }
@@ -289,7 +294,7 @@ mod tests {
     }
 
     fn bounds(options: &RangeOptions, raw: (usize, usize)) -> (usize, usize) {
-        input_bounds(raw, options, &series(), 0, 99_000)
+        input_bounds(raw, options, &series(), (0, 99_000), None)
     }
 
     #[test]
@@ -372,21 +377,43 @@ mod tests {
         let mut options = range();
         options.aggregation = Some(aggregation(&[AggregationType::Count], 1, true));
         assert_eq!(
-            input_bounds((0, 0), &options, &series(), 200_000, 300_000),
+            input_bounds((0, 0), &options, &series(), (200_000, 300_000), None),
             (0, 0)
         );
         assert_eq!(
-            input_bounds((0, 0), &options, &TimeSeries::default(), 0, 99_000),
+            input_bounds((0, 0), &options, &TimeSeries::default(), (0, 99_000), None),
             (0, 0)
         );
     }
 
     #[test]
-    fn latest_adds_the_open_bucket_only_on_a_compaction() {
+    fn latest_adds_the_open_bucket_only_when_the_read_has_one() {
         let mut options = range();
         options.latest = true;
-        // Not a compaction destination: LATEST changes nothing.
+        // Not a compaction destination, so no open bucket: LATEST changes nothing.
         assert_eq!(bounds(&options, (90, 100)), (90, 100));
+        let open = Some(Sample::new(99_500, 1.0));
+        assert_eq!(
+            input_bounds((90, 100), &options, &series(), (0, 99_000), open),
+            (90, 101)
+        );
+    }
+
+    #[test]
+    fn empty_fills_up_to_the_open_bucket() {
+        // Stored samples end at 99 s; the open bucket is at 1,000 s.
+        let mut options = range();
+        options.latest = true;
+        options.aggregation = Some(aggregation(&[AggregationType::Avg], 1_000, true));
+        let open = Some(Sample::new(1_000_000, 1.0));
+        let window = (0, 2_000_000);
+        let (_, hi) = input_bounds((100, 100), &options, &series(), window, open);
+        // 1,001 buckets from 0 to 1,000 s, whatever the alignment.
+        assert!(hi > 1_001, "{hi}");
+        // Without EMPTY the stored samples stay the bound, plus the open bucket.
+        options.aggregation = Some(aggregation(&[AggregationType::Avg], 1_000, false));
+        let (_, hi) = input_bounds((100, 100), &options, &series(), window, open);
+        assert_eq!(hi, 101);
     }
 
     /// The lane decodes a raw read from a copy: it must return what the live read would.
