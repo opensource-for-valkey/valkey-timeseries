@@ -121,7 +121,10 @@ fn process_request(
     // part on the main thread: the RCF budget, the sample cap and, for the lane, its queue place.
     let (routed, expected) = {
         let series = get_timeseries(ctx, &key, Some(AclPermissions::ACCESS))?;
-        let (start, end) = range.date_range.get_series_range(&series, None, false);
+        // TS.RANGE's window, resolved once for routing and every read: `-` is 0, so `- +30ms`
+        // is [0, 30], not 30 ms past the series' first sample. The readers clamp the start to
+        // the retention floor themselves.
+        let (start, end) = range.get_timestamp_range();
         validate_rcf_budget(&spec.options)?;
 
         let tracks_stored = tracks_stored_samples(&range);

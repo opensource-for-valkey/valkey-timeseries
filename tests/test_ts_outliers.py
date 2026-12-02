@@ -1294,6 +1294,36 @@ class TestOutliersRangeOptions(ValkeyTimeSeriesTestCaseBase):
         [in_multi] = tx.execute()
         assert in_multi == expected
 
+    def test_a_relative_end_after_minus_is_the_ts_range_window(self):
+        """`- +N` is TS.RANGE's window, [0, N], on every path: raw or filtered, on the lane or
+        inline inside MULTI. It is not N past the series' first sample."""
+        key = 'test:outliers:range:relative-end'
+        for i in range(20):
+            self.client.execute_command('TS.ADD', key, 10000 + i * 10, math.sin(i))
+        # A forest large enough to send even a few samples to the lane.
+        lane = ['METHOD', 'rcf', 'NUM_TREES', 256, 'SAMPLE_SIZE', 4096, 'OUTPUT', 'FULL']
+
+        for options in [[], ['FILTER_BY_VALUE', -2, 2]]:
+            expected = self.client.execute_command('TS.RANGE', key, '-', '+10095ms', *options)
+            assert len(expected) == 10, options
+            command = ['TS.OUTLIERS', key, '-', '+10095ms', *options, *lane]
+            on_lane = TSOutliersFullResult.parse(self.client.execute_command(*command))
+            assert same_samples(expected, on_lane.samples), options
+            tx = self.client.pipeline(transaction=True)
+            tx.execute_command(*command)
+            [in_multi] = tx.execute()
+            assert same_samples(expected, TSOutliersFullResult.parse(in_multi).samples), options
+
+            # A window TS.RANGE finds empty is empty everywhere, whatever detection makes of it.
+            assert self.client.execute_command('TS.RANGE', key, '-', '+30ms', *options) == []
+            command = ['TS.OUTLIERS', key, '-', '+30ms', *options, *lane]
+            with pytest.raises(ResponseError) as on_lane_err:
+                self.client.execute_command(*command)
+            tx = self.client.pipeline(transaction=True)
+            tx.execute_command(*command)
+            [in_multi_err] = tx.execute(raise_on_error=False)
+            assert str(in_multi_err) == str(on_lane_err.value), options
+
     def test_latest_includes_the_open_bucket(self):
         src, dest = 'test:outliers:range:src', 'test:outliers:range:dest'
         self.client.execute_command('TS.CREATE', src)
