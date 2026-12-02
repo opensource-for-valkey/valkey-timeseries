@@ -1442,6 +1442,19 @@ class TestOutliersRangeOptions(ValkeyTimeSeriesTestCaseBase):
         assert [entry.timestamp for entry in outliers] == gap
         assert all(entry.value == 0.0 and entry.signal == -1 for entry in outliers)
 
+    def test_align_is_checked_against_the_bounds_as_written(self):
+        """`ALIGN start` needs an explicit start and `ALIGN end` an explicit end, as in TS.RANGE."""
+        key = 'test:outliers:range:align'
+        self.create_irregular_series(key)
+        for frm, to, align in [('-', '+', 'start'), ('-', '+', 'end'), ('-', 1000, 'start'),
+                               (1000, '+', 'end')]:
+            options = ['ALIGN', align, 'AGGREGATION', 'avg', 1000]
+            with pytest.raises(ResponseError) as expected:
+                self.client.execute_command('TS.RANGE', key, frm, to, *options)
+            with pytest.raises(ResponseError) as got:
+                self.client.execute_command('TS.OUTLIERS', key, frm, to, *options)
+            assert str(got.value) == str(expected.value), (frm, to, align)
+
     def test_multiple_aggregators_are_refused(self):
         key = 'test:outliers:range:multi-agg'
         self.create_irregular_series(key)

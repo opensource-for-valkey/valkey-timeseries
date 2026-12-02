@@ -71,11 +71,7 @@ pub fn ts_outliers_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let mut args = args.into_iter().skip(1).peekable();
 
     let key = args.next_arg()?;
-    // Read the clock once: `*` and relative bounds resolve here, and the routing, the copy, the
-    // bucket grid (`ALIGN start`/`end`) and the FULL echo all use these timestamps, on whatever
-    // thread and however late they run.
-    let (start, end) = parse_timestamp_range(&mut args)?.get_timestamps(None);
-    let date_range = TimestampRange::from_timestamps(start, end)?;
+    let date_range = parse_timestamp_range(&mut args)?;
 
     // Range options and outlier clauses may come in any order; each list of variable length
     // ends at a token of either kind.
@@ -90,8 +86,14 @@ pub fn ts_outliers_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             "TSDB: unknown option OUTLIERS {arg}"
         )));
     }
-    let range = range.finish()?;
+    // Validated as written: `ALIGN start` refuses `-`, and `ALIGN end` refuses `+`.
+    let mut range = range.finish()?;
     check_range_options(&range)?;
+    // Then the clock is read once: `*` and relative bounds resolve here, and the routing, the
+    // copy, the bucket grid (`ALIGN start`/`end`) and the FULL echo all use these timestamps,
+    // on whatever thread and however late they run.
+    let (start, end) = range.get_timestamp_range();
+    range.date_range = TimestampRange::from_timestamps(start, end)?;
 
     process_request(ctx, key, range, spec.finish())
 }
