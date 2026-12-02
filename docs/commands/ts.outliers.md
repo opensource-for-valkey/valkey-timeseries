@@ -673,6 +673,11 @@ delivers five samples a bucket shows its outage as negative outliers:
       decoded samples it copies every chunk of the series instead and the lane finishes the search. With
       `FILTER_BY_TS`, the main thread copies the chunks holding a listed timestamp, found from their bounds alone, and
       the lane looks the samples up, buckets and fills them.
+    * The copy is not capped: `ts-outliers-max-samples` limits the analyzed series, not the stored samples read, so
+      a long range in coarse buckets is accepted. Its cost grows with the compressed size of what is copied, the
+      range or, past the fill budget, the whole series: compressed data takes about 1–3 bytes per sample, so
+      100 million samples cost roughly 5–20 ms on the main thread and 100–300 MB of memory until the lane is done
+      with them. `TS.RANGE` with the same options decodes all of it on the main thread instead.
     * The lane queues up to 256 detections. When it is full the command is refused at once with
       `TSDB: outlier detection: too many queued jobs (limit 256)`; retry later.
     * The stored sample count here comes from chunk lengths, so a narrow range inside a large chunk can use the lane. When
