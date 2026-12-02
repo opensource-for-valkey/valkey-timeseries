@@ -1426,3 +1426,34 @@ class TestOutliersRangeOptions(ValkeyTimeSeriesTestCaseBase):
 
         raw = as_dict(self.client.execute_command('TS.OUTLIERS', key, '-', '+', 'OUTPUT', 'FULL'))
         assert 'aggregation' not in raw
+
+    def test_a_clock_bound_is_read_once(self):
+        """`*` is resolved once: the buckets the lane builds lie on the grid FULL reports,
+        however much later the lane runs."""
+        key = 'test:outliers:range:clock'
+        self.create_irregular_series(key)
+        slow = 'test:outliers:range:clock:slow'
+        create_dense_chunk_series(self.client, slow)
+        # About 50 ms each on the lane: queued ahead, they hold the request back past a tick.
+        slow_job = resp_command(
+            'TS.OUTLIERS', slow, 1000, 1000 + 1199 * 1000, 'METHOD', 'zscore', 'SEASONALITY', 24, 168)
+        command = ['TS.OUTLIERS', key, '-', '*', 'ALIGN', 'end', 'AGGREGATION', 'avg', 7000,
+                   'METHOD', 'rcf', 'NUM_TREES', 256, 'SAMPLE_SIZE', 4096, 'OUTPUT', 'FULL']
+        for _ in range(3):
+            fillers = [socket.create_connection((self.server.bind_ip, self.server.port))
+                       for _ in range(8)]
+            try:
+                for filler in fillers:
+                    filler.sendall(slow_job)
+                reply = self.client.execute_command(*command)
+            finally:
+                for filler in fillers:
+                    filler.close()
+            full = TSOutliersFullResult.parse(reply)
+            fields = reply if isinstance(reply, dict) else dict(zip(reply[::2], reply[1::2]))
+            echo = fields.get(b'aggregation', fields.get('aggregation'))
+            echo = echo if isinstance(echo, dict) else dict(zip(echo[::2], echo[1::2]))
+            align = int(echo.get(b'align', echo.get('align')))
+            assert full.samples
+            off_grid = [s.timestamp for s in full.samples if (s.timestamp - align) % 7000]
+            assert off_grid == [], align

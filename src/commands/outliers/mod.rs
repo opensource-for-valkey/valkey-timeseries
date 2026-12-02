@@ -20,7 +20,7 @@ use crate::common::threads::Reservation;
 use crate::common::{Sample, Timestamp};
 use crate::config::outliers_max_samples;
 use crate::series::request_types::RangeOptions;
-use crate::series::{TimeSeries, get_timeseries};
+use crate::series::{TimeSeries, TimestampRange, get_timeseries};
 use cost::{INLINE_COST_BUDGET_MICROS, estimated_cost_micros};
 use detect::detect_series;
 use reply::{BucketEcho, reply_with_outliers};
@@ -70,7 +70,11 @@ pub fn ts_outliers_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let mut args = args.into_iter().skip(1).peekable();
 
     let key = args.next_arg()?;
-    let date_range = parse_timestamp_range(&mut args)?;
+    // Read the clock once: `*` and relative bounds resolve here, and the routing, the copy, the
+    // bucket grid (`ALIGN start`/`end`) and the FULL echo all use these timestamps, on whatever
+    // thread and however late they run.
+    let (start, end) = parse_timestamp_range(&mut args)?.get_timestamps(None);
+    let date_range = TimestampRange::from_timestamps(start, end)?;
 
     // Range options and outlier clauses may come in any order; each list of variable length
     // ends at a token of either kind.
