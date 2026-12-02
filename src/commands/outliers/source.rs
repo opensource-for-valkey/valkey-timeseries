@@ -175,6 +175,15 @@ pub(super) fn read_input(
 /// stops at the first sample it reads.
 const FILL_SCAN_BUDGET: usize = 1 << 12;
 
+/// `EMPTY`'s fill bounds, from scans of `series` that stop after [`FILL_SCAN_BUDGET`]
+/// samples: `None` when they would read more, which leaves them for the lane.
+pub(super) fn budgeted_fill_bounds(
+    series: &TimeSeries,
+    options: &RangeOptions,
+) -> Option<EmptyFillBounds> {
+    try_range_empty_fill_bounds(series, options, false, false, FILL_SCAN_BUDGET)
+}
+
 /// What reading the analyzed series needs of its series, taken under the lock so the decode,
 /// the aggregation and any `EMPTY` fill can run off the main thread.
 pub(super) struct LaneInput {
@@ -193,27 +202,30 @@ enum LaneSource {
 
 impl LaneInput {
     /// Takes what the read needs from `series`: a copy of the chunks of `[start, end]`, or of
-    /// all of them when `EMPTY`'s scans run past [`FILL_SCAN_BUDGET`], or the samples a
-    /// `FILTER_BY_TS` list names. Nothing is decoded but those samples and the budgeted scans.
+    /// all of them when `EMPTY`'s scans ran past [`FILL_SCAN_BUDGET`] (`empty_fill` is the
+    /// [`budgeted_fill_bounds`] result), or the samples a `FILTER_BY_TS` list names. Nothing
+    /// is decoded but those samples.
     pub(super) fn take(
         series: &TimeSeries,
         options: &RangeOptions,
         (start, end): (Timestamp, Timestamp),
         latest: Option<Sample>,
+        empty_fill: Option<EmptyFillBounds>,
     ) -> Self {
         if let Some(timestamps) = options.timestamp_filter.as_deref() {
             // TS.RANGE's own `FILTER_BY_TS` base read, which the pipeline then runs over. Its
             // fill scans are lookups of the same timestamps.
             let named =
                 TimestampFilterIterator::new(series, timestamps, start, end, false).collect();
+            // At most two lookups per listed timestamp: never past the budget, but cheap if so.
+            let empty_fill = empty_fill
+                .unwrap_or_else(|| range_empty_fill_bounds(series, options, false, false));
             return Self {
                 source: LaneSource::Named(named),
                 latest,
-                empty_fill: Some(range_empty_fill_bounds(series, options, false, false)),
+                empty_fill: Some(empty_fill),
             };
         }
-        let empty_fill =
-            try_range_empty_fill_bounds(series, options, false, false, FILL_SCAN_BUDGET);
         let snapshot = if empty_fill.is_some() {
             // A COUNT over unfiltered samples reads only the oldest `count` of them.
             let keep = match options.count {
@@ -529,7 +541,8 @@ mod tests {
             options.date_range = TimestampRange::from_timestamps(window.0, window.1).unwrap();
             let expected = read_input(&series, &options, window, None, 0, usize::MAX).unwrap();
             assert!(!expected.is_empty());
-            let input = LaneInput::take(&series, &options, window, None);
+            let fill = budgeted_fill_bounds(&series, &options);
+            let input = LaneInput::take(&series, &options, window, None, fill);
             let whole = match &input.source {
                 LaneSource::Chunks(snapshot) => snapshot.holds_whole_series(),
                 LaneSource::Named(_) => false,

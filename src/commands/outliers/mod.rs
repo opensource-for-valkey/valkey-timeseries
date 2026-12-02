@@ -26,8 +26,8 @@ use cost::{INLINE_COST_BUDGET_MICROS, estimated_cost_micros};
 use detect::detect_series;
 use reply::{BucketEcho, reply_with_outliers};
 use source::{
-    FILTER_BY_TS_STOPS, LaneInput, RANGE_TOKENS, check_range_options, input_bounds, over_limit,
-    read_input, tracks_stored_samples,
+    FILTER_BY_TS_STOPS, LaneInput, RANGE_TOKENS, budgeted_fill_bounds, check_range_options,
+    input_bounds, over_limit, read_input, tracks_stored_samples,
 };
 use spec::{OutlierSpec, OutlierSpecParser, validate_rcf_budget};
 use valkey_module::{
@@ -134,8 +134,15 @@ fn process_request(
         // the buckets filled up to it can far outnumber the stored ones.
         let latest = get_range_latest_sample(ctx, &series, &range);
         let bounds = |stored| input_bounds(stored, &range, &series, (start, end), latest);
+        // `EMPTY` looks past the range for the data its fill may reach. That usually stops at
+        // the first sample, but a value filter that only lets a few samples through can keep it reading, so it
+        // runs under a budget: past it, the request leaves the main thread like any other
+        // that reads too much.
+        let empty_fill = budgeted_fill_bounds(&series, &range);
         let leaves_main_thread = |stored, analyzed| {
-            estimated_cost_micros(read(stored), analyzed, &spec.options) > INLINE_COST_BUDGET_MICROS
+            empty_fill.is_none()
+                || estimated_cost_micros(read(stored), analyzed, &spec.options)
+                    > INLINE_COST_BUDGET_MICROS
         };
 
         // The chunk lengths usually settle both decisions. Counting exactly decodes the chunks at
@@ -180,7 +187,10 @@ fn process_request(
             None => Routed::Inline(read_input(&series, &range, window, latest, at_most, limit)?),
             // Copying the chunks is cheap next to decoding them, so the lane decodes, and
             // aggregates and fills.
-            Some(slot) => Routed::Lane(slot, LaneInput::take(&series, &range, window, latest)),
+            Some(slot) => Routed::Lane(
+                slot,
+                LaneInput::take(&series, &range, window, latest, empty_fill),
+            ),
         };
         (routed, at_most)
     };

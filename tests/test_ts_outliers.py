@@ -1195,6 +1195,30 @@ class TestOutliersLaneFailureStillReplies(ValkeyTimeSeriesTestCaseDebugMode):
         with pytest.raises(ResponseError, match='internal error'):
             client.execute_command('TS.OUTLIERS', dest, '-', '+', 'LATEST', *options)
 
+    def test_placement_counts_empty_fill_scans(self):
+        """EMPTY looks past the range for data the fill may reach. A value filter that nothing
+        there passes makes that a long scan, which sends a cheap detection to the lane."""
+        client = self._client()
+        key = 'test:outliers:placement:fill-scan'
+        pipe = client.pipeline(transaction=False)
+        # 20,000 readings before the range that the filter below rejects.
+        for i in range(20_000):
+            pipe.execute_command('TS.ADD', key, i * 10, 100.0)
+        for i in range(50):
+            pipe.execute_command('TS.ADD', key, 300_000 + i * 1000, math.sin(i))
+        pipe.execute()
+        frm, to = 290_000, 360_000
+        options = ['AGGREGATION', 'avg', 1000, 'EMPTY', 'METHOD', 'zscore']
+
+        # Unfiltered, the scans stop at once: the armed panic is not consumed.
+        client.execute_command('TS._DEBUG', 'PANIC_NEXT_ANALYSIS_JOB')
+        client.execute_command('TS.OUTLIERS', key, frm, to, *options)
+
+        # Filtered, they read every sample before the range: the lane runs it and consumes it.
+        with pytest.raises(ResponseError, match='internal error'):
+            client.execute_command(
+                'TS.OUTLIERS', key, frm, to, 'FILTER_BY_VALUE', -2, 2, *options)
+
     def test_placement_uses_chunk_lengths_while_the_lane_has_room(self):
         """The chunk lengths decide while the lane has room: counting exactly would cost more
         than the hand-off, so a narrow range inside a long chunk runs on the lane."""
