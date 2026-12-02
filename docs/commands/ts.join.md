@@ -40,7 +40,8 @@ the current time, or an offset from the current time such as `-1h`.
 <details open><summary><code>toTimestamp</code></summary>
 
 is the last timestamp of the requested range, `+` for each series' latest sample, `*` for the
-current time, or an offset from `fromTimestamp` such as `+30m`.
+current time, or an offset from `fromTimestamp` such as `+30m`. After `-` the offset counts from
+timestamp 0, not from the first sample, as in [`TS.RANGE`](ts.range.md#required-arguments).
 
 Both inputs are read over this range, clipped to each series' retention window.
 </details>
