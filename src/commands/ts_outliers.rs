@@ -1,8 +1,8 @@
 use crate::analysis::outliers::{
     Anomaly, AnomalyDetectionMethodOptions, AnomalyDirection, AnomalyMethod, AnomalyOptions,
-    AnomalyResult, ESD_MAX_ITERATIONS, ESDOutlierOptions, EWMA_DEFAULT_ALPHA, EsdEstimator,
-    MADAnomalyOptions, MethodInfo, RCF_DEFAULT_NUM_TREES, RCF_DEFAULT_SAMPLE_SIZE,
-    RCF_MIN_SAMPLE_SIZE, RCFOptions, RCFThreshold, SmoothedZScoreOptions, detect_anomalies,
+    AnomalyResult, ESD_MAX_ITERATIONS, ESDOutlierOptions, EWMA_DEFAULT_ALPHA, MADAnomalyOptions,
+    MethodInfo, RCF_DEFAULT_NUM_TREES, RCF_DEFAULT_SAMPLE_SIZE, RCF_MIN_SAMPLE_SIZE, RCFOptions,
+    RCFThreshold, SmoothedZScoreOptions, detect_anomalies,
 };
 use crate::analysis::seasonality::{MAX_SEASONALITY_PERIODS, MIN_SEASONALITY_PERIOD, Seasonality};
 use crate::commands::analysis_runner::{reserve_analysis_slot, run_reserved_on_analysis_lane};
@@ -68,7 +68,7 @@ acl_categories!(TS_OUTLIERS, "ts.outliers", "read timeseries");
     name: "ts.outliers",
     flags: [ReadOnly],
     summary: "Detect outlier samples in a time series over a timestamp range.",
-    complexity: "O(N log N) for the fence-based methods. ESD HYBRID O(N log N+MAX_OUTLIERS*log N), worst-case O(N log N+MAX_OUTLIERS*log^2 N) on rounding ties; CLASSIC O(N*MAX_OUTLIERS). RCF O(N*NUM_TREES*log(SAMPLE_SIZE)). Multi-period SEASONALITY O(N^2).",
+    complexity: "O(N log N) for the fence-based methods. ESD O(N log N+MAX_OUTLIERS*log N), worst-case O(N log N+MAX_OUTLIERS*log^2 N) on rounding ties. RCF O(N*NUM_TREES*log(SAMPLE_SIZE)). Multi-period SEASONALITY O(N^2).",
     since: "1.0.0",
     arity: -4,
     key_spec: [{
@@ -654,12 +654,6 @@ fn parse_esd_options(args: &mut CommandArgIterator) -> ValkeyResult<AnomalyOptio
            "ALPHA" => {
                 esd_options.alpha = parse_esd_alpha(args)?;
             },
-            "HYBRID" => {
-                esd_options.estimator = EsdEstimator::Hybrid;
-            },
-            "CLASSIC" => {
-                esd_options.estimator = EsdEstimator::Classic;
-            },
             "MAX_OUTLIERS" => {
                 esd_options.max_outliers = Some(parse_bounded_integer(
                     args,
@@ -1170,15 +1164,13 @@ fn reply_with_parameters(
         }
         AnomalyDetectionMethodOptions::Esd(opts) => {
             let o = opts.clone().unwrap_or_default();
-            let mut map_len = 2; // alpha, hybrid
+            let mut map_len = 1; // alpha
             if o.max_outliers.is_some() {
                 map_len += 1;
             }
             ctx.reply_with_map(map_len);
             ctx.reply_with_string("alpha");
             ctx.reply_with_double(o.alpha);
-            ctx.reply_with_string("hybrid");
-            ctx.reply_with_bool(o.estimator.is_hybrid());
             if let Some(max) = o.max_outliers {
                 ctx.reply_with_string("max_outliers");
                 ctx.reply_with_integer(max as i64);

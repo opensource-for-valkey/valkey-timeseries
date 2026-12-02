@@ -192,9 +192,10 @@ class TestOutliersMethods(ValkeyTimeSeriesTestCaseBase):
             # The long job blocks `other`, so it gets its own thread. Wait until the server has
             # admitted it. If it finishes before the cap is lowered the test still passes, with
             # less to say; no wait can rule that out.
+            # Two seasonal periods over 6,000 samples: about a second on the lane.
             queued = pool.submit(
                 other.execute_command,
-                'TS.OUTLIERS', key, '-', '+', 'METHOD', 'esd', 'MAX_OUTLIERS', 1000, 'CLASSIC')
+                'TS.OUTLIERS', key, '-', '+', 'METHOD', 'zscore', 'SEASONALITY', 24, 168)
             wait_for_true(lambda: queued.done()
                           or self.client.info('clients')['blocked_clients'] > 0)
             self.client.execute_command('CONFIG', 'SET', MAX_SAMPLES_CONFIG, 1000)
@@ -211,10 +212,10 @@ class TestOutliersMethods(ValkeyTimeSeriesTestCaseBase):
         lane has no room, while a range that does need the lane is refused."""
         key = 'test:outliers:lane:full'
         create_dense_chunk_series(self.client, key)
-        # CLASSIC refits the whole range at each of its 1000 steps; HYBRID sorts once and is
-        # too quick to keep the lane full.
+        # Two seasonal periods cost O(n^2): over 1,200 samples about 50 ms each, long enough to
+        # keep the lane full and short enough for the queue to drain after the test.
         slow_job = resp_command(
-            'TS.OUTLIERS', key, '-', '+', 'METHOD', 'esd', 'MAX_OUTLIERS', 1000, 'CLASSIC')
+            'TS.OUTLIERS', key, 1000, 1000 + 1199 * 1000, 'METHOD', 'zscore', 'SEASONALITY', 24, 168)
         fillers = []
 
         def fill_lane_until_it_refuses():
@@ -259,6 +260,13 @@ class TestOutliersMethods(ValkeyTimeSeriesTestCaseBase):
         with pytest.raises(ResponseError, match="the key does not exist"):
             self.client.execute_command('TS.OUTLIERS', 'nonexistent', "-", "+", "method", "zscore")
 
+    @pytest.mark.parametrize('estimator', ['HYBRID', 'CLASSIC'])
+    def test_esd_has_no_estimator_option(self, estimator):
+        key = 'test:outliers:esd:estimator'
+        create_normal_series(self.client, key, count=50)
+        with pytest.raises(ResponseError, match=f'unknown ESD option {estimator}'):
+            self.client.execute_command('TS.OUTLIERS', key, '-', '+', 'METHOD', 'esd', estimator)
+
     def test_esd_rejects_alpha_outside_open_unit_interval(self):
         """ESD alpha must be validated before it reaches statrs' inverse CDF."""
         with pytest.raises(ResponseError, match="ALPHA must be greater than 0 and less than 1"):
@@ -267,7 +275,7 @@ class TestOutliersMethods(ValkeyTimeSeriesTestCaseBase):
                 'METHOD', 'esd', 'ALPHA', 13,
             )
 
-    def test_esd_hybrid_retains_the_later_tied_spike(self):
+    def test_esd_retains_the_later_tied_spike(self):
         key = 'test:outliers:esd:tied_spikes'
         for timestamp, value in enumerate((-20, 0, 'nan', 0, 20, 0, 0, 0)):
             self.client.execute_command('TS.ADD', key, timestamp, value)
