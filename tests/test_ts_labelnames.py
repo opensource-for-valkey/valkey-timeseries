@@ -493,6 +493,81 @@ class TestTsLabelNames(ValkeyTimeSeriesTestCaseBase):
             'SEARCH', 'nde', 'FUZZY_ALGORITHM', 'jarowinkler', 'SORTBY', 'value').results}
         assert b'node' not in jaro_winkler
 
+    def _search_scores(self, *args):
+        """Run a TS.LABELNAMES search with INCLUDE_METADATA and return (value, score) pairs."""
+        result = self._exec_fuzzy(*args, 'INCLUDE_METADATA')
+        return [(lv.value, lv.score) for lv in result.results]
+
+    def test_labelnames_search_fuzz_algo_substring(self):
+        """FUZZY_ALGORITHM substring accepts only values that contain the term, each scoring 1,
+        and ignores FUZZY_THRESHOLD."""
+        self.setup_fuzzy_test_data(self.client)
+
+        for threshold in ('0', '100'):
+            assert self._search_scores(
+                'SEARCH', 'ode', 'FUZZY_ALGORITHM', 'substring', 'FUZZY_THRESHOLD', threshold,
+                'SORTBY', 'value',
+            ) == [(b'node', 1.0), (b'node_id', 1.0)], threshold
+
+        # 'nde' is a subsequence of 'node' but not a substring, and 'mtric' is only a typo.
+        for term in ('nde', 'mtric'):
+            assert self._exec_fuzzy(
+                'SEARCH', term, 'FUZZY_ALGORITHM', 'substring', 'FUZZY_THRESHOLD', '50',
+            ).results == [], term
+
+        # Case matters unless IGNORE_CASE is given.
+        assert self._exec_fuzzy('SEARCH', 'NODE', 'FUZZY_ALGORITHM', 'substring').results == []
+        assert self._search_scores(
+            'SEARCH', 'NODE', 'FUZZY_ALGORITHM', 'substring', 'IGNORE_CASE', 'SORTBY', 'value',
+        ) == [(b'node', 1.0), (b'node_id', 1.0)]
+
+    def test_labelnames_search_fuzz_algo_substring_left(self):
+        """FUZZY_ALGORITHM substring_left accepts only values that contain the term and scores
+        them by where the term starts: 1 for a prefix, down to 0.1 at the far right."""
+        self.setup_fuzzy_test_data(self.client)
+
+        def position_score(value, term):
+            pos = value.index(term)
+            return 1.0 if pos == 0 else 1.0 - 0.9 * pos / (len(value) - len(term))
+
+        names = ['env', 'meta', 'metric', 'metrics', 'node', 'node_id', 'team', 'type']
+        expected = sorted(
+            ((name.encode(), position_score(name, 'e')) for name in names),
+            key=lambda pair: (-pair[1], pair[0]),
+        )
+        # The threshold is ignored, so 100 accepts every value containing the term.
+        actual = self._search_scores(
+            'SEARCH', 'e', 'FUZZY_ALGORITHM', 'substring_left', 'FUZZY_THRESHOLD', '100',
+            'SORTBY', 'score',
+        )
+        assert [value for value, _ in actual] == [value for value, _ in expected]
+        for (value, score), (_, want) in zip(actual, expected):
+            assert score == pytest.approx(want), value
+
+        # No fuzzy match: Jaro-Winkler accepts the typo at 80, substring_left does not.
+        assert self._exec_fuzzy(
+            'SEARCH', 'mertic', 'FUZZY_ALGORITHM', 'jarowinkler', 'FUZZY_THRESHOLD', '80',
+        ).results
+        assert self._exec_fuzzy(
+            'SEARCH', 'mertic', 'FUZZY_ALGORITHM', 'substring_left', 'FUZZY_THRESHOLD', '80',
+        ).results == []
+
+        assert self._search_scores(
+            'SEARCH', 'NODE_', 'FUZZY_ALGORITHM', 'SUBSTRING_LEFT', 'IGNORE_CASE',
+        ) == [(b'node_id', 1.0)]
+
+    def test_labelnames_search_expr_with_substring(self):
+        """SEARCH_EXPR positive terms honour the substring algorithms."""
+        self.setup_fuzzy_test_data(self.client)
+
+        # 'mta' is a subsequence of 'meta' and 'metric', but not a substring of any name.
+        assert self._exec_fuzzy(
+            'SEARCH_EXPR', 'mta AND NOT node', 'FUZZY_ALGORITHM', 'substring',
+        ).results == []
+        assert self._search_scores(
+            'SEARCH_EXPR', 'met AND NOT ric', 'FUZZY_ALGORITHM', 'substring', 'SORTBY', 'value',
+        ) == [(b'meta', 1.0)]
+
     def test_labelnames_fuzzy_threshold_is_a_whole_percentage(self):
         """FUZZY_THRESHOLD takes a whole percentage in [0, 100]; scores stay in [0.0, 1.0]."""
         self.setup_fuzzy_test_data(self.client)

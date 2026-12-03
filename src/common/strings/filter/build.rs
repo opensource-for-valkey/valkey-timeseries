@@ -12,14 +12,17 @@
 // limitations under the License.
 
 // Ported from Prometheus `web/api/v1/search.go` (buildSearchFilter, buildSearchExprFilter,
-// newSearchTermFilter, wrapSearchFilter) at 03bfb64967.
+// newSearchTermFilter, wrapSearchFilter) at 03bfb64967, with the `substring` and
+// `substring_left` algorithms of prometheus/prometheus#20668.
 
 //! Build the filter of a label search from its terms or its search expression.
 //!
 //! `fuzz_threshold` is a whole percentage in `[0, 100]`, as upstream takes it. Each term filter
-//! normalizes it to `[0.0, 1.0]`, the scale of the scores it returns. Upstream knows two
-//! algorithms and treats anything but subsequence as Jaro-Winkler; [`FuzzyAlgorithm::NoOp`]
-//! builds the substring-only term filter that Jaro-Winkler builds at a zero threshold.
+//! normalizes it to `[0.0, 1.0]`, the scale of the scores it returns. `substring` and
+//! `substring_left` match literally and ignore the threshold: `substring` scores every match
+//! 1.0, `substring_left` scores by position. Upstream treats any other algorithm but
+//! subsequence as Jaro-Winkler; [`FuzzyAlgorithm::NoOp`] builds the substring-only term filter
+//! that Jaro-Winkler builds at a zero threshold.
 //!
 //! Upstream also wraps filters that score at a non-trivial cost in a memo cache, because a
 //! value reaches its filter once per TSDB block. Here a search sees each distinct value about
@@ -104,6 +107,8 @@ fn new_search_term_filter(
     let threshold = f64::from(fuzz_threshold) / 100.0;
     match algorithm {
         FuzzyAlgorithm::Subsequence => Box::new(SubsequenceFilter::new(term, threshold)),
+        FuzzyAlgorithm::Substring => Box::new(ContainsFilter::new(term)),
+        FuzzyAlgorithm::SubstringLeft => Box::new(SubstringFilter::new(term)),
         // A substring match, or failing that a Jaro-Winkler one above a non-zero threshold.
         FuzzyAlgorithm::JaroWinkler if fuzz_threshold > 0 => {
             let fuzzy = JaroWinklerFilter::new(term.clone(), threshold);
@@ -236,6 +241,102 @@ mod tests {
         let filter = search(&["metric"], 80, FuzzyAlgorithm::NoOp);
         assert_eq!(filter.accept("metirc"), (false, 0.0));
         assert_eq!(filter.accept("metric"), (true, 1.0));
+    }
+
+    #[test]
+    fn substring_left_scores_by_position_and_ignores_the_threshold() {
+        const LEFT: FuzzyAlgorithm = FuzzyAlgorithm::SubstringLeft;
+        assert_eq!(
+            search(&["go_gor"], 0, LEFT).accept("go_goroutines"),
+            (true, 1.0)
+        );
+        // The position score of a Jaro-Winkler substring match, at any threshold: offset 3 of 4.
+        for threshold in [0, 100] {
+            let filter = search(&["goroutine"], threshold, LEFT);
+            assert_eq!(
+                filter.accept("go_goroutines"),
+                (true, 1.0 - 0.9 * 3.0 / 4.0),
+                "{threshold}"
+            );
+        }
+        // Jaro-Winkler accepts this typo at 80; substring_left has no fuzzy match.
+        assert!(search(&["go_goroutins"], 80, JW).accept("go_goroutines").0);
+        assert_eq!(
+            search(&["go_goroutins"], 80, LEFT).accept("go_goroutines"),
+            (false, 0.0)
+        );
+        let folded = build_search_filter(&["GO_GOR"], 0, LEFT, false).unwrap();
+        assert_eq!(folded.accept("go_goroutines"), (true, 1.0));
+    }
+
+    #[test]
+    fn substring_scores_every_match_one() {
+        const SUB: FuzzyAlgorithm = FuzzyAlgorithm::Substring;
+        let filter = search(&["goroutine"], 0, SUB);
+        assert_eq!(filter.accept("go_goroutines"), (true, 1.0));
+        assert_eq!(filter.accept("goroutine_x"), (true, 1.0));
+        // No fuzzy match at any threshold, and a subsequence is not a substring.
+        assert_eq!(
+            search(&["go_goroutins"], 80, SUB).accept("go_goroutines"),
+            (false, 0.0)
+        );
+        assert_eq!(
+            search(&["gortns"], 0, SUB).accept("go_goroutines"),
+            (false, 0.0)
+        );
+        assert_eq!(
+            search(&["GOROUTINE"], 0, SUB).accept("go_goroutines"),
+            (false, 0.0)
+        );
+        let folded = build_search_filter(&["GOROUTINE"], 0, SUB, false).unwrap();
+        assert_eq!(folded.accept("go_goroutines"), (true, 1.0));
+    }
+
+    #[test]
+    fn substring_algorithms_in_expressions() {
+        let input = "(go AND duration) OR goroutines";
+        // substring_left ignores the threshold, so 100 scores as 0 would.
+        let left = expr(input, 100, FuzzyAlgorithm::SubstringLeft, true);
+        let duration = 1.0 - 0.9 * 6.0 / 14.0;
+        let (accepted, score) = left.accept("go_gc_duration_seconds");
+        assert!(accepted);
+        assert!((score - (1.0 + duration) / 2.0).abs() < 1e-12, "{score}");
+        assert_eq!(left.accept("go_goroutines"), (true, 1.0 - 0.9 * 3.0 / 3.0));
+
+        let flat = expr(input, 0, FuzzyAlgorithm::Substring, true);
+        assert_eq!(flat.accept("go_gc_duration_seconds"), (true, 1.0));
+        assert_eq!(flat.accept("go_goroutines"), (true, 1.0));
+
+        // "grtn" is a subsequence of go_goroutines but not a substring.
+        let literal = expr("grtn AND NOT gc", 0, FuzzyAlgorithm::Substring, true);
+        assert!(!literal.accept("go_goroutines").0);
+        assert!(
+            expr("grtn AND NOT gc", 0, SUBSEQ, true)
+                .accept("go_goroutines")
+                .0
+        );
+    }
+
+    #[test]
+    fn algorithm_names_round_trip() {
+        for algorithm in [
+            JW,
+            SUBSEQ,
+            FuzzyAlgorithm::Substring,
+            FuzzyAlgorithm::SubstringLeft,
+            FuzzyAlgorithm::NoOp,
+        ] {
+            let name = algorithm.to_string();
+            assert_eq!(
+                FuzzyAlgorithm::try_from(name.as_str()),
+                Ok(algorithm),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            FuzzyAlgorithm::try_from("SUBSTRING_LEFT"),
+            Ok(FuzzyAlgorithm::SubstringLeft)
+        );
     }
 
     #[test]

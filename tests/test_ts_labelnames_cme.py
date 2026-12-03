@@ -330,3 +330,27 @@ class TestTsLabelNamesCME(ValkeyTimeSeriesClusterTestCase):
             b'ts3', b'ts4', b'ts5', b'ts6', b'ts7', b'ts8', b'ts9',
         ]
         assert exec_sorted_values(client, 'SEARCH_EXPR', 'na OR ra') == [b'name', b'rack']
+
+    def test_labelnames_substring_algorithms_fan_out(self):
+        """FUZZY_ALGORITHM substring and substring_left reach every shard."""
+        cluster_client: ValkeyCluster = self.new_cluster_client()
+        client: Valkey = self.new_client_for_primary(0)
+
+        self.setup_test_data(cluster_client)
+
+        # 'nde' is a subsequence of 'node' but not a substring.
+        assert exec_sorted_values(client, 'SEARCH', 'nde') == [b'node']
+        assert exec_sorted_values(client, 'SEARCH', 'nde', 'FUZZY_ALGORITHM', 'substring') == []
+        assert exec_sorted_values(client, 'SEARCH', 'nde', 'FUZZY_ALGORITHM', 'substring_left') == []
+
+        def scores(algorithm):
+            result = LabelSearchResponse.parse(client.execute_command(
+                'TS.LABELNAMES', 'SEARCH', 'o', 'FUZZY_ALGORITHM', algorithm,
+                'FUZZY_THRESHOLD', '100', 'SORTBY', 'score', 'INCLUDE_METADATA'))
+            return [(lv.value, lv.score) for lv in result.results]
+
+        assert scores('substring') == [(b'location', 1.0), (b'node', 1.0)]
+        left = scores('substring_left')
+        assert [value for value, _ in left] == [b'location', b'node']
+        assert left[0][1] == pytest.approx(1.0 - 0.9 * 1 / 7)
+        assert left[1][1] == pytest.approx(1.0 - 0.9 * 1 / 3)

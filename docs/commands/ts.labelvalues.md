@@ -7,7 +7,7 @@ TS.LABELVALUES label
   [FILTER_BY_RANGE [NOT] fromTimestamp toTimestamp]
   [SEARCH term [term ...] | SEARCH_EXPR expression]
   [FUZZY_THRESHOLD threshold]
-  [FUZZY_ALGORITHM subsequence|jarowinkler]
+  [FUZZY_ALGORITHM subsequence|jarowinkler|substring|substring_left]
   [INCLUDE_METADATA]
   [IGNORE_CASE]
   [SORTBY <value|score|cardinality> [ASC|DESC]]
@@ -69,12 +69,17 @@ exclusive with `HASHTAG`; no effect on a standalone server.
   expression is limited to 4096 bytes, 32 terms and 16 levels of nesting. An empty expression is no
   expression, as in Prometheus. See
   [Boolean Search Expressions](../topics/label-discovery.md#3-boolean-search-expressions).
-- `FUZZY_ALGORITHM` accepts `subsequence` and `jarowinkler`. Defaults to `subsequence`.
+- `FUZZY_ALGORITHM` accepts `subsequence`, `jarowinkler`, `substring` and
+  `substring_left`. Defaults to `subsequence`.
 - `FUZZY_THRESHOLD` is a whole percentage in `[0, 100]` and defaults to `0`; a threshold of `N` requires a fuzzy
   score of at least `N / 100`, and scores stay in `[0.0, 1.0]`. With `jarowinkler`, a value that contains a term
   always matches, and a threshold above `0` also accepts values whose Jaro-Winkler similarity to the term reaches
   it. With `subsequence`, a value that starts with a term always matches, and others must contain the term's
-  characters in order and score at least the threshold. A threshold of `100` is not an exact match. See
+  characters in order and score at least the threshold. `substring` and `substring_left` accept only values that
+  contain a term and ignore the threshold: with `substring` every match scores `1.0`, and with `substring_left` a
+  value that starts with the term scores `1.0`, falling to `0.1` for one that ends with it. Position is relative to
+  the value's length, so for `foo`, `xxfoo____` (`0.7`) outranks `xfoo` (`0.1`). A
+  threshold of `100` is not an exact match. See
   [Label and Metric Discovery](../topics/label-discovery.md).
 - Without `SORTBY`, results are ordered by value ascending, with or without `SEARCH` or `SEARCH_EXPR`, as in
   the Prometheus search API. To rank matches by relevance, pass `SORTBY score`; `score` sorts best first.

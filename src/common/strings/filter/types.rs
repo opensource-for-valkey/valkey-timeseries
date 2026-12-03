@@ -28,6 +28,11 @@ pub enum FuzzyAlgorithm {
     /// The default, as in the Prometheus search API.
     #[default]
     Subsequence,
+    /// Values that contain the term, each scoring 1.0. Not fuzzy, despite the enum's name.
+    Substring,
+    /// Values that contain the term, scoring 1.0 for a prefix and less the further right the
+    /// term starts. Not fuzzy either.
+    SubstringLeft,
     NoOp,
 }
 
@@ -40,6 +45,8 @@ impl TryFrom<&str> for FuzzyAlgorithm {
             "jarowinkler" => FuzzyAlgorithm::JaroWinkler,
             "jaro-winkler" => FuzzyAlgorithm::JaroWinkler,
             "subsequence" => FuzzyAlgorithm::Subsequence,
+            "substring" => FuzzyAlgorithm::Substring,
+            "substring_left" => FuzzyAlgorithm::SubstringLeft,
             "noop" => FuzzyAlgorithm::NoOp,
         )
         .copied();
@@ -56,6 +63,8 @@ impl Display for FuzzyAlgorithm {
         match self {
             FuzzyAlgorithm::JaroWinkler => write!(f, "jarowinkler"),
             FuzzyAlgorithm::Subsequence => write!(f, "subsequence"),
+            FuzzyAlgorithm::Substring => write!(f, "substring"),
+            FuzzyAlgorithm::SubstringLeft => write!(f, "substring_left"),
             FuzzyAlgorithm::NoOp => write!(f, "noop"),
         }
     }
