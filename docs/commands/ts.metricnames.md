@@ -17,10 +17,14 @@ TS.METRICNAMES
   [LIMIT limit]
   [HASHTAG hash_tag,... | LOCAL]
   [FILTER selector ...]
+
+TS.METRICNAMES CURSOR cursor
 ```
 
 ### Optional Arguments
 
+- `CURSOR cursor` continues a search from the `next_cursor` of its previous page, and must be the only option. See
+  [Paging with Cursors](../topics/label-discovery.md#6-paging-with-cursors).
 - `SEARCH` terms are ORed together. A request may carry at most 32 terms, counting every `SEARCH`; more fail with
   `TSDB: too many SEARCH terms (maximum 32)`.
 - `SEARCH_EXPR` takes one boolean search expression in place of `SEARCH` terms (the two are mutually exclusive):
@@ -71,6 +75,8 @@ Map reply with the following fields:
 
 - `results`: the matching metric names.
 - `has_more`: indicates whether additional results are available.
+- `next_cursor`: present when `has_more` is `true` and the results are ordered by value or score. Pass it as
+  `TS.METRICNAMES CURSOR next_cursor` for the next page.
   When `INCLUDE_METADATA` is `false`, `results` contains metric name strings.
   When `INCLUDE_METADATA` is `true`, `results` contains tuples with the metric name and its metadata, including `score`
   and `cardinality`.

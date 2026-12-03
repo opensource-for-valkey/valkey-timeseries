@@ -319,7 +319,9 @@ def parse_stats_response(response):
     return stats
 
 
-_EXPECTED_RESP2_MAP_KEYS = frozenset({"results", "has_more", b"results", b"has_more"})
+_EXPECTED_RESP2_MAP_KEYS = frozenset(
+    {"results", "has_more", "next_cursor", b"results", b"has_more", b"next_cursor"}
+)
 
 
 def _try_unwrap_resp2_map(response):
@@ -457,9 +459,11 @@ class LabelSearchResponse:
     Fields:
       has_more: whether the server indicates more results are available
       results: list of LabelValue entries
+      next_cursor: the cursor of the next page, when the server issued one
     """
     has_more: bool = False
     results: List[LabelValue] = field(default_factory=list)
+    next_cursor: Optional[bytes] = None
 
     def contains_value(self, value: bytes) -> bool:
         """Check if the response contains a specific label value."""
@@ -496,7 +500,10 @@ class LabelSearchResponse:
 
             raw_results = response.get(b"results") or response.get("results") or []
             results = LabelValue.parse_response(raw_results)
-            return cls(has_more=has_more, results=results)
+            next_cursor = response.get(b"next_cursor") or response.get("next_cursor")
+            if isinstance(next_cursor, str):
+                next_cursor = next_cursor.encode()
+            return cls(has_more=has_more, results=results, next_cursor=next_cursor)
 
         # Legacy response: assume plain list of bulkstrings -> no has_more
         results = LabelValue.parse_response(response)

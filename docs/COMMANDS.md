@@ -12,6 +12,10 @@ Without `SORTBY` they order results by value ascending, even with a search; `SOR
 Ranked label-value and metric-name searches apply `LIMIT` after ranking; equal scores or
 cardinalities are ordered by value ascending.
 
+A page ordered by value or score that has more results carries `next_cursor`; `TS.LABELNAMES CURSOR c` (likewise
+`TS.LABELVALUES`, `TS.METRICNAMES`) returns the next page. See
+[Paging with Cursors](topics/label-discovery.md#6-paging-with-cursors).
+
 In cluster mode, the commands that fan out take `HASHTAG tag[,tag...]` to ask only the shards owning those tags, or
 `LOCAL` to answer from the receiving node alone; the two are mutually exclusive. See
 [Scoping the fan-out](overview.md#scoping-the-fan-out-hashtag-and-local).

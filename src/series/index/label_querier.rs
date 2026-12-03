@@ -178,6 +178,10 @@ pub struct SearchHints<'a> {
     pub order_by: SearchResultOrdering,
 
     pub include_meta: bool,
+
+    /// Where a cursor page resumes: only results that come after this point in `order_by`
+    /// are candidates, and `limit` counts only those. See [`ResumePoint`].
+    pub resume_after: Option<ResumePoint>,
 }
 
 impl<'a> Default for SearchHints<'a> {
@@ -187,7 +191,111 @@ impl<'a> Default for SearchHints<'a> {
             limit: SEARCH_RESULT_DEFAULT_LIMIT,
             order_by: SearchResultOrdering::default(),
             include_meta: false,
+            resume_after: None,
         }
+    }
+}
+
+/// The last result of a page, which the next page of the same search resumes after.
+///
+/// A result comes after it when [`SearchResultOrdering::compare`] puts it after: in a value
+/// order, when its value is past `value`; under [`SearchResultOrdering::ScoreDesc`], when its
+/// score is lower than `score`, or equal and its value is greater than `value`. Value orders
+/// ignore `score`. The cardinality orders have no resume point: a count changes with every
+/// write, so a page boundary drawn on it would not hold from one page to the next.
+///
+/// Scores compare exactly. That relies on a value's score being a pure function of the value
+/// and the search, the same on every node and every page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResumePoint {
+    pub value: String,
+    pub score: f64,
+}
+
+impl ResumePoint {
+    /// The resume point of a value order.
+    pub fn after_value(value: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            score: 0.0,
+        }
+    }
+
+    fn rank_key(&self) -> RankKey<'_> {
+        RankKey {
+            value: &self.value,
+            score: self.score,
+            cardinality: 0,
+        }
+    }
+
+    /// Whether a result with `value` and `score` comes after this point under `order`.
+    fn admits(&self, order: SearchResultOrdering, value: &str, score: f64) -> bool {
+        let key = RankKey {
+            value,
+            score,
+            cardinality: 0,
+        };
+        order.compare(key, self.rank_key()).is_gt()
+    }
+}
+
+/// Why a [`ResumePoint`] cannot be used with an ordering.
+pub(crate) const RESUME_WITH_CARDINALITY_ORDER: &str =
+    "TSDB: a cursor cannot resume a search ordered by cardinality";
+pub(crate) const RESUME_SCORE_RANGE: &str = "TSDB: a cursor score must be a number in [0, 1]";
+
+impl SearchHints<'_> {
+    /// Checks the resume point against the ordering: none for a cardinality order, and under
+    /// [`SearchResultOrdering::ScoreDesc`] a score in `[0, 1]`, the range every
+    /// [`StringFilter`] scores in.
+    pub(crate) fn check_resume_point(&self) -> Result<(), &'static str> {
+        let Some(resume) = &self.resume_after else {
+            return Ok(());
+        };
+        match self.order_by {
+            SearchResultOrdering::ValueAsc | SearchResultOrdering::ValueDesc => Ok(()),
+            SearchResultOrdering::ScoreDesc => {
+                if (0.0..=1.0).contains(&resume.score) {
+                    Ok(())
+                } else {
+                    Err(RESUME_SCORE_RANGE)
+                }
+            }
+            SearchResultOrdering::CardinalityAsc | SearchResultOrdering::CardinalityDesc => {
+                Err(RESUME_WITH_CARDINALITY_ORDER)
+            }
+        }
+    }
+
+    /// The value a value-ordered index scan may seek past: it starts beyond this value rather
+    /// than at the first one. `None` for the other orders, which must score every value.
+    fn value_seek(&self) -> Option<&str> {
+        match self.order_by {
+            SearchResultOrdering::ValueAsc | SearchResultOrdering::ValueDesc => self
+                .resume_after
+                .as_ref()
+                .map(|resume| resume.value.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// A filter that also refuses every value at or before a [`ResumePoint`], so that each
+/// collector, whatever its scan, considers only the results a cursor page may hold.
+struct ResumeAfterFilter<'a> {
+    inner: &'a dyn StringFilter,
+    order: SearchResultOrdering,
+    resume: &'a ResumePoint,
+}
+
+impl StringFilter for ResumeAfterFilter<'_> {
+    fn accept(&self, value: &str) -> (bool, f64) {
+        let (accepted, score) = self.inner.accept(value);
+        (
+            accepted && self.resume.admits(self.order, value, score),
+            score,
+        )
     }
 }
 
@@ -412,11 +520,20 @@ fn select_best(
 }
 
 /// Runs `f` with the hints' filter, or without `SEARCH` one that accepts everything with a
-/// score of 1 and never looks at the candidate.
+/// score of 1 and never looks at the candidate. With a resume point, the filter also refuses
+/// every value at or before it ([`ResumeAfterFilter`]).
 fn with_search_filter<R>(hints: &SearchHints, f: impl FnOnce(&dyn StringFilter) -> R) -> R {
-    match &hints.filter {
-        Some(filter) => f(filter.as_ref()),
-        None => f(&NoOpSearchMatcher),
+    let inner: &dyn StringFilter = match &hints.filter {
+        Some(filter) => filter.as_ref(),
+        None => &NoOpSearchMatcher,
+    };
+    match &hints.resume_after {
+        Some(resume) => f(&ResumeAfterFilter {
+            inner,
+            order: hints.order_by,
+            resume,
+        }),
+        None => f(inner),
     }
 }
 
@@ -498,8 +615,6 @@ pub(crate) fn label_search_exceeds_inline_budget(
         return postings.label_index.len() > entries_budget;
     };
 
-    let prefix = KeyBuffer::for_prefix(label_name);
-    let mut iter = postings.label_index.prefix(prefix.as_bytes());
     let exceeds = |iter: &mut dyn Iterator<Item = (&IndexKey, &PostingsBitmap)>| {
         let mut live_entries = 0;
         // Bounded probe: at most budget + 1 entries, regardless of label cardinality.
@@ -517,6 +632,23 @@ pub(crate) fn label_search_exceeds_inline_budget(
         }
         false
     };
+    // A cursor page in value order starts its scan past the resume point, so the probe
+    // starts there too.
+    if let Some(after) = hints.value_seek() {
+        let seek = KeyBuffer::for_label_value(label_name, after);
+        let (first, past) = (first_label_key(label_name), past_label_keys(label_name));
+        return if hints.order_by == SearchResultOrdering::ValueDesc {
+            let bounds: (Bound<&[u8]>, Bound<&[u8]>) =
+                (Bound::Included(&first), Bound::Excluded(seek.as_bytes()));
+            exceeds(&mut postings.label_index.range::<[u8], _>(bounds).rev())
+        } else {
+            let bounds: (Bound<&[u8]>, Bound<&[u8]>) =
+                (Bound::Excluded(seek.as_bytes()), Bound::Excluded(&past));
+            exceeds(&mut postings.label_index.range::<[u8], _>(bounds))
+        };
+    }
+    let prefix = KeyBuffer::for_prefix(label_name);
+    let mut iter = postings.label_index.prefix(prefix.as_bytes());
     if hints.order_by == SearchResultOrdering::ValueDesc {
         exceeds(&mut iter.rev())
     } else {
@@ -924,6 +1056,17 @@ where
         }
     }
 
+    /// Start the scan past `value` of `label_name` in its direction, rather than at the first
+    /// value: a cursor page's seek. Each key is `name=value\0`, so for one name the key order
+    /// is the value order.
+    fn seeking_past(mut self, label_name: &str, value: Option<&str>) -> Self {
+        if let Some(value) = value {
+            let key = KeyBuffer::for_label_value(label_name, value);
+            self.resume = Some(key.as_bytes().to_vec());
+        }
+        self
+    }
+
     /// One hold: read on from the resume point into `buffered`.
     fn read_hold(&mut self) {
         let postings = self.index.get_postings();
@@ -1067,13 +1210,14 @@ fn rank_label_names(
     need_cardinality: bool,
     order: SearchResultOrdering,
     limit: usize,
+    seek: Option<&str>,
 ) -> ValkeyResult<LabelQueryResult> {
     let opts = NameScanOptions {
         filter,
         need_cardinality,
         entries_per_hold: LABEL_SCAN_ENTRIES_PER_HOLD,
     };
-    index.read_without_swap(|| Ok(rank_label_names_in_holds(index, opts, order, limit)))
+    index.read_without_swap(|| Ok(rank_label_names_in_holds(index, opts, order, limit, seek)))
 }
 
 /// [`rank_label_names`] with the scan's options, `opts.entries_per_hold` among them.
@@ -1091,11 +1235,20 @@ fn rank_label_names(
 ///
 /// For any other pair of names the first differing byte lies inside both names and decides
 /// the key order and the name order alike.
+///
+/// `seek`, a cursor page's resume point in a value order ([`SearchHints::value_seek`]), lets
+/// an ascending scan start at the key `seek` rather than at the first: a name that sorts after
+/// `seek` either extends it or differs from it at a byte inside both, and either way its keys
+/// sort after the key `seek`. `opts.filter` must refuse the names at or before `seek` that the
+/// scan still reads ([`ResumeAfterFilter`]). A descending scan cannot seek: a prefix of `seek`
+/// followed in it by a byte below `=` (`job` before `job2`) sorts before it, but its keys sort
+/// after `seek`'s, so it reads from the top and the filter passes over each name before `seek`.
 fn rank_label_names_in_holds(
     index: &TimeSeriesIndex,
     opts: NameScanOptions<'_>,
     order: SearchResultOrdering,
     limit: usize,
+    seek: Option<&str>,
 ) -> LabelQueryResult {
     debug_assert!(
         opts.need_cardinality
@@ -1144,11 +1297,16 @@ fn rank_label_names_in_holds(
     // The last name the scan read, if it stopped early: the names at and before it in the
     // scan's order have all been read.
     let mut last: Option<String> = None;
+    let start = if descending {
+        None
+    } else {
+        seek.map(str::as_bytes)
+    };
     scan_label_names_in_holds(
         index,
         opts,
         descending,
-        None,
+        start,
         None,
         |name, score, cardinality| {
             offer(&mut top, name, score, cardinality);
@@ -1231,6 +1389,7 @@ fn collect_unscoped_label_names(
             hints.needs_cardinality(),
             hints.order_by,
             limit,
+            hints.value_seek(),
         )
     })
 }
@@ -1257,6 +1416,9 @@ fn collect_unscoped_label_values_in_holds(
     entries_per_hold: usize,
 ) -> ValkeyResult<LabelQueryResult> {
     let limit = normalize_limit(hints.limit);
+    // A value-order cursor page seeks past its resume point; the filter refuses what lies
+    // before it all the same.
+    let seek = hints.value_seek();
 
     index.read_without_swap(|| {
         Ok(with_search_filter(hints, |filter| {
@@ -1280,7 +1442,8 @@ fn collect_unscoped_label_values_in_holds(
                         entries_per_hold,
                         limit + 1,
                         check,
-                    ),
+                    )
+                    .seeking_past(label_name, seek),
                     limit,
                 ),
                 SearchResultOrdering::ValueDesc => collect_limited(
@@ -1291,7 +1454,8 @@ fn collect_unscoped_label_values_in_holds(
                         entries_per_hold,
                         limit + 1,
                         check,
-                    ),
+                    )
+                    .seeking_past(label_name, seek),
                     limit,
                 ),
                 SearchResultOrdering::ScoreDesc
@@ -1799,6 +1963,7 @@ mod tests {
             limit: 10,
             order_by: SearchResultOrdering::ValueAsc,
             include_meta: false,
+            resume_after: None,
         };
 
         let result = collect_unscoped_label_values(&index_of(postings), "region", &hints).unwrap();
@@ -1815,6 +1980,7 @@ mod tests {
             limit: 10,
             order_by: SearchResultOrdering::ValueDesc,
             include_meta: false,
+            resume_after: None,
         };
 
         let result = collect_unscoped_label_values(&index_of(postings), "region", &hints).unwrap();
@@ -1849,6 +2015,7 @@ mod tests {
             limit: 10,
             order_by: SearchResultOrdering::ValueAsc,
             include_meta: false,
+            resume_after: None,
         };
 
         let result = collect_unscoped_label_names(&index_of(postings), &hints).unwrap();
@@ -1866,6 +2033,7 @@ mod tests {
             limit: 10,
             order_by: SearchResultOrdering::ValueDesc,
             include_meta: false,
+            resume_after: None,
         };
 
         let result = collect_unscoped_label_names(&index_of(postings), &hints).unwrap();
@@ -1884,6 +2052,7 @@ mod tests {
             limit: 2,
             order_by: SearchResultOrdering::ValueAsc,
             include_meta: false,
+            resume_after: None,
         };
 
         let result = collect_unscoped_label_values(&index_of(postings), "region", &hints).unwrap();
@@ -1928,6 +2097,7 @@ mod tests {
             limit: 10,
             order_by: SearchResultOrdering::CardinalityAsc,
             include_meta: false,
+            resume_after: None,
         };
 
         let result = collect_unscoped_label_names(&index_of(postings), &hints).unwrap();
@@ -1947,6 +2117,7 @@ mod tests {
             limit: 2,
             order_by: SearchResultOrdering::CardinalityAsc,
             include_meta: false,
+            resume_after: None,
         };
 
         let result = collect_unscoped_label_names(&index_of(postings), &hints).unwrap();
@@ -1965,6 +2136,7 @@ mod tests {
             limit: 2,
             order_by: SearchResultOrdering::ScoreDesc,
             include_meta: false,
+            resume_after: None,
         };
 
         let result = collect_unscoped_label_names(&index_of(postings), &hints).unwrap();
@@ -1981,6 +2153,7 @@ mod tests {
             limit: 1,
             order_by: SearchResultOrdering::ScoreDesc,
             include_meta: false,
+            resume_after: None,
         };
 
         let result = collect_unscoped_label_names(&index_of(postings), &hints).unwrap();
@@ -1997,6 +2170,7 @@ mod tests {
             limit: 1,
             order_by: SearchResultOrdering::CardinalityDesc,
             include_meta: false,
+            resume_after: None,
         };
 
         let result = collect_unscoped_label_names(&index_of(postings), &hints).unwrap();
@@ -2015,6 +2189,7 @@ mod tests {
                 limit,
                 order_by: SearchResultOrdering::ScoreDesc,
                 include_meta: false,
+                resume_after: None,
             };
             let result = collect_unscoped_label_values(&index, "region", &hints).unwrap();
             assert!(result.has_more);
@@ -2032,6 +2207,7 @@ mod tests {
                 limit,
                 order_by: SearchResultOrdering::CardinalityDesc,
                 include_meta: false,
+                resume_after: None,
             };
             let result = collect_unscoped_label_values(&index, "region", &hints).unwrap();
             assert!(result.has_more);
@@ -2362,7 +2538,7 @@ mod tests {
             SearchResultOrdering::ValueAsc
         };
         let opts = name_scan_options(&RejectBeta, need_cardinality, entries_per_hold);
-        let result = rank_label_names_in_holds(index, opts, order, limit);
+        let result = rank_label_names_in_holds(index, opts, order, limit, None);
         let has_more = result.has_more;
         (values(result), has_more)
     }
@@ -2649,6 +2825,7 @@ mod tests {
                                     name_scan_options(filter, need_cardinality, entries_per_hold),
                                     order,
                                     limit,
+                                    None,
                                 );
                                 let context = format!(
                                     "round {round}, filtered {filtered}, {order:?}, limit {limit}, \
@@ -2818,6 +2995,7 @@ mod tests {
                         limit,
                         order_by,
                         include_meta: true,
+                        resume_after: None,
                     };
                     let one_hold = collect_unscoped_label_values_in_holds(
                         &index,
@@ -3125,3 +3303,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "label_search_resume_tests.rs"]
+mod resume_tests;

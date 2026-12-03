@@ -588,6 +588,12 @@ pub struct LabelSearchRequest {
     pub sort_order: i32,
     #[prost(uint32, tag = "12")]
     pub limit: u32,
+    /// A cursor page's resume point: only results after it in sort_order are returned.
+    /// resume_score is its score, under LABEL_RESULTS_SORT_ORDER_SCORE_DESC only.
+    #[prost(string, optional, tag = "13")]
+    pub resume_after: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(double, optional, tag = "14")]
+    pub resume_score: ::core::option::Option<f64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StatsRequest {

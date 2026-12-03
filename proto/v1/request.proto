@@ -89,6 +89,10 @@ message LabelSearchRequest {
   repeated SeriesSelector filters = 10;
   LabelResultsSortOrder sort_order = 11;
   uint32 limit = 12;
+  // A cursor page's resume point: only results after it in sort_order are returned.
+  // resume_score is its score, under LABEL_RESULTS_SORT_ORDER_SCORE_DESC only.
+  optional string resume_after = 13;
+  optional double resume_score = 14;
 }
 
 message StatsRequest {
