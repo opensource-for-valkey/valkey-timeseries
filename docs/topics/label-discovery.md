@@ -9,7 +9,10 @@ bandwidth consumption, and degraded user experiences.
 
 Valkey TimeSeries provides a set of discovery commands—`TS.METRICNAMES`, `TS.LABELNAMES`, and `TS.LABELVALUES`—designed
 specifically to solve these problems. Inspired by the need for better high-cardinality exploration in modern
-observability platforms, these commands push filtering, fuzzy matching, and sorting down to the server.
+observability platforms, these commands push filtering, fuzzy matching, and sorting down to the server. For the
+motivation behind these features, see the CNCF talk
+[Finding the Right Metric Among Millions of Series](https://www.youtube.com/watch?v=nbh1isvGkQk) by Ismail Simsek and
+Arve Knudsen.
 
 This can drastically improve DX by allowing users and UI components to find exactly what they need instantly, without
 transferring unnecessary data over the network.
