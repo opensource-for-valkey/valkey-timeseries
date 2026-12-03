@@ -19,7 +19,7 @@ use crate::parser::series_selector::parse_series_selector;
 use crate::commands::label_search_cursor::{CURSOR_OTHER_NODE, cursor_argument, decode_cursor};
 use crate::common::search_expr::Expr;
 use crate::common::strings::filter::{
-    FuzzyAlgorithm, build_search_expr_filter, build_search_filter,
+    SearchAlgorithm, build_search_expr_filter, build_search_filter,
 };
 use crate::fanout::CURRENT_NODE_ID;
 use crate::labels::filters::SeriesSelector;
@@ -45,7 +45,7 @@ pub(crate) struct LabelNameSearchArgs {
     /// `FUZZY_THRESHOLD` as a whole percentage in `[0, 100]`, as Prometheus takes it. The term
     /// filters normalize it to `[0.0, 1.0]`, the scale of the scores they return.
     pub(crate) fuzzy_threshold: u8,
-    pub(crate) fuzzy_algorithm: FuzzyAlgorithm,
+    pub(crate) algorithm: SearchAlgorithm,
     pub(crate) ignore_case: bool,
     pub(crate) include_metadata: bool,
     pub(crate) sort_order: SearchResultOrdering,
@@ -73,7 +73,7 @@ impl Default for LabelNameSearchArgs {
             search_terms: Vec::new(),
             search_expr: String::new(),
             fuzzy_threshold: 0,
-            fuzzy_algorithm: FuzzyAlgorithm::Subsequence,
+            algorithm: SearchAlgorithm::Subsequence,
             ignore_case: false,
             include_metadata: false,
             sort_order: SearchResultOrdering::ValueAsc,
@@ -99,7 +99,7 @@ impl LabelNameSearchArgs {
                 build_search_expr_filter(
                     &expr,
                     self.fuzzy_threshold,
-                    self.fuzzy_algorithm,
+                    self.algorithm,
                     !self.ignore_case,
                 )
                 .map_err(search_expr_error)?,
@@ -110,7 +110,7 @@ impl LabelNameSearchArgs {
             build_search_filter(
                 &self.search_terms,
                 self.fuzzy_threshold,
-                self.fuzzy_algorithm,
+                self.algorithm,
                 !self.ignore_case,
             )
         };
@@ -196,13 +196,13 @@ pub(super) fn parse_fuzzy_threshold(value: &str) -> ValkeyResult<u8> {
         .ok_or(ValkeyError::Str(FUZZY_THRESHOLD_RANGE))
 }
 
-/// `FUZZY_ALGORITHM`'s value. `NoOp` is the default for a request without a search, not a
+/// `ALGORITHM`'s value. `NoOp` is the default for a request without a search, not a
 /// client choice: it is refused like any unknown name.
-pub(super) fn parse_fuzzy_algorithm(value: &str) -> ValkeyResult<FuzzyAlgorithm> {
-    let algorithm = FuzzyAlgorithm::try_from(value).map_err(ValkeyError::String)?;
-    if algorithm == FuzzyAlgorithm::NoOp {
+pub(super) fn parse_search_algorithm(value: &str) -> ValkeyResult<SearchAlgorithm> {
+    let algorithm = SearchAlgorithm::try_from(value).map_err(ValkeyError::String)?;
+    if algorithm == SearchAlgorithm::NoOp {
         return Err(ValkeyError::String(format!(
-            "Unknown fuzzy algorithm: {value}"
+            "Unknown search algorithm: {value}"
         )));
     }
     Ok(algorithm)
@@ -260,7 +260,7 @@ enum LabelNameSearchToken {
     Search,
     SearchExpr,
     FuzzyThreshold,
-    FuzzyAlgorithm,
+    Algorithm,
     IgnoreCase,
     IncludeMetadata,
     SortBy,
@@ -278,8 +278,7 @@ fn parse_label_name_search_token(value: &[u8]) -> Option<LabelNameSearchToken> {
         "search" => LabelNameSearchToken::Search,
         "search_expr" => LabelNameSearchToken::SearchExpr,
         "fuzzy_threshold" => LabelNameSearchToken::FuzzyThreshold,
-        "fuzzy_algo" => LabelNameSearchToken::FuzzyAlgorithm,
-        "fuzzy_algorithm" => LabelNameSearchToken::FuzzyAlgorithm,
+        "algorithm" => LabelNameSearchToken::Algorithm,
         "ignore_case" => LabelNameSearchToken::IgnoreCase,
         "include_metadata" => LabelNameSearchToken::IncludeMetadata,
         "sortby" => LabelNameSearchToken::SortBy,
@@ -354,20 +353,19 @@ pub(super) fn parse_label_name_search_args(
                 if !parsed.search_expr.is_empty() {
                     return Err(ValkeyError::Str(SEARCH_AND_SEARCH_EXPR_EXCLUSIVE));
                 }
-                let mut saw_term = false;
+                // SEARCH needs a value, so its first argument is a term even when it spells a
+                // keyword: `SEARCH algorithm` searches for "algorithm". Later arguments are
+                // terms up to the next keyword.
+                let first = args
+                    .next_arg()
+                    .map_err(|_| ValkeyError::Str("TSDB: missing SEARCH value"))?;
+                push_search_term(&mut parsed, first.to_string_lossy())?;
                 while let Some(next) = args.peek() {
                     if is_search_token(next.as_slice()) {
                         break;
                     }
-                    if parsed.search_terms.len() == MAX_SEARCH_TERMS {
-                        return Err(too_many_search_terms());
-                    }
                     let next_arg = args.next_arg()?;
                     push_search_term(&mut parsed, next_arg.to_string_lossy())?;
-                    saw_term = true;
-                }
-                if !saw_term {
-                    return Err(ValkeyError::Str("TSDB: missing SEARCH value"));
                 }
             }
             LabelNameSearchToken::SearchExpr => {
@@ -384,8 +382,8 @@ pub(super) fn parse_label_name_search_args(
             LabelNameSearchToken::FuzzyThreshold => {
                 parsed.fuzzy_threshold = parse_fuzzy_threshold(args.next_str()?)?;
             }
-            LabelNameSearchToken::FuzzyAlgorithm => {
-                parsed.fuzzy_algorithm = parse_fuzzy_algorithm(args.next_str()?)?;
+            LabelNameSearchToken::Algorithm => {
+                parsed.algorithm = parse_search_algorithm(args.next_str()?)?;
                 algo_specified = true;
             }
             LabelNameSearchToken::IgnoreCase => {
@@ -473,11 +471,11 @@ pub(super) fn finish_label_search_args(
 
     if !algo_specified {
         if parsed.has_search() {
-            // A search without FUZZY_ALGORITHM matches by subsequence, as Prometheus's does.
-            parsed.fuzzy_algorithm = FuzzyAlgorithm::Subsequence;
+            // A search without ALGORITHM matches by subsequence, as Prometheus's does.
+            parsed.algorithm = SearchAlgorithm::Subsequence;
         } else {
             // if no search terms, the algorithm doesn't matter since it won't be used, so we can default to NoOp
-            parsed.fuzzy_algorithm = FuzzyAlgorithm::NoOp;
+            parsed.algorithm = SearchAlgorithm::NoOp;
         }
     }
 

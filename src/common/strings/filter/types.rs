@@ -22,50 +22,52 @@ impl StringFilter for NoOpSearchMatcher {
     }
 }
 
+/// How a label search matches its terms: `ALGORITHM` of the label search commands. The first
+/// two are fuzzy and honour `FUZZY_THRESHOLD`; the substring algorithms are not and ignore it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum FuzzyAlgorithm {
+pub enum SearchAlgorithm {
     JaroWinkler,
     /// The default, as in the Prometheus search API.
     #[default]
     Subsequence,
-    /// Values that contain the term, each scoring 1.0. Not fuzzy, despite the enum's name.
+    /// Values that contain the term, each scoring 1.0.
     Substring,
     /// Values that contain the term, scoring 1.0 for a prefix and less the further right the
-    /// term starts. Not fuzzy either.
+    /// term starts.
     SubstringLeft,
     NoOp,
 }
 
-impl TryFrom<&str> for FuzzyAlgorithm {
+impl TryFrom<&str> for SearchAlgorithm {
     type Error = String;
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         let algo = hashify::map_ignore_case!(
             value.as_bytes(),
-            FuzzyAlgorithm,
-            "jarowinkler" => FuzzyAlgorithm::JaroWinkler,
-            "jaro-winkler" => FuzzyAlgorithm::JaroWinkler,
-            "subsequence" => FuzzyAlgorithm::Subsequence,
-            "substring" => FuzzyAlgorithm::Substring,
-            "substring_left" => FuzzyAlgorithm::SubstringLeft,
-            "noop" => FuzzyAlgorithm::NoOp,
+            SearchAlgorithm,
+            "jarowinkler" => SearchAlgorithm::JaroWinkler,
+            "jaro-winkler" => SearchAlgorithm::JaroWinkler,
+            "subsequence" => SearchAlgorithm::Subsequence,
+            "substring" => SearchAlgorithm::Substring,
+            "substring_left" => SearchAlgorithm::SubstringLeft,
+            "noop" => SearchAlgorithm::NoOp,
         )
         .copied();
         if let Some(algo) = algo {
             Ok(algo)
         } else {
-            Err(format!("Unknown fuzzy algorithm: {}", value))
+            Err(format!("Unknown search algorithm: {}", value))
         }
     }
 }
 
-impl Display for FuzzyAlgorithm {
+impl Display for SearchAlgorithm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FuzzyAlgorithm::JaroWinkler => write!(f, "jarowinkler"),
-            FuzzyAlgorithm::Subsequence => write!(f, "subsequence"),
-            FuzzyAlgorithm::Substring => write!(f, "substring"),
-            FuzzyAlgorithm::SubstringLeft => write!(f, "substring_left"),
-            FuzzyAlgorithm::NoOp => write!(f, "noop"),
+            SearchAlgorithm::JaroWinkler => write!(f, "jarowinkler"),
+            SearchAlgorithm::Subsequence => write!(f, "subsequence"),
+            SearchAlgorithm::Substring => write!(f, "substring"),
+            SearchAlgorithm::SubstringLeft => write!(f, "substring_left"),
+            SearchAlgorithm::NoOp => write!(f, "noop"),
         }
     }
 }

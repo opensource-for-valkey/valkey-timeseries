@@ -447,14 +447,14 @@ class TestTsLabelNames(ValkeyTimeSeriesTestCaseBase):
             f"Strict results {values_strict} not a subset of lenient {values_lenient}"
         )
 
-    def test_labelnames_search_fuzz_algo_jarowinkler(self):
-        """FUZZY_ALGO jarowinkler should produce results for a close typo."""
+    def test_labelnames_search_algorithm_jarowinkler(self):
+        """ALGORITHM jarowinkler should produce results for a close typo."""
         self.setup_fuzzy_test_data(self.client)
 
         # 'metirc' is a transposition of 'metric' — JaroWinkler handles it well
         result = self._exec_fuzzy(
             'SEARCH', 'metirc',
-            'FUZZY_ALGORITHM', 'jarowinkler',
+            'ALGORITHM', 'jarowinkler',
             'FUZZY_THRESHOLD', '50',
         )
         values = [lv.value for lv in result.results]
@@ -462,15 +462,15 @@ class TestTsLabelNames(ValkeyTimeSeriesTestCaseBase):
             f"Expected 'metric'/'metrics' in JaroWinkler results, got {values}"
         )
 
-    def test_labelnames_search_fuzz_algo_subsequence(self):
-        """FUZZY_ALGORITHM subsequence should match labels containing the term
+    def test_labelnames_search_algorithm_subsequence(self):
+        """ALGORITHM subsequence should match labels containing the term
         as a subsequence."""
         self.setup_fuzzy_test_data(self.client)
 
         # 'nde' is a subsequence of 'node' and 'node_id'
         result = self._exec_fuzzy(
             'SEARCH', 'nde',
-            'FUZZY_ALGORITHM', 'subsequence',
+            'ALGORITHM', 'subsequence',
             'FUZZY_THRESHOLD', '30',
         )
         values = [lv.value for lv in result.results]
@@ -479,18 +479,18 @@ class TestTsLabelNames(ValkeyTimeSeriesTestCaseBase):
         )
 
     def test_labelnames_search_defaults_to_subsequence(self):
-        """Without FUZZY_ALGORITHM, SEARCH matches by subsequence, as Prometheus's search does."""
+        """Without ALGORITHM, SEARCH matches by subsequence, as Prometheus's search does."""
         self.setup_fuzzy_test_data(self.client)
 
         # 'nde' is not a substring of 'node', only a subsequence.
         default = {lv.value for lv in self._exec_fuzzy('SEARCH', 'nde', 'SORTBY', 'value').results}
         explicit = {lv.value for lv in self._exec_fuzzy(
-            'SEARCH', 'nde', 'FUZZY_ALGORITHM', 'subsequence', 'SORTBY', 'value').results}
+            'SEARCH', 'nde', 'ALGORITHM', 'subsequence', 'SORTBY', 'value').results}
         assert b'node' in default
         assert default == explicit
 
         jaro_winkler = {lv.value for lv in self._exec_fuzzy(
-            'SEARCH', 'nde', 'FUZZY_ALGORITHM', 'jarowinkler', 'SORTBY', 'value').results}
+            'SEARCH', 'nde', 'ALGORITHM', 'jarowinkler', 'SORTBY', 'value').results}
         assert b'node' not in jaro_winkler
 
     def _search_scores(self, *args):
@@ -498,31 +498,31 @@ class TestTsLabelNames(ValkeyTimeSeriesTestCaseBase):
         result = self._exec_fuzzy(*args, 'INCLUDE_METADATA')
         return [(lv.value, lv.score) for lv in result.results]
 
-    def test_labelnames_search_fuzz_algo_substring(self):
-        """FUZZY_ALGORITHM substring accepts only values that contain the term, each scoring 1,
+    def test_labelnames_search_algorithm_substring(self):
+        """ALGORITHM substring accepts only values that contain the term, each scoring 1,
         and ignores FUZZY_THRESHOLD."""
         self.setup_fuzzy_test_data(self.client)
 
         for threshold in ('0', '100'):
             assert self._search_scores(
-                'SEARCH', 'ode', 'FUZZY_ALGORITHM', 'substring', 'FUZZY_THRESHOLD', threshold,
+                'SEARCH', 'ode', 'ALGORITHM', 'substring', 'FUZZY_THRESHOLD', threshold,
                 'SORTBY', 'value',
             ) == [(b'node', 1.0), (b'node_id', 1.0)], threshold
 
         # 'nde' is a subsequence of 'node' but not a substring, and 'mtric' is only a typo.
         for term in ('nde', 'mtric'):
             assert self._exec_fuzzy(
-                'SEARCH', term, 'FUZZY_ALGORITHM', 'substring', 'FUZZY_THRESHOLD', '50',
+                'SEARCH', term, 'ALGORITHM', 'substring', 'FUZZY_THRESHOLD', '50',
             ).results == [], term
 
         # Case matters unless IGNORE_CASE is given.
-        assert self._exec_fuzzy('SEARCH', 'NODE', 'FUZZY_ALGORITHM', 'substring').results == []
+        assert self._exec_fuzzy('SEARCH', 'NODE', 'ALGORITHM', 'substring').results == []
         assert self._search_scores(
-            'SEARCH', 'NODE', 'FUZZY_ALGORITHM', 'substring', 'IGNORE_CASE', 'SORTBY', 'value',
+            'SEARCH', 'NODE', 'ALGORITHM', 'substring', 'IGNORE_CASE', 'SORTBY', 'value',
         ) == [(b'node', 1.0), (b'node_id', 1.0)]
 
-    def test_labelnames_search_fuzz_algo_substring_left(self):
-        """FUZZY_ALGORITHM substring_left accepts only values that contain the term and scores
+    def test_labelnames_search_algorithm_substring_left(self):
+        """ALGORITHM substring_left accepts only values that contain the term and scores
         them by where the term starts: 1 for a prefix, down to 0.1 at the far right."""
         self.setup_fuzzy_test_data(self.client)
 
@@ -537,7 +537,7 @@ class TestTsLabelNames(ValkeyTimeSeriesTestCaseBase):
         )
         # The threshold is ignored, so 100 accepts every value containing the term.
         actual = self._search_scores(
-            'SEARCH', 'e', 'FUZZY_ALGORITHM', 'substring_left', 'FUZZY_THRESHOLD', '100',
+            'SEARCH', 'e', 'ALGORITHM', 'substring_left', 'FUZZY_THRESHOLD', '100',
             'SORTBY', 'score',
         )
         assert [value for value, _ in actual] == [value for value, _ in expected]
@@ -546,14 +546,14 @@ class TestTsLabelNames(ValkeyTimeSeriesTestCaseBase):
 
         # No fuzzy match: Jaro-Winkler accepts the typo at 80, substring_left does not.
         assert self._exec_fuzzy(
-            'SEARCH', 'mertic', 'FUZZY_ALGORITHM', 'jarowinkler', 'FUZZY_THRESHOLD', '80',
+            'SEARCH', 'mertic', 'ALGORITHM', 'jarowinkler', 'FUZZY_THRESHOLD', '80',
         ).results
         assert self._exec_fuzzy(
-            'SEARCH', 'mertic', 'FUZZY_ALGORITHM', 'substring_left', 'FUZZY_THRESHOLD', '80',
+            'SEARCH', 'mertic', 'ALGORITHM', 'substring_left', 'FUZZY_THRESHOLD', '80',
         ).results == []
 
         assert self._search_scores(
-            'SEARCH', 'NODE_', 'FUZZY_ALGORITHM', 'SUBSTRING_LEFT', 'IGNORE_CASE',
+            'SEARCH', 'NODE_', 'ALGORITHM', 'SUBSTRING_LEFT', 'IGNORE_CASE',
         ) == [(b'node_id', 1.0)]
 
     def test_labelnames_search_expr_with_substring(self):
@@ -562,10 +562,10 @@ class TestTsLabelNames(ValkeyTimeSeriesTestCaseBase):
 
         # 'mta' is a subsequence of 'meta' and 'metric', but not a substring of any name.
         assert self._exec_fuzzy(
-            'SEARCH_EXPR', 'mta AND NOT node', 'FUZZY_ALGORITHM', 'substring',
+            'SEARCH_EXPR', 'mta AND NOT node', 'ALGORITHM', 'substring',
         ).results == []
         assert self._search_scores(
-            'SEARCH_EXPR', 'met AND NOT ric', 'FUZZY_ALGORITHM', 'substring', 'SORTBY', 'value',
+            'SEARCH_EXPR', 'met AND NOT ric', 'ALGORITHM', 'substring', 'SORTBY', 'value',
         ) == [(b'meta', 1.0)]
 
     def test_labelnames_fuzzy_threshold_is_a_whole_percentage(self):
@@ -604,19 +604,58 @@ class TestTsLabelNames(ValkeyTimeSeriesTestCaseBase):
                 'TS.LABELNAMES', 'SEARCH', *terms[:16], 'SEARCH', *terms[16:], 'extra',
             )
 
-    def test_labelnames_rejects_noop_fuzzy_algorithm(self):
-        """`noop` is an internal default, not a FUZZY_ALGORITHM a client may choose."""
+    def test_labelnames_rejects_noop_algorithm(self):
+        """`noop` is an internal default, not an ALGORITHM a client may choose."""
         self.setup_fuzzy_test_data(self.client)
 
         for algorithm in ('noop', 'NOOP', 'bogus'):
-            with pytest.raises(Exception, match=f'Unknown fuzzy algorithm: {algorithm}'):
+            with pytest.raises(Exception, match=f'Unknown search algorithm: {algorithm}'):
                 self.client.execute_command(
                     'TS.LABELNAMES', 'SEARCH', 'node',
-                    'FUZZY_ALGORITHM', algorithm, 'FUZZY_THRESHOLD', '50',
+                    'ALGORITHM', algorithm, 'FUZZY_THRESHOLD', '50',
                 )
         # Without a search, the algorithm is still parsed and refused.
-        with pytest.raises(Exception, match='Unknown fuzzy algorithm: noop'):
-            self.client.execute_command('TS.LABELNAMES', 'FUZZY_ALGORITHM', 'noop')
+        with pytest.raises(Exception, match='Unknown search algorithm: noop'):
+            self.client.execute_command('TS.LABELNAMES', 'ALGORITHM', 'noop')
+
+    def test_labelnames_rejects_the_old_algorithm_keywords(self):
+        """ALGORITHM replaced FUZZY_ALGORITHM and its FUZZY_ALGO alias, which are now unknown."""
+        self.setup_fuzzy_test_data(self.client)
+
+        for keyword in ('FUZZY_ALGORITHM', 'FUZZY_ALGO', 'fuzzy_algorithm'):
+            with pytest.raises(Exception, match=f"TSDB: unrecognized argument '{keyword}'"):
+                self.client.execute_command(
+                    'TS.LABELNAMES', keyword, 'substring', 'SEARCH', 'node',
+                )
+            # After SEARCH, which reads terms up to the next keyword, an old keyword and its
+            # value are only two more search terms.
+            values = {lv.value for lv in self._exec_fuzzy(
+                'SEARCH', 'nde', keyword, 'substring', 'SORTBY', 'value').results}
+            assert b'node' in values, keyword
+
+    def test_search_first_term_may_spell_a_keyword(self):
+        """SEARCH's first argument is always a term, so a keyword such as ALGORITHM can be searched
+        for; after another term a keyword ends the terms, so it needs its own SEARCH."""
+        self.client.execute_command(
+            'TS.CREATE', 'kw1', 'LABELS', '__name__', 'algorithm', 'algorithm', 'limit', 'x', 'y',
+        )
+
+        def values(cmd, *args):
+            raw = self.client.execute_command(cmd, *args, 'ALGORITHM', 'substring')
+            return {lv.value for lv in LabelSearchResponse.parse(raw).results}
+
+        assert values('TS.LABELNAMES', 'SEARCH', 'algorithm') == {b'algorithm'}
+        assert values('TS.LABELNAMES', 'SEARCH', 'ALGORITHM', 'IGNORE_CASE') == {b'algorithm'}
+        assert values('TS.LABELVALUES', 'algorithm', 'SEARCH', 'limit') == {b'limit'}
+        assert values('TS.METRICNAMES', 'SEARCH', 'algorithm') == {b'algorithm'}
+        assert values('TS.LABELNAMES', 'SEARCH', 'x', 'SEARCH', 'algorithm') == {
+            b'x', b'algorithm'}
+
+        # After a term, ALGORITHM is the option again and takes the next argument as its value.
+        with pytest.raises(Exception, match='Unknown search algorithm: x'):
+            self.client.execute_command('TS.LABELNAMES', 'SEARCH', 'y', 'algorithm', 'x')
+        with pytest.raises(Exception, match='TSDB: missing SEARCH value'):
+            self.client.execute_command('TS.LABELNAMES', 'SEARCH')
 
     def test_labelnames_search_ignore_case(self):
         """IGNORE_CASE true should match label names regardless of case."""

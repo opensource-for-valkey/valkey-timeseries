@@ -87,10 +87,10 @@ class TestLabelSearchCursor(ValkeyTimeSeriesTestCaseBase):
             self.client.execute_command('TS.CREATE', f'sub:{i}', 'LABELS', 'host', host)
 
         for algorithm, expected in (('substring', api + db), ('substring_left', db + api)):
-            args = ('host', 'SEARCH', '-01', 'FUZZY_ALGORITHM', algorithm, 'SORTBY', 'score')
+            args = ('host', 'SEARCH', '-01', 'ALGORITHM', algorithm, 'SORTBY', 'score')
             first = LabelSearchResponse.parse(
                 self.client.execute_command('TS.LABELVALUES', *args, 'LIMIT', 3))
-            assert decode_cursor(first.next_cursor)['fuzzy_algorithm'] == algorithm
+            assert decode_cursor(first.next_cursor)['algorithm'] == algorithm
             pages = walk(self.client, 'TS.LABELVALUES', *args, 'LIMIT', 3)
             assert len(pages) == 4, algorithm
             assert walked_values(pages) == expected, algorithm

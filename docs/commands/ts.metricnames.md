@@ -9,7 +9,7 @@ For a guide to searching, fuzzy matching and boolean search expressions shared b
 TS.METRICNAMES
   [SEARCH term [term ...] | SEARCH_EXPR expression]
   [FUZZY_THRESHOLD threshold]
-  [FUZZY_ALGORITHM subsequence|jarowinkler|substring|substring_left]
+  [ALGORITHM subsequence|jarowinkler|substring|substring_left]
   [IGNORE_CASE]
   [INCLUDE_METADATA]
   [SORTBY <value|score|cardinality> [ASC|DESC]]
@@ -26,17 +26,19 @@ TS.METRICNAMES CURSOR cursor
 - `CURSOR cursor` continues a search from the `next_cursor` of its previous page, and must be the only option. See
   [Paging with Cursors](../topics/label-discovery.md#6-paging-with-cursors).
 - `SEARCH` terms are ORed together. A request may carry at most 32 terms, counting every `SEARCH`; more fail with
-  `TSDB: too many SEARCH terms (maximum 32)`.
+  `TSDB: too many SEARCH terms (maximum 32)`. `SEARCH` reads terms up to the next keyword, but its first term is
+  always a term: `SEARCH algorithm` searches for `algorithm`. To search for a keyword after another term, give it its
+  own `SEARCH`, as in `SEARCH cpu SEARCH limit`.
 - `SEARCH_EXPR` takes one boolean search expression in place of `SEARCH` terms (the two are mutually exclusive):
   terms combined with `AND`, `OR`, `NOT` and parentheses, for example `"cpu AND NOT (idle OR steal)"`. `NOT` binds
   tighter than `AND`, which binds tighter than `OR`. Operators are case-insensitive; a double-quoted term such as
-  `"and"` is searched for literally. Positive terms match as `SEARCH` terms do, honouring `FUZZY_ALGORITHM`,
+  `"and"` is searched for literally. Positive terms match as `SEARCH` terms do, honouring `ALGORITHM`,
   `FUZZY_THRESHOLD` and `IGNORE_CASE`; negated terms match as plain substrings. Every accepting path must require a
   positive term, so `NOT cpu` alone is refused. A match scores the best mean of its positive terms' scores. An
   expression is limited to 4096 bytes, 32 terms and 16 levels of nesting. An empty expression is no
   expression, as in Prometheus. See
   [Boolean Search Expressions](../topics/label-discovery.md#3-boolean-search-expressions).
-- `FUZZY_ALGORITHM` accepts `subsequence`, `jarowinkler`, `substring` and
+- `ALGORITHM` accepts `subsequence`, `jarowinkler`, `substring` and
   `substring_left`. Defaults to `subsequence`.
 - `FUZZY_THRESHOLD` is a whole percentage in `[0, 100]` and defaults to `0`; a threshold of `N` requires a fuzzy
   score of at least `N / 100`, and scores stay in `[0.0, 1.0]`. With `jarowinkler`, a value that contains a term
@@ -89,5 +91,5 @@ Map reply with the following fields:
 ### Example
 
 ```text
-TS.METRICNAMES HASHTAG tenant-a SEARCH cpu FUZZY_THRESHOLD 80 FUZZY_ALGORITHM jarowinkler SORTBY score DESC FILTER env=prod
+TS.METRICNAMES HASHTAG tenant-a SEARCH cpu FUZZY_THRESHOLD 80 ALGORITHM jarowinkler SORTBY score DESC FILTER env=prod
 ```

@@ -22,11 +22,11 @@
 use super::fanout_codec::LabelSearchType;
 use super::label_search_utils::{
     LabelNameSearchArgs, check_search_limit, finish_label_search_args, is_search_token,
-    parse_filter_selector, parse_fuzzy_algorithm, parse_fuzzy_threshold, push_search_term,
+    parse_filter_selector, parse_fuzzy_threshold, parse_search_algorithm, push_search_term,
     set_search_expr,
 };
 use crate::commands::command_parser::validate_selector_list;
-use crate::common::strings::filter::FuzzyAlgorithm;
+use crate::common::strings::filter::SearchAlgorithm;
 use crate::series::DateRange;
 use crate::series::index::{LabelQueryResult, ResumePoint, SearchResultOrdering};
 use crate::series::request_types::MetaDateRangeFilter;
@@ -93,7 +93,7 @@ struct CursorPayload {
     #[serde(default, skip_serializing_if = "is_zero")]
     fuzzy_threshold: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    fuzzy_algorithm: Option<String>,
+    algorithm: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     ignore_case: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -200,8 +200,8 @@ impl LabelNameSearchArgs {
         });
         // The algorithm matters only to a search; without one it is left out and defaults
         // again on decode.
-        let fuzzy_algorithm = match self.fuzzy_algorithm {
-            FuzzyAlgorithm::NoOp => None,
+        let algorithm = match self.algorithm {
+            SearchAlgorithm::NoOp => None,
             _ if !self.has_search() => None,
             algorithm => Some(algorithm.to_string()),
         };
@@ -212,7 +212,7 @@ impl LabelNameSearchArgs {
             search: self.search_terms.clone(),
             search_expr: self.search_expr.clone(),
             fuzzy_threshold: self.fuzzy_threshold,
-            fuzzy_algorithm,
+            algorithm,
             ignore_case: self.ignore_case,
             include_metadata: self.include_metadata,
             sort_by,
@@ -312,9 +312,9 @@ fn args_from_payload(
     }
     set_search_expr(&mut parsed, payload.search_expr)?;
     parsed.fuzzy_threshold = parse_fuzzy_threshold(&payload.fuzzy_threshold.to_string())?;
-    let algo_specified = match &payload.fuzzy_algorithm {
+    let algo_specified = match &payload.algorithm {
         Some(name) => {
-            parsed.fuzzy_algorithm = parse_fuzzy_algorithm(name)?;
+            parsed.algorithm = parse_search_algorithm(name)?;
             true
         }
         None => false,
@@ -530,7 +530,7 @@ mod tests {
         let args = LabelNameSearchArgs {
             search_terms: vec!["api".into(), "web server".into()],
             fuzzy_threshold: 70,
-            fuzzy_algorithm: FuzzyAlgorithm::JaroWinkler,
+            algorithm: SearchAlgorithm::JaroWinkler,
             ignore_case: true,
             include_metadata: true,
             sort_order: SearchResultOrdering::ValueDesc,
@@ -550,7 +550,7 @@ mod tests {
         assert_eq!(decoded.label.as_deref(), Some("job"));
         assert_eq!(decoded.search_terms, args.search_terms);
         assert_eq!(decoded.fuzzy_threshold, 70);
-        assert_eq!(decoded.fuzzy_algorithm, FuzzyAlgorithm::JaroWinkler);
+        assert_eq!(decoded.algorithm, SearchAlgorithm::JaroWinkler);
         assert!(decoded.ignore_case && decoded.include_metadata);
         assert_eq!(decoded.sort_order, SearchResultOrdering::ValueDesc);
         assert_eq!(decoded.series_filter.limit, Some(7));
@@ -570,14 +570,14 @@ mod tests {
 
     #[test]
     fn a_cursor_keeps_the_substring_algorithms() {
-        for algorithm in [FuzzyAlgorithm::Substring, FuzzyAlgorithm::SubstringLeft] {
+        for algorithm in [SearchAlgorithm::Substring, SearchAlgorithm::SubstringLeft] {
             let args = LabelNameSearchArgs {
                 search_terms: vec!["_g".into()],
-                fuzzy_algorithm: algorithm,
+                algorithm,
                 ..values_args()
             };
             let decoded = round_trip(&args, ("go_gc", 1.0));
-            assert_eq!(decoded.fuzzy_algorithm, algorithm, "{algorithm}");
+            assert_eq!(decoded.algorithm, algorithm, "{algorithm}");
         }
     }
 
@@ -586,7 +586,7 @@ mod tests {
         let args = LabelNameSearchArgs {
             search_expr: "cpu OR mem".into(),
             sort_order: SearchResultOrdering::ScoreDesc,
-            fuzzy_algorithm: FuzzyAlgorithm::Subsequence,
+            algorithm: SearchAlgorithm::Subsequence,
             ..values_args()
         };
         for score in [
@@ -639,7 +639,7 @@ mod tests {
             r#"{"v":1,"cmd":"label_names","limit":0,"after":"a"}"#,
             r#"{"v":1,"cmd":"label_names","limit":1001,"after":"a"}"#,
             r#"{"v":1,"cmd":"label_names","fuzzy_threshold":101,"after":"a"}"#,
-            r#"{"v":1,"cmd":"label_names","fuzzy_algorithm":"noop","search":["a"],"after":"a"}"#,
+            r#"{"v":1,"cmd":"label_names","algorithm":"noop","search":["a"],"after":"a"}"#,
             r#"{"v":1,"cmd":"label_names","search":["a"],"search_expr":"b","after":"a"}"#,
             r#"{"v":1,"cmd":"label_names","search_expr":"NOT a","after":"a"}"#,
             r#"{"v":1,"cmd":"label_names","filter":["{"],"after":"a"}"#,
@@ -712,7 +712,7 @@ mod tests {
         // A SEARCH_EXPR of control characters: JSON writes each as six bytes.
         let args = LabelNameSearchArgs {
             search_terms: vec!["\u{1}".repeat(3000)],
-            fuzzy_algorithm: FuzzyAlgorithm::Subsequence,
+            algorithm: SearchAlgorithm::Subsequence,
             ..values_args()
         };
         assert!(args.next_cursor(&page(&[("a", 1.0)], true)).is_none());

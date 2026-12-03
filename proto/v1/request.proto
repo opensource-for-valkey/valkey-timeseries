@@ -58,13 +58,13 @@ enum LabelSearchType {
   LABEL_SEARCH_TYPE_METRIC_NAME = 3;
 }
 
-enum FuzzySearchAlgorithm {
-  FUZZY_SEARCH_ALGORITHM_UNSPECIFIED = 0;
-  FUZZY_SEARCH_ALGORITHM_NOOP = 1;
-  FUZZY_SEARCH_ALGORITHM_JARO_WINKLER = 2;
-  FUZZY_SEARCH_ALGORITHM_SUBSEQUENCE = 3;
-  FUZZY_SEARCH_ALGORITHM_SUBSTRING = 4;
-  FUZZY_SEARCH_ALGORITHM_SUBSTRING_LEFT = 5;
+enum LabelSearchAlgorithm {
+  LABEL_SEARCH_ALGORITHM_UNSPECIFIED = 0;
+  LABEL_SEARCH_ALGORITHM_NOOP = 1;
+  LABEL_SEARCH_ALGORITHM_JARO_WINKLER = 2;
+  LABEL_SEARCH_ALGORITHM_SUBSEQUENCE = 3;
+  LABEL_SEARCH_ALGORITHM_SUBSTRING = 4;
+  LABEL_SEARCH_ALGORITHM_SUBSTRING_LEFT = 5;
 }
 
 enum LabelResultsSortOrder {
@@ -84,7 +84,7 @@ message LabelSearchRequest {
   string search_expr = 4;
   // FUZZY_THRESHOLD as a whole percentage in [0, 100].
   uint32 fuzz_threshold = 5;
-  FuzzySearchAlgorithm fuzz_algorithm = 6;
+  LabelSearchAlgorithm algorithm = 6;
   bool ignore_case = 7;
   bool include_metadata = 8;
   MetaDateRangeFilter range = 9;
