@@ -36,8 +36,10 @@ This eliminates the need to download unnecessary label data to the client just t
 
 The `SEARCH` argument takes one or more search terms, and a value matches if it matches any of them. Matching is
 fuzzy by default: without `FUZZY_ALGORITHM`, terms match by `subsequence`, as in the Prometheus search API. Choose
-`jarowinkler` instead with `FUZZY_ALGORITHM`, and tune how strict the match should be with `FUZZY_THRESHOLD`. Users frequently mistype metric names or only remember parts of a label (e.g., typing "mem" when
-searching for "memory_usage"). Fuzzy matching provides highly relevant autocomplete suggestions instantly.
+`jarowinkler` instead with `FUZZY_ALGORITHM`, or `substring` or `substring_left` for plain "contains" matching, and
+tune how strict a fuzzy match should be with `FUZZY_THRESHOLD`. Users frequently mistype metric names or only remember
+parts of a label (e.g., typing "mem" when searching for "memory_usage"). Fuzzy matching provides highly relevant
+autocomplete suggestions instantly.
 
 A request may carry at most 32 `SEARCH` terms, counting every `SEARCH` keyword in it. To require or exclude terms
 rather than accept any of them, use a [boolean search expression](#3-boolean-search-expressions) instead.
@@ -51,6 +53,11 @@ rather than accept any of them, use a [boolean search expression](#3-boolean-sea
 * **Jaro-Winkler (`jarowinkler`)**: Specifically designed for short strings like names and labels. It measures the edit
   distance between strings, giving more weight to strings that match from the beginning. This is ideal for handling
   typos or character transpositions. At the default threshold of `0` it matches only values that contain the term.
+* **Substring (`substring`, `substring_left`)**: Not fuzzy at all: a value matches only if it contains the term. These
+  suit callers that know the text they want, such as agents exploring an unfamiliar dataset, better than fuzzy
+  matching does. `substring` scores every match `1.0`. `substring_left` scores a value that starts with the term `1.0`
+  and one that contains it further right less, so with `SORTBY score` prefix matches come first. Without `SORTBY`,
+  results are ordered by value, as for every algorithm.
 
 How a term matches depends on the algorithm and on `FUZZY_THRESHOLD`, a whole percentage from `0` to `100` (default
 `0`), as in the Prometheus search API. Scores are always between `0.0` and `1.0`, and a threshold of `N` requires a
@@ -62,6 +69,10 @@ fuzzy score of at least `N / 100`: `80` requires `0.8`.
   only values that contain the term match.
 * `subsequence`: a value that starts with the term always matches, scoring `1.0`. Any other value must contain the
   term's characters in order and have a subsequence score of at least the threshold. At `0`, any such value matches.
+* `substring`: a value matches only if it contains the term, and every match scores `1.0`. The threshold is ignored.
+* `substring_left`: a value matches only if it contains the term, scoring as `jarowinkler` scores a value that contains
+  the term: `1.0` when it starts with the term, less the later the term occurs, down to `0.1`. The threshold is
+  ignored, so `substring_left` matches as `jarowinkler` does at `0` at any threshold.
 
 The threshold only narrows the fuzzy matches. `100` is not an exact match: a value that contains the term
 (`jarowinkler`) or starts with it (`subsequence`) matches at any threshold. A threshold that is not a whole number in
@@ -78,7 +89,7 @@ TS.METRICNAMES SEARCH_EXPR "cpu AND NOT (idle OR steal)"
 
 This returns metric names that match `cpu` but contain neither `idle` nor `steal`, such as `node_cpu_seconds_total`,
 while leaving out `node_cpu_idle_seconds`. With the default `subsequence` algorithm, `cpu` need not be contiguous, so
-`compute_usage_total` matches too. Add `FUZZY_ALGORITHM jarowinkler` to match only names that contain `cpu`.
+`compute_usage_total` matches too. Add `FUZZY_ALGORITHM substring` to match only names that contain `cpu`.
 
 #### Syntax
 
@@ -175,7 +186,7 @@ All discovery commands share a similar syntax profile:
 TS.<COMMAND> [label]
   [SEARCH term [term ...] | SEARCH_EXPR expression]
   [FUZZY_THRESHOLD threshold]
-  [FUZZY_ALGORITHM subsequence|jarowinkler]
+  [FUZZY_ALGORITHM subsequence|jarowinkler|substring|substring_left]
   [IGNORE_CASE]
   [INCLUDE_METADATA]
   [SORTBY <value|score|cardinality> [ASC|DESC]]
@@ -202,11 +213,11 @@ TS.METRICNAMES SEARCH cpu IGNORE_CASE FUZZY_ALGORITHM jarowinkler SORTBY score D
 ### Excluding Noise with a Boolean Expression
 
 A user wants CPU metrics but not the idle or steal counters, which would otherwise fill much of the list. The
-expression requires names that contain `cpu` and excludes both, case-insensitively. `FUZZY_ALGORITHM jarowinkler`
+expression requires names that contain `cpu` and excludes both, case-insensitively. `FUZZY_ALGORITHM substring`
 keeps `cpu` contiguous; the default `subsequence` would also accept names such as `compute_usage_total`:
 
 ```text
-TS.METRICNAMES SEARCH_EXPR "cpu AND NOT (idle OR steal)" FUZZY_ALGORITHM jarowinkler IGNORE_CASE LIMIT 20
+TS.METRICNAMES SEARCH_EXPR "cpu AND NOT (idle OR steal)" FUZZY_ALGORITHM substring IGNORE_CASE LIMIT 20
 ```
 
 ### Drill-down by Environment

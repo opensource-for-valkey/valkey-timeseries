@@ -76,6 +76,25 @@ class TestLabelSearchCursor(ValkeyTimeSeriesTestCaseBase):
         # INCLUDE_METADATA carries over to the cursor pages.
         assert all(r.score is not None for page in pages for r in page.results)
 
+    def test_pages_keep_the_substring_algorithms(self):
+        # '-01' starts one character further left in a 'db' host than in an 'api' host, so
+        # substring_left ranks the db hosts first. substring scores every match 1, so the
+        # tie order, value ascending, puts the api hosts first. A cursor that dropped the
+        # algorithm, or paged by value, would walk one of the two in the wrong order.
+        api = [f'api-01{i}'.encode() for i in range(5)]
+        db = [f'db-01{i}'.encode() for i in range(5)]
+        for i, host in enumerate(api + db + [b'api-020', b'db-020']):
+            self.client.execute_command('TS.CREATE', f'sub:{i}', 'LABELS', 'host', host)
+
+        for algorithm, expected in (('substring', api + db), ('substring_left', db + api)):
+            args = ('host', 'SEARCH', '-01', 'FUZZY_ALGORITHM', algorithm, 'SORTBY', 'score')
+            first = LabelSearchResponse.parse(
+                self.client.execute_command('TS.LABELVALUES', *args, 'LIMIT', 3))
+            assert decode_cursor(first.next_cursor)['fuzzy_algorithm'] == algorithm
+            pages = walk(self.client, 'TS.LABELVALUES', *args, 'LIMIT', 3)
+            assert len(pages) == 4, algorithm
+            assert walked_values(pages) == expected, algorithm
+
     def test_name_and_metric_name_pages(self):
         self.create_hosts()
         full = LabelSearchResponse.parse(self.client.execute_command('TS.LABELNAMES', 'LIMIT', 1000))

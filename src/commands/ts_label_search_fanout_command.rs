@@ -67,20 +67,22 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
 
         let algorithm: FuzzySearchAlgorithm = req.fuzz_algorithm.try_into().map_err(|_| {
             ValkeyError::Str(
-                "TSDB: invalid FUZZY_ALGORITHM value; expected jarowinkler, subsequence, or noop",
+                "TSDB: invalid FUZZY_ALGORITHM value; expected jarowinkler, subsequence, substring, substring_left, or noop",
             )
         })?;
 
         let fuzz_algorithm = match algorithm {
             FuzzySearchAlgorithm::JaroWinkler => FuzzyAlgorithm::JaroWinkler,
             FuzzySearchAlgorithm::Subsequence => FuzzyAlgorithm::Subsequence,
+            FuzzySearchAlgorithm::Substring => FuzzyAlgorithm::Substring,
+            FuzzySearchAlgorithm::SubstringLeft => FuzzyAlgorithm::SubstringLeft,
             FuzzySearchAlgorithm::Noop => FuzzyAlgorithm::NoOp,
             // `try_from` above rejects only *unknown* discriminants; zero is a
             // defined variant, and proto3 omits a zero-valued field, so an
             // unset `fuzz_algorithm` lands here.
             FuzzySearchAlgorithm::Unspecified => {
                 return Err(ValkeyError::Str(
-                    "TSDB: invalid FUZZY_ALGORITHM value; expected jarowinkler, subsequence, or noop",
+                    "TSDB: invalid FUZZY_ALGORITHM value; expected jarowinkler, subsequence, substring, substring_left, or noop",
                 ));
             }
         };
@@ -180,6 +182,8 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
         let fuzz_algorithm = match self.args.fuzzy_algorithm {
             FuzzyAlgorithm::JaroWinkler => FuzzySearchAlgorithm::JaroWinkler,
             FuzzyAlgorithm::Subsequence => FuzzySearchAlgorithm::Subsequence,
+            FuzzyAlgorithm::Substring => FuzzySearchAlgorithm::Substring,
+            FuzzyAlgorithm::SubstringLeft => FuzzySearchAlgorithm::SubstringLeft,
             FuzzyAlgorithm::NoOp => FuzzySearchAlgorithm::Noop,
         }
         .into();

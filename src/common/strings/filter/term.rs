@@ -45,8 +45,9 @@ impl StringFilter for SubstringFilter {
     }
 }
 
-/// Accepts values containing the query, each with a score of 1.0. Use it only where the score
-/// is ignored.
+/// Accepts values containing the query, each with a score of 1.0, whatever the match position.
+/// The `substring` algorithm uses it for its flat score. Negated search-expression terms use it
+/// too and ignore the score.
 pub struct ContainsFilter {
     query: String,
 }

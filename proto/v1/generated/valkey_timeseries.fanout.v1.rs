@@ -727,6 +727,8 @@ pub enum FuzzySearchAlgorithm {
     Noop = 1,
     JaroWinkler = 2,
     Subsequence = 3,
+    Substring = 4,
+    SubstringLeft = 5,
 }
 impl FuzzySearchAlgorithm {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -739,6 +741,8 @@ impl FuzzySearchAlgorithm {
             Self::Noop => "FUZZY_SEARCH_ALGORITHM_NOOP",
             Self::JaroWinkler => "FUZZY_SEARCH_ALGORITHM_JARO_WINKLER",
             Self::Subsequence => "FUZZY_SEARCH_ALGORITHM_SUBSEQUENCE",
+            Self::Substring => "FUZZY_SEARCH_ALGORITHM_SUBSTRING",
+            Self::SubstringLeft => "FUZZY_SEARCH_ALGORITHM_SUBSTRING_LEFT",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -748,6 +752,8 @@ impl FuzzySearchAlgorithm {
             "FUZZY_SEARCH_ALGORITHM_NOOP" => Some(Self::Noop),
             "FUZZY_SEARCH_ALGORITHM_JARO_WINKLER" => Some(Self::JaroWinkler),
             "FUZZY_SEARCH_ALGORITHM_SUBSEQUENCE" => Some(Self::Subsequence),
+            "FUZZY_SEARCH_ALGORITHM_SUBSTRING" => Some(Self::Substring),
+            "FUZZY_SEARCH_ALGORITHM_SUBSTRING_LEFT" => Some(Self::SubstringLeft),
             _ => None,
         }
     }

@@ -569,6 +569,19 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_keeps_the_substring_algorithms() {
+        for algorithm in [FuzzyAlgorithm::Substring, FuzzyAlgorithm::SubstringLeft] {
+            let args = LabelNameSearchArgs {
+                search_terms: vec!["_g".into()],
+                fuzzy_algorithm: algorithm,
+                ..values_args()
+            };
+            let decoded = round_trip(&args, ("go_gc", 1.0));
+            assert_eq!(decoded.fuzzy_algorithm, algorithm, "{algorithm}");
+        }
+    }
+
+    #[test]
     fn a_score_cursor_keeps_every_bit_of_the_score() {
         let args = LabelNameSearchArgs {
             search_expr: "cpu OR mem".into(),
