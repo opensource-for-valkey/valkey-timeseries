@@ -21,7 +21,7 @@
 //! normalizes it to `[0.0, 1.0]`, the scale of the scores it returns. `substring` and
 //! `substring_left` match literally and ignore the threshold: `substring` scores every match
 //! 1.0, `substring_left` scores by position. Upstream treats any other algorithm but
-//! subsequence as Jaro-Winkler; [`FuzzyAlgorithm::NoOp`] builds the substring-only term filter
+//! subsequence as Jaro-Winkler; [`SearchAlgorithm::NoOp`] builds the substring-only term filter
 //! that Jaro-Winkler builds at a zero threshold.
 //!
 //! Upstream also wraps filters that score at a non-trivial cost in a memo cache, because a
@@ -33,7 +33,7 @@ use super::term::{ContainsFilter, JaroWinklerFilter, SubsequenceFilter, Substrin
 use super::types::StringFilter;
 use super::wrapping::CaseFoldingFilter;
 use crate::common::search_expr::{Expr, SearchExprError, compile};
-use crate::common::strings::filter::FuzzyAlgorithm;
+use crate::common::strings::filter::SearchAlgorithm;
 use std::convert::Infallible;
 
 /// Builds the filter of a search for `searches`, accepting values that match any of them.
@@ -44,7 +44,7 @@ use std::convert::Infallible;
 pub fn build_search_filter<S: AsRef<str>>(
     searches: &[S],
     fuzz_threshold: u8,
-    algorithm: FuzzyAlgorithm,
+    algorithm: SearchAlgorithm,
     case_sensitive: bool,
 ) -> Option<Box<dyn StringFilter>> {
     let mut filters: Vec<Box<dyn StringFilter>> = searches
@@ -70,7 +70,7 @@ pub fn build_search_filter<S: AsRef<str>>(
 pub fn build_search_expr_filter(
     expr: &Expr,
     fuzz_threshold: u8,
-    algorithm: FuzzyAlgorithm,
+    algorithm: SearchAlgorithm,
     case_sensitive: bool,
 ) -> Result<Box<dyn StringFilter>, SearchExprError> {
     let filter = compile(expr, |term, negated| {
@@ -98,7 +98,7 @@ fn fold_case(term: &str, case_sensitive: bool) -> String {
 fn new_search_term_filter(
     term: String,
     fuzz_threshold: u8,
-    algorithm: FuzzyAlgorithm,
+    algorithm: SearchAlgorithm,
 ) -> Box<dyn StringFilter> {
     debug_assert!(
         fuzz_threshold <= 100,
@@ -106,18 +106,20 @@ fn new_search_term_filter(
     );
     let threshold = f64::from(fuzz_threshold) / 100.0;
     match algorithm {
-        FuzzyAlgorithm::Subsequence => Box::new(SubsequenceFilter::new(term, threshold)),
-        FuzzyAlgorithm::Substring => Box::new(ContainsFilter::new(term)),
-        FuzzyAlgorithm::SubstringLeft => Box::new(SubstringFilter::new(term)),
+        SearchAlgorithm::Subsequence => Box::new(SubsequenceFilter::new(term, threshold)),
+        SearchAlgorithm::Substring => Box::new(ContainsFilter::new(term)),
+        SearchAlgorithm::SubstringLeft => Box::new(SubstringFilter::new(term)),
         // A substring match, or failing that a Jaro-Winkler one above a non-zero threshold.
-        FuzzyAlgorithm::JaroWinkler if fuzz_threshold > 0 => {
+        SearchAlgorithm::JaroWinkler if fuzz_threshold > 0 => {
             let fuzzy = JaroWinklerFilter::new(term.clone(), threshold);
             Box::new(OrFilter::new(
                 Some(Box::new(SubstringFilter::new(term))),
                 Some(Box::new(fuzzy)),
             ))
         }
-        FuzzyAlgorithm::JaroWinkler | FuzzyAlgorithm::NoOp => Box::new(SubstringFilter::new(term)),
+        SearchAlgorithm::JaroWinkler | SearchAlgorithm::NoOp => {
+            Box::new(SubstringFilter::new(term))
+        }
     }
 }
 
@@ -138,17 +140,17 @@ mod tests {
     use super::*;
     use crate::common::search_expr::parse;
 
-    const JW: FuzzyAlgorithm = FuzzyAlgorithm::JaroWinkler;
-    const SUBSEQ: FuzzyAlgorithm = FuzzyAlgorithm::Subsequence;
+    const JW: SearchAlgorithm = SearchAlgorithm::JaroWinkler;
+    const SUBSEQ: SearchAlgorithm = SearchAlgorithm::Subsequence;
 
-    fn search(terms: &[&str], threshold: u8, algorithm: FuzzyAlgorithm) -> Box<dyn StringFilter> {
+    fn search(terms: &[&str], threshold: u8, algorithm: SearchAlgorithm) -> Box<dyn StringFilter> {
         build_search_filter(terms, threshold, algorithm, true).expect("a filter")
     }
 
     fn expr(
         input: &str,
         threshold: u8,
-        algorithm: FuzzyAlgorithm,
+        algorithm: SearchAlgorithm,
         case_sensitive: bool,
     ) -> Box<dyn StringFilter> {
         let expr = parse(input).unwrap_or_else(|err| panic!("parse({input:?}): {err}"));
@@ -238,14 +240,14 @@ mod tests {
 
     #[test]
     fn noop_is_substring_only_at_any_threshold() {
-        let filter = search(&["metric"], 80, FuzzyAlgorithm::NoOp);
+        let filter = search(&["metric"], 80, SearchAlgorithm::NoOp);
         assert_eq!(filter.accept("metirc"), (false, 0.0));
         assert_eq!(filter.accept("metric"), (true, 1.0));
     }
 
     #[test]
     fn substring_left_scores_by_position_and_ignores_the_threshold() {
-        const LEFT: FuzzyAlgorithm = FuzzyAlgorithm::SubstringLeft;
+        const LEFT: SearchAlgorithm = SearchAlgorithm::SubstringLeft;
         assert_eq!(
             search(&["go_gor"], 0, LEFT).accept("go_goroutines"),
             (true, 1.0)
@@ -271,7 +273,7 @@ mod tests {
 
     #[test]
     fn substring_scores_every_match_one() {
-        const SUB: FuzzyAlgorithm = FuzzyAlgorithm::Substring;
+        const SUB: SearchAlgorithm = SearchAlgorithm::Substring;
         let filter = search(&["goroutine"], 0, SUB);
         assert_eq!(filter.accept("go_goroutines"), (true, 1.0));
         assert_eq!(filter.accept("goroutine_x"), (true, 1.0));
@@ -296,19 +298,19 @@ mod tests {
     fn substring_algorithms_in_expressions() {
         let input = "(go AND duration) OR goroutines";
         // substring_left ignores the threshold, so 100 scores as 0 would.
-        let left = expr(input, 100, FuzzyAlgorithm::SubstringLeft, true);
+        let left = expr(input, 100, SearchAlgorithm::SubstringLeft, true);
         let duration = 1.0 - 0.9 * 6.0 / 14.0;
         let (accepted, score) = left.accept("go_gc_duration_seconds");
         assert!(accepted);
         assert!((score - (1.0 + duration) / 2.0).abs() < 1e-12, "{score}");
         assert_eq!(left.accept("go_goroutines"), (true, 1.0 - 0.9 * 3.0 / 3.0));
 
-        let flat = expr(input, 0, FuzzyAlgorithm::Substring, true);
+        let flat = expr(input, 0, SearchAlgorithm::Substring, true);
         assert_eq!(flat.accept("go_gc_duration_seconds"), (true, 1.0));
         assert_eq!(flat.accept("go_goroutines"), (true, 1.0));
 
         // "grtn" is a subsequence of go_goroutines but not a substring.
-        let literal = expr("grtn AND NOT gc", 0, FuzzyAlgorithm::Substring, true);
+        let literal = expr("grtn AND NOT gc", 0, SearchAlgorithm::Substring, true);
         assert!(!literal.accept("go_goroutines").0);
         assert!(
             expr("grtn AND NOT gc", 0, SUBSEQ, true)
@@ -322,20 +324,20 @@ mod tests {
         for algorithm in [
             JW,
             SUBSEQ,
-            FuzzyAlgorithm::Substring,
-            FuzzyAlgorithm::SubstringLeft,
-            FuzzyAlgorithm::NoOp,
+            SearchAlgorithm::Substring,
+            SearchAlgorithm::SubstringLeft,
+            SearchAlgorithm::NoOp,
         ] {
             let name = algorithm.to_string();
             assert_eq!(
-                FuzzyAlgorithm::try_from(name.as_str()),
+                SearchAlgorithm::try_from(name.as_str()),
                 Ok(algorithm),
                 "{name}"
             );
         }
         assert_eq!(
-            FuzzyAlgorithm::try_from("SUBSTRING_LEFT"),
-            Ok(FuzzyAlgorithm::SubstringLeft)
+            SearchAlgorithm::try_from("SUBSTRING_LEFT"),
+            Ok(SearchAlgorithm::SubstringLeft)
         );
     }
 

@@ -332,7 +332,7 @@ class TestTsLabelNamesCME(ValkeyTimeSeriesClusterTestCase):
         assert exec_sorted_values(client, 'SEARCH_EXPR', 'na OR ra') == [b'name', b'rack']
 
     def test_labelnames_substring_algorithms_fan_out(self):
-        """FUZZY_ALGORITHM substring and substring_left reach every shard."""
+        """ALGORITHM substring and substring_left reach every shard."""
         cluster_client: ValkeyCluster = self.new_cluster_client()
         client: Valkey = self.new_client_for_primary(0)
 
@@ -340,12 +340,12 @@ class TestTsLabelNamesCME(ValkeyTimeSeriesClusterTestCase):
 
         # 'nde' is a subsequence of 'node' but not a substring.
         assert exec_sorted_values(client, 'SEARCH', 'nde') == [b'node']
-        assert exec_sorted_values(client, 'SEARCH', 'nde', 'FUZZY_ALGORITHM', 'substring') == []
-        assert exec_sorted_values(client, 'SEARCH', 'nde', 'FUZZY_ALGORITHM', 'substring_left') == []
+        assert exec_sorted_values(client, 'SEARCH', 'nde', 'ALGORITHM', 'substring') == []
+        assert exec_sorted_values(client, 'SEARCH', 'nde', 'ALGORITHM', 'substring_left') == []
 
         def scores(algorithm):
             result = LabelSearchResponse.parse(client.execute_command(
-                'TS.LABELNAMES', 'SEARCH', 'o', 'FUZZY_ALGORITHM', algorithm,
+                'TS.LABELNAMES', 'SEARCH', 'o', 'ALGORITHM', algorithm,
                 'FUZZY_THRESHOLD', '100', 'SORTBY', 'score', 'INCLUDE_METADATA'))
             return [(lv.value, lv.score) for lv in result.results]
 

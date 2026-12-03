@@ -35,9 +35,9 @@ This eliminates the need to download unnecessary label data to the client just t
 ### 2. Fuzzy Matching and Typo Tolerance
 
 The `SEARCH` argument takes one or more search terms, and a value matches if it matches any of them. Matching is
-fuzzy by default: without `FUZZY_ALGORITHM`, terms match by `subsequence`, as in the Prometheus search API. Choose
-`jarowinkler` instead with `FUZZY_ALGORITHM`, or `substring` or `substring_left` for plain "contains" matching, and
-tune how strict a fuzzy match should be with `FUZZY_THRESHOLD`. Users frequently mistype metric names or only remember
+fuzzy by default: without `ALGORITHM`, terms match by `subsequence`, as in the Prometheus search API. Choose
+`jarowinkler` instead with `ALGORITHM` (`fuzz_alg` in the Prometheus API), or `substring` or `substring_left` for plain
+"contains" matching, and tune how strict a fuzzy match should be with `FUZZY_THRESHOLD`. Users frequently mistype metric names or only remember
 parts of a label (e.g., typing "mem" when searching for "memory_usage"). Fuzzy matching provides highly relevant
 autocomplete suggestions instantly.
 
@@ -92,7 +92,7 @@ TS.METRICNAMES SEARCH_EXPR "cpu AND NOT (idle OR steal)"
 
 This returns metric names that match `cpu` but contain neither `idle` nor `steal`, such as `node_cpu_seconds_total`,
 while leaving out `node_cpu_idle_seconds`. With the default `subsequence` algorithm, `cpu` need not be contiguous, so
-`compute_usage_total` matches too. Add `FUZZY_ALGORITHM substring` to match only names that contain `cpu`.
+`compute_usage_total` matches too. Add `ALGORITHM substring` to match only names that contain `cpu`.
 
 #### Syntax
 
@@ -107,7 +107,7 @@ while leaving out `node_cpu_idle_seconds`. With the default `subsequence` algori
 
 #### Matching
 
-* Positive terms match the way `SEARCH` terms do, honouring `FUZZY_ALGORITHM`, `FUZZY_THRESHOLD` and `IGNORE_CASE`.
+* Positive terms match the way `SEARCH` terms do, honouring `ALGORITHM`, `FUZZY_THRESHOLD` and `IGNORE_CASE`.
 * Negated terms match as plain substrings, honouring `IGNORE_CASE` only. A fuzzy `NOT` would also exclude values that
   merely resemble the term.
 * Every way an expression can accept a value must require at least one positive term. An expression that could accept
@@ -189,7 +189,7 @@ All discovery commands share a similar syntax profile:
 TS.<COMMAND> [label]
   [SEARCH term [term ...] | SEARCH_EXPR expression]
   [FUZZY_THRESHOLD threshold]
-  [FUZZY_ALGORITHM subsequence|jarowinkler|substring|substring_left]
+  [ALGORITHM subsequence|jarowinkler|substring|substring_left]
   [IGNORE_CASE]
   [INCLUDE_METADATA]
   [SORTBY <value|score|cardinality> [ASC|DESC]]
@@ -210,17 +210,17 @@ A user is typing "cpu" into an explorer UI. You want to provide the top 5 closes
 case-insensitively, sorting the best matches first:
 
 ```text
-TS.METRICNAMES SEARCH cpu IGNORE_CASE FUZZY_ALGORITHM jarowinkler SORTBY score DESC LIMIT 5
+TS.METRICNAMES SEARCH cpu IGNORE_CASE ALGORITHM jarowinkler SORTBY score DESC LIMIT 5
 ```
 
 ### Excluding Noise with a Boolean Expression
 
 A user wants CPU metrics but not the idle or steal counters, which would otherwise fill much of the list. The
-expression requires names that contain `cpu` and excludes both, case-insensitively. `FUZZY_ALGORITHM substring`
+expression requires names that contain `cpu` and excludes both, case-insensitively. `ALGORITHM substring`
 keeps `cpu` contiguous; the default `subsequence` would also accept names such as `compute_usage_total`:
 
 ```text
-TS.METRICNAMES SEARCH_EXPR "cpu AND NOT (idle OR steal)" FUZZY_ALGORITHM substring IGNORE_CASE LIMIT 20
+TS.METRICNAMES SEARCH_EXPR "cpu AND NOT (idle OR steal)" ALGORITHM substring IGNORE_CASE LIMIT 20
 ```
 
 ### Drill-down by Environment

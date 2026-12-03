@@ -574,8 +574,8 @@ pub struct LabelSearchRequest {
     /// FUZZY_THRESHOLD as a whole percentage in \[0, 100\].
     #[prost(uint32, tag = "5")]
     pub fuzz_threshold: u32,
-    #[prost(enumeration = "FuzzySearchAlgorithm", tag = "6")]
-    pub fuzz_algorithm: i32,
+    #[prost(enumeration = "LabelSearchAlgorithm", tag = "6")]
+    pub algorithm: i32,
     #[prost(bool, tag = "7")]
     pub ignore_case: bool,
     #[prost(bool, tag = "8")]
@@ -722,7 +722,7 @@ impl LabelSearchType {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
-pub enum FuzzySearchAlgorithm {
+pub enum LabelSearchAlgorithm {
     Unspecified = 0,
     Noop = 1,
     JaroWinkler = 2,
@@ -730,30 +730,30 @@ pub enum FuzzySearchAlgorithm {
     Substring = 4,
     SubstringLeft = 5,
 }
-impl FuzzySearchAlgorithm {
+impl LabelSearchAlgorithm {
     /// String value of the enum field names used in the ProtoBuf definition.
     ///
     /// The values are not transformed in any way and thus are considered stable
     /// (if the ProtoBuf definition does not change) and safe for programmatic use.
     pub fn as_str_name(&self) -> &'static str {
         match self {
-            Self::Unspecified => "FUZZY_SEARCH_ALGORITHM_UNSPECIFIED",
-            Self::Noop => "FUZZY_SEARCH_ALGORITHM_NOOP",
-            Self::JaroWinkler => "FUZZY_SEARCH_ALGORITHM_JARO_WINKLER",
-            Self::Subsequence => "FUZZY_SEARCH_ALGORITHM_SUBSEQUENCE",
-            Self::Substring => "FUZZY_SEARCH_ALGORITHM_SUBSTRING",
-            Self::SubstringLeft => "FUZZY_SEARCH_ALGORITHM_SUBSTRING_LEFT",
+            Self::Unspecified => "LABEL_SEARCH_ALGORITHM_UNSPECIFIED",
+            Self::Noop => "LABEL_SEARCH_ALGORITHM_NOOP",
+            Self::JaroWinkler => "LABEL_SEARCH_ALGORITHM_JARO_WINKLER",
+            Self::Subsequence => "LABEL_SEARCH_ALGORITHM_SUBSEQUENCE",
+            Self::Substring => "LABEL_SEARCH_ALGORITHM_SUBSTRING",
+            Self::SubstringLeft => "LABEL_SEARCH_ALGORITHM_SUBSTRING_LEFT",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
     pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
         match value {
-            "FUZZY_SEARCH_ALGORITHM_UNSPECIFIED" => Some(Self::Unspecified),
-            "FUZZY_SEARCH_ALGORITHM_NOOP" => Some(Self::Noop),
-            "FUZZY_SEARCH_ALGORITHM_JARO_WINKLER" => Some(Self::JaroWinkler),
-            "FUZZY_SEARCH_ALGORITHM_SUBSEQUENCE" => Some(Self::Subsequence),
-            "FUZZY_SEARCH_ALGORITHM_SUBSTRING" => Some(Self::Substring),
-            "FUZZY_SEARCH_ALGORITHM_SUBSTRING_LEFT" => Some(Self::SubstringLeft),
+            "LABEL_SEARCH_ALGORITHM_UNSPECIFIED" => Some(Self::Unspecified),
+            "LABEL_SEARCH_ALGORITHM_NOOP" => Some(Self::Noop),
+            "LABEL_SEARCH_ALGORITHM_JARO_WINKLER" => Some(Self::JaroWinkler),
+            "LABEL_SEARCH_ALGORITHM_SUBSEQUENCE" => Some(Self::Subsequence),
+            "LABEL_SEARCH_ALGORITHM_SUBSTRING" => Some(Self::Substring),
+            "LABEL_SEARCH_ALGORITHM_SUBSTRING_LEFT" => Some(Self::SubstringLeft),
             _ => None,
         }
     }

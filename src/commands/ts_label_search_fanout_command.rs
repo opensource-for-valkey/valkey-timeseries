@@ -3,14 +3,14 @@ use super::fanout_codec::generated::{
 };
 use crate::commands::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers_list};
 use crate::commands::fanout_codec::{
-    FuzzySearchAlgorithm, LabelSearchResult as FanoutLabelSearchResult, LabelSearchType,
+    LabelSearchAlgorithm, LabelSearchResult as FanoutLabelSearchResult, LabelSearchType,
 };
 use crate::commands::label_search_utils::{
     FUZZY_THRESHOLD_RANGE, LabelNameSearchArgs, MAX_FUZZY_THRESHOLD, label_search_targets,
     process_label_search_request, reply_with_label_search_result,
 };
 use crate::common::replies::ReplyContext;
-use crate::common::strings::filter::FuzzyAlgorithm;
+use crate::common::strings::filter::SearchAlgorithm;
 use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
@@ -65,24 +65,24 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
 
         let matchers = deserialize_matchers_list(Some(req.filters))?;
 
-        let algorithm: FuzzySearchAlgorithm = req.fuzz_algorithm.try_into().map_err(|_| {
+        let wire_algorithm: LabelSearchAlgorithm = req.algorithm.try_into().map_err(|_| {
             ValkeyError::Str(
-                "TSDB: invalid FUZZY_ALGORITHM value; expected jarowinkler, subsequence, substring, substring_left, or noop",
+                "TSDB: invalid ALGORITHM value; expected jarowinkler, subsequence, substring, substring_left, or noop",
             )
         })?;
 
-        let fuzz_algorithm = match algorithm {
-            FuzzySearchAlgorithm::JaroWinkler => FuzzyAlgorithm::JaroWinkler,
-            FuzzySearchAlgorithm::Subsequence => FuzzyAlgorithm::Subsequence,
-            FuzzySearchAlgorithm::Substring => FuzzyAlgorithm::Substring,
-            FuzzySearchAlgorithm::SubstringLeft => FuzzyAlgorithm::SubstringLeft,
-            FuzzySearchAlgorithm::Noop => FuzzyAlgorithm::NoOp,
+        let algorithm = match wire_algorithm {
+            LabelSearchAlgorithm::JaroWinkler => SearchAlgorithm::JaroWinkler,
+            LabelSearchAlgorithm::Subsequence => SearchAlgorithm::Subsequence,
+            LabelSearchAlgorithm::Substring => SearchAlgorithm::Substring,
+            LabelSearchAlgorithm::SubstringLeft => SearchAlgorithm::SubstringLeft,
+            LabelSearchAlgorithm::Noop => SearchAlgorithm::NoOp,
             // `try_from` above rejects only *unknown* discriminants; zero is a
             // defined variant, and proto3 omits a zero-valued field, so an
-            // unset `fuzz_algorithm` lands here.
-            FuzzySearchAlgorithm::Unspecified => {
+            // unset `algorithm` lands here.
+            LabelSearchAlgorithm::Unspecified => {
                 return Err(ValkeyError::Str(
-                    "TSDB: invalid FUZZY_ALGORITHM value; expected jarowinkler, subsequence, substring, substring_left, or noop",
+                    "TSDB: invalid ALGORITHM value; expected jarowinkler, subsequence, substring, substring_left, or noop",
                 ));
             }
         };
@@ -124,7 +124,7 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
             search_terms: req.search_terms,
             search_expr: req.search_expr,
             fuzzy_threshold,
-            fuzzy_algorithm: fuzz_algorithm,
+            algorithm,
             ignore_case: req.ignore_case,
             // include_score was removed as a user option; shards always return plain values.
             include_metadata: req.include_metadata,
@@ -179,12 +179,12 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
             SearchResultOrdering::CardinalityDesc => LabelResultsSortOrder::CardinalityDesc,
         };
 
-        let fuzz_algorithm = match self.args.fuzzy_algorithm {
-            FuzzyAlgorithm::JaroWinkler => FuzzySearchAlgorithm::JaroWinkler,
-            FuzzyAlgorithm::Subsequence => FuzzySearchAlgorithm::Subsequence,
-            FuzzyAlgorithm::Substring => FuzzySearchAlgorithm::Substring,
-            FuzzyAlgorithm::SubstringLeft => FuzzySearchAlgorithm::SubstringLeft,
-            FuzzyAlgorithm::NoOp => FuzzySearchAlgorithm::Noop,
+        let algorithm = match self.args.algorithm {
+            SearchAlgorithm::JaroWinkler => LabelSearchAlgorithm::JaroWinkler,
+            SearchAlgorithm::Subsequence => LabelSearchAlgorithm::Subsequence,
+            SearchAlgorithm::Substring => LabelSearchAlgorithm::Substring,
+            SearchAlgorithm::SubstringLeft => LabelSearchAlgorithm::SubstringLeft,
+            SearchAlgorithm::NoOp => LabelSearchAlgorithm::Noop,
         }
         .into();
 
@@ -194,7 +194,7 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
             search_terms: self.args.search_terms.clone(),
             search_expr: self.args.search_expr.clone(),
             fuzz_threshold: u32::from(self.args.fuzzy_threshold),
-            fuzz_algorithm,
+            algorithm,
             ignore_case: self.args.ignore_case,
             range: self.args.series_filter.date_range.map(Into::into),
             filters,
