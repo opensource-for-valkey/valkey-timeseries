@@ -633,6 +633,30 @@ class TestTsLabelNames(ValkeyTimeSeriesTestCaseBase):
                 'SEARCH', 'nde', keyword, 'substring', 'SORTBY', 'value').results}
             assert b'node' in values, keyword
 
+    def test_search_first_term_may_spell_a_keyword(self):
+        """SEARCH's first argument is always a term, so a keyword such as ALGORITHM can be searched
+        for; after another term a keyword ends the terms, so it needs its own SEARCH."""
+        self.client.execute_command(
+            'TS.CREATE', 'kw1', 'LABELS', '__name__', 'algorithm', 'algorithm', 'limit', 'x', 'y',
+        )
+
+        def values(cmd, *args):
+            raw = self.client.execute_command(cmd, *args, 'ALGORITHM', 'substring')
+            return {lv.value for lv in LabelSearchResponse.parse(raw).results}
+
+        assert values('TS.LABELNAMES', 'SEARCH', 'algorithm') == {b'algorithm'}
+        assert values('TS.LABELNAMES', 'SEARCH', 'ALGORITHM', 'IGNORE_CASE') == {b'algorithm'}
+        assert values('TS.LABELVALUES', 'algorithm', 'SEARCH', 'limit') == {b'limit'}
+        assert values('TS.METRICNAMES', 'SEARCH', 'algorithm') == {b'algorithm'}
+        assert values('TS.LABELNAMES', 'SEARCH', 'x', 'SEARCH', 'algorithm') == {
+            b'x', b'algorithm'}
+
+        # After a term, ALGORITHM is the option again and takes the next argument as its value.
+        with pytest.raises(Exception, match='Unknown search algorithm: x'):
+            self.client.execute_command('TS.LABELNAMES', 'SEARCH', 'y', 'algorithm', 'x')
+        with pytest.raises(Exception, match='TSDB: missing SEARCH value'):
+            self.client.execute_command('TS.LABELNAMES', 'SEARCH')
+
     def test_labelnames_search_ignore_case(self):
         """IGNORE_CASE true should match label names regardless of case."""
         self.setup_fuzzy_test_data(self.client)

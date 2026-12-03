@@ -44,6 +44,10 @@ fuzzy by default: without `ALGORITHM`, terms match by `subsequence`, as in the P
 parts of a label (e.g., typing "mem" when searching for "memory_usage"). Fuzzy matching provides highly relevant
 autocomplete suggestions instantly.
 
+`SEARCH` reads terms up to the next keyword, such as `ALGORITHM` or `LIMIT`, but the first argument after it is always a
+term, so `SEARCH algorithm` searches for `algorithm`. To search for a keyword after another term, give it its own
+`SEARCH`: `SEARCH cpu SEARCH limit` searches for `cpu` or `limit`.
+
 A request may carry at most 32 `SEARCH` terms, counting every `SEARCH` keyword in it. To require or exclude terms
 rather than accept any of them, use a [boolean search expression](#3-boolean-search-expressions) instead.
 

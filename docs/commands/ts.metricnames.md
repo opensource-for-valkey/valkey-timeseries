@@ -26,7 +26,9 @@ TS.METRICNAMES CURSOR cursor
 - `CURSOR cursor` continues a search from the `next_cursor` of its previous page, and must be the only option. See
   [Paging with Cursors](../topics/label-discovery.md#6-paging-with-cursors).
 - `SEARCH` terms are ORed together. A request may carry at most 32 terms, counting every `SEARCH`; more fail with
-  `TSDB: too many SEARCH terms (maximum 32)`.
+  `TSDB: too many SEARCH terms (maximum 32)`. `SEARCH` reads terms up to the next keyword, but its first term is
+  always a term: `SEARCH algorithm` searches for `algorithm`. To search for a keyword after another term, give it its
+  own `SEARCH`, as in `SEARCH cpu SEARCH limit`.
 - `SEARCH_EXPR` takes one boolean search expression in place of `SEARCH` terms (the two are mutually exclusive):
   terms combined with `AND`, `OR`, `NOT` and parentheses, for example `"cpu AND NOT (idle OR steal)"`. `NOT` binds
   tighter than `AND`, which binds tighter than `OR`. Operators are case-insensitive; a double-quoted term such as

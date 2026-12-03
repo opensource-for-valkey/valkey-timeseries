@@ -353,20 +353,19 @@ pub(super) fn parse_label_name_search_args(
                 if !parsed.search_expr.is_empty() {
                     return Err(ValkeyError::Str(SEARCH_AND_SEARCH_EXPR_EXCLUSIVE));
                 }
-                let mut saw_term = false;
+                // SEARCH needs a value, so its first argument is a term even when it spells a
+                // keyword: `SEARCH algorithm` searches for "algorithm". Later arguments are
+                // terms up to the next keyword.
+                let first = args
+                    .next_arg()
+                    .map_err(|_| ValkeyError::Str("TSDB: missing SEARCH value"))?;
+                push_search_term(&mut parsed, first.to_string_lossy())?;
                 while let Some(next) = args.peek() {
                     if is_search_token(next.as_slice()) {
                         break;
                     }
-                    if parsed.search_terms.len() == MAX_SEARCH_TERMS {
-                        return Err(too_many_search_terms());
-                    }
                     let next_arg = args.next_arg()?;
                     push_search_term(&mut parsed, next_arg.to_string_lossy())?;
-                    saw_term = true;
-                }
-                if !saw_term {
-                    return Err(ValkeyError::Str("TSDB: missing SEARCH value"));
                 }
             }
             LabelNameSearchToken::SearchExpr => {
