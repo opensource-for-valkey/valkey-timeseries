@@ -162,7 +162,8 @@ ts_compaction` counts it in `ts_compaction_policy_skipped_total`.
 which are ORed together, or one `SEARCH_EXPR` boolean expression such as
 `"cpu AND NOT (idle OR steal)"`; see [Label and Metric Discovery](topics/label-discovery.md).
 `FUZZY_ALGORITHM` chooses fuzzy matching (`subsequence`, the default, or `jarowinkler`) or plain substring matching
-(`substring`, which scores every match alike, or `substring_left`, which scores earlier matches higher).
+(`substring`, which scores every match alike, or `substring_left`, which scores a match by where it starts relative
+to the value's length, so a prefix match scores highest).
 
 Without `SORTBY`, results are ordered by value ascending, with or without a search, as in the Prometheus
 search API; `SORTBY score` ranks matches by relevance.

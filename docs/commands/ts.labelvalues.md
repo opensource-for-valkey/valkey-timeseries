@@ -77,7 +77,8 @@ exclusive with `HASHTAG`; no effect on a standalone server.
   it. With `subsequence`, a value that starts with a term always matches, and others must contain the term's
   characters in order and score at least the threshold. `substring` and `substring_left` accept only values that
   contain a term and ignore the threshold: with `substring` every match scores `1.0`, and with `substring_left` a
-  value that starts with the term scores `1.0` and one that contains it further right scores less, down to `0.1`. A
+  value that starts with the term scores `1.0`, falling to `0.1` for one that ends with it. Position is relative to
+  the value's length, so for `foo`, `xxfoo____` (`0.7`) outranks `xfoo` (`0.1`). A
   threshold of `100` is not an exact match. See
   [Label and Metric Discovery](../topics/label-discovery.md).
 - Without `SORTBY`, results are ordered by value ascending, with or without `SEARCH` or `SEARCH_EXPR`, as in

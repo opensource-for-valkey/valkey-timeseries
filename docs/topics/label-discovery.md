@@ -56,23 +56,26 @@ rather than accept any of them, use a [boolean search expression](#3-boolean-sea
 * **Substring (`substring`, `substring_left`)**: Not fuzzy at all: a value matches only if it contains the term. These
   suit callers that know the text they want, such as agents exploring an unfamiliar dataset, better than fuzzy
   matching does. `substring` scores every match `1.0`. `substring_left` scores a value that starts with the term `1.0`
-  and one that contains it further right less, so with `SORTBY score` prefix matches come first. Without `SORTBY`,
-  results are ordered by value, as for every algorithm.
+  and one that contains it further right less, relative to the value's length (see below), so with `SORTBY score`
+  prefix matches come first. Without `SORTBY`, results are ordered by value, as for every algorithm.
 
 How a term matches depends on the algorithm and on `FUZZY_THRESHOLD`, a whole percentage from `0` to `100` (default
 `0`), as in the Prometheus search API. Scores are always between `0.0` and `1.0`, and a threshold of `N` requires a
 fuzzy score of at least `N / 100`: `80` requires `0.8`.
 
-* `jarowinkler`: a value that contains the term always matches, scoring `1.0` when it starts with the term and less the
-  later the term occurs (down to `0.1`). With a threshold above `0`, a value that does not contain the term also
-  matches when its Jaro-Winkler similarity to the term is at least the threshold, and scores that similarity. At `0`,
-  only values that contain the term match.
+* `jarowinkler`: a value that contains the term always matches, scoring by position: `1.0` when it starts with the
+  term, falling linearly to `0.1` when it ends with it. The score is `1 − 0.9 × p / (n − m)`, where `p` is the offset
+  at which the term starts and `n` and `m` are the lengths of the value and the term, in characters. Position is
+  relative to the room the value leaves after the term, not absolute: for `foo`, `xfoo` scores `0.1` (the term ends
+  the value) while `xxfoo____` scores `0.7`, so the later absolute match ranks higher. With a threshold above `0`, a
+  value that does not contain the term also matches when its Jaro-Winkler similarity to the term is at least the
+  threshold, and scores that similarity. At `0`, only values that contain the term match.
 * `subsequence`: a value that starts with the term always matches, scoring `1.0`. Any other value must contain the
   term's characters in order and have a subsequence score of at least the threshold. At `0`, any such value matches.
 * `substring`: a value matches only if it contains the term, and every match scores `1.0`. The threshold is ignored.
-* `substring_left`: a value matches only if it contains the term, scoring as `jarowinkler` scores a value that contains
-  the term: `1.0` when it starts with the term, less the later the term occurs, down to `0.1`. The threshold is
-  ignored, so `substring_left` matches as `jarowinkler` does at `0` at any threshold.
+* `substring_left`: a value matches only if it contains the term, scoring by position as `jarowinkler` scores a value
+  that contains the term: `1.0` when it starts with the term, down to `0.1` when it ends with it, relative to the
+  value's length. The threshold is ignored, so `substring_left` matches as `jarowinkler` does at `0` at any threshold.
 
 The threshold only narrows the fuzzy matches. `100` is not an exact match: a value that contains the term
 (`jarowinkler`) or starts with it (`subsequence`) matches at any threshold. A threshold that is not a whole number in
