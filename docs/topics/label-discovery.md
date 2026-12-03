@@ -132,7 +132,36 @@ By including the `INCLUDE_METADATA` flag, the commands return not just the strin
 UI clients and AI/ML query assistants can use this metadata to make informed decisions about which queries to run next
 or how to render exploration paths.
 
-### 6. Cluster-Aware Fanout
+### 6. Paging with Cursors
+
+When a page has more results (`has_more` is `true`) and is ordered by value or by score, the reply also carries
+`next_cursor`. Send it back as the only option to get the next page:
+
+```text
+TS.LABELVALUES instance SEARCH api LIMIT 100
+TS.LABELVALUES CURSOR eyJ2IjoxLCJjbWQiOiJsYWJlbF92YWx1ZXMiLC...
+```
+
+A page from a cursor has the same form as the first, with its own `next_cursor` until the last page, which has none.
+
+- The cursor holds every option of the search, including the label of `TS.LABELVALUES`, `FILTER`, `HASHTAG` and
+  `LOCAL`, and the last result of its page: the value, and under `SORTBY score` also its exact score. A page
+  resumes after that point, so a cursor stays valid as the data changes. A value added before the resume point is
+  not seen; one added after it is.
+- `FILTER_BY_RANGE` is resolved once, when the first page is read: every page covers the same time range.
+- `CURSOR` must be the only option. A cursor belongs to the command that issued it; another command refuses it.
+- The cursor is base64url JSON, not signed. The server checks each of its fields as it checks a fresh request, and
+  refuses unknown fields, so a cursor cannot ask for more than the request it stands for. It is at most 16384
+  bytes; a page whose cursor would be longer has none.
+- `SORTBY cardinality` has no cursor: a series count changes with every write, so it cannot mark a fixed place.
+- For `TS.LABELVALUES`, `CURSOR` takes the place of the label: `TS.LABELVALUES CURSOR c` reads a cursor, but
+  `TS.LABELVALUES CURSOR` alone, or followed by an option such as `LIMIT 5`, still reads a label named `CURSOR`.
+- In cluster mode, any node can continue a cursor. Each shard resumes after the same point, so a cursor also
+  reaches values beyond the 1000 a shard returns for one page. The exception is a cursor from a `LOCAL` search,
+  which read only the node that received it: only that node continues it, and other nodes refuse it with
+  `TSDB: a LOCAL cursor continues only on the node that issued it`.
+
+### 7. Cluster-Aware Fanout
 
 In a Valkey cluster, these commands automatically fan out to all nodes. The coordinator node merges the results,
 recalculates global cardinalities, and applies the final sorts and limits before returning a unified response to the
@@ -153,9 +182,11 @@ TS.<COMMAND> [label]
   [FILTER_BY_RANGE [NOT] fromTimestamp toTimestamp]
   [LIMIT limit]
   [FILTER selector ...]
+
+TS.<COMMAND> CURSOR cursor
 ```
 
-*(Note: `TS.LABELVALUES` requires a `label` name as its first argument).*
+*(Note: `TS.LABELVALUES` requires a `label` name as its first argument, except with `CURSOR`).*
 
 ## Practical Examples
 

@@ -15,7 +15,7 @@ use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
 use crate::series::index::{
-    LabelSearchResult as IndexLabelSearchResult, SEARCH_RESULT_LIMIT_MAX, SearchHints,
+    LabelSearchResult as IndexLabelSearchResult, ResumePoint, SEARCH_RESULT_LIMIT_MAX, SearchHints,
     SearchResultOrdering, apply_search_hints,
 };
 use crate::series::request_types::MatchFilterOptions;
@@ -109,6 +109,13 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
             }
         };
 
+        // A score is read only with a value to resume after; build_search_hints checks it
+        // against the ordering.
+        let resume_after = req.resume_after.map(|value| ResumePoint {
+            value,
+            score: req.resume_score.unwrap_or(0.0),
+        });
+
         let parsed = LabelNameSearchArgs {
             search_type,
             label,
@@ -129,6 +136,10 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
             // the shard-local query.
             tags: Vec::new(),
             local: false,
+            // A shard issues no cursor: the coordinator does, from the merged page.
+            filter_texts: Vec::new(),
+            resume_after,
+            local_node: None,
         };
 
         // Not under one lock hold: the search takes the lock a batch of matched series at a
@@ -190,6 +201,14 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
             // ensuring that values which appear across multiple shards are merged and
             // cardinality is summed correctly before truncation.
             limit: SEARCH_RESULT_LIMIT_MAX as u32,
+            // Every shard resumes after the same point, so the merged page does too.
+            resume_after: self.args.resume_after.as_ref().map(|r| r.value.clone()),
+            resume_score: self
+                .args
+                .resume_after
+                .as_ref()
+                .filter(|_| self.args.sort_order == SearchResultOrdering::ScoreDesc)
+                .map(|r| r.score),
         }
     }
 
@@ -224,11 +243,14 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
             })
             .collect::<Vec<_>>();
 
+        // The shards apply the resume point; applied again here, a shard that did not (one on
+        // an older build, during a rolling upgrade) cannot turn the next cursor backwards.
         let hints = SearchHints {
             filter: None,
             limit: self.limit,
             order_by: self.args.sort_order,
             include_meta: self.args.include_metadata,
+            resume_after: self.args.resume_after.clone(),
         };
 
         let mut query_result = apply_search_hints(values, &hints);
@@ -236,7 +258,8 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
         // truncated additional entries — either condition means results were cut off.
         query_result.has_more |= self.has_more;
 
-        match reply_with_label_search_result(ctx, query_result, hints.include_meta) {
+        let cursor = self.args.next_cursor(&query_result);
+        match reply_with_label_search_result(ctx, query_result, hints.include_meta, cursor) {
             Ok(_) => Status::Ok,
             Err(_e) => Status::Err,
         }

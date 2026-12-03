@@ -17,10 +17,14 @@ TS.LABELNAMES
   [LIMIT limit]
   [HASHTAG hash_tag,... | LOCAL]
   [FILTER selector ...]
+
+TS.LABELNAMES CURSOR cursor
 ```
 
 ### Optional Arguments
 
+- `CURSOR cursor` continues a search from the `next_cursor` of its previous page, and must be the only option. See
+  [Paging with Cursors](../topics/label-discovery.md#6-paging-with-cursors).
 - `SEARCH` terms are ORed together. A request may carry at most 32 terms, counting every `SEARCH`; more fail with
   `TSDB: too many SEARCH terms (maximum 32)`.
 - `SEARCH_EXPR` takes one boolean search expression in place of `SEARCH` terms (the two are mutually exclusive):
@@ -78,6 +82,8 @@ Map reply with the following fields:
 
 - `results`: array of matching label names.
 - `has_more`: boolean indicating whether more results are available.
+- `next_cursor`: present when `has_more` is `true` and the results are ordered by value or score. Pass it as
+  `TS.LABELNAMES CURSOR next_cursor` for the next page.
 
 ### Example
 

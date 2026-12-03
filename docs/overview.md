@@ -168,6 +168,10 @@ search API; `SORTBY score` ranks matches by relevance.
 Ranked label-value and metric-name searches select the best results before applying `LIMIT`.
 Descending score and cardinality orderings break ties by value ascending.
 
+Pages ordered by value or score carry a `next_cursor` while there are more results; sending it back as
+`CURSOR next_cursor` returns the next page. See
+[Paging with Cursors](topics/label-discovery.md#6-paging-with-cursors).
+
 On standalone servers, `TS.LABELNAMES`, `TS.LABELVALUES`, `TS.METRICNAMES` and
 `TS.QUERYLABELS` run on a bounded pool of background workers when the index size and query
 options suggest substantial work, and give the server back to other clients between batches.

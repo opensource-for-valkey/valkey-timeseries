@@ -35,6 +35,7 @@ pub use fanout_error::*;
 pub use utils::*;
 pub(crate) use workers::{reply_lane_stats, request_lane_stats};
 
+pub(crate) use cluster_map::CURRENT_NODE_ID;
 pub(crate) use cluster_map::NUM_SLOTS;
 pub use cluster_map::{ClusterMap, ClusterNodesSource, FanoutTarget, NodeInfo};
 #[cfg(test)]

@@ -14,6 +14,8 @@ TS.LABELVALUES label
   [LIMIT limit]
   [HASHTAG hash_tag,... | LOCAL]
   [FILTER selector ...]
+
+TS.LABELVALUES CURSOR cursor
 ```
 
 returns a list of label values for a provided label name.
@@ -37,6 +39,11 @@ have data in the date range [`fromTimestamp` .. `toTimestamp`]
 <details open><summary><code>toTimestamp</code></summary>
 If specified along with `fromTimestamp`, this limits the result to only labels from series which
 have data in the date range [`fromTimestamp` .. `toTimestamp`]
+</details>
+
+<details open><summary><code>CURSOR cursor</code></summary>
+Continues a search from the `next_cursor` of its previous page, and must be the only option. See
+[Paging with Cursors](../topics/label-discovery.md#6-paging-with-cursors).
 </details>
 
 <details open><summary><code>HASHTAG hash_tag,...</code></summary>
@@ -84,7 +91,12 @@ exclusive with `HASHTAG`; no effect on a standalone server.
 
 #### Return
 
-The data section of the JSON response is a list of string label mut values.
+Map reply with the following fields:
+
+- `results`: the matching label values; with `INCLUDE_METADATA`, each is `[value, score, cardinality]`.
+- `has_more`: whether more results are available.
+- `next_cursor`: present when `has_more` is `true` and the results are ordered by value or score. Pass it as
+  `TS.LABELVALUES CURSOR next_cursor` for the next page.
 
 #### Error
 

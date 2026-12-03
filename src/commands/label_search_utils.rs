@@ -16,10 +16,14 @@ use crate::error_consts;
 use crate::fanout::{FanoutClientCommand, FanoutTarget, is_clustered};
 use crate::parser::series_selector::parse_series_selector;
 
+use crate::commands::label_search_cursor::{CURSOR_OTHER_NODE, cursor_argument, decode_cursor};
 use crate::common::search_expr::Expr;
 use crate::common::strings::filter::{
     FuzzyAlgorithm, build_search_expr_filter, build_search_filter,
 };
+use crate::fanout::CURRENT_NODE_ID;
+use crate::labels::filters::SeriesSelector;
+use crate::series::index::ResumePoint;
 use crate::series::index::{
     DefaultLabelQuerier, LabelQuerier, LabelQueryResult, SEARCH_RESULT_DEFAULT_LIMIT,
     SEARCH_RESULT_LIMIT_MAX, SearchHints, SearchResultOrdering, SelectHints, SeriesCursor, SortBy,
@@ -50,6 +54,15 @@ pub(crate) struct LabelNameSearchArgs {
     pub(crate) tags: Vec<String>,
     /// `LOCAL`: answer from this node alone, skipping the cluster fan-out.
     pub(crate) local: bool,
+    /// The `FILTER` selectors as the client wrote them, one per entry of
+    /// `series_filter.matchers`, for a cursor to carry. Empty on a fan-out shard, which
+    /// issues no cursor.
+    pub(crate) filter_texts: Vec<String>,
+    /// Set on a cursor page: the last result of the page before.
+    pub(crate) resume_after: Option<ResumePoint>,
+    /// The cluster node a `LOCAL` search reads, which alone may continue its cursor. `None`
+    /// without `LOCAL`, and on a standalone server.
+    pub(crate) local_node: Option<String>,
 }
 
 impl Default for LabelNameSearchArgs {
@@ -67,6 +80,9 @@ impl Default for LabelNameSearchArgs {
             series_filter: Default::default(),
             tags: Vec::new(),
             local: false,
+            filter_texts: Vec::new(),
+            resume_after: None,
+            local_node: None,
         }
     }
 }
@@ -99,12 +115,16 @@ impl LabelNameSearchArgs {
             )
         };
 
-        Ok(SearchHints {
+        let hints = SearchHints {
             filter,
             limit,
             order_by: self.sort_order,
             include_meta: self.include_metadata,
-        })
+            resume_after: self.resume_after.clone(),
+        };
+        // Checked here, not only when a cursor is decoded, so a fan-out request is bounded too.
+        hints.check_resume_point().map_err(ValkeyError::Str)?;
+        Ok(hints)
     }
 
     /// The result limit, normalized: unset or `0` (as a shard request may carry) is the
@@ -128,7 +148,7 @@ impl LabelNameSearchArgs {
     }
 
     /// Whether the search has `SEARCH` terms or a `SEARCH_EXPR`.
-    fn has_search(&self) -> bool {
+    pub(crate) fn has_search(&self) -> bool {
         !self.search_terms.is_empty() || !self.search_expr.is_empty()
     }
 
@@ -165,6 +185,67 @@ fn too_many_search_terms() -> ValkeyError {
 
 fn search_expr_error(err: search_expr::SearchExprError) -> ValkeyError {
     ValkeyError::String(format!("TSDB: {err}"))
+}
+
+/// `FUZZY_THRESHOLD`'s value: a whole percentage.
+pub(super) fn parse_fuzzy_threshold(value: &str) -> ValkeyResult<u8> {
+    value
+        .parse::<u8>()
+        .ok()
+        .filter(|&threshold| threshold <= MAX_FUZZY_THRESHOLD)
+        .ok_or(ValkeyError::Str(FUZZY_THRESHOLD_RANGE))
+}
+
+/// `FUZZY_ALGORITHM`'s value. `NoOp` is the default for a request without a search, not a
+/// client choice: it is refused like any unknown name.
+pub(super) fn parse_fuzzy_algorithm(value: &str) -> ValkeyResult<FuzzyAlgorithm> {
+    let algorithm = FuzzyAlgorithm::try_from(value).map_err(ValkeyError::String)?;
+    if algorithm == FuzzyAlgorithm::NoOp {
+        return Err(ValkeyError::String(format!(
+            "Unknown fuzzy algorithm: {value}"
+        )));
+    }
+    Ok(algorithm)
+}
+
+/// `LIMIT`'s value: in `1..=SEARCH_RESULT_LIMIT_MAX`.
+pub(super) fn check_search_limit(limit: u64) -> ValkeyResult<usize> {
+    usize::try_from(limit)
+        .ok()
+        .filter(|limit| (1..=SEARCH_RESULT_LIMIT_MAX).contains(limit))
+        .ok_or(ValkeyError::Str(error_consts::INVALID_LIMIT_VALUE))
+}
+
+/// One `FILTER` selector.
+pub(super) fn parse_filter_selector(text: &str) -> ValkeyResult<SeriesSelector> {
+    parse_series_selector(text).map_err(|_| ValkeyError::Str(error_consts::MISSING_FILTER))
+}
+
+/// Adds a `SEARCH_EXPR` to `parsed`. An empty expression is no expression, as in Prometheus:
+/// the request searches as if `SEARCH_EXPR` were absent, and may carry `SEARCH` terms instead.
+pub(super) fn set_search_expr(parsed: &mut LabelNameSearchArgs, value: String) -> ValkeyResult<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    if !parsed.search_terms.is_empty() {
+        return Err(ValkeyError::Str(SEARCH_AND_SEARCH_EXPR_EXCLUSIVE));
+    }
+    // Refused here rather than on each shard, before a cluster search fans out.
+    parse_search_expr(&value)?;
+    parsed.search_expr = value;
+    Ok(())
+}
+
+/// Adds one `SEARCH` term to `parsed`.
+pub(super) fn push_search_term(parsed: &mut LabelNameSearchArgs, term: String) -> ValkeyResult<()> {
+    if !parsed.search_expr.is_empty() {
+        return Err(ValkeyError::Str(SEARCH_AND_SEARCH_EXPR_EXCLUSIVE));
+    }
+    if parsed.search_terms.len() == MAX_SEARCH_TERMS {
+        return Err(too_many_search_terms());
+    }
+    parsed.search_terms.push(term);
+    Ok(())
 }
 
 /// Parses a `SEARCH_EXPR` and checks that it compiles.
@@ -235,7 +316,7 @@ fn resolve_label_search_ordering(
     }
 }
 
-fn is_search_token(value: &[u8]) -> bool {
+pub(super) fn is_search_token(value: &[u8]) -> bool {
     parse_label_name_search_token(value).is_some()
 }
 
@@ -282,7 +363,7 @@ pub(super) fn parse_label_name_search_args(
                         return Err(too_many_search_terms());
                     }
                     let next_arg = args.next_arg()?;
-                    parsed.search_terms.push(next_arg.to_string_lossy());
+                    push_search_term(&mut parsed, next_arg.to_string_lossy())?;
                     saw_term = true;
                 }
                 if !saw_term {
@@ -298,37 +379,13 @@ pub(super) fn parse_label_name_search_args(
                     .next_arg()
                     .map_err(|_| ValkeyError::Str("TSDB: missing SEARCH_EXPR value"))?
                     .to_string_lossy();
-                // An empty expression is no expression, as in Prometheus: the request searches
-                // as if SEARCH_EXPR were absent, and may carry SEARCH terms instead.
-                if value.is_empty() {
-                    continue;
-                }
-                if !parsed.search_terms.is_empty() {
-                    return Err(ValkeyError::Str(SEARCH_AND_SEARCH_EXPR_EXCLUSIVE));
-                }
-                // Refused here rather than on each shard, before a cluster search fans out.
-                parse_search_expr(&value)?;
-                parsed.search_expr = value;
+                set_search_expr(&mut parsed, value)?;
             }
             LabelNameSearchToken::FuzzyThreshold => {
-                let value = args.next_str()?;
-                parsed.fuzzy_threshold = value
-                    .parse::<u8>()
-                    .ok()
-                    .filter(|&threshold| threshold <= MAX_FUZZY_THRESHOLD)
-                    .ok_or(ValkeyError::Str(FUZZY_THRESHOLD_RANGE))?;
+                parsed.fuzzy_threshold = parse_fuzzy_threshold(args.next_str()?)?;
             }
             LabelNameSearchToken::FuzzyAlgorithm => {
-                let value = args.next_str()?;
-                let algorithm = FuzzyAlgorithm::try_from(value).map_err(ValkeyError::String)?;
-                // `NoOp` is the default for a request without a search, not a client choice:
-                // refuse it like any unknown name.
-                if algorithm == FuzzyAlgorithm::NoOp {
-                    return Err(ValkeyError::String(format!(
-                        "Unknown fuzzy algorithm: {value}"
-                    )));
-                }
-                parsed.fuzzy_algorithm = algorithm;
+                parsed.fuzzy_algorithm = parse_fuzzy_algorithm(args.next_str()?)?;
                 algo_specified = true;
             }
             LabelNameSearchToken::IgnoreCase => {
@@ -360,12 +417,8 @@ pub(super) fn parse_label_name_search_args(
             LabelNameSearchToken::Limit => {
                 let limit = args
                     .next_u64()
-                    .map_err(|_| ValkeyError::Str(error_consts::INVALID_LIMIT_VALUE))?
-                    as usize;
-                if limit == 0 || limit > SEARCH_RESULT_LIMIT_MAX {
-                    return Err(ValkeyError::Str(error_consts::INVALID_LIMIT_VALUE));
-                }
-                parsed.series_filter.limit = Some(limit);
+                    .map_err(|_| ValkeyError::Str(error_consts::INVALID_LIMIT_VALUE))?;
+                parsed.series_filter.limit = Some(check_search_limit(limit)?);
             }
             LabelNameSearchToken::Filter => {
                 let filter_count = parsed.series_filter.matchers.len();
@@ -374,9 +427,11 @@ pub(super) fn parse_label_name_search_args(
                         break;
                     }
                     let arg = args.next_str()?;
-                    let selector = parse_series_selector(arg)
-                        .map_err(|_| ValkeyError::Str(error_consts::MISSING_FILTER))?;
-                    parsed.series_filter.matchers.push(selector);
+                    parsed
+                        .series_filter
+                        .matchers
+                        .push(parse_filter_selector(arg)?);
+                    parsed.filter_texts.push(arg.to_owned());
                 }
                 if filter_count == parsed.series_filter.matchers.len() {
                     return Err(ValkeyError::Str(error_consts::MISSING_FILTER));
@@ -396,6 +451,18 @@ pub(super) fn parse_label_name_search_args(
         }
     }
 
+    finish_label_search_args(&mut parsed, sorting_specified, algo_specified)?;
+    Ok(parsed)
+}
+
+/// The rules a request is held to once each option is read, whether it came as arguments or
+/// as a cursor ([`decode_cursor`](super::label_search_cursor::decode_cursor)): checks that span
+/// options, and the defaults of options left out.
+pub(super) fn finish_label_search_args(
+    parsed: &mut LabelNameSearchArgs,
+    sorting_specified: bool,
+    algo_specified: bool,
+) -> ValkeyResult<()> {
     check_local_and_hashtag(parsed.local, &parsed.tags)?;
 
     if !sorting_specified {
@@ -429,7 +496,7 @@ pub(super) fn parse_label_name_search_args(
         parsed.series_filter.limit = Some(SEARCH_RESULT_DEFAULT_LIMIT);
     }
 
-    Ok(parsed)
+    Ok(())
 }
 
 pub(crate) fn label_search_targets(context: &Context, tags: &[String]) -> FanoutTarget {
@@ -487,12 +554,15 @@ fn process_label_search_with_hints<S: GilSource + ?Sized>(
     }
 }
 
+/// Replies with a page: `results`, `has_more`, and, when the search can go on from this page,
+/// `next_cursor` ([`LabelNameSearchArgs::next_cursor`]).
 pub(super) fn reply_with_label_search_result(
     ctx: &Context,
     query_result: LabelQueryResult,
     include_meta: bool,
+    next_cursor: Option<String>,
 ) -> ValkeyResult {
-    reply_with_map(ctx, 2);
+    reply_with_map(ctx, if next_cursor.is_some() { 3 } else { 2 });
     reply_with_bulk_string(ctx, "results");
     reply_with_array(ctx, query_result.results.len());
     if include_meta {
@@ -509,6 +579,10 @@ pub(super) fn reply_with_label_search_result(
     }
     reply_with_bulk_string(ctx, "has_more");
     reply_with_bool(ctx, query_result.has_more);
+    if let Some(cursor) = next_cursor {
+        reply_with_bulk_string(ctx, "next_cursor");
+        reply_with_bulk_string(ctx, &cursor);
+    }
 
     Ok(ValkeyValue::NoReply)
 }
@@ -518,9 +592,20 @@ pub(super) fn run_label_search(
     args: Vec<ValkeyString>,
     cmd_type: LabelSearchType,
 ) -> ValkeyResult {
-    let parsed = parse_label_name_search_args(args, cmd_type)?;
+    // `CURSOR c` stands for every option of the search it continues, so it comes alone.
+    let (mut parsed, from_cursor) = match cursor_argument(&args, cmd_type)? {
+        Some(cursor) => (decode_cursor(cursor, cmd_type)?, true),
+        None => (parse_label_name_search_args(args, cmd_type)?, false),
+    };
+    // A LOCAL search reads this node's series alone, so only this node may continue it.
+    let clustered = is_clustered(ctx);
+    let here = (parsed.local && clustered).then(|| CURRENT_NODE_ID.as_str().to_owned());
+    if from_cursor && parsed.local_node != here {
+        return Err(ValkeyError::Str(CURSOR_OTHER_NODE));
+    }
+    parsed.local_node = here;
 
-    if is_clustered(ctx) && !parsed.local {
+    if clustered && !parsed.local {
         let operation = LabelSearchFanoutCommand::new(parsed)?;
         return operation.exec(ctx);
     }
@@ -539,15 +624,20 @@ pub(super) fn run_label_search(
         return run_read_on_analysis_lane(
             ctx,
             "label search",
-            move |src| process_label_search_with_hints(src, &parsed, &hints, plan),
-            move |reply_ctx, result| {
-                let _ = reply_with_label_search_result(reply_ctx, result, include_metadata);
+            move |src| {
+                let result = process_label_search_with_hints(src, &parsed, &hints, plan)?;
+                let cursor = parsed.next_cursor(&result);
+                Ok((result, cursor))
+            },
+            move |reply_ctx, (result, cursor)| {
+                let _ = reply_with_label_search_result(reply_ctx, result, include_metadata, cursor);
             },
         );
     }
 
     let query_result = process_label_search_with_hints(ctx, &parsed, &hints, plan)?;
-    reply_with_label_search_result(ctx, query_result, parsed.include_metadata)
+    let cursor = parsed.next_cursor(&query_result);
+    reply_with_label_search_result(ctx, query_result, parsed.include_metadata, cursor)
 }
 
 /// Starting budgets, not a latency guarantee: strings, bitmaps and selector complexity
