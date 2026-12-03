@@ -15,6 +15,9 @@
 //! The cardinality orders have no cursor: a series count changes with every write, so a page
 //! boundary drawn on one would not hold. A page whose cursor would exceed [`MAX_CURSOR_LEN`]
 //! has none either.
+//!
+//! In a cluster any node continues a cursor, except one from a `LOCAL` search: that read only
+//! the issuing node's series, so the cursor names the node, and only that node takes it.
 
 use super::fanout_codec::LabelSearchType;
 use super::label_search_utils::{
@@ -41,6 +44,8 @@ const INVALID_CURSOR: &str = "TSDB: invalid cursor";
 const CURSOR_TOO_LONG: &str = "TSDB: cursor is too long";
 const CURSOR_ALONE: &str = "TSDB: CURSOR must be the only argument";
 const CURSOR_OTHER_COMMAND: &str = "TSDB: the cursor belongs to another command";
+pub(super) const CURSOR_OTHER_NODE: &str =
+    "TSDB: a LOCAL cursor continues only on the node that issued it";
 
 /// The command a cursor belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +114,9 @@ struct CursorPayload {
     hashtag: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     local: bool,
+    /// The cluster node that issued a `LOCAL` cursor; only with `local`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node: Option<String>,
     /// The last value of the page.
     after: String,
     /// Its score, under `sort_by = score` only. JSON writes the shortest text that parses back
@@ -138,10 +146,28 @@ impl LabelNameSearchArgs {
             return None;
         }
         let last = result.results.last()?;
+        // A cheap bound before anything is copied: the cursor holds at least these bytes, and
+        // base64 adds a third. An unbounded option such as HASHTAG would otherwise be copied
+        // and encoded only to be thrown away.
+        if self.cursor_text_len(&last.value).saturating_mul(4) / 3 > MAX_CURSOR_LEN {
+            return None;
+        }
         let payload = self.cursor_payload(&last.value, last.score)?;
         let json = serde_json::to_vec(&payload).ok()?;
         let cursor = base64url::encode(&json);
         (cursor.len() <= MAX_CURSOR_LEN).then_some(cursor)
+    }
+
+    /// The bytes of the strings a cursor copies verbatim: a lower bound on its JSON's length.
+    fn cursor_text_len(&self, after: &str) -> usize {
+        let strings = |v: &[String]| v.iter().map(String::len).sum::<usize>();
+        after.len()
+            + self.label.as_ref().map_or(0, String::len)
+            + strings(&self.search_terms)
+            + self.search_expr.len()
+            + strings(&self.filter_texts)
+            + strings(&self.tags)
+            + self.local_node.as_ref().map_or(0, String::len)
     }
 
     fn cursor_payload(&self, after: &str, score: f64) -> Option<CursorPayload> {
@@ -196,6 +222,7 @@ impl LabelNameSearchArgs {
             range,
             hashtag: self.tags.clone(),
             local: self.local,
+            node: self.local_node.clone(),
             after: after.to_owned(),
             score_after,
         })
@@ -338,6 +365,11 @@ fn args_from_payload(
     }
     parsed.tags = payload.hashtag;
     parsed.local = payload.local;
+    // A node is named only by a LOCAL cursor; `run_label_search` checks it is this one.
+    if payload.node.is_some() && !payload.local {
+        return Err(ValkeyError::Str(INVALID_CURSOR));
+    }
+    parsed.local_node = payload.node;
 
     finish_label_search_args(&mut parsed, true, algo_specified)?;
 
@@ -601,6 +633,8 @@ mod tests {
             r#"{"v":1,"cmd":"label_names","range":{"start":0,"end":1},"after":"a"}"#,
             r#"{"v":1,"cmd":"label_names","hashtag":["{a}"],"local":true,"after":"a"}"#,
             r#"{"v":1,"cmd":"label_names","hashtag":["a,b"],"after":"a"}"#,
+            // A node without LOCAL.
+            r#"{"v":1,"cmd":"label_names","node":"abc","after":"a"}"#,
             // Orderings and scores that do not go together.
             r#"{"v":1,"cmd":"label_names","sort_by":"cardinality","after":"a"}"#,
             r#"{"v":1,"cmd":"label_names","sort_by":"score","after":"a"}"#,
@@ -669,6 +703,32 @@ mod tests {
             ..values_args()
         };
         assert!(args.next_cursor(&page(&[("a", 1.0)], true)).is_none());
+    }
+
+    #[test]
+    fn no_cursor_when_copied_text_alone_is_past_the_limit() {
+        // One long hash tag: the bound refuses it before anything is copied or encoded.
+        let args = LabelNameSearchArgs {
+            tags: vec!["t".repeat(MAX_CURSOR_LEN)],
+            ..values_args()
+        };
+        assert!(args.cursor_text_len("a") * 4 / 3 > MAX_CURSOR_LEN);
+        assert!(args.next_cursor(&page(&[("a", 1.0)], true)).is_none());
+    }
+
+    #[test]
+    fn a_local_cursor_keeps_its_node() {
+        let args = LabelNameSearchArgs {
+            local: true,
+            local_node: Some("node-a".into()),
+            ..values_args()
+        };
+        let decoded = round_trip(&args, ("x", 1.0));
+        assert!(decoded.local);
+        assert_eq!(decoded.local_node.as_deref(), Some("node-a"));
+        // Without LOCAL there is no node.
+        let decoded = round_trip(&values_args(), ("x", 1.0));
+        assert!(decoded.local_node.is_none());
     }
 
     #[test]

@@ -139,6 +139,7 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
             // A shard issues no cursor: the coordinator does, from the merged page.
             filter_texts: Vec::new(),
             resume_after,
+            local_node: None,
         };
 
         // Not under one lock hold: the search takes the lock a batch of matched series at a
@@ -242,13 +243,14 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
             })
             .collect::<Vec<_>>();
 
-        // The shards applied the resume point already.
+        // The shards apply the resume point; applied again here, a shard that did not (one on
+        // an older build, during a rolling upgrade) cannot turn the next cursor backwards.
         let hints = SearchHints {
             filter: None,
             limit: self.limit,
             order_by: self.args.sort_order,
             include_meta: self.args.include_metadata,
-            resume_after: None,
+            resume_after: self.args.resume_after.clone(),
         };
 
         let mut query_result = apply_search_hints(values, &hints);

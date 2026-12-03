@@ -16,11 +16,12 @@ use crate::error_consts;
 use crate::fanout::{FanoutClientCommand, FanoutTarget, is_clustered};
 use crate::parser::series_selector::parse_series_selector;
 
-use crate::commands::label_search_cursor::{cursor_argument, decode_cursor};
+use crate::commands::label_search_cursor::{CURSOR_OTHER_NODE, cursor_argument, decode_cursor};
 use crate::common::search_expr::Expr;
 use crate::common::strings::filter::{
     FuzzyAlgorithm, build_search_expr_filter, build_search_filter,
 };
+use crate::fanout::CURRENT_NODE_ID;
 use crate::labels::filters::SeriesSelector;
 use crate::series::index::ResumePoint;
 use crate::series::index::{
@@ -59,6 +60,9 @@ pub(crate) struct LabelNameSearchArgs {
     pub(crate) filter_texts: Vec<String>,
     /// Set on a cursor page: the last result of the page before.
     pub(crate) resume_after: Option<ResumePoint>,
+    /// The cluster node a `LOCAL` search reads, which alone may continue its cursor. `None`
+    /// without `LOCAL`, and on a standalone server.
+    pub(crate) local_node: Option<String>,
 }
 
 impl Default for LabelNameSearchArgs {
@@ -78,6 +82,7 @@ impl Default for LabelNameSearchArgs {
             local: false,
             filter_texts: Vec::new(),
             resume_after: None,
+            local_node: None,
         }
     }
 }
@@ -588,12 +593,19 @@ pub(super) fn run_label_search(
     cmd_type: LabelSearchType,
 ) -> ValkeyResult {
     // `CURSOR c` stands for every option of the search it continues, so it comes alone.
-    let parsed = match cursor_argument(&args, cmd_type)? {
-        Some(cursor) => decode_cursor(cursor, cmd_type)?,
-        None => parse_label_name_search_args(args, cmd_type)?,
+    let (mut parsed, from_cursor) = match cursor_argument(&args, cmd_type)? {
+        Some(cursor) => (decode_cursor(cursor, cmd_type)?, true),
+        None => (parse_label_name_search_args(args, cmd_type)?, false),
     };
+    // A LOCAL search reads this node's series alone, so only this node may continue it.
+    let clustered = is_clustered(ctx);
+    let here = (parsed.local && clustered).then(|| CURRENT_NODE_ID.as_str().to_owned());
+    if from_cursor && parsed.local_node != here {
+        return Err(ValkeyError::Str(CURSOR_OTHER_NODE));
+    }
+    parsed.local_node = here;
 
-    if is_clustered(ctx) && !parsed.local {
+    if clustered && !parsed.local {
         let operation = LabelSearchFanoutCommand::new(parsed)?;
         return operation.exec(ctx);
     }

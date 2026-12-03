@@ -1,4 +1,5 @@
-from valkey import ValkeyCluster
+import pytest
+from valkey import ResponseError, ValkeyCluster
 from valkeytestframework.conftest import resource_port_tracker
 from valkey_timeseries_test_case import ValkeyTimeSeriesClusterTestCase
 from common import LabelSearchResponse
@@ -69,3 +70,18 @@ class TestLabelSearchCursorCluster(ValkeyTimeSeriesClusterTestCase):
         pages = walk(client, 'TS.LABELVALUES', 'host', 'LIMIT', 1000)
         assert len(pages) == 2
         assert walked_values(pages) == [f'h{i:04}'.encode() for i in range(1001)]
+
+    def test_a_local_cursor_continues_only_on_its_node(self):
+        self.create_hosts()
+        issuer = self.new_client_for_primary(0)
+        first = LabelSearchResponse.parse(
+            issuer.execute_command('TS.LABELVALUES', 'host', 'LOCAL', 'LIMIT', 2))
+        assert first.next_cursor
+        with pytest.raises(ResponseError, match='LOCAL cursor'):
+            self.new_client_for_primary(1).execute_command('TS.LABELVALUES', 'CURSOR', first.next_cursor)
+
+        # The issuing node walks its own values, and only those.
+        local = walk(issuer, 'TS.LABELVALUES', 'host', 'LOCAL', 'LIMIT', 2)
+        full = LabelSearchResponse.parse(
+            issuer.execute_command('TS.LABELVALUES', 'host', 'LOCAL', 'LIMIT', 1000))
+        assert walked_values(local) == [r.value for r in full.results]

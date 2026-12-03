@@ -74,12 +74,12 @@ TS.METRICNAMES CURSOR cursor
 Map reply with the following fields:
 
 - `results`: the matching metric names.
-- `has_more`: indicates whether additional results are available.
-- `next_cursor`: present when `has_more` is `true` and the results are ordered by value or score. Pass it as
-  `TS.METRICNAMES CURSOR next_cursor` for the next page.
   When `INCLUDE_METADATA` is `false`, `results` contains metric name strings.
   When `INCLUDE_METADATA` is `true`, `results` contains tuples with the metric name and its metadata, including `score`
   and `cardinality`.
+- `has_more`: indicates whether additional results are available.
+- `next_cursor`: present when `has_more` is `true` and the results are ordered by value or score. Pass it as
+  `TS.METRICNAMES CURSOR next_cursor` for the next page.
 
 ### Example
 

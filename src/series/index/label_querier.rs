@@ -230,7 +230,7 @@ impl ResumePoint {
     }
 
     /// Whether a result with `value` and `score` comes after this point under `order`.
-    fn admits(&self, order: SearchResultOrdering, value: &str, score: f64) -> bool {
+    pub(crate) fn admits(&self, order: SearchResultOrdering, value: &str, score: f64) -> bool {
         let key = RankKey {
             value,
             score,
@@ -493,10 +493,18 @@ pub(crate) fn normalize_limit(limit: usize) -> usize {
 
 /// `apply_search_hints` keeps the best `hints.limit` of `values` under the hints' ordering,
 /// sorted, returning a [`LabelQueryResult`] whose `has_more` says whether any were cut.
+///
+/// With a resume point it first drops the values at or before it. Its callers have usually
+/// done so already, through the filter ([`with_search_filter`]) or on each shard; this keeps a
+/// cluster's merged page from reaching back before the point when a shard did not, such as one
+/// on an older build that ignores the resume fields during a rolling upgrade.
 pub(crate) fn apply_search_hints(
-    values: Vec<LabelSearchResult>,
+    mut values: Vec<LabelSearchResult>,
     hints: &SearchHints,
 ) -> LabelQueryResult {
+    if let Some(resume) = &hints.resume_after {
+        values.retain(|v| resume.admits(hints.order_by, &v.value, v.score));
+    }
     select_best(values, hints.order_by, normalize_limit(hints.limit))
 }
 

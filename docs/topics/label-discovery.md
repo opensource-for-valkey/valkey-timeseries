@@ -157,7 +157,9 @@ A page from a cursor has the same form as the first, with its own `next_cursor` 
 - For `TS.LABELVALUES`, `CURSOR` takes the place of the label: `TS.LABELVALUES CURSOR c` reads a cursor, but
   `TS.LABELVALUES CURSOR` alone, or followed by an option such as `LIMIT 5`, still reads a label named `CURSOR`.
 - In cluster mode, any node can continue a cursor. Each shard resumes after the same point, so a cursor also
-  reaches values beyond the 1000 a shard returns for one page.
+  reaches values beyond the 1000 a shard returns for one page. The exception is a cursor from a `LOCAL` search,
+  which read only the node that received it: only that node continues it, and other nodes refuse it with
+  `TSDB: a LOCAL cursor continues only on the node that issued it`.
 
 ### 7. Cluster-Aware Fanout
 

@@ -3,8 +3,9 @@
 
 use super::{
     LabelQueryResult, LabelSearchResult, RESUME_SCORE_RANGE, RESUME_WITH_CARDINALITY_ORDER,
-    ResumePoint, SearchHints, SearchResultOrdering, StringFilter, TimeSeriesIndex, collect_counted,
-    collect_unscoped_label_names, collect_unscoped_label_values_in_holds, compare_search_results,
+    ResumePoint, SearchHints, SearchResultOrdering, StringFilter, TimeSeriesIndex,
+    apply_search_hints, collect_counted, collect_unscoped_label_names,
+    collect_unscoped_label_values_in_holds, compare_search_results,
     label_search_exceeds_inline_budget,
 };
 use crate::series::index::postings::Postings;
@@ -272,4 +273,51 @@ fn the_inline_probe_starts_at_the_resume_point() {
     assert!(!exceeds(SearchResultOrdering::ValueAsc, Some("r4")));
     assert!(exceeds(SearchResultOrdering::ValueDesc, None));
     assert!(!exceeds(SearchResultOrdering::ValueDesc, Some("r3")));
+}
+
+/// The cluster merge drops what a shard should have left out: one on an older build ignores
+/// the resume fields and answers from the start, and its values must not reach the page.
+#[test]
+fn the_merge_drops_values_at_or_before_the_resume_point() {
+    let result = |value: &str, score: f64| LabelSearchResult {
+        value: value.to_owned(),
+        score,
+        cardinality: 0,
+    };
+    let merged = || {
+        vec![
+            result("a", 0.9),
+            result("b", 0.5),
+            result("c", 0.5),
+            result("d", 0.1),
+        ]
+    };
+    let page = |order, resume| {
+        let values: Vec<String> =
+            apply_search_hints(merged(), &hints(false, order, 10, Some(resume)))
+                .results
+                .into_iter()
+                .map(|r| r.value)
+                .collect();
+        values
+    };
+    assert_eq!(
+        page(
+            SearchResultOrdering::ValueAsc,
+            ResumePoint::after_value("b")
+        ),
+        ["c", "d"]
+    );
+    assert_eq!(
+        page(
+            SearchResultOrdering::ValueDesc,
+            ResumePoint::after_value("c")
+        ),
+        ["b", "a"]
+    );
+    let after_b = ResumePoint {
+        value: "b".into(),
+        score: 0.5,
+    };
+    assert_eq!(page(SearchResultOrdering::ScoreDesc, after_b), ["c", "d"]);
 }

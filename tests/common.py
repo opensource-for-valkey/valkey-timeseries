@@ -368,6 +368,12 @@ def _try_unwrap_resp2_map(response):
     result = {}
     for i in range(0, len(response), 2):
         result[response[i]] = response[i + 1]
+    # The server's `results` is always an array. Without this check a plain list of label
+    # values such as [b"has_more", b"i", b"next_cursor", b"o", b"results", b"s"] would read
+    # as a map.
+    results = result.get(b"results", result.get("results"))
+    if not isinstance(results, (list, tuple)):
+        return None
     return result
 
 
