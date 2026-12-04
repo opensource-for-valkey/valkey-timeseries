@@ -12,7 +12,7 @@ use crate::common::threads::{BoundedExecutor, Capacity, ExecutorStats, Reservati
 use crate::error_consts;
 use crate::fanout::FanoutContext;
 use crate::series::index::{
-    SeriesCursor, SeriesSelection, get_db_index, plan_if_cheap, series_read_exceeds_inline_budget,
+    SeriesCursor, SeriesSelection, plan_if_cheap, read_db_index, series_read_exceeds_inline_budget,
 };
 use crate::series::request_types::MetaDateRangeFilter;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -129,7 +129,7 @@ pub(crate) fn schedule_series_read(
 ) -> ValkeyResult<SeriesReadPlacement> {
     let db = get_current_db(ctx);
     let plan = plan_if_cheap(db, selection, range)?;
-    if series_read_exceeds_inline_budget(&get_db_index(db), plan.as_ref())
+    if series_read_exceeds_inline_budget(&read_db_index(db), plan.as_ref())
         && can_read_on_analysis_lane(ctx)
     {
         Ok(SeriesReadPlacement::Background(plan))

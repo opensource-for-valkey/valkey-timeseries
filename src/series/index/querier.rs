@@ -24,7 +24,7 @@
 
 use super::{
     DEFAULT_SERIES_BATCH_SIZE, KeyList, SeriesCursor, SeriesSelection, collect_indexed_keys,
-    for_each_planned_series, get_db_index, get_timeseries_index, read_planned,
+    for_each_planned_series, read_db_index, read_planned, read_timeseries_index,
 };
 use crate::common::Timestamp;
 use crate::common::acl::KeyAccess;
@@ -85,7 +85,7 @@ fn resolve_series_keys<F, T>(
 where
     F: FnMut(SeriesRef, ValkeyString) -> T,
 {
-    let index = get_db_index(get_current_db(ctx));
+    let index = read_db_index(get_current_db(ctx));
 
     let series_refs = {
         let postings = index.get_postings();
@@ -118,7 +118,7 @@ where
 /// it takes the write lock.
 fn mark_stale(ctx: &Context, stale: &StaleIds) {
     if !stale.is_empty() {
-        get_db_index(get_current_db(ctx)).mark_ids_as_stale(stale);
+        read_db_index(get_current_db(ctx)).mark_ids_as_stale(stale);
     }
 }
 
@@ -449,13 +449,13 @@ pub fn count_matched_series<S: GilSource + ?Sized>(
                     error_consts::ALL_KEYS_READ_PERMISSION_ERROR,
                 ));
             }
-            let index = get_timeseries_index(&ctx);
+            let index = read_timeseries_index(&ctx);
             index.count()
         }
         (None, false) => {
             // if we don't have a date range, we can simply count postings...
             let ctx = src.lock()?;
-            let index = get_timeseries_index(&ctx);
+            let index = read_timeseries_index(&ctx);
             index.get_cardinality_by_selectors(matchers)?
         }
         (Some(range), false) => count_series_by_selectors(src, matchers, Some(range))?,

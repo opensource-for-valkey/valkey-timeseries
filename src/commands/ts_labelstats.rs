@@ -4,7 +4,7 @@ use crate::commands::ts_labelstats_fanout_command::LabelStatsFanoutCommand;
 use crate::common::acl::check_metadata_permissions;
 use crate::common::replies::ReplyContext;
 use crate::fanout::{FanoutClientCommand, is_clustered};
-use crate::series::index::{PostingStat, PostingsStats, get_timeseries_index};
+use crate::series::index::{PostingStat, PostingsStats, read_timeseries_index};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 /// `TS.LABELSTATS` without a `FILTER` block: the command name plus `LABEL <label>`,
@@ -44,7 +44,7 @@ pub fn ts_labelstats_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
         return operation.exec(ctx);
     }
 
-    let index = get_timeseries_index(ctx);
+    let index = read_timeseries_index(ctx);
     // `seriesCountByFocusLabelValue` is reported only when a focus label was asked for: without
     // `LABEL` the index skips it. `LABEL ""` still counts as asking, and focuses on the metric
     // name.

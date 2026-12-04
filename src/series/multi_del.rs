@@ -5,7 +5,7 @@ use crate::common::threads::{ParMutRayon, request_par_threads};
 use crate::config::num_threads;
 use crate::error::TsdbResult;
 use crate::labels::filters::SeriesSelector;
-use crate::series::index::{PostingsBitmap, get_timeseries_index, with_timeseries_postings};
+use crate::series::index::{PostingsBitmap, read_timeseries_index, with_timeseries_postings};
 use crate::series::{
     SeriesGuardMut, SeriesRef, TimeSeries, TimestampRange, batch_feeds_itself, is_key_in_use,
     resync_rules_after_removal, try_get_timeseries_mut,
@@ -67,7 +67,7 @@ fn delete_key(ctx: &Context, key: &ValkeyString) -> ValkeyResult<usize> {
 
 fn handle_delete_keys(ctx: &Context, filters: &[SeriesSelector]) -> ValkeyResult<usize> {
     // get keys from ids
-    let index = get_timeseries_index(ctx);
+    let index = read_timeseries_index(ctx);
     let keys = index.keys_for_selectors(ctx, filters, Some(AclPermissions::DELETE))?;
     let mut total_deleted = 0;
     for key in keys {
@@ -217,7 +217,7 @@ fn fetch_series_batch<'a>(
     // of re-resolving the ACL user by name on every `acl_check_key_permission` call below.
     let access = KeyAccess::new(ctx, AclPermissions::DELETE);
 
-    let index = get_timeseries_index(ctx);
+    let index = read_timeseries_index(ctx);
 
     let mut stale_ids: SmallVec<[SeriesRef; 8]> = SmallVec::new();
     let mut result: Vec<SeriesGuardMut<'a>> = Vec::with_capacity(batch_size);

@@ -41,10 +41,12 @@
 //! - **Requester deadline** ([`GilSource::expired`]): nothing sets one on a `FanoutContext`
 //!   yet, so a read is never abandoned between batches.
 
+#[cfg(test)]
+use super::get_db_index;
 use super::postings::Postings;
 use super::querier::{StaleIds, matches_date_range};
 use super::timeseries_index::SWAP_RETRY_ATTEMPTS;
-use super::{KeyList, PostingsBitmap, get_db_index};
+use super::{EMPTY_INDEX, KeyList, PostingsBitmap, read_db_index};
 use crate::common::acl::KeyAccess;
 use crate::common::context::create_key_string;
 use crate::common::threads::GilSource;
@@ -248,8 +250,14 @@ pub fn collect_indexed_keys<S: GilSource + ?Sized>(
 ///
 /// Batches check it under the module lock, which the index swap and the flush also run
 /// under, so a batch cannot straddle either.
+///
+/// A plan made against the [shared empty index](super::EMPTY_INDEX) holds no ids, so nothing it
+/// reads can mix two databases: the database gaining an index since does not fail it.
 pub(crate) fn ensure_generation(db: i32, generation: u64) -> ValkeyResult<()> {
-    if get_db_index(db).generation() == generation {
+    let planned_against_empty_index = |generation| {
+        std::sync::LazyLock::get(&EMPTY_INDEX).is_some_and(|e| e.generation() == generation)
+    };
+    if read_db_index(db).generation() == generation || planned_against_empty_index(generation) {
         Ok(())
     } else {
         Err(ValkeyError::Str(error_consts::DATABASE_SWAPPED_DURING_READ))
@@ -480,7 +488,7 @@ impl SeriesCursor {
         selection: SeriesSelection<'_>,
         range: Option<MetaDateRangeFilter>,
     ) -> ValkeyResult<Self> {
-        let index = get_db_index(db);
+        let index = read_db_index(db);
         // Read with the ids, under the same postings lock: `SWAPDB` changes both under the
         // write lock.
         let postings = index.get_postings();
@@ -623,7 +631,7 @@ impl SeriesCursor {
     fn next_key_batch(&mut self, max: usize, keys: &mut KeyList) -> ValkeyResult<()> {
         ensure_generation(self.db, self.generation)?;
         self.take_batch(max.max(1));
-        let index = get_db_index(self.db);
+        let index = read_db_index(self.db);
         let mut stale = StaleIds::new();
         {
             let postings = index.get_postings();
@@ -696,7 +704,7 @@ where
     F: for<'x> FnMut(&'x Context, &mut Vec<(SeriesGuard<'x>, ValkeyString)>) -> ValkeyResult<B>,
 {
     // Looked up per batch rather than held.
-    let index = get_db_index(db);
+    let index = read_db_index(db);
     let mut stale = StaleIds::new();
     let resolved = {
         let postings = index.get_postings();
