@@ -5,11 +5,19 @@ use crate::common::replies::ReplyContext;
 use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
-use crate::series::index::{IndexMemory, db_index_memory_usage, index_memory_usage};
+use crate::series::index::{IndexMemory, db_index_memory_usage, index_memory_by_db};
+use std::collections::BTreeSet;
 use valkey_module::{Context, Status, ValkeyResult};
 
-impl From<IndexMemory> for IndexMemoryResponse {
-    fn from(memory: IndexMemory) -> Self {
+/// A node's footprint and the databases it covers: those measured that hold an index.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct LocalIndexMemory {
+    pub memory: IndexMemory,
+    pub dbs: Vec<i32>,
+}
+
+impl From<LocalIndexMemory> for IndexMemoryResponse {
+    fn from(LocalIndexMemory { memory, dbs }: LocalIndexMemory) -> Self {
         Self {
             db_count: memory.db_count as u64,
             term_count: memory.term_count as u64,
@@ -18,12 +26,13 @@ impl From<IndexMemory> for IndexMemoryResponse {
             postings_bytes: memory.postings_bytes as u64,
             id_to_key_bytes: memory.id_to_key_bytes as u64,
             bookkeeping_bytes: memory.bookkeeping_bytes as u64,
+            dbs,
         }
     }
 }
 
-impl From<IndexMemoryResponse> for IndexMemory {
-    fn from(resp: IndexMemoryResponse) -> Self {
+impl From<&IndexMemoryResponse> for IndexMemory {
+    fn from(resp: &IndexMemoryResponse) -> Self {
         Self {
             db_count: resp.db_count as usize,
             term_count: resp.term_count as usize,
@@ -37,11 +46,23 @@ impl From<IndexMemoryResponse> for IndexMemory {
 }
 
 /// This node's label index footprint: `db`'s alone, or every database's summed if `all_dbs`.
-pub(super) fn local_index_memory(db: i32, all_dbs: bool) -> IndexMemory {
+pub(super) fn local_index_memory(db: i32, all_dbs: bool) -> LocalIndexMemory {
     if all_dbs {
-        index_memory_usage()
+        let mut local = LocalIndexMemory::default();
+        for (db, memory) in index_memory_by_db() {
+            local.memory.merge(memory);
+            local.dbs.push(db);
+        }
+        local.dbs.sort_unstable();
+        local
     } else {
-        db_index_memory_usage(db)
+        let memory = db_index_memory_usage(db);
+        let dbs = if memory.db_count > 0 {
+            vec![db]
+        } else {
+            vec![]
+        };
+        LocalIndexMemory { memory, dbs }
     }
 }
 
@@ -56,11 +77,15 @@ pub(super) fn local_index_memory(db: i32, all_dbs: bool) -> IndexMemory {
 /// can trail the primary by the replication lag, and the stale-id tombstones each node sweeps
 /// on its own schedule, so `bookkeeping_bytes` may differ slightly from the primary's.
 ///
-/// Every field is a sum over shards, so `db_count` counts (shard, database) pairs.
+/// Bytes and series are summed over shards, which is exact: each series lives on one shard.
+/// `term_count` is summed too, so a term stored on several shards counts once per shard; the
+/// reply names it `shardTerms` (see [`reply_with_index_memory`]). Databases are counted as the
+/// union of the shards' database numbers, so each counts once however many shards hold it.
 #[derive(Default)]
 pub struct IndexMemoryFanoutCommand {
     all_dbs: bool,
     memory: IndexMemory,
+    dbs: BTreeSet<i32>,
     nodes: usize,
     target: FanoutTarget,
 }
@@ -105,14 +130,29 @@ impl FanoutClientCommand for IndexMemoryFanoutCommand {
     }
 
     fn on_response(&mut self, resp: Self::Response, _target: &NodeInfo) -> FanoutCommandResult {
-        self.memory.merge(resp.into());
-        self.nodes += 1;
+        self.merge(&resp);
         Ok(())
     }
 
     fn reply(&mut self, ctx: &ReplyContext) -> Status {
-        reply_with_index_memory(ctx.context(), &self.memory, self.nodes);
+        reply_with_index_memory(ctx.context(), &self.merged(), self.nodes, true);
         Status::Ok
+    }
+}
+
+impl IndexMemoryFanoutCommand {
+    fn merge(&mut self, resp: &IndexMemoryResponse) {
+        self.memory.merge(resp.into());
+        self.dbs.extend(resp.dbs.iter().copied());
+        self.nodes += 1;
+    }
+
+    /// The summed footprint, with `db_count` the number of distinct databases.
+    fn merged(&self) -> IndexMemory {
+        IndexMemory {
+            db_count: self.dbs.len(),
+            ..self.memory
+        }
     }
 }
 
@@ -132,24 +172,33 @@ mod tests {
         }
     }
 
-    #[test]
-    fn response_round_trips() {
-        let memory = node(2, 300, 400);
-        let resp: IndexMemoryResponse = memory.into();
-        assert_eq!(IndexMemory::from(resp), memory);
+    fn response(memory: IndexMemory, dbs: &[i32]) -> IndexMemoryResponse {
+        LocalIndexMemory {
+            memory,
+            dbs: dbs.to_vec(),
+        }
+        .into()
     }
 
     #[test]
-    fn responses_sum_field_by_field() {
-        let mut memory = IndexMemory::default();
-        for shard in [node(1, 300, 400), node(2, 50, 60)] {
-            memory.merge(IndexMemoryResponse::from(shard).into());
-        }
+    fn response_round_trips() {
+        let memory = node(2, 300, 400);
+        let resp = response(memory, &[0, 3]);
+        assert_eq!(IndexMemory::from(&resp), memory);
+        assert_eq!(resp.dbs, [0, 3]);
+    }
 
+    #[test]
+    fn sizes_and_series_sum_and_databases_count_once() {
+        let mut command = IndexMemoryFanoutCommand::default();
+        command.merge(&response(node(1, 300, 400), &[0]));
+        command.merge(&response(node(2, 50, 60), &[0, 1]));
+
+        assert_eq!(command.nodes, 2);
         assert_eq!(
-            memory,
+            command.merged(),
             IndexMemory {
-                db_count: 3,
+                db_count: 2,
                 term_count: 20,
                 series_count: 8,
                 terms_bytes: 350,
@@ -158,6 +207,13 @@ mod tests {
                 bookkeeping_bytes: 64,
             }
         );
-        assert_eq!(memory.total_bytes(), 350 + 460 + 200 + 64);
+        assert_eq!(command.merged().total_bytes(), 350 + 460 + 200 + 64);
+    }
+
+    #[test]
+    fn a_db_without_an_index_is_not_listed() {
+        // A database number no other test touches: the index map is process-global.
+        const DB: i32 = 0x1d_e4;
+        assert_eq!(local_index_memory(DB, false), LocalIndexMemory::default());
     }
 }

@@ -140,6 +140,9 @@ message StringPoolStatsResponse {
 // `terms_bytes` and `id_to_key_bytes` omit the internal node overhead of the
 // structures holding them, so the totals are a floor. The total is not shipped:
 // the coordinator recomputes it from the summed parts.
+// `dbs` names the databases measured that hold an index. The coordinator counts
+// their union rather than summing `db_count`, which would count a database once
+// per shard.
 message IndexMemoryResponse {
   uint64 db_count = 1;
   uint64 term_count = 2;
@@ -148,6 +151,7 @@ message IndexMemoryResponse {
   uint64 postings_bytes = 5;
   uint64 id_to_key_bytes = 6;
   uint64 bookkeeping_bytes = 7;
+  repeated int32 dbs = 8;
 }
 
 // A cumulative histogram: `bounds[i]` is bucket i's upper bound (the last one

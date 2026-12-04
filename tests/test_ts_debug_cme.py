@@ -174,8 +174,14 @@ class TestIndexMemoryCME(ValkeyTimeSeriesClusterTestCaseDebugMode):
 
         assert merged['nodes'] == self.CLUSTER_SIZE
         assert merged['series'] == 60
-        for field in self.EXACT_FIELDS:
+        for field in ('termsBytes', 'postingsBytes', 'idToKeyBytes', 'series'):
             assert merged[field] == sum(r[field] for r in locals_), field
+        # Terms are summed per shard, under a name that says so; `env=prod` is on every shard.
+        assert 'terms' not in merged
+        assert merged['shardTerms'] == sum(r['terms'] for r in locals_)
+        assert merged['shardTerms'] == 60 + self.CLUSTER_SIZE
+        # Every shard holds db 0: it counts once.
+        assert merged['databases'] == 1
         assert merged['totalBytes'] == (
             merged['termsBytes'] + merged['postingsBytes']
             + merged['idToKeyBytes'] + merged['bookkeepingBytes'])
@@ -976,16 +982,17 @@ class TestIndexMemoryMultiDbCME(ValkeyTimeSeriesClusterTestCaseDebugMode):
 
         for db, count in self.SERIES_PER_SHARD.items():
             assert replies[db]['series'] == count * self.CLUSTER_SIZE, db
-            assert replies[db]['databases'] == self.CLUSTER_SIZE, db
+            assert replies[db]['databases'] == 1, db
             assert replies[db]['nodes'] == self.CLUSTER_SIZE, db
         assert all_dbs['series'] == sum(self.SERIES_PER_SHARD.values()) * self.CLUSTER_SIZE
-        assert all_dbs['databases'] == len(self.SERIES_PER_SHARD) * self.CLUSTER_SIZE
-        for field in ('termsBytes', 'postingsBytes', 'idToKeyBytes', 'terms', 'series'):
+        assert all_dbs['databases'] == len(self.SERIES_PER_SHARD)
+        for field in ('termsBytes', 'postingsBytes', 'idToKeyBytes', 'shardTerms', 'series'):
             assert sum(r[field] for r in replies.values()) == all_dbs[field], field
 
-        # An empty database reports zero everywhere.
+        # An empty database reports zero everywhere, and is not counted.
         coordinator.select(5)
-        assert index_memory(coordinator, 'CLUSTER')['series'] == 0
+        empty = index_memory(coordinator, 'CLUSTER')
+        assert (empty['series'], empty['databases']) == (0, 0)
 
 
 class TestRefreshClusterMapCME(ValkeyTimeSeriesClusterTestCaseDebugMode):
