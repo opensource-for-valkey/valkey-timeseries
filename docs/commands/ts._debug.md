@@ -65,10 +65,19 @@ entries beside byte metrics are display strings, not metrics.
 ### Cluster scope
 
 Every subcommand reports, or acts on, the node you are connected to. `METRICS`, `METRICS RESET`,
-`STRINGPOOLSTATS` and `INDEXMEMORY` also take a `CLUSTER` keyword, which fans the request out
-and combines the answers as each subcommand describes. Every node asked must have `debug-mode`
-enabled, or the command fails. On a standalone server `CLUSTER` is an error
-(`TSDB: CLUSTER requires cluster mode`), so a given request always gets the same reply layout.
+`STRINGPOOLSTATS` and `INDEXMEMORY` also take one node target, which fans the request out and
+combines the answers as each subcommand describes:
+
+| Target | Nodes asked |
+|--------|-------------|
+| `LOCAL` | The connected node only, as with no target |
+| `PRIMARY` | Every shard primary |
+| `CLUSTER` | What the subcommand needs for a whole-cluster figure: every node, replicas included, for `METRICS`; every shard primary for `STRINGPOOLSTATS`; one node per shard, a replica where there is one, for `INDEXMEMORY` |
+| `HASHTAG hash_tag,...` | The primaries of the shards owning these hash tags |
+
+Every node asked must have `debug-mode` enabled, or the command fails. On a standalone server
+every target but `LOCAL` is an error (`TSDB: CLUSTER requires cluster mode`, naming the target),
+so a given request always gets the same reply layout.
 
 ---
 
@@ -93,9 +102,9 @@ TS._DEBUG HELP
 ```
 
 ```
- 1) "TS._DEBUG METRICS [section ...] [VERBOSE] [CLUSTER]"
- 2) "Show this node's module metrics, optionally for the named sections only (VERBOSE adds kind and description); CLUSTER sums counters and histograms over every node and lists gauges per node"
- 3) "TS._DEBUG METRICS RESET [CLUSTER]"
+ 1) "TS._DEBUG METRICS [section ...] [VERBOSE] [LOCAL|PRIMARY|CLUSTER|HASHTAG <tags>]"
+ 2) "Show this node's module metrics, optionally for the named sections only (VERBOSE adds kind and description); CLUSTER sums counters and histograms over every node and lists gauges per node (PRIMARY over shard primaries; HASHTAG over the primaries of the shards owning those tags)"
+ 3) "TS._DEBUG METRICS RESET [LOCAL|PRIMARY|CLUSTER|HASHTAG <tags>]"
  4) "Start this node's metric counters and histograms over (gauges are left alone), or every node's with CLUSTER"
  ...
 ```
@@ -119,7 +128,7 @@ like any other. A reply is not an atomic snapshot, on one node or across nodes: 
 straddle an update.
 
 The `INFO ts_<section>` mirrors described under each section below also go into the server's crash
-report, with `ts_compaction`. `ts_index` does not: it reads the label index under locks the
+report. `ts_index` does not: it reads the label index under locks the
 crashing thread may hold, so the crash report leaves it out rather than risk hanging. For the
 same reason a crash report never initializes anything: the module builds its metrics when it
 loads, so the mirrored sections appear in every crash report except one raised while the module
@@ -128,8 +137,8 @@ is still loading.
 ### Syntax
 
 ```bash
-TS._DEBUG METRICS [section ...] [VERBOSE] [CLUSTER]
-TS._DEBUG METRICS RESET [CLUSTER]
+TS._DEBUG METRICS [section ...] [VERBOSE] [LOCAL | PRIMARY | CLUSTER | HASHTAG hash_tag,...]
+TS._DEBUG METRICS RESET [LOCAL | PRIMARY | CLUSTER | HASHTAG hash_tag,...]
 ```
 
 ### Arguments
@@ -138,8 +147,14 @@ TS._DEBUG METRICS RESET [CLUSTER]
 |-----------|----------|-----------------------------------------------------------------------------------------------|
 | `section` | No       | Report only these sections (case-insensitive, repeatable). An unknown name is an error that lists the valid ones |
 | `VERBOSE` | No       | Report each metric's section, kind and description alongside its value                         |
-| `RESET`   | No       | Start the connected node's counters and histograms over from zero. Gauges are left alone. Takes no other argument but `CLUSTER` |
-| `CLUSTER` | No       | Report (or reset) every node, replicas included, instead of the connected one. An error on a standalone server |
+| `RESET`   | No       | Start the connected node's counters and histograms over from zero. Gauges are left alone. Takes no other argument but a node target |
+| `LOCAL`   | No       | Report (or reset) the connected node only. The default |
+| `PRIMARY` | No       | Report (or reset) every shard primary, replicas left out. These are the nodes an `INFO` reader that polls only primaries sees, so the two can be compared |
+| `CLUSTER` | No       | Report (or reset) every node, replicas included, instead of the connected one |
+| `HASHTAG hash_tag,...` | No | Report (or reset) the primaries of the shards owning these comma-separated hash tags |
+
+At most one node target may be given. Every target but `LOCAL` combines the nodes' metrics as
+`CLUSTER` does below, and is an error on a standalone server.
 
 ### Return Value
 
@@ -242,6 +257,21 @@ counters stay at zero, `refresh_interval_seconds` at 0 and `age_seconds` at -1.
 | `clustermap_stale_marks_total` | counter | Times a peer's cluster-map mismatch error marked this node's map stale |
 | `clustermap_refresh_interval_seconds` | gauge | Current adaptive refresh interval (doubles while the topology is stable, up to 5 s) |
 | `clustermap_age_seconds` | gauge | Time since the map was last built or confirmed unchanged |
+
+#### `compaction`
+
+Compaction rules. A rule application that fails leaves the rule `dirty`: the next sample rebuilds
+its open bucket from the source, but a closed bucket lost to the failure is not repaired.
+
+| Name | Kind | Description |
+|------|------|-------------|
+| `compaction_failures_total` | counter | Rule applications that returned an error; the destination may be missing a bucket its source should have produced |
+| `compaction_policy_skipped_total` | counter | `ts-compaction-policy` destinations not created because, in cluster mode, they would hash to another slot than their source |
+| `compaction_state_rebuilds_total` | counter | Open buckets of `dirty` rules rebuilt from their source |
+
+The same metrics are in `INFO ts_compaction`, each prefixed `ts_`
+(`ts_compaction_failures_total`), without the `debug-mode` gate. `INFO` counts since module
+start: `METRICS RESET` doesn't move it.
 
 #### `exec`
 

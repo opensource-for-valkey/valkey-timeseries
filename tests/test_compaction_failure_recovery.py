@@ -38,6 +38,33 @@ class TestCompactionFailureRecovery(ValkeyTimeSeriesTestCaseDebugMode):
         c.execute_command("TS.ADD", "f:src", 1000, 8)
         assert c.execute_command("TS.RANGE", "f:dst", "-", "+") == [[0, b"7"]]
 
+    def test_metrics_section_counts_failures_and_resets(self):
+        """`TS._DEBUG METRICS compaction` reads the counters `INFO ts_compaction` reports; RESET
+        restarts the METRICS view without moving INFO."""
+        c = self.client
+
+        def metrics():
+            return self.debug_metrics("compaction")
+
+        assert list(metrics()) == ["compaction_failures_total", "compaction_policy_skipped_total",
+                                   "compaction_state_rebuilds_total"]
+        self.make_rule("m:src", "m:dst")
+        c.execute_command("TS.ADD", "m:src", 0, 1)
+        assert c.execute_command("TS._DEBUG", "METRICS", "RESET") == b"OK"
+        info_failures, _ = self.counters()
+
+        c.execute_command("TS._DEBUG", "FAIL_NEXT_COMPACTION")
+        c.execute_command("TS.ADD", "m:src", 300, 2)
+        assert metrics()["compaction_failures_total"] == 1
+        assert self.counters()[0] == info_failures + 1
+
+        assert c.execute_command("TS._DEBUG", "METRICS", "RESET") == b"OK"
+        assert metrics()["compaction_failures_total"] == 0
+        assert self.counters()[0] == info_failures + 1
+
+        verbose = c.execute_command("TS._DEBUG", "METRICS", "compaction", "VERBOSE")
+        assert len(verbose) == 3
+
     def test_dirty_survives_reload(self):
         """Review focus 5."""
         c = self.client
