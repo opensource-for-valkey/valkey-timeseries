@@ -96,8 +96,15 @@ impl Drop for TaskRun<'_> {
 pub static RETENTION_TRIM: TaskMetrics = TaskMetrics::new("retention_trim", "ts-retention-trim");
 pub static TOMBSTONE_SWEEP: TaskMetrics = TaskMetrics::new("tombstone_sweep", "ts-tombstone-sweep");
 pub static OPTIMIZE_INDEX: TaskMetrics = TaskMetrics::new("optimize_index", "ts-optimize-index");
+pub static MEASURE_INDEX_MEMORY: TaskMetrics =
+    TaskMetrics::new("measure_index_memory", "ts-index-memory");
 
-static TASKS: &[&TaskMetrics] = &[&RETENTION_TRIM, &TOMBSTONE_SWEEP, &OPTIMIZE_INDEX];
+static TASKS: &[&TaskMetrics] = &[
+    &RETENTION_TRIM,
+    &TOMBSTONE_SWEEP,
+    &OPTIMIZE_INDEX,
+    &MEASURE_INDEX_MEMORY,
+];
 
 pub static RETENTION_TRIM_SERIES_PROCESSED: AtomicU64 = AtomicU64::new(0);
 pub static RETENTION_TRIM_SAMPLES_DELETED: AtomicU64 = AtomicU64::new(0);

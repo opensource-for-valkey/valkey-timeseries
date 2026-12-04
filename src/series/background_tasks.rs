@@ -4,7 +4,8 @@ use crate::is_shutting_down;
 use crate::series::index::TIMESERIES_INDEX;
 use crate::series::index::persistence::is_loading_active;
 use crate::series::tasks::{
-    optimize_indices_for_db, process_series_trim, remove_stale_series_ids_incremental,
+    measure_index_memory, optimize_indices_for_db, process_series_trim,
+    remove_stale_series_ids_incremental,
 };
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +18,8 @@ const TOMBSTONE_CLEANUP_INTERVAL: Duration = Duration::from_secs(20);
 const RETENTION_CLEANUP_INTERVAL: Duration = Duration::from_secs(10);
 const INDEX_OPTIMIZE_INTERVAL: Duration = Duration::from_secs(60);
 const DB_CLEANUP_INTERVAL: Duration = Duration::from_secs(300);
+/// How old `INFO ts_index`'s byte figures may get.
+const INDEX_MEMORY_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A periodic task and its monotonic deadline, in milliseconds since [`TASK_EPOCH`]. Starts due.
 ///
@@ -98,7 +101,7 @@ impl SchedulePause {
 static TASK_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 static LOAD_PAUSE: SchedulePause = SchedulePause::new();
 
-static SCHEDULE: [ScheduledTask; 4] = [
+static SCHEDULE: [ScheduledTask; 5] = [
     ScheduledTask::new(process_series_trim, RETENTION_CLEANUP_INTERVAL),
     ScheduledTask::new(
         remove_stale_series_ids_incremental,
@@ -106,6 +109,7 @@ static SCHEDULE: [ScheduledTask; 4] = [
     ),
     ScheduledTask::new(optimize_indices_for_db, INDEX_OPTIMIZE_INTERVAL),
     ScheduledTask::new(trim_unused_dbs, DB_CLEANUP_INTERVAL),
+    ScheduledTask::new(measure_index_memory, INDEX_MEMORY_INTERVAL),
 ];
 
 fn monotonic_ms() -> u64 {

@@ -23,6 +23,11 @@ impl Postings {
         self.id_to_key.len() - self.hidden_ids.cardinality() as usize
     }
 
+    /// Every series in the directory, hidden ones included.
+    pub(in crate::series::index) fn indexed_count(&self) -> usize {
+        self.id_to_key.len()
+    }
+
     /// Entries freeing these postings walks one by one: every series in the directory, hidden
     /// ones included, and every term of the label index.
     pub(in crate::series::index) fn retained_entries(&self) -> usize {

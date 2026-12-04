@@ -119,7 +119,7 @@ like any other. A reply is not an atomic snapshot, on one node or across nodes: 
 straddle an update.
 
 The `INFO ts_<section>` mirrors described under each section below also go into the server's crash
-report, with `ts_compaction`. `ts_index` does not: it walks the label index under locks the
+report, with `ts_compaction`. `ts_index` does not: it reads the label index under locks the
 crashing thread may hold, so the crash report leaves it out rather than risk hanging. For the
 same reason a crash report never initializes anything: the module builds its metrics when it
 loads, so the mirrored sections appear in every crash report except one raised while the module
@@ -436,6 +436,7 @@ Maintenance work on this node. Select it with `TS._DEBUG METRICS task` or
 | `retention_trim` | Periodic retention trimming (10 s) |
 | `tombstone_sweep` | Periodic stale-ID (tombstone) cleanup (20 s) |
 | `optimize_index` | Periodic postings optimization (60 s) |
+| `measure_index_memory` | Periodic measurement of every database's label index for `INFO ts_index` (30 s) |
 
 Periodic intervals (and the 300 s empty-database cleanup) are elapsed time, independent of `hz` and
 `dynamic-hz`: the server cron frequency only bounds how late a run starts, by at most one cron

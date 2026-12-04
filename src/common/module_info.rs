@@ -4,14 +4,14 @@
 //!
 //! Module sections are emitted only for an explicit `INFO modules`, `INFO everything`, or
 //! `INFO <section>`; bare `INFO` and `INFO all` omit them. Section selection is checked before
-//! collecting data, so an index walk is needed only when the index section is requested. A crash
+//! collecting data, so the index's locks are taken only when the index section is requested. A crash
 //! report carries only the sections that are safe to read on a faulting thread (see
 //! [`InfoSection::crash_safe`]).
 
 use crate::common::humanize::bytes_to_human;
 use crate::common::metrics::{self, MetricValue, Section};
 use crate::series::index::{
-    IndexCounts, index_counts_by_db, index_memory_usage, roaring_heap_bytes,
+    IndexCounts, index_counts_by_db, measured_index_memory, roaring_heap_bytes,
 };
 use crate::series::{COMPACTION_FAILURES, COMPACTION_POLICY_SKIPS, COMPACTION_STATE_REBUILDS};
 use metered::Scalar;
@@ -77,8 +77,8 @@ fn write_section(
 /// One of the module's `INFO` sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InfoSection {
-    /// `ts_index`: the postings index's memory, from a walk of every database's index, and each
-    /// database's series and term counts.
+    /// `ts_index`: the postings index's memory, as last measured, and each database's series and
+    /// term counts.
     Index,
     /// `ts_compaction`: compaction failures and state rebuilds.
     Compaction,
@@ -115,7 +115,8 @@ impl InfoSection {
     /// the one running its initializer. Allocating is allowed: the server's own crash report
     /// allocates too.
     ///
-    /// - `index` walks every database's postings under each index's read lock: not safe.
+    /// - `index` takes the measurement cache's mutex and each database's postings read lock:
+    ///   not safe.
     /// - `compaction`, `rdb`, `blocked_read`, `chunk`: plain counters and gauges.
     /// - `task`, `asm`, `index_reconciliation`: counters and gauges, and duration histograms
     ///   that metered snapshots with atomic loads (INFO leaves them out, but reads them). The
@@ -176,8 +177,11 @@ impl InfoSection {
     }
 }
 
+/// `ts_index`. Walks nothing: the byte figures are the last measurement (see
+/// [`measured_index_memory`]), and the counts are O(1) per database.
 fn index_fields() -> Vec<(String, InfoValue)> {
-    let index = index_memory_usage();
+    let (index, measured_at) = measured_index_memory();
+    let counts = index_counts_by_db();
     let mut fields = Vec::new();
     // `index_bytes` is the sum of the four parts. It is a gauge, so `total` stays out of its
     // name: OpenMetrics reserves that for counters.
@@ -201,13 +205,17 @@ fn index_fields() -> Vec<(String, InfoValue)> {
         bytes_to_human(roaring).into(),
     ));
     for (name, count) in [
-        ("index_terms", index.term_count),
-        ("index_series", index.series_count),
-        ("index_databases", index.db_count),
+        ("index_terms", counts.iter().map(|c| c.terms).sum()),
+        ("index_series", counts.iter().map(|c| c.indexed).sum()),
+        ("index_databases", counts.len()),
     ] {
         fields.push((name.to_owned(), (count as u64).into()));
     }
-    fields.extend(per_db_fields(&index_counts_by_db()));
+    fields.push((
+        "index_memory_measured_timestamp_seconds".to_owned(),
+        measured_at.into(),
+    ));
+    fields.extend(per_db_fields(&counts));
     fields
 }
 
@@ -343,8 +351,8 @@ mod tests {
         );
     }
 
-    /// A plain `INFO` emits every section; a crash report leaves out the index walk, which takes
-    /// locks the faulting thread may hold.
+    /// A plain `INFO` emits every section; a crash report leaves out the index section, which
+    /// takes locks the faulting thread may hold.
     #[test]
     fn crash_report_skips_only_the_index_section() {
         let emitted = |for_crash_report| -> Vec<_> {
@@ -368,11 +376,13 @@ mod tests {
                 db: 0,
                 series: 121_197,
                 terms: 6728,
+                indexed: 121_197,
             },
             IndexCounts {
                 db: 3,
                 series: 0,
                 terms: 0,
+                indexed: 0,
             },
         ];
         let fields: Vec<_> = per_db_fields(&counts)
