@@ -11,7 +11,11 @@ TS.CARD
 ```
 returns the number of unique time series that match a certain label set.
 
-Without arguments, it returns the number of unique time series in the database.
+Without arguments, it returns the number of unique time series in the selected database. A bare
+`TS.CARD` requires read permission for all keys. In cluster mode it fans out to every shard and
+sums their counts, which is exact since each series lives on one shard; each shard checks the
+caller's permission too. `FILTER_BY_RANGE` without a `FILTER` is refused, on standalone servers
+and in cluster mode alike.
 
 On standalone servers, `FILTER_BY_RANGE` counts estimated to read more than 512 series run on
 bounded background workers, releasing the module lock between batches. Literal equality and
@@ -53,9 +57,8 @@ In cluster mode, restricts fan-out to the nodes owning the comma-separated hash 
 servers and only selects cluster nodes; it does not filter series keys or labels.
 
 - LOCAL
-In cluster mode, counts only the series held by the node that receives the command, without fanning out. Unlike a
-fanned-out count it needs no matcher: `TS.CARD LOCAL` counts every series on that node. Mutually exclusive with
-`HASHTAG`; no effect on standalone servers.
+In cluster mode, counts only the series held by the node that receives the command, without fanning out:
+`TS.CARD LOCAL` counts every series on that node. Mutually exclusive with `HASHTAG`; no effect on standalone servers.
 
 #### Return
 
@@ -68,7 +71,9 @@ each series.
 
 Return an error reply in the following cases:
 
-TODO
+- No `FILTER` and no `FILTER_BY_RANGE`, and the caller cannot read every key:
+  `TSDB: current user doesn't have read permission to one or more keys that match the specified filter`.
+- `FILTER_BY_RANGE` without a `FILTER`: `TSDB: TS.CARD requires at least one matcher or a date range`.
 
 #### Examples
 

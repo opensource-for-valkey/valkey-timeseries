@@ -3,13 +3,17 @@ use crate::commands::analysis_runner::{
     SeriesReadPlacement, run_read_on_analysis_lane, schedule_series_read,
 };
 use crate::commands::command_parser::parse_metadata_command_args;
+use crate::common::acl::KeyAccess;
 use crate::common::threads::GilSource;
+use crate::error_consts;
 use crate::fanout::{FanoutClientCommand, is_clustered};
 use crate::series::index::{
     SeriesCursor, SeriesSelection, count_matched_series, count_series_by_selectors_planned,
 };
 use crate::series::request_types::MatchFilterOptions;
-use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
+use valkey_module::{
+    AclPermissions, Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
+};
 
 acl_categories!(TS_CARD, "ts.card", "read timeseries");
 ///
@@ -31,9 +35,18 @@ pub fn ts_card_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
     if is_clustered(ctx) && !local {
         if options.matchers.is_empty() {
-            return Err(ValkeyError::Str(
-                "TS.CARD in cluster mode requires at least one matcher",
-            ));
+            // A bare count is the sum of every shard's series count: exact, since each series
+            // lives on one shard. Each shard checks the caller can read every key, as a
+            // standalone bare count does; checking here as well refuses the caller before the
+            // fan-out, with the standalone error rather than a wrapped shard error.
+            if options.date_range.is_some() {
+                return Err(ValkeyError::Str(error_consts::CARD_NEEDS_MATCHER));
+            }
+            if !KeyAccess::new(ctx, AclPermissions::ACCESS).is_unrestricted() {
+                return Err(ValkeyError::Str(
+                    error_consts::ALL_KEYS_READ_PERMISSION_ERROR,
+                ));
+            }
         }
         let operation = CardFanoutCommand::new(options, tags);
         return operation.exec(ctx);

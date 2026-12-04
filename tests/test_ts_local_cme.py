@@ -75,13 +75,12 @@ class TestTimeSeriesLocalCluster(ValkeyTimeSeriesClusterTestCase):
             assert sorted(client.execute_command('TS.QUERYINDEX', 'LOCAL', 'scope=local')) == local_keys
             assert sorted(client.execute_command('TS.QUERYINDEX', 'scope=local', 'LOCAL')) == local_keys
 
-            # TS.CARD, with and without a matcher. Without one, cluster mode refuses the
-            # fan-out, but LOCAL counts this node's series.
+            # TS.CARD, with and without a matcher. Without one, the fan-out counts every
+            # shard's series and LOCAL this node's.
             assert client.execute_command('TS.CARD', 'FILTER', 'scope=local') == all_count
             assert client.execute_command('TS.CARD', 'FILTER', 'scope=local', 'LOCAL') == 1
             assert client.execute_command('TS.CARD', 'LOCAL') == 1
-            with pytest.raises(ResponseError, match='requires at least one matcher'):
-                client.execute_command('TS.CARD')
+            assert client.execute_command('TS.CARD') == all_count
 
             # TS.QUERYLABELS.
             values = client.execute_command('TS.QUERYLABELS', 'VALUES', 'shard', 'FILTER', 'scope=local')

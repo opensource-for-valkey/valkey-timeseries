@@ -24,11 +24,9 @@ class TestTsCardClusterCME(ValkeyTimeSeriesClusterTestCase):
         cluster_client.execute_command('TS.CREATE', 'metric:cpu', 'LABELS', 'type', 'cpu', 'host', 'server1')
         cluster_client.execute_command('TS.CREATE', 'metric:memory', 'LABELS', 'type', 'memory', 'host', 'server1')
 
-        with pytest.raises(ResponseError, match="TS.CARD in cluster mode requires at least one matcher"):
-            client.execute_command('TS.CARD')
+        # A bare TS.CARD sums every shard's series count.
+        assert client.execute_command('TS.CARD') == 2
 
-        # But in cluster mode, filters are required - simulate the behavior
-        # All these patterns would work in cluster mode:
         result = client.execute_command('TS.CARD', 'FILTER', 'type=cpu')
         assert result == 1
 
