@@ -562,6 +562,12 @@ impl TimeSeriesIndex {
         inner.count()
     }
 
+    /// Terms in the label index: one per `label=value` pair, including pairs whose only ids are
+    /// stale and not yet swept. The count `memory_usage` walks to, read in O(1).
+    pub fn term_count(&self) -> usize {
+        read_lock(&self.inner).label_index.len()
+    }
+
     /// Distinct `name=value` keys in the label index, including keys whose only ids are stale
     /// and not yet swept.
     #[cfg(test)]

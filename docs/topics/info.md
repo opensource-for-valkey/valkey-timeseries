@@ -1,0 +1,92 @@
+# INFO sections
+
+The module adds its own sections to the server's `INFO` reply. Read them to monitor the module
+from a dashboard or a Prometheus exporter: they need no `debug-mode` and no permission beyond
+`INFO` itself.
+
+Module sections appear only for `INFO modules`, `INFO everything`, or `INFO <section>`; a bare
+`INFO` and `INFO all` leave them out. The server prefixes each section and each field with the
+module name, `ts_`.
+
+Every figure is the connected node's own. In a cluster, read every primary (or every node) and
+combine the figures as the field's scope allows: sizes and series counts add up across shards,
+but term counts and database counts do not (a term or a database present on two shards would
+count twice).
+
+| Section | What it reports | Scope |
+|---------|-----------------|-------|
+| [`ts_index`](#ts_index) | The label index: its heap footprint, and series and term counts | Node; all databases summed, plus one line per database |
+| [`ts_compaction`](#ts_compaction) | Compaction rule failures, rebuilds and skipped policy rules | Node, all databases |
+| `ts_rdb` | Loads and saves of the RDB aux field carrying the index | Node |
+| `ts_blocked_read` | Blocking reads (`TS.READ ... BLOCK`) | Node, all databases |
+| `ts_string_interning` | The label string pool | Node, process-wide |
+| `ts_task` | Maintenance tasks: retention trim, tombstone sweep, index optimizer | Node, all databases |
+| `ts_asm` | Atomic slot migration (Valkey 9.0+) | Node |
+| `ts_index_reconciliation` | The check of a preloaded index against the keys that loaded | Node, all databases |
+| `ts_fanout` | Cluster fan-out: operations, peer requests, bytes on the cluster bus | Node |
+| `ts_chunk` | Stored chunks that could not be read back | Node, all databases |
+
+All sections but `ts_index` and `ts_compaction` mirror a [`TS._DEBUG METRICS`](../commands/ts._debug.md#metrics)
+section of the same name: the same counters and gauges, each prefixed `ts_`, with their units and
+descriptions documented there. They leave out the duration histograms, which `INFO` has no
+shape for, and they ignore `METRICS RESET`: counters only ever increase from module start.
+
+Counters end in `_total`. Every field ending in `_bytes` is followed by a `_bytes_human` field
+rendering it as the server renders `used_memory_human` (`1.21M`); it is for people, and a
+scraper should skip it.
+
+## ts_index
+
+The label index maps labels to series. It is module state, not part of any key, so neither
+`MEMORY USAGE` nor `TS.INFO` sees it.
+
+Reading this section walks every database's term dictionary with the GIL held: the node runs no
+other command until the walk finishes, and the time it takes grows with the number of terms. Poll
+it sparingly on a large index. The per-database lines are the exception: each is O(1).
+
+| Field | Kind | Unit | Description |
+|-------|------|------|-------------|
+| `ts_index_bytes` | gauge | bytes | The sum of the four parts below |
+| `ts_index_terms_bytes` | gauge | bytes | The term dictionary's keys, without the radix tree's node overhead |
+| `ts_index_postings_bytes` | gauge | bytes | The posting bitmaps, estimated from each bitmap's shape |
+| `ts_index_id_to_key_bytes` | gauge | bytes | The series id to key map, without the tree's node overhead |
+| `ts_index_bookkeeping_bytes` | gauge | bytes | The all-series bitmap and the stale and hidden id sets |
+| `ts_index_roaring_bytes` | gauge | bytes | CRoaring's whole heap, counted by its allocator: exact, process-wide, and including bitmaps queries hold while they run. Not one of the parts |
+| `ts_index_terms` | gauge | terms | `label=value` pairs in the dictionary, summed over databases |
+| `ts_index_series` | gauge | series | Series in the index, summed over databases, including series a slot import has not published yet |
+| `ts_index_databases` | gauge | databases | Databases holding an index |
+| `ts_index_db<N>` | gauges | | One line per database holding an index: `series=<n>,terms=<n>` |
+
+The byte figures are a floor: the two trees report their entries' bytes but not their nodes.
+
+Each `ts_index_db<N>` line has the shape of the server's `# Keyspace` lines:
+
+```
+ts_index_db0:series=121197,terms=6728
+ts_index_db1:series=250,terms=31
+```
+
+`series` counts the series a read of that database sees, so it leaves out series hidden by a slot
+import in flight; it matches a bare `TS.CARD` on that database. `terms` counts that database's
+`label=value` pairs. A database is listed while the module holds an index for it; the module
+drops an empty index within five minutes.
+
+Across a cluster, `series` adds up exactly over the primaries: each series lives on one shard.
+`terms` does not: a label such as `env=prod` stored on three shards counts three times. For the
+distinct terms of a database across the cluster, use `TS.LABELSTATS`.
+
+`TS._DEBUG INDEXMEMORY` reports the same figures for one database, or every database, on demand.
+
+## ts_compaction
+
+| Field | Kind | Description |
+|-------|------|-------------|
+| `ts_compaction_failures_total` | counter | Rule applications that returned an error; the destination may be missing a bucket its source should have produced |
+| `ts_compaction_state_rebuilds_total` | counter | Open buckets of `dirty` rules rebuilt from their source |
+| `ts_compaction_policy_skipped_total` | counter | `ts-compaction-policy` destinations not created because, in cluster mode, they would hash to another slot than their source |
+
+## Crash reports
+
+When the server crashes, its crash report carries the module's sections too, except
+`ts_index`: its walk takes locks the crashing thread may hold, so the report leaves it out rather
+than risk hanging.

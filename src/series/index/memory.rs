@@ -288,6 +288,33 @@ pub fn index_memory_by_db() -> Vec<(i32, IndexMemory)> {
         .collect()
 }
 
+/// One database's index sizes, each read in O(1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexCounts {
+    pub db: i32,
+    /// Series a read may see ([`TimeSeriesIndex::count`]): hidden ones, a slot import's still in
+    /// flight, are left out.
+    pub series: usize,
+    /// Terms in the dictionary ([`TimeSeriesIndex::term_count`]).
+    pub terms: usize,
+}
+
+/// [`IndexCounts`] for every database holding an index, by database number. Takes each
+/// database's postings read lock once, briefly; walks nothing.
+pub fn index_counts_by_db() -> Vec<IndexCounts> {
+    let mut counts: Vec<_> = TIMESERIES_INDEX
+        .pin()
+        .iter()
+        .map(|(&db, index)| IndexCounts {
+            db,
+            series: index.count(),
+            terms: index.term_count(),
+        })
+        .collect();
+    counts.sort_unstable_by_key(|counts| counts.db);
+    counts
+}
+
 /// The footprint of every database's index, summed.
 pub fn index_memory_usage() -> IndexMemory {
     let mut total = IndexMemory::default();
