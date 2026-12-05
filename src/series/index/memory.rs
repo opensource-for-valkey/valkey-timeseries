@@ -297,8 +297,19 @@ static MEASURED: Mutex<MeasuredMemory> = Mutex::new(MeasuredMemory {
 fn measure(db: i32, index: &TimeSeriesIndex) -> IndexMemory {
     let generation = index.generation();
     let memory = index.memory_usage();
-    lock(&MEASURED).by_db.insert(db, (generation, memory));
+    record(db, generation, memory);
     memory
+}
+
+/// Records a walk of `db`'s index begun at `generation`, unless the database has moved on to
+/// other contents since (a flush or `SWAPDB` during the walk): a walk of those may already have
+/// recorded, and this late one would replace it with figures `INFO` no longer reports. Checked
+/// under the lock, so it cannot land between another walk's check and its insert.
+fn record(db: i32, generation: u64, memory: IndexMemory) {
+    let mut measured = lock(&MEASURED);
+    if still_measures(db, generation) {
+        measured.by_db.insert(db, (generation, memory));
+    }
 }
 
 fn now_seconds() -> u64 {
@@ -527,6 +538,8 @@ mod tests {
     }
 
     #[test]
+    // The task tests clear the whole index map.
+    #[serial_test::serial]
     fn a_measurement_counts_only_while_its_index_stands() {
         use crate::series::index::{clear_timeseries_index, get_db_index};
         // Database numbers no other test touches: the index map is process-global.
@@ -556,6 +569,37 @@ mod tests {
         };
         clear_timeseries_index(DB);
         assert!(!still_measures(DB, generation));
+        clear_timeseries_index(OTHER);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_walk_that_outlives_its_index_does_not_replace_a_newer_measurement() {
+        use crate::series::index::{clear_timeseries_index, get_db_index};
+        const DB: i32 = 0x1d_e7;
+        const OTHER: i32 = 0x1d_e8;
+        let index_one = |db| {
+            let mut series = TimeSeries::new();
+            series.id = 1;
+            series.labels = MetricName::new(&[Label::new("env", "prod")]);
+            get_db_index(db).index_timeseries(&series, b"k");
+        };
+        index_one(DB);
+        index_one(OTHER);
+
+        // A background walk begins on the index as it stands.
+        let late = get_db_index(DB).generation();
+        // A SWAPDB lands mid-walk, and an on-demand walk of the new contents records first.
+        get_db_index(DB).swap(&get_db_index(OTHER));
+        let newer = db_index_memory_usage(DB);
+        assert!(newer.series_count > 0);
+        // The late walk finishes: it must not replace the newer measurement.
+        record(DB, late, IndexMemory::default());
+        let (generation, memory) = lock(&MEASURED).by_db.get(&DB).copied().unwrap();
+        assert_eq!(memory, newer);
+        assert!(still_measures(DB, generation));
+
+        clear_timeseries_index(DB);
         clear_timeseries_index(OTHER);
     }
 
