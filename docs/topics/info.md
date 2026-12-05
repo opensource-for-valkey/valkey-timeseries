@@ -48,11 +48,12 @@ reads its counts in O(1). Polling it costs the same on a large index as on a sma
 
 The byte figures are therefore usually up to 30 seconds old, and
 `ts_index_memory_measured_timestamp_seconds` says when the last measurement of every database
-finished. A measurement that runs longer than 30 seconds, on a very large index, skips the next
-one rather than queuing it, so the figures can be older: compare the timestamp with the time to
-see how old they are. A database flushed or swapped (`SWAPDB`) since its last measurement counts no bytes until
-it is measured again, and so does one created since. `TS._DEBUG INDEXMEMORY` measures on demand
-and updates the figures `INFO` reports.
+finished: each database's figures come from that pass or a later one. A measurement that runs
+longer than 30 seconds, on a very large index, skips the next one rather than queuing it, so the
+figures can be older; the timestamp shows by how much. One database's figures can be newer than
+the timestamp: `TS._DEBUG INDEXMEMORY` for a single database refreshes them without moving it,
+and `TS._DEBUG INDEXMEMORY ALLDBS` moves it too. A database flushed or swapped (`SWAPDB`) since its
+last measurement counts no bytes until it is measured again, and so does one created since.
 
 | Field | Kind | Unit | Description |
 |-------|------|------|-------------|
