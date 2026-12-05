@@ -14,9 +14,10 @@ use crate::labels::SeriesLabel;
 #[cfg(test)]
 use crate::labels::filters::LabelFilter;
 use crate::labels::filters::SeriesSelector;
-use crate::series::index::IndexKey;
+use crate::series::index::{EMPTY_INDEX, IndexKey};
 use crate::series::{SeriesRef, TimeSeries};
 use std::ops::{Bound, Deref, DerefMut};
+use std::sync::LazyLock;
 use std::time::Duration;
 use valkey_module::{AclPermissions, Context, ValkeyError, ValkeyResult, ValkeyString};
 
@@ -129,6 +130,9 @@ impl TimeSeriesIndex {
     /// shell to hold. A scan still reading the shell sees the generation change, as after a
     /// swap.
     pub(super) fn take_postings(&self) -> Postings {
+        if self.refuses_writes() {
+            return Postings::default();
+        }
         let mut inner = write_lock(&self.inner);
         let postings = std::mem::take(&mut *inner);
         self.generation.store(next_generation(), Ordering::SeqCst);
@@ -141,7 +145,7 @@ impl TimeSeriesIndex {
         // Swapping an index with itself is a no-op; proceeding would deadlock on the
         // second write_lock (SWAPDB of a db with itself is rejected by the server, but
         // don't rely on that here).
-        if std::ptr::eq(self, other) {
+        if std::ptr::eq(self, other) || self.refuses_writes() || other.refuses_writes() {
             return;
         }
         // Acquire the two write locks in address order so concurrent swaps of the same
@@ -162,8 +166,26 @@ impl TimeSeriesIndex {
         second.generation.store(next_generation(), Ordering::SeqCst);
     }
 
+    /// Whether this is the [shared empty index](EMPTY_INDEX) reads of a database without an
+    /// index see. Checked without creating it.
+    pub(crate) fn is_shared_empty(&self) -> bool {
+        LazyLock::get(&EMPTY_INDEX).is_some_and(|empty| std::ptr::eq(self, empty))
+    }
+
+    /// Refuses a change to the series this index holds if it is the shared empty index: every
+    /// database without an index would see it. Only a writer that took its index from a read
+    /// guard gets here, which is a bug, so a debug build panics.
+    fn refuses_writes(&self) -> bool {
+        let refused = self.is_shared_empty();
+        debug_assert!(!refused, "a write reached the shared empty index");
+        refused
+    }
+
     pub fn index_timeseries(&self, ts: &TimeSeries, key: &[u8]) {
         debug_assert!(ts.id != 0);
+        if self.refuses_writes() {
+            return;
+        }
         let mut inner = write_lock(&self.inner);
         inner.index_timeseries(ts, key);
     }
@@ -171,18 +193,27 @@ impl TimeSeriesIndex {
     /// Move `series` from `old_key` to `new_key` (RENAME). The `unlink` callback has usually
     /// retired `old_key` already, in which case only the insert is left to do.
     pub fn reindex_timeseries(&self, series: &TimeSeries, old_key: &[u8], new_key: &[u8]) {
+        if self.refuses_writes() {
+            return;
+        }
         let mut inner = write_lock(&self.inner);
         inner.remove_timeseries_for_key(series, old_key);
         inner.index_timeseries(series, new_key);
     }
 
     pub fn remove_timeseries(&self, series: &TimeSeries) {
+        if self.refuses_writes() {
+            return;
+        }
         let mut inner = write_lock(&self.inner);
         inner.remove_timeseries(series);
     }
 
     /// See [`Postings::remove_timeseries_for_key`].
     pub fn remove_timeseries_for_key(&self, series: &TimeSeries, key: &[u8]) -> bool {
+        if self.refuses_writes() {
+            return false;
+        }
         let mut inner = write_lock(&self.inner);
         inner.remove_timeseries_for_key(series, key)
     }
@@ -198,7 +229,13 @@ impl TimeSeriesIndex {
         PostingsReadGuard::new(guard)
     }
 
+    /// Panics on the shared empty index, in every build: a guard can't be refused, and a write
+    /// through it would show up in every database without an index.
     pub fn get_postings_mut(&'_ self) -> PostingsWriteGuard<'_> {
+        assert!(
+            !self.is_shared_empty(),
+            "a write reached the shared empty index"
+        );
         let guard = write_lock(&self.inner);
         PostingsWriteGuard::new(guard)
     }
@@ -551,18 +588,28 @@ impl TimeSeriesIndex {
     where
         F: FnOnce(&mut Postings, &mut STATE) -> R,
     {
+        // See `get_postings_mut`.
+        assert!(
+            !self.is_shared_empty(),
+            "a write reached the shared empty index"
+        );
         let mut inner = write_lock(&self.inner);
         f(&mut inner, state)
     }
 
+    /// Stale marking is a repair, and the shared empty index has nothing to repair: a read
+    /// whose database lost its index mid-read (a flush, the unused-index trim) ends up here.
     pub fn mark_id_as_stale(&self, id: SeriesRef) {
+        if self.is_shared_empty() {
+            return;
+        }
         let mut inner = write_lock(&self.inner);
         inner.mark_id_as_stale(id);
     }
 
     /// Marks `ids` stale and returns how many of them were indexed until now.
     pub fn mark_ids_as_stale(&self, ids: &[SeriesRef]) -> usize {
-        if ids.is_empty() {
+        if ids.is_empty() || self.is_shared_empty() {
             return 0;
         }
         let mut inner = write_lock(&self.inner);

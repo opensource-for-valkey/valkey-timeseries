@@ -27,8 +27,8 @@ use crate::series::index::ResumePoint;
 use crate::series::index::{
     DefaultLabelQuerier, LabelQuerier, LabelQueryResult, SEARCH_RESULT_DEFAULT_LIMIT,
     SEARCH_RESULT_LIMIT_MAX, SearchHints, SearchResultOrdering, SelectHints, SeriesCursor, SortBy,
-    check_label_query_permissions, get_db_index, label_search_exceeds_inline_budget,
-    label_search_selection, normalize_limit, plan_if_cheap,
+    check_label_query_permissions, label_search_exceeds_inline_budget, label_search_selection,
+    normalize_limit, plan_if_cheap, read_db_index,
 };
 use crate::series::request_types::MatchFilterOptions;
 use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
@@ -710,7 +710,7 @@ fn should_run_in_background(
         0
     };
     let entries_budget = inline_entries_budget(label_name.is_none(), search_terms);
-    let index = get_db_index(get_current_db(ctx));
+    let index = read_db_index(get_current_db(ctx));
     label_search_exceeds_inline_budget(
         &index,
         label_name,
@@ -738,7 +738,7 @@ mod tests {
     fn a_date_range_alone_is_planned_over_every_series() {
         use crate::labels::{Label, MetricName};
         use crate::parser::series_selector::parse_series_selector;
-        use crate::series::index::clear_timeseries_index;
+        use crate::series::index::{clear_timeseries_index, get_db_index};
         use crate::series::request_types::MetaDateRangeFilter;
         use crate::series::{DateRange, TimeSeries};
 

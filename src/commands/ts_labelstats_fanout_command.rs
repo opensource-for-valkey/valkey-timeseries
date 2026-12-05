@@ -9,7 +9,7 @@ use crate::common::replies::ReplyContext;
 use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
-use crate::series::index::{LabelCensus, PostingsStats, StatsBuilder, get_db_index};
+use crate::series::index::{LabelCensus, PostingsStats, StatsBuilder, read_db_index};
 use ahash::AHashMap;
 use std::default::Default;
 use valkey_module::{Context, Status, ValkeyResult};
@@ -72,7 +72,7 @@ impl FanoutClientCommand for LabelStatsFanoutCommand {
         // global one (a value second everywhere can win overall), so the coordinator ranks after
         // summing. That makes the reply linear in the shard's distinct label-value pairs; a
         // high-cardinality label (a per-series `host` or `uid`) costs about one value per series.
-        let census = get_db_index(ctx.db()).label_census_by_selectors(&matchers)?;
+        let census = read_db_index(ctx.db()).label_census_by_selectors(&matchers)?;
         Ok(census.into())
     }
 

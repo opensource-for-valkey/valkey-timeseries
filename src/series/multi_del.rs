@@ -5,7 +5,7 @@ use crate::common::threads::{ParMutRayon, request_par_threads};
 use crate::config::num_threads;
 use crate::error::TsdbResult;
 use crate::labels::filters::SeriesSelector;
-use crate::series::index::{PostingsBitmap, get_timeseries_index, with_timeseries_postings};
+use crate::series::index::{PostingsBitmap, read_timeseries_index, with_timeseries_postings};
 use crate::series::{
     SeriesGuardMut, SeriesRef, TimeSeries, TimestampRange, batch_feeds_itself, is_key_in_use,
     resync_rules_after_removal, try_get_timeseries_mut,
@@ -15,7 +15,7 @@ use blart::AsBytes;
 use croaring::bitmap64::Bitmap64Iterator;
 use orx_parallel::Par;
 use smallvec::SmallVec;
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 use valkey_module::{AclPermissions, Context, ValkeyError, ValkeyResult, ValkeyString};
 
 /// Apply `TS.MDEL` on this node and propagate its *effects* to this node's replicas and AOF.
@@ -67,7 +67,7 @@ fn delete_key(ctx: &Context, key: &ValkeyString) -> ValkeyResult<usize> {
 
 fn handle_delete_keys(ctx: &Context, filters: &[SeriesSelector]) -> ValkeyResult<usize> {
     // get keys from ids
-    let index = get_timeseries_index(ctx);
+    let index = read_timeseries_index(ctx);
     let keys = index.keys_for_selectors(ctx, filters, Some(AclPermissions::DELETE))?;
     let mut total_deleted = 0;
     for key in keys {
@@ -217,7 +217,7 @@ fn fetch_series_batch<'a>(
     // of re-resolving the ACL user by name on every `acl_check_key_permission` call below.
     let access = KeyAccess::new(ctx, AclPermissions::DELETE);
 
-    let index = get_timeseries_index(ctx);
+    let index = read_timeseries_index(ctx);
 
     let mut stale_ids: SmallVec<[SeriesRef; 8]> = SmallVec::new();
     let mut result: Vec<SeriesGuardMut<'a>> = Vec::with_capacity(batch_size);
@@ -279,13 +279,9 @@ fn fetch_series_batch<'a>(
         }
     }
 
-    if !stale_ids.is_empty() {
-        let mut postings_guard = index.get_postings_mut();
-        let postings = postings_guard.deref_mut();
-        for id in stale_ids {
-            postings.mark_id_as_stale(id);
-        }
-    }
+    // `index` came from a read, so it may be the shared empty index; `mark_ids_as_stale`
+    // leaves that one alone.
+    index.mark_ids_as_stale(&stale_ids);
 
     (result, keys)
 }

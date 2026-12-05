@@ -17,7 +17,7 @@
 use super::postings::Postings;
 use super::{
     DEFAULT_SERIES_BATCH_SIZE, IndexKey, PostingsBitmap, SeriesCursor, SeriesSelection,
-    TimeSeriesIndex, for_each_planned_series, get_db_index, read_planned,
+    TimeSeriesIndex, for_each_planned_series, read_db_index, read_planned,
 };
 use crate::common::acl::check_metadata_permissions;
 use crate::common::constants::METRIC_NAME_LABEL;
@@ -1492,7 +1492,7 @@ fn collect_label_names<S: GilSource + ?Sized>(
 ) -> TsdbResult<LabelQueryResult> {
     if can_use_unscoped_scan(select_hints.as_ref()) {
         // The index alone answers this: no series is opened, so no module lock is taken.
-        let index = get_db_index(src.db());
+        let index = read_db_index(src.db());
         return Ok(collect_unscoped_label_names(&index, hints)?);
     }
 
@@ -1564,7 +1564,7 @@ fn collect_label_values<S: GilSource + ?Sized>(
     if can_use_unscoped_scan(select_hints.as_ref()) {
         // The index alone answers this: no series is opened, so no module lock is taken. No
         // postings lock either: the scan takes it a hold at a time.
-        let index = get_db_index(src.db());
+        let index = read_db_index(src.db());
         return Ok(collect_unscoped_label_values(
             &index,
             label_name,

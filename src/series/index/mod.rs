@@ -46,14 +46,20 @@ pub use label_querier::*;
 /// Map from db to TimeseriesIndex
 pub type TimeSeriesIndexMap = HashMap<i32, TimeSeriesIndex, BuildNoHashHasher<i32>>;
 
+/// A database's index, looked up again on every dereference.
+///
+/// A guard from [`get_db_index`] creates the index if the database has none. One from
+/// [`read_db_index`] does not: it dereferences to the [shared empty index](EMPTY_INDEX) instead,
+/// so a read of a database that holds no series leaves no index behind.
 pub struct TimeSeriesIndexGuard<'a> {
     guard: LocalGuard<'a>,
     pub db: i32,
+    create: bool,
 }
 
 impl<'a> TimeSeriesIndexGuard<'a> {
-    fn new(guard: LocalGuard<'a>, db: i32) -> Self {
-        Self { guard, db }
+    fn new(guard: LocalGuard<'a>, db: i32, create: bool) -> Self {
+        Self { guard, db, create }
     }
 }
 
@@ -61,21 +67,52 @@ impl Deref for TimeSeriesIndexGuard<'_> {
     type Target = TimeSeriesIndex;
 
     fn deref(&self) -> &Self::Target {
-        get_timeseries_index_for_db(self.db, &self.guard)
+        if self.create {
+            get_timeseries_index_for_db(self.db, &self.guard)
+        } else {
+            TIMESERIES_INDEX
+                .get(&self.db, &self.guard)
+                .unwrap_or_else(|| &*EMPTY_INDEX)
+        }
     }
 }
 
 pub(crate) static TIMESERIES_INDEX: LazyLock<TimeSeriesIndexMap> =
     LazyLock::new(TimeSeriesIndexMap::default);
 
+/// What a read of a database without an index sees: an index holding nothing, shared by every
+/// such database so a read allocates nothing and its generation stays put.
+///
+/// It is never written: a series indexed here would show up in every database without an index.
+/// Writers take their index from [`get_db_index`], which creates the database's own. A read that
+/// repairs the index as it goes (marking ids stale) only ever finds ids in a real index; if the
+/// database's index is dropped mid-read, the repair has nothing left to repair, and is skipped
+/// (see [`TimeSeriesIndex::is_shared_empty`]).
+pub(crate) static EMPTY_INDEX: LazyLock<TimeSeriesIndex> = LazyLock::new(TimeSeriesIndex::new);
+
+/// `db`'s index, created if it has none. For paths that add, change or remove series.
 pub fn get_db_index(db: i32) -> TimeSeriesIndexGuard<'static> {
     let guard = TIMESERIES_INDEX.guard();
-    TimeSeriesIndexGuard::new(guard, db)
+    TimeSeriesIndexGuard::new(guard, db, true)
 }
 
+/// `db`'s index for reading: the [shared empty index](EMPTY_INDEX) if it has none, which a read
+/// therefore never creates.
+pub fn read_db_index(db: i32) -> TimeSeriesIndexGuard<'static> {
+    let guard = TIMESERIES_INDEX.guard();
+    TimeSeriesIndexGuard::new(guard, db, false)
+}
+
+/// The selected database's index, created if it has none. See [`get_db_index`].
 pub fn get_timeseries_index(ctx: &'_ Context) -> TimeSeriesIndexGuard<'_> {
     let db = get_current_db(ctx);
     get_db_index(db)
+}
+
+/// The selected database's index for reading. See [`read_db_index`].
+pub fn read_timeseries_index(ctx: &'_ Context) -> TimeSeriesIndexGuard<'_> {
+    let db = get_current_db(ctx);
+    read_db_index(db)
 }
 
 #[inline]
@@ -87,7 +124,7 @@ pub fn with_db_index<F, R>(db: i32, f: F) -> R
 where
     F: FnOnce(&TimeSeriesIndex) -> R,
 {
-    let guard = get_db_index(db);
+    let guard = read_db_index(db);
     let res = f(&guard);
     drop(guard);
     res
@@ -106,12 +143,9 @@ where
     F: FnOnce(&Postings) -> R,
 {
     let db = get_current_db(ctx);
-    let guard = TIMESERIES_INDEX.guard();
-    let index = get_timeseries_index_for_db(db, &guard);
+    let index = read_db_index(db);
     let mut state = ();
-    let res = index.with_postings(&mut state, |postings, _| f(postings));
-    drop(guard);
-    res
+    index.with_postings(&mut state, |postings, _| f(postings))
 }
 
 pub fn with_matched_series<F, STATE>(
@@ -162,7 +196,7 @@ pub fn get_series_by_id(
 
 pub fn get_series_key_by_id(ctx: &Context, id: SeriesRef) -> Option<ValkeyString> {
     let db = get_current_db(ctx);
-    let index_guard = get_db_index(db);
+    let index_guard = read_db_index(db);
     let mut state = 0;
     index_guard.with_postings(&mut state, |posting, _| {
         let key = posting.get_key_by_id(id)?;

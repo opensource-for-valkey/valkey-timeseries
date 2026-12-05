@@ -1062,4 +1062,84 @@ mod tests {
         small.index_timeseries(&series(1, &[Label::new("job", "web")]), b"k1");
         assert!(!frees_off_the_main_thread(&[small]));
     }
+
+    #[test]
+    // The task tests clear the whole index map.
+    #[serial_test::serial]
+    fn a_read_of_a_db_without_an_index_creates_none() {
+        use crate::series::index::{
+            EMPTY_INDEX, TIMESERIES_INDEX, clear_timeseries_index, get_db_index, read_db_index,
+        };
+        // Database numbers no other test touches: the index map is process-global.
+        const DB: i32 = 0x2e_01;
+
+        let read = read_db_index(DB);
+        assert_eq!(read.count(), 0);
+        assert!(read.is_shared_empty());
+        assert!(read.get_label_names().is_empty());
+        // Stale marking is a repair; on the shared empty index there is nothing to repair.
+        assert_eq!(read.mark_ids_as_stale(&[1, 2]), 0);
+        read.mark_id_as_stale(3);
+        assert!(TIMESERIES_INDEX.pin().get(&DB).is_none());
+        assert_eq!(EMPTY_INDEX.count(), 0);
+
+        // Once the database has an index, the same guard reads it.
+        let series = create_series_from_metric_name(r#"latency{region="us-east-1"}"#);
+        get_db_index(DB).index_timeseries(&series, b"a");
+        assert_eq!(read.count(), 1);
+        assert!(!read.is_shared_empty());
+        drop(read);
+        clear_timeseries_index(DB);
+    }
+
+    #[test]
+    #[should_panic(expected = "shared empty index")]
+    fn mutable_postings_of_a_read_guard_panic_in_every_build() {
+        use crate::series::index::read_db_index;
+        const DB: i32 = 0x2e_05;
+        drop(read_db_index(DB).get_postings_mut());
+    }
+
+    #[test]
+    #[should_panic(expected = "shared empty index")]
+    fn a_postings_closure_on_a_read_guard_panics_in_every_build() {
+        use crate::series::index::read_db_index;
+        const DB: i32 = 0x2e_06;
+        read_db_index(DB).with_postings_mut(&mut (), |_, _| ());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "shared empty index")]
+    fn a_write_through_a_read_guard_panics_in_debug_builds() {
+        use crate::series::index::read_db_index;
+        const DB: i32 = 0x2e_02;
+        let series = create_series_from_metric_name(r#"latency{region="us-west-1"}"#);
+        read_db_index(DB).index_timeseries(&series, b"a");
+    }
+
+    #[test]
+    // The task tests clear the whole index map.
+    #[serial_test::serial]
+    fn a_plan_of_an_unindexed_db_survives_the_db_gaining_an_index() {
+        use crate::series::index::{
+            SeriesCursor, SeriesSelection, clear_timeseries_index, ensure_generation, get_db_index,
+        };
+        const DB: i32 = 0x2e_03;
+        const SWAPPED: i32 = 0x2e_04;
+
+        let plan = SeriesCursor::plan(DB, SeriesSelection::All, None).unwrap();
+        let generation = plan.generation();
+        let series = create_series_from_metric_name(r#"latency{region="eu-west-1"}"#);
+        get_db_index(DB).index_timeseries(&series, b"a");
+        // The plan holds no ids, so the index created since cannot mix into it.
+        assert!(ensure_generation(DB, generation).is_ok());
+
+        // A plan of a real index still fails once a swap moves another db's postings in.
+        let generation = get_db_index(DB).generation();
+        get_db_index(DB).swap(&get_db_index(SWAPPED));
+        assert!(ensure_generation(DB, generation).is_err());
+        clear_timeseries_index(DB);
+        clear_timeseries_index(SWAPPED);
+    }
 }

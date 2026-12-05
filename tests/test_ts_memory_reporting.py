@@ -346,3 +346,33 @@ class TestMemoryReporting(ValkeyTimeSeriesTestCaseBase):
         totals = self._info_ints(client)
         assert totals["ts_index_series"] == 100
         assert totals["ts_index_databases"] >= 2
+
+    def test_reads_of_an_unused_database_create_no_index(self):
+        """A read of a database with no series leaves no index behind: `ts_index_databases`
+        counts only databases that hold, or held, series."""
+        client = self.server.get_new_client()
+        client.execute_command("TS.CREATE", "mem:reads:db0", "LABELS", "env", "prod")
+        before = self._info_ints(client)["ts_index_databases"]
+
+        client.execute_command("SELECT", 1)
+        assert client.execute_command("TS.CARD") == 0
+        assert client.execute_command("TS.CARD", "FILTER", "env=prod") == 0
+        assert client.execute_command("TS.QUERYINDEX", "env=prod") == []
+        assert client.execute_command("TS.MGET", "FILTER", "env=prod") == []
+        assert client.execute_command("TS.MRANGE", "-", "+", "FILTER", "env=prod") == []
+        client.execute_command("TS.LABELSTATS")
+        client.execute_command("TS.LABELNAMES")
+        client.execute_command("CONFIG", "SET", "ts.debug-mode", "yes")
+        try:
+            flat = client.execute_command("TS._DEBUG", "INDEXMEMORY")
+            memory = {flat[i].decode(): flat[i + 1] for i in range(0, len(flat), 2)}
+        finally:
+            client.execute_command("CONFIG", "SET", "ts.debug-mode", "no")
+        assert (memory["series"], memory["databases"], memory["totalBytes"]) == (0, 0, 0)
+
+        assert self._info_ints(client)["ts_index_databases"] == before
+
+        # A write still creates the database's index.
+        client.execute_command("TS.CREATE", "mem:reads:db1", "LABELS", "env", "prod")
+        assert self._info_ints(client)["ts_index_databases"] == before + 1
+        assert client.execute_command("TS.CARD", "FILTER", "env=prod") == 1
