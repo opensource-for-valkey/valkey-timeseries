@@ -7,7 +7,7 @@
 //! without running a predicate over label values. Filters sharing a label are first folded into
 //! one read of its values; see [`super::label_groups`].
 
-use super::label_groups::{Planned, Step, plan, value_source};
+use super::label_groups::{Planned, Step, member_tests, plan, value_source};
 use super::terms::{Terms, ValueSource, union_cow};
 use super::{EMPTY_BITMAP, Postings, PostingsBitmap};
 use crate::labels::filters::{FilterList, LabelFilter, PredicateMatch, SeriesSelector};
@@ -60,9 +60,12 @@ impl<'a> Terms<'a> {
                 // Every series whose value passes every member.
                 Step::Group(members) if !matches_empty => {
                     let source = value_source(&members);
-                    let it = self.postings_for_values_where(&members[0].label, &source, |value| {
-                        members.iter().all(|m| m.matches(value))
-                    });
+                    let tests = member_tests(&members, source.implied);
+                    let it = self.postings_for_values_where(
+                        &members[0].label,
+                        &source.values,
+                        |value| tests.iter().all(|t| t.passes(value)),
+                    );
                     if it.is_empty() {
                         return Ok(Cow::Borrowed(&*EMPTY_BITMAP));
                     }
@@ -71,10 +74,11 @@ impl<'a> Terms<'a> {
                 }
                 // Every series carrying the label with a value some member rejects.
                 Step::Group(members) => {
+                    let tests = member_tests(&members, None);
                     not_its.push(self.postings_for_values_where(
                         &members[0].label,
                         &ValueSource::All,
-                        |value| members.iter().any(|m| !m.matches(value)),
+                        |value| tests.iter().any(|t| !t.passes(value)),
                     ));
                     continue;
                 }
@@ -795,6 +799,8 @@ mod tests {
             create(MatchOp::RegexNotEqual, ".*"),
             create(MatchOp::StartsWith, "api"),
             list(MatchOp::StartsWith, &["web", "api-1", "api"]),
+            list(MatchOp::StartsWith, &["db", "api-1", "web-2-", "api-1"]),
+            list(MatchOp::Equal, &["api-1", "db", "absent"]),
             create(MatchOp::NotStartsWith, "web"),
             create(MatchOp::Contains, "-1"),
             create(MatchOp::NotContains, "canary"),
@@ -826,6 +832,72 @@ mod tests {
                     check(&[pool[i].clone(), pool[j].clone(), pool[k].clone()]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn long_lists_in_a_group_select_what_each_series_passes() {
+        // 10,000 names in an equality and in a prefix list, each grouped with an exclusion: the
+        // source member is not retested per value and covered prefixes are dropped in one pass.
+        let mut postings = Postings::default();
+        for id in 0..200u64 {
+            postings.all_postings.add(id);
+            postings.add_posting_for_label_value(id, "host", &format!("h{:05}", id * 7));
+        }
+        let names: Vec<String> = (0..10_000).map(|i| format!("h{i:05}")).collect();
+        let excluded = "h00070";
+
+        let equal = LabelFilter::create_with_value(
+            MatchOp::Equal,
+            "host",
+            PredicateValue::from(names.clone()),
+        )
+        .unwrap();
+        let mut prefixes: Vec<String> = names.iter().rev().map(|n| n[..5].to_string()).collect();
+        prefixes.push("h0".to_string());
+        let starts_with = LabelFilter::create_with_value(
+            MatchOp::StartsWith,
+            "host",
+            PredicateValue::from(prefixes),
+        )
+        .unwrap();
+        let not_excluded = LabelFilter::create(MatchOp::NotEqual, "host", excluded).unwrap();
+        // Long lists that do not supply the values: tested through a set or sorted prefixes.
+        let odd: Vec<String> = names.iter().skip(1).step_by(2).cloned().collect();
+        let not_odd =
+            LabelFilter::create_with_value(MatchOp::NotEqual, "host", PredicateValue::from(odd))
+                .unwrap();
+        let high: Vec<String> = (5..10).map(|d| format!("h0{d}")).collect();
+        let high: Vec<String> = high.iter().cycle().take(40).cloned().collect();
+        let not_high = LabelFilter::create_with_value(
+            MatchOp::NotStartsWith,
+            "host",
+            PredicateValue::from(high),
+        )
+        .unwrap();
+
+        let want: Vec<u64> = (0..200u64)
+            .filter(|id| id * 7 < 10_000 && id * 7 != 70)
+            .collect();
+        let want_even_low: Vec<u64> = want
+            .iter()
+            .copied()
+            .filter(|id| (id * 7) % 2 == 0 && id * 7 < 5_000)
+            .collect();
+        for source in [equal, starts_with] {
+            let got = postings
+                .postings_for_label_filters(&[source.clone(), not_excluded.clone()])
+                .unwrap();
+            assert_eq!(got.iter().collect::<Vec<_>>(), want);
+            let got = postings
+                .postings_for_label_filters(&[
+                    not_odd.clone(),
+                    source,
+                    not_high.clone(),
+                    not_excluded.clone(),
+                ])
+                .unwrap();
+            assert_eq!(got.iter().collect::<Vec<_>>(), want_even_low);
         }
     }
 }

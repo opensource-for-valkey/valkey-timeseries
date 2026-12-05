@@ -20,9 +20,10 @@
 //!   range walks, which are cheaper than a full walk.
 
 use super::predicate::inverse_walks_all_values;
-use super::terms::ValueSource;
+use super::terms::{ValueSource, minimal_prefixes};
 use crate::labels::filters::{LabelFilter, PredicateMatch, PredicateValue};
 use smallvec::{SmallVec, smallvec};
+use std::collections::HashSet;
 
 /// One unit of the planner's work.
 pub(super) enum Step<'f> {
@@ -42,65 +43,69 @@ pub(super) struct Planned<'f> {
 
 /// The steps for `filters`, unordered. One step per filter unless two filters share a label.
 pub(super) fn plan(filters: &[LabelFilter]) -> SmallVec<[Planned<'_>; 4]> {
-    if !shares_a_label(filters) {
-        return filters
-            .iter()
-            .map(|filter| Planned {
-                step: Step::Filter(filter),
-                subtracting: filter.matches_empty(),
-                cost: filter.cost(),
-            })
-            .collect();
-    }
-
-    let empties: SmallVec<[bool; 8]> = filters.iter().map(LabelFilter::matches_empty).collect();
     let single = |i: usize| Planned {
         step: Step::Filter(&filters[i]),
-        subtracting: empties[i],
+        subtracting: filters[i].matches_empty(),
         cost: filters[i].cost(),
     };
 
+    // The groupable filters ordered by label, then position, so the filters on one label are
+    // adjacent: one sort instead of comparing every pair, which a selector with many labels
+    // would make quadratic.
+    let mut by_label: SmallVec<[usize; 8]> = (0..filters.len())
+        .filter(|&i| groupable(&filters[i]))
+        .collect();
+    by_label.sort_unstable_by(|&a, &b| filters[a].label.cmp(&filters[b].label).then(a.cmp(&b)));
+    if by_label
+        .windows(2)
+        .all(|w| filters[w[0]].label != filters[w[1]].label)
+    {
+        return (0..filters.len()).map(single).collect();
+    }
+
+    let empties: SmallVec<[bool; 8]> = filters.iter().map(LabelFilter::matches_empty).collect();
+    let mut grouped: SmallVec<[bool; 8]> = smallvec![false; filters.len()];
+    // Each group with the position of the first filter on its label, where it is planned.
+    let mut groups: SmallVec<[(usize, Planned<'_>); 2]> = SmallVec::new();
+    for same in by_label.chunk_by(|&a, &b| filters[a].label == filters[b].label) {
+        if same.len() < 2 {
+            continue;
+        }
+        let (members, subtracting): (SmallVec<[usize; 4]>, bool) =
+            if same.iter().any(|&k| !empties[k]) {
+                (same.into(), false)
+            } else {
+                let walks = same
+                    .iter()
+                    .copied()
+                    .filter(|&k| inverse_walks_all_values(&filters[k]));
+                (walks.collect(), true)
+            };
+        if members.len() < 2 {
+            continue;
+        }
+        // An intersecting group costs its cheapest member that rejects "": only those narrow
+        // the read.
+        let cost = members
+            .iter()
+            .filter(|&&k| subtracting || !empties[k])
+            .map(|&k| filters[k].cost())
+            .min()
+            .unwrap_or_default();
+        for &k in &members {
+            grouped[k] = true;
+        }
+        groups.push((same[0], group(filters, &members, subtracting, cost)));
+    }
+    groups.sort_unstable_by_key(|(at, _)| *at);
+
+    let mut groups = groups.into_iter().peekable();
     let mut steps = SmallVec::with_capacity(filters.len());
-    let mut taken: SmallVec<[bool; 8]> = smallvec![false; filters.len()];
-    for (i, filter) in filters.iter().enumerate() {
-        if taken[i] {
-            continue;
+    for i in 0..filters.len() {
+        if let Some((_, planned)) = groups.next_if(|(at, _)| *at == i) {
+            steps.push(planned);
         }
-        taken[i] = true;
-        if !groupable(filter) {
-            steps.push(single(i));
-            continue;
-        }
-        let mut same: SmallVec<[usize; 4]> = smallvec![i];
-        same.extend(
-            (i + 1..filters.len()).filter(|&j| {
-                !taken[j] && groupable(&filters[j]) && filters[j].label == filter.label
-            }),
-        );
-
-        if same.len() > 1 && same.iter().any(|&k| !empties[k]) {
-            for &k in &same {
-                taken[k] = true;
-            }
-            let cost = same
-                .iter()
-                .filter(|&&k| !empties[k])
-                .map(|&k| filters[k].cost())
-                .min()
-                .unwrap_or_default();
-            steps.push(group(filters, &same, false, cost));
-            continue;
-        }
-
-        same.retain(|k| inverse_walks_all_values(&filters[*k]));
-        if same.len() > 1 {
-            for &k in &same {
-                taken[k] = true;
-            }
-            let cost = same.iter().map(|&k| filters[k].cost()).min().unwrap_or(0);
-            steps.push(group(filters, &same, true, cost));
-        }
-        if !same.contains(&i) || same.len() == 1 {
+        if !grouped[i] {
             steps.push(single(i));
         }
     }
@@ -130,63 +135,150 @@ fn groupable(filter: &LabelFilter) -> bool {
     )
 }
 
-fn shares_a_label(filters: &[LabelFilter]) -> bool {
-    filters.iter().enumerate().any(|(i, a)| {
-        groupable(a)
-            && filters[i + 1..]
-                .iter()
-                .any(|b| groupable(b) && a.label == b.label)
-    })
+/// Where an intersecting group's read gets its values.
+pub(super) struct GroupSource<'f> {
+    pub(super) values: ValueSource<'f>,
+    /// The member every value from `values` already passes, which the per-value test can skip:
+    /// the equality that names the values, or the prefix filter whose ranges they come from. A
+    /// long list is matched by a scan, so retesting it per value would be quadratic.
+    pub(super) implied: Option<usize>,
 }
 
 /// The values an intersecting group's read visits: the fewest values an equality member names,
 /// else a prefix a member requires (the longest single one, or the shortest list), else all.
-pub(super) fn value_source<'f>(members: &[&'f LabelFilter]) -> ValueSource<'f> {
+pub(super) fn value_source<'f>(members: &[&'f LabelFilter]) -> GroupSource<'f> {
     let values = members
         .iter()
-        .filter_map(|f| match &f.matcher {
+        .enumerate()
+        .filter_map(|(k, f)| match &f.matcher {
             PredicateMatch::Equal(PredicateValue::String(value)) if !value.is_empty() => {
-                Some(std::slice::from_ref(value))
+                Some((k, std::slice::from_ref(value)))
             }
             PredicateMatch::Equal(PredicateValue::List(list))
                 if !list.is_empty() && list.iter().all(|v| !v.is_empty()) =>
             {
-                Some(list.as_slice())
+                Some((k, list.as_slice()))
             }
             _ => None,
         })
-        .min_by_key(|values| values.len());
-    if let Some(values) = values {
-        return ValueSource::Values(values);
+        .min_by_key(|(_, values)| values.len());
+    if let Some((k, values)) = values {
+        return GroupSource {
+            values: ValueSource::Values(values),
+            implied: Some(k),
+        };
     }
 
     let prefixes = members
         .iter()
-        .filter_map(|f| {
-            let prefixes: SmallVec<[&str; 2]> = match &f.matcher {
-                PredicateMatch::RegexEqual(re) => smallvec![re.prefix()?],
+        .enumerate()
+        .filter_map(|(k, f)| {
+            // A regex's literal prefix is only necessary, so its values still need the regex.
+            let (prefixes, implied): (SmallVec<[&str; 2]>, _) = match &f.matcher {
+                PredicateMatch::RegexEqual(re) => (smallvec![re.prefix()?], None),
                 PredicateMatch::StartsWith(PredicateValue::String(prefix)) => {
-                    smallvec![prefix.as_str()]
+                    (smallvec![prefix.as_str()], Some(k))
                 }
                 PredicateMatch::StartsWith(PredicateValue::List(list)) => {
-                    list.iter().map(String::as_str).collect()
+                    (list.iter().map(String::as_str).collect(), Some(k))
                 }
                 _ => return None,
             };
             // An empty prefix narrows nothing.
-            (!prefixes.is_empty() && prefixes.iter().all(|p| !p.is_empty())).then_some(prefixes)
+            (!prefixes.is_empty() && prefixes.iter().all(|p| !p.is_empty()))
+                .then_some((prefixes, implied))
         })
         // One range beats several; between single ranges, the longer prefix is the narrower.
-        .min_by_key(|prefixes| {
+        .min_by_key(|(prefixes, _)| {
             (
                 prefixes.len(),
                 std::cmp::Reverse(prefixes.first().map_or(0, |p| p.len())),
             )
         });
     match prefixes {
-        Some(prefixes) => ValueSource::Prefixes(prefixes),
-        None => ValueSource::All,
+        Some((prefixes, implied)) => GroupSource {
+            values: ValueSource::Prefixes(prefixes),
+            implied,
+        },
+        None => GroupSource {
+            values: ValueSource::All,
+            implied: None,
+        },
     }
+}
+
+/// Lists longer than this are tested through a set or sorted prefixes built once per read,
+/// instead of a scan of the list per value.
+const SCANNED_LIST_MAX: usize = 16;
+
+/// One member's test of each value a group's read visits.
+pub(super) enum MemberTest<'f> {
+    /// Every visited value passes: the member supplied them.
+    Implied,
+    Filter(&'f LabelFilter),
+    /// The value is one of these (`!negated`) or none of them (`negated`).
+    In {
+        values: HashSet<&'f str, ahash::RandomState>,
+        negated: bool,
+    },
+    /// The value starts with one of these (`!negated`) or none of them (`negated`); see
+    /// [`minimal_prefixes`].
+    StartsWith {
+        prefixes: SmallVec<[&'f str; 8]>,
+        negated: bool,
+    },
+}
+
+impl MemberTest<'_> {
+    pub(super) fn passes(&self, value: &str) -> bool {
+        match self {
+            MemberTest::Implied => true,
+            MemberTest::Filter(filter) => filter.matches(value),
+            MemberTest::In { values, negated } => values.contains(value) != *negated,
+            MemberTest::StartsWith { prefixes, negated } => {
+                // With no prefix extending another, the only one `value` can start with is the
+                // greatest not after it.
+                let i = prefixes.partition_point(|p| *p <= value);
+                (i > 0 && value.starts_with(prefixes[i - 1])) != *negated
+            }
+        }
+    }
+}
+
+/// The per-value tests of a group's `members`, skipping `implied`, the one that supplies the
+/// values the read visits.
+pub(super) fn member_tests<'f>(
+    members: &[&'f LabelFilter],
+    implied: Option<usize>,
+) -> SmallVec<[MemberTest<'f>; 4]> {
+    let long = |list: &[String]| list.len() > SCANNED_LIST_MAX;
+    members
+        .iter()
+        .enumerate()
+        .map(|(k, filter)| match &filter.matcher {
+            _ if implied == Some(k) => MemberTest::Implied,
+            // A list this long is not empty, so it matches exactly its members.
+            PredicateMatch::Equal(PredicateValue::List(list))
+            | PredicateMatch::NotEqual(PredicateValue::List(list))
+                if long(list) =>
+            {
+                MemberTest::In {
+                    values: list.iter().map(String::as_str).collect(),
+                    negated: matches!(filter.matcher, PredicateMatch::NotEqual(_)),
+                }
+            }
+            PredicateMatch::StartsWith(PredicateValue::List(list))
+            | PredicateMatch::NotStartsWith(PredicateValue::List(list))
+                if long(list) =>
+            {
+                MemberTest::StartsWith {
+                    prefixes: minimal_prefixes(list.iter().map(String::as_str)),
+                    negated: matches!(filter.matcher, PredicateMatch::NotStartsWith(_)),
+                }
+            }
+            _ => MemberTest::Filter(filter),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -264,10 +356,92 @@ mod tests {
     }
 
     #[test]
+    fn groups_keep_the_place_of_their_label_among_interleaved_filters() {
+        let filters = [
+            f(MatchOp::Equal, "job", "x"),
+            f(MatchOp::RegexEqual, "pod", "api-.*"),
+            f(MatchOp::Equal, "env", "prod"),
+            f(MatchOp::NotEqual, "pod", "api-0"),
+            f(MatchOp::RegexNotEqual, "zone", ".*a"),
+            f(MatchOp::RegexNotEqual, "zone", ".*b"),
+            f(MatchOp::NotEqual, "zone", "c"),
+        ];
+        assert_eq!(
+            shape(&filters),
+            vec![
+                (false, false, 1),
+                (true, false, 2),
+                (false, false, 1),
+                (true, true, 2),
+                (false, true, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn many_distinct_labels_plan_one_step_each() {
+        let filters: Vec<LabelFilter> = (0..10_000)
+            .map(|i| f(MatchOp::RegexEqual, &format!("l{i}"), ".*x.*"))
+            .collect();
+        let steps = plan(&filters);
+        assert_eq!(steps.len(), filters.len());
+        assert!(steps.iter().all(|p| matches!(p.step, Step::Filter(_))));
+    }
+
+    #[test]
+    fn the_member_supplying_the_values_is_implied() {
+        let implied = |filters: &[LabelFilter]| {
+            let members: Vec<&LabelFilter> = filters.iter().collect();
+            value_source(&members).implied
+        };
+        let eq = f(MatchOp::RegexEqual, "l", "api-1|api-2");
+        let ne = f(MatchOp::NotEqual, "l", "api-1");
+        assert_eq!(implied(&[ne.clone(), eq.clone()]), Some(1));
+        let starts = f(MatchOp::StartsWith, "l", "api");
+        assert_eq!(implied(&[ne.clone(), starts]), Some(1));
+        // A regex's literal prefix narrows the read but does not imply the regex.
+        let regex = f(MatchOp::RegexEqual, "l", "api-[0-9]+");
+        assert_eq!(implied(&[ne, regex]), None);
+    }
+
+    #[test]
+    fn long_list_tests_agree_with_the_filters() {
+        let list = |op, values: &[&str]| {
+            let values: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+            LabelFilter::create_with_value(op, "l", PredicateValue::from(values)).unwrap()
+        };
+        let mut words: Vec<&str> = vec!["a", "ab", "abc", "b", "ba", "bz", "c", "ca", "cab"];
+        words.extend(["d", "e", "f", "g", "h", "i", "j", "k", "m", "n", "z"]);
+        assert!(words.len() > SCANNED_LIST_MAX);
+        let filters = [
+            list(MatchOp::Equal, &words),
+            list(MatchOp::NotEqual, &words),
+            list(MatchOp::StartsWith, &words),
+            list(MatchOp::NotStartsWith, &words),
+        ];
+        let members: Vec<&LabelFilter> = filters.iter().collect();
+        let tests = member_tests(&members, None);
+        assert!(tests.iter().all(|t| !matches!(t, MemberTest::Filter(_))));
+
+        let probes = [
+            "", "a", "aa", "abd", "abcd", "b", "bb", "by", "cb", "caba", "l", "zz",
+        ];
+        for (filter, test) in filters.iter().zip(&tests) {
+            for value in probes {
+                assert_eq!(
+                    test.passes(value),
+                    filter.matches(value),
+                    "{filter:?} {value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_narrowest_source_wins() {
         let source = |filters: &[LabelFilter]| {
             let members: Vec<&LabelFilter> = filters.iter().collect();
-            match value_source(&members) {
+            match value_source(&members).values {
                 ValueSource::Values(v) => format!("values {v:?}"),
                 ValueSource::Prefixes(p) => format!("prefixes {p:?}"),
                 ValueSource::All => "all".to_string(),

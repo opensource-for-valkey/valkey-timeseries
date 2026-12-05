@@ -219,24 +219,17 @@ impl<'a> Terms<'a> {
                 }))
             }
             ValueSource::Prefixes(prefixes) => {
-                // A prefix that extends another (or repeats an earlier one) lies inside that
-                // one's range, so only the shortest are walked.
-                let covered = |i: usize, p: &str| {
-                    prefixes
-                        .iter()
-                        .enumerate()
-                        .any(|(j, q)| j != i && p.starts_with(q) && (p.len() > q.len() || j < i))
-                };
-                prefixes
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, p)| !covered(i, p))
-                    .fold(Cow::Borrowed(&*EMPTY_BITMAP), |acc, (_, prefix)| {
+                // A prefix that extends another (or repeats it) lies inside that one's range,
+                // so only the shortest are walked.
+                minimal_prefixes(prefixes.iter().copied()).into_iter().fold(
+                    Cow::Borrowed(&*EMPTY_BITMAP),
+                    |acc, prefix| {
                         union_cow(
                             acc,
                             self.postings_by_prefix_and_predicate(name, prefix, &keep),
                         )
-                    })
+                    },
+                )
             }
             ValueSource::All => {
                 let mut state = ();
@@ -345,6 +338,19 @@ impl<'a> Terms<'a> {
             Cow::Owned(self.all.andnot(&to_remove))
         }
     }
+}
+
+/// `prefixes` sorted, without those that extend or repeat another: every string starting with
+/// one of `prefixes` starts with exactly one of these. Sorted, every string between a prefix and
+/// one extending it also extends it, so one pass against the last kept prefix finds them all
+/// without comparing every pair.
+pub(super) fn minimal_prefixes<'p>(
+    prefixes: impl Iterator<Item = &'p str>,
+) -> SmallVec<[&'p str; 8]> {
+    let mut sorted: SmallVec<[&str; 8]> = prefixes.collect();
+    sorted.sort_unstable();
+    sorted.dedup_by(|p, kept| p.starts_with(*kept));
+    sorted
 }
 
 /// The values of one label a read visits, from the cheapest dictionary access to the widest.
