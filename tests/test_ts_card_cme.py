@@ -24,11 +24,12 @@ class TestTsCardClusterCME(ValkeyTimeSeriesClusterTestCase):
         cluster_client.execute_command('TS.CREATE', 'metric:cpu', 'LABELS', 'type', 'cpu', 'host', 'server1')
         cluster_client.execute_command('TS.CREATE', 'metric:memory', 'LABELS', 'type', 'memory', 'host', 'server1')
 
-        with pytest.raises(ResponseError, match="TS.CARD in cluster mode requires at least one matcher"):
-            client.execute_command('TS.CARD')
+        # A bare TS.CARD sums every shard's series count.
+        assert client.execute_command('TS.CARD') == 2
+        # A date range without a matcher is still refused, with the standalone error.
+        with pytest.raises(ResponseError, match="TS.CARD requires at least one matcher or a date range"):
+            client.execute_command('TS.CARD', 'FILTER_BY_RANGE', 1000, 2000)
 
-        # But in cluster mode, filters are required - simulate the behavior
-        # All these patterns would work in cluster mode:
         result = client.execute_command('TS.CARD', 'FILTER', 'type=cpu')
         assert result == 1
 
@@ -387,16 +388,6 @@ class TestTsCardClusterCME(ValkeyTimeSeriesClusterTestCase):
         # These should work (valid filter syntax)
         result = client.execute_command('TS.CARD', 'FILTER', 'test=error')
         assert result == 1
-
-        # Test that FILTER_BY_RANGE requires FILTER in cluster mode
-        # (This would fail in actual cluster mode, but works in single node)
-        try:
-            result = client.execute_command('TS.CARD', 'FILTER_BY_RANGE', 1000, 2000)
-            # In single node mode, this might work, but in cluster mode it should fail
-            # The test documents the expected cluster behavior
-        except ResponseError as e:
-            # This is the expected cluster mode behavior
-            assert "requires at least one matcher" in str(e).lower()
 
         # Invalid timestamp formats should fail in both modes
         with pytest.raises(ResponseError):

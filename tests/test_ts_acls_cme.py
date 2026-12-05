@@ -223,6 +223,36 @@ class TestTimeSeriesAclCluster(ValkeyTimeSeriesClusterTestCase):
         q = self._get_primary_user_client(0, "q", "pw")
         assert int(q.execute_command("TS.CARD", "FILTER", "name=cpu")) == 3
 
+    def test_bare_card_needs_read_access_to_every_key(self):
+        """A bare TS.CARD counts every series on every shard, so it needs read access to all
+        keys, as on a standalone server. The coordinator refuses before fanning out."""
+        cluster = self.new_cluster_client()
+        self._setup_per_shard_data(cluster)
+        self._create_user_on_all_primaries("q", "pw", "+@timeseries", "+@read", PATTERN_SHARD1)
+        self._create_user_on_all_primaries("r", "pw", "+@timeseries", "+@read", "~*")
+
+        q = self._get_primary_user_client(0, "q", "pw")
+        with pytest.raises(ResponseError, match="doesn't have read permission"):
+            q.execute_command("TS.CARD")
+        r = self._get_primary_user_client(0, "r", "pw")
+        assert r.execute_command("TS.CARD") == len(ALL_KEYS)
+
+    def test_bare_card_is_refused_by_a_restricting_shard(self):
+        """Each shard checks the all-keys read ACL itself. Shard 1 restricts a user that the
+        coordinator lets through, so the fan-out fails instead of summing a partial count."""
+        cluster = self.new_cluster_client()
+        self._setup_per_shard_data(cluster)
+        self._create_user_on_all_primaries("s", "pw", "+@timeseries", "+@read", "~*")
+        self.client_for_primary(1).execute_command(
+            "ACL", "SETUSER", "s", "RESET", "ON", ">pw", "+@timeseries", "+@read", PATTERN_SHARD1
+        )
+
+        for coordinator in (0, 2):
+            s = self._get_primary_user_client(coordinator, "s", "pw")
+            with pytest.raises(ResponseError) as exc:
+                s.execute_command("TS.CARD")
+            assert "doesn't have read permission" in str(exc.value), (coordinator, exc.value)
+
     def test_queryindex_preserves_acl_policy_across_batches(self):
         cluster = self.new_cluster_client()
         pipe = cluster.pipeline(transaction=False)

@@ -462,9 +462,7 @@ pub fn count_matched_series<S: GilSource + ?Sized>(
         _ => {
             // if we don't have a date range, we need at least one matcher, otherwise we
             // end up scanning the entire index
-            return Err(ValkeyError::Str(
-                "TSDB: TS.CARD requires at least one matcher or a date range",
-            ));
+            return Err(ValkeyError::Str(error_consts::CARD_NEEDS_MATCHER));
         }
     };
     Ok(count)

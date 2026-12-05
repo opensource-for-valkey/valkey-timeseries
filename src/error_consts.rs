@@ -103,6 +103,8 @@ pub const KEY_WRITE_PERMISSION_ERROR: &str =
     "TSDB: the current user does not have permissions to write to a given key";
 pub const KEY_UPDATE_PERMISSION_ERROR: &str = "TSDB: key update permission error";
 pub const KEY_DELETE_PERMISSION_ERROR: &str = "TSDB: key delete permission error";
+/// `TS.CARD FILTER_BY_RANGE` without a matcher.
+pub const CARD_NEEDS_MATCHER: &str = "TSDB: TS.CARD requires at least one matcher or a date range";
 pub const ALL_KEYS_READ_PERMISSION_ERROR: &str = "TSDB: current user doesn't have read permission to one or more keys that match the specified filter";
 pub const ALL_KEYS_WRITE_PERMISSION_ERROR: &str = "TSDB: current user doesn't have write permission to one or more keys that match the specified filter";
 pub const DB_PERMISSION_ERROR: &str =
