@@ -11,8 +11,9 @@
 //! [`bitmap_heap_size`] adds the structure around it from CRoaring's layout: per container it
 //! costs more than the payload on a sparse posting list. The two structures that cannot be
 //! asked — the adaptive radix tree holding the term dictionary and the `BTreeMap` holding the
-//! forward map — contribute their entries' bytes without their internal node overhead, so the
-//! totals are a floor rather than an exact figure. `INFO` labels them accordingly.
+//! forward map — contribute their entries' bytes without their internal node overhead, which
+//! reads low, while a bitmap estimate can read high or low (see `roaring64_structure_bytes`):
+//! the totals are estimates, not bounds. `INFO` and its docs say so.
 //!
 //! A walk is O(terms), so `INFO`, which runs on the main thread, does not walk: it reports the
 //! last measurement ([`measured_index_memory`]). Every walk of a database records one; the
@@ -66,7 +67,7 @@ impl IndexMemory {
 }
 
 /// Bytes `bitmap` occupies: its containers' payload plus the structure CRoaring keeps around
-/// them (see [`roaring64_structure_bytes`]).
+/// them (see `roaring64_structure_bytes`).
 ///
 /// `statistics()` walks the containers rather than the values, so this is proportional to
 /// `cardinality / 65536`, not to the cardinality itself.

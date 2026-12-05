@@ -20,7 +20,7 @@ count twice).
 | `ts_rdb` | Loads and saves of the RDB aux field carrying the index | Node |
 | `ts_blocked_read` | Blocking reads (`TS.READ ... BLOCK`) | Node, all databases |
 | `ts_string_interning` | The label string pool | Node, process-wide |
-| `ts_task` | Maintenance tasks: retention trim, tombstone sweep, index optimizer | Node, all databases |
+| `ts_task` | Maintenance tasks: retention trim, tombstone sweep, index optimizer, index memory measurement, and the pass that drops empty indexes | Node, all databases |
 | `ts_asm` | Atomic slot migration (Valkey 9.0+) | Node |
 | `ts_index_reconciliation` | The check of a preloaded index against the keys that loaded | Node, all databases |
 | `ts_fanout` | Cluster fan-out: operations, peer requests, bytes on the cluster bus | Node |
@@ -29,7 +29,8 @@ count twice).
 All sections but `ts_index` and `ts_compaction` mirror a [`TS._DEBUG METRICS`](../commands/ts._debug.md#metrics)
 section of the same name: the same counters and gauges, each prefixed `ts_`, with their units and
 descriptions documented there. They leave out the duration histograms, which `INFO` has no
-shape for, and they ignore `METRICS RESET`: counters only ever increase from module start.
+shape for, and they ignore `METRICS RESET`: counters only ever increase from module start. The
+`clustermap` and `exec` sections of `TS._DEBUG METRICS` have no `INFO` counterpart.
 
 Counters end in `_total`. Every field ending in `_bytes` is followed by a `_bytes_human` field
 rendering it as the server renders `used_memory_human` (`1.21M`); it is for people, and a
@@ -63,7 +64,7 @@ and updates the figures `INFO` reports.
 | `ts_index_series` | gauge | series | Series in the index, summed over databases, including series a slot import has not published yet |
 | `ts_index_databases` | gauge | databases | Databases holding an index |
 | `ts_index_memory_measured_timestamp_seconds` | gauge | seconds | Unix time the last measurement of every database finished, or 0 before the first |
-| `ts_index_db<N>` | gauges | | One line per database holding an index: `series=<n>,terms=<n>` |
+| `ts_index_db<N>` | string | | One line per database holding an index: `series=<n>,terms=<n>`, two gauges a scraper parses out of the string |
 
 The byte figures are estimates, not bounds. The two trees report their entries' bytes but not
 their nodes, which reads low. The posting bitmaps are estimated from their shape: a list the index
