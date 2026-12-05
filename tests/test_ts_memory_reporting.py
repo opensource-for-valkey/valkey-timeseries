@@ -376,3 +376,27 @@ class TestMemoryReporting(ValkeyTimeSeriesTestCaseBase):
         client.execute_command("TS.CREATE", "mem:reads:db1", "LABELS", "env", "prod")
         assert self._info_ints(client)["ts_index_databases"] == before + 1
         assert client.execute_command("TS.CARD", "FILTER", "env=prod") == 1
+
+    def test_info_reports_each_database_on_its_own_line(self):
+        """`ts_index_db<N>:series=..,terms=..`, one per database holding an index, each counting
+        what `TS.CARD` and `TS.LABELSTATS` see on that database."""
+        client = self.server.get_new_client()
+        for db, count in ((0, 30), (1, 7)):
+            client.execute_command("SELECT", db)
+            for i in range(count):
+                client.execute_command(
+                    "TS.CREATE", f"mem:perdb{db}:{i}", "LABELS", "env", f"db{db}", "uniq", f"s{i}"
+                )
+
+        info = client.execute_command("INFO", "ts_index")
+        for db, count in ((0, 30), (1, 7)):
+            line = info[f"ts_index_db{db}"]
+            client.execute_command("SELECT", db)
+            stats = client.execute_command("TS.LABELSTATS")
+            stats = {stats[i]: stats[i + 1] for i in range(0, len(stats), 2)}
+            assert line == {"series": count, "terms": stats[b"totalLabelValuePairs"]}, db
+            assert line["series"] == client.execute_command("TS.CARD")
+            # `env` once, plus one `uniq` value per series.
+            assert line["terms"] == count + 1
+        assert "ts_index_db2" not in info
+        assert info["ts_index_series"] == 37

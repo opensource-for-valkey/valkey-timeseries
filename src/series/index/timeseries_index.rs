@@ -562,6 +562,14 @@ impl TimeSeriesIndex {
         inner.count()
     }
 
+    /// [`count`](Self::count) and the terms in the label index, read under one lock so both
+    /// describe the same moment. Terms are one per `label=value` pair, including pairs whose
+    /// only ids are stale and not yet swept: the count `memory_usage` walks to, read in O(1).
+    pub fn series_and_term_counts(&self) -> (usize, usize) {
+        let inner = read_lock(&self.inner);
+        (inner.count(), inner.label_index.len())
+    }
+
     /// Distinct `name=value` keys in the label index, including keys whose only ids are stale
     /// and not yet swept.
     #[cfg(test)]

@@ -10,7 +10,9 @@
 
 use crate::common::humanize::bytes_to_human;
 use crate::common::metrics::{self, MetricValue, Section};
-use crate::series::index::{index_memory_usage, roaring_heap_bytes};
+use crate::series::index::{
+    IndexCounts, index_counts_by_db, index_memory_usage, roaring_heap_bytes,
+};
 use crate::series::{COMPACTION_FAILURES, COMPACTION_POLICY_SKIPS, COMPACTION_STATE_REBUILDS};
 use metered::Scalar;
 use std::sync::atomic::Ordering;
@@ -75,7 +77,8 @@ fn write_section(
 /// One of the module's `INFO` sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InfoSection {
-    /// `ts_index`: the postings index's memory, from a walk of every database's index.
+    /// `ts_index`: the postings index's memory, from a walk of every database's index, and each
+    /// database's series and term counts.
     Index,
     /// `ts_compaction`: compaction failures and state rebuilds.
     Compaction,
@@ -204,7 +207,24 @@ fn index_fields() -> Vec<(String, InfoValue)> {
     ] {
         fields.push((name.to_owned(), (count as u64).into()));
     }
+    fields.extend(per_db_fields(&index_counts_by_db()));
     fields
+}
+
+/// One `index_db<N>` field per database holding an index, in the shape of the server's
+/// `# Keyspace` lines: `ts_index_db0:series=121197,terms=6728`. Both counts are O(1), so these
+/// cost no walk. `series` leaves out series hidden by a slot import in flight; the
+/// all-database `index_series` above counts them.
+fn per_db_fields(counts: &[IndexCounts]) -> Vec<(String, InfoValue)> {
+    counts
+        .iter()
+        .map(|counts| {
+            (
+                format!("index_db{}", counts.db),
+                format!("series={},terms={}", counts.series, counts.terms).into(),
+            )
+        })
+        .collect()
 }
 
 fn compaction_fields() -> Vec<(String, InfoValue)> {
@@ -339,6 +359,39 @@ mod tests {
         let crash = emitted(true);
         assert_eq!(crash, all[1..]);
         assert!(!crash.contains(&"index"));
+    }
+
+    #[test]
+    fn per_db_fields_read_like_keyspace_lines() {
+        let counts = [
+            IndexCounts {
+                db: 0,
+                series: 121_197,
+                terms: 6728,
+            },
+            IndexCounts {
+                db: 3,
+                series: 0,
+                terms: 0,
+            },
+        ];
+        let fields: Vec<_> = per_db_fields(&counts)
+            .into_iter()
+            .map(|(name, value)| match value {
+                InfoValue::String(value) => (name, value),
+                _ => panic!("{name} is not a string"),
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                (
+                    "index_db0".to_owned(),
+                    "series=121197,terms=6728".to_owned()
+                ),
+                ("index_db3".to_owned(), "series=0,terms=0".to_owned()),
+            ]
+        );
     }
 
     #[test]
