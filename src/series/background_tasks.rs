@@ -18,7 +18,9 @@ const TOMBSTONE_CLEANUP_INTERVAL: Duration = Duration::from_secs(20);
 const RETENTION_CLEANUP_INTERVAL: Duration = Duration::from_secs(10);
 const INDEX_OPTIMIZE_INTERVAL: Duration = Duration::from_secs(60);
 const DB_CLEANUP_INTERVAL: Duration = Duration::from_secs(300);
-/// How old `INFO ts_index`'s byte figures may get.
+/// How often `INFO ts_index`'s byte figures are measured: their usual age. A measurement still
+/// running when the next is due skips it (single flight), so on a very large index they can be
+/// older.
 const INDEX_MEMORY_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A periodic task and its monotonic deadline, in milliseconds since [`TASK_EPOCH`]. Starts due.

@@ -46,9 +46,11 @@ proportion to the number of terms and series. `INFO` does not walk: it reports t
 the last measurement, which a background task takes every 30 seconds off the main thread, and
 reads its counts in O(1). Polling it costs the same on a large index as on a small one.
 
-The byte figures are therefore up to 30 seconds old, and
+The byte figures are therefore usually up to 30 seconds old, and
 `ts_index_memory_measured_timestamp_seconds` says when the last measurement of every database
-finished. A database flushed or swapped (`SWAPDB`) since its last measurement counts no bytes until
+finished. A measurement that runs longer than 30 seconds, on a very large index, skips the next
+one rather than queuing it, so the figures can be older: compare the timestamp with the time to
+see how old they are. A database flushed or swapped (`SWAPDB`) since its last measurement counts no bytes until
 it is measured again, and so does one created since. `TS._DEBUG INDEXMEMORY` measures on demand
 and updates the figures `INFO` reports.
 
