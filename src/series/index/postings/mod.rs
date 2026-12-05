@@ -8,6 +8,7 @@
 //! * [`terms`] — term-dictionary lookups: label key/prefix scans down to posting bitmaps.
 //! * [`predicate`] — translating a single `LabelFilter` into a bitmap.
 //! * [`planner`] — boolean set algebra assembling filters and selectors into one bitmap.
+//! * [`label_groups`] — planning one AND-list, folding filters on one label into one read.
 //! * [`stale`] — tombstoned ids: marking, masking them out of reads, incremental draining.
 //! * [`hidden`] — ids of series in a slot still being imported, masked out of reads until it completes.
 //! * [`maintenance`] — incremental bitmap compaction.
@@ -19,6 +20,7 @@
 
 mod directory;
 mod hidden;
+mod label_groups;
 mod maintenance;
 mod mutation;
 mod planner;

@@ -135,5 +135,83 @@ fn bench_series_id_by_labels(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_selectors, bench_series_id_by_labels);
+/// Several filters on one label, `host` (one value per series). Each case lists its filters;
+/// some share a label and some, as controls, do not.
+const SAME_LABEL_CASES: &[(&str, &[&str])] = &[
+    // two full walks that must both match
+    ("two_regex_walks", &[r#"host=~".*1.*""#, r#"host=~".*2.*""#]),
+    // an include with a prefix and an exclude that walks every value
+    (
+        "prefix_include_exclude",
+        &[r#"host=~"h1.*""#, r#"host!~".*7""#],
+    ),
+    // two excludes that each walk every value
+    (
+        "two_exclude_walks",
+        &[r#"__name__="cpu""#, r#"host!~".*1""#, r#"host!~".*2""#],
+    ),
+    // literal values next to a walk
+    (
+        "values_and_walk",
+        &[r#"host=~"h1|h2|h3""#, r#"host!~".*2""#],
+    ),
+    // presence check next to a walk
+    ("present_and_walk", &[r#"host!="""#, r#"host=~".*7""#]),
+    // control: one walk, the other filter on another label
+    (
+        "control_walk_other_label",
+        &[r#"host=~".*1.*""#, r#"region="r1""#],
+    ),
+];
+
+fn selector_text(filters: &[&str]) -> String {
+    format!("{{{}}}", filters.join(", "))
+}
+
+fn bench_same_label(c: &mut Criterion) {
+    let mut group = c.benchmark_group("postings_same_label");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3));
+
+    for size in FLEET_SIZES {
+        let index = build_index(size);
+        let postings = index.get_postings();
+        for &(case, filters) in SAME_LABEL_CASES {
+            let selector = parse_selector(&selector_text(filters));
+            // One filter alone never shares a read, so the intersection of their results is the
+            // answer whatever the planner does with several.
+            let mut expected: Option<Vec<u64>> = None;
+            for filter in filters {
+                let alone = postings
+                    .postings_for_selector(&parse_selector(&selector_text(&[filter])))
+                    .unwrap();
+                expected = Some(match expected {
+                    None => alone.iter().collect(),
+                    Some(ids) => ids.into_iter().filter(|id| alone.contains(*id)).collect(),
+                });
+            }
+            let got: Vec<u64> = postings
+                .postings_for_selector(&selector)
+                .unwrap()
+                .iter()
+                .collect();
+            assert_eq!(Some(got), expected, "{case} at {size}");
+            group.bench_with_input(BenchmarkId::new(case, size), &selector, |b, selector| {
+                b.iter(|| {
+                    let result = postings.postings_for_selector(black_box(selector)).unwrap();
+                    black_box(result.cardinality())
+                })
+            });
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_selectors,
+    bench_series_id_by_labels,
+    bench_same_label
+);
 criterion_main!(benches);

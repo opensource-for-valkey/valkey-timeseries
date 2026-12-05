@@ -201,6 +201,50 @@ impl<'a> Terms<'a> {
         )
     }
 
+    /// Postings of the series whose `name` value is one `source` names and passes `keep`.
+    pub(super) fn postings_for_values_where<F>(
+        self,
+        name: &str,
+        source: &ValueSource<'_>,
+        keep: F,
+    ) -> Cow<'a, PostingsBitmap>
+    where
+        F: Fn(&str) -> bool,
+    {
+        match source {
+            ValueSource::Values(values) => {
+                self.union_of(values.iter().filter(|v| keep(v)).filter_map(|value| {
+                    let key = KeyBuffer::for_label_value(name, value);
+                    self.index.get(key.as_bytes())
+                }))
+            }
+            ValueSource::Prefixes(prefixes) => {
+                // A prefix that extends another (or repeats an earlier one) lies inside that
+                // one's range, so only the shortest are walked.
+                let covered = |i: usize, p: &str| {
+                    prefixes
+                        .iter()
+                        .enumerate()
+                        .any(|(j, q)| j != i && p.starts_with(q) && (p.len() > q.len() || j < i))
+                };
+                prefixes
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, p)| !covered(i, p))
+                    .fold(Cow::Borrowed(&*EMPTY_BITMAP), |acc, (_, prefix)| {
+                        union_cow(
+                            acc,
+                            self.postings_by_prefix_and_predicate(name, prefix, &keep),
+                        )
+                    })
+            }
+            ValueSource::All => {
+                let mut state = ();
+                self.postings_for_label_matching(name, &mut state, |value, _| keep(value))
+            }
+        }
+    }
+
     /// Every visible series carrying all of `labels` — a superset of each series whose label set
     /// *is* `labels`, so callers that need an exact match must compare the candidates' full label
     /// sets. Empty when `labels` is empty.
@@ -301,6 +345,16 @@ impl<'a> Terms<'a> {
             Cow::Owned(self.all.andnot(&to_remove))
         }
     }
+}
+
+/// The values of one label a read visits, from the cheapest dictionary access to the widest.
+pub(super) enum ValueSource<'f> {
+    /// Exactly these values: one key lookup each, no walk.
+    Values(&'f [String]),
+    /// The values starting with any of these prefixes: a walk of each prefix's range.
+    Prefixes(SmallVec<[&'f str; 2]>),
+    /// Every value of the label.
+    All,
 }
 
 /// `a | b`, borrowing whichever side is the whole answer and reusing an owned side's buffer
