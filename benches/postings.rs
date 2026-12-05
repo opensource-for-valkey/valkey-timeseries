@@ -178,31 +178,80 @@ fn bench_same_label(c: &mut Criterion) {
         let index = build_index(size);
         let postings = index.get_postings();
         for &(case, filters) in SAME_LABEL_CASES {
-            let selector = parse_selector(&selector_text(filters));
-            // One filter alone never shares a read, so the intersection of their results is the
-            // answer whatever the planner does with several.
-            let mut expected: Option<Vec<u64>> = None;
-            for filter in filters {
-                let alone = postings
-                    .postings_for_selector(&parse_selector(&selector_text(&[filter])))
-                    .unwrap();
-                expected = Some(match expected {
-                    None => alone.iter().collect(),
-                    Some(ids) => ids.into_iter().filter(|id| alone.contains(*id)).collect(),
-                });
-            }
-            let got: Vec<u64> = postings
-                .postings_for_selector(&selector)
-                .unwrap()
-                .iter()
-                .collect();
-            assert_eq!(Some(got), expected, "{case} at {size}");
-            group.bench_with_input(BenchmarkId::new(case, size), &selector, |b, selector| {
-                b.iter(|| {
-                    let result = postings.postings_for_selector(black_box(selector)).unwrap();
-                    black_box(result.cardinality())
-                })
-            });
+            bench_filters(&mut group, &postings, case, size, filters);
+        }
+    }
+    group.finish();
+}
+
+/// Times the selector made of `filters` after checking it selects what intersecting each
+/// filter's own result selects. One filter alone never shares a read, so that intersection is
+/// the answer whatever the planner does with several.
+fn bench_filters(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    postings: &valkey_timeseries::series::index::PostingsReadGuard<'_>,
+    case: &str,
+    size: u64,
+    filters: &[&str],
+) {
+    let selector = parse_selector(&selector_text(filters));
+    let mut expected: Option<Vec<u64>> = None;
+    for filter in filters {
+        let alone = postings
+            .postings_for_selector(&parse_selector(&selector_text(&[filter])))
+            .unwrap();
+        expected = Some(match expected {
+            None => alone.iter().collect(),
+            Some(ids) => ids.into_iter().filter(|id| alone.contains(*id)).collect(),
+        });
+    }
+    let got: Vec<u64> = postings
+        .postings_for_selector(&selector)
+        .unwrap()
+        .iter()
+        .collect();
+    assert_eq!(Some(got), expected, "{case} at {size}");
+    group.bench_with_input(BenchmarkId::new(case, size), &selector, |b, selector| {
+        b.iter(|| {
+            let result = postings.postings_for_selector(black_box(selector)).unwrap();
+            black_box(result.cardinality())
+        })
+    });
+}
+
+/// Long literal lists on one label, where a per-value scan of a list would be quadratic.
+fn bench_same_label_long_lists(c: &mut Criterion) {
+    let mut group = c.benchmark_group("postings_same_label_long");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3));
+
+    let hosts = |ids: &mut dyn Iterator<Item = u64>| {
+        ids.map(|i| format!("h{i}")).collect::<Vec<_>>().join("|")
+    };
+    let values_2k = format!(r#"host=~"{}""#, hosts(&mut (1..=2_000)));
+    let odd_1k = format!(r#"host!~"{}""#, hosts(&mut (1..=2_000).step_by(2)));
+    let prefixes_1k = format!(
+        "host^=({})",
+        (1_000..2_000)
+            .map(|i| format!("h{i}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let cases: [(&str, [&str; 2]); 3] = [
+        // the equality supplies the values; only the exclusion needs testing
+        ("values_2k_minus_one", [&values_2k, r#"host!="h5""#]),
+        // a second long list tested on each of the first's values
+        ("values_2k_minus_odd_1k", [&values_2k, &odd_1k]),
+        // 1,000 prefixes supply the ranges; only the exclusion needs testing
+        ("prefixes_1k_minus_one", [&prefixes_1k, r#"host!="h1005""#]),
+    ];
+
+    for size in [10_000, 100_000] {
+        let index = build_index(size);
+        let postings = index.get_postings();
+        for (case, filters) in &cases {
+            bench_filters(&mut group, &postings, case, size, filters);
         }
     }
     group.finish();
@@ -212,6 +261,7 @@ criterion_group!(
     benches,
     bench_selectors,
     bench_series_id_by_labels,
-    bench_same_label
+    bench_same_label,
+    bench_same_label_long_lists
 );
 criterion_main!(benches);
