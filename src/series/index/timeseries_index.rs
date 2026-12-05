@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
 
+use super::memory::IndexCounts;
 use super::posting_stats::{LabelCensus, LabelValues, PostingsStats, StatsBuilder};
 use super::postings::{Postings, PostingsBitmap};
 use crate::common::acl::KeyAccess;
@@ -562,12 +563,19 @@ impl TimeSeriesIndex {
         inner.count()
     }
 
-    /// [`count`](Self::count) and the terms in the label index, read under one lock so both
-    /// describe the same moment. Terms are one per `label=value` pair, including pairs whose
-    /// only ids are stale and not yet swept: the count `memory_usage` walks to, read in O(1).
-    pub fn series_and_term_counts(&self) -> (usize, usize) {
+    /// `db`'s counts, read under one lock so they describe the same moment: the series a read
+    /// may see ([`count`](Self::count)), every series in the index with hidden ones (a slot
+    /// import's still in flight) included, and the terms in the label index, one per
+    /// `label=value` pair including pairs whose only ids are stale and not yet swept. The last
+    /// two are the counts `memory_usage` walks to, read in O(1).
+    pub fn counts(&self, db: i32) -> IndexCounts {
         let inner = read_lock(&self.inner);
-        (inner.count(), inner.label_index.len())
+        IndexCounts {
+            db,
+            series: inner.count(),
+            terms: inner.label_index.len(),
+            indexed: inner.indexed_count(),
+        }
     }
 
     /// Distinct `name=value` keys in the label index, including keys whose only ids are stale

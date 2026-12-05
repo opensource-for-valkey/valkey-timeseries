@@ -212,8 +212,9 @@ Valkey TimeSeries uses a label-based indexing system separate from the key space
   usage and query efficiency.
 
 `valkey-timeseries` maintains a per-node, per-database inverted index to map labels to series.
-`INFO ts_index` reports its footprint summed over every database, and each database's series
-and term counts on lines of their own (see [INFO sections](topics/info.md)).
+`INFO ts_index` reports its footprint summed over every database, and the series and term
+counts of each database holding an index on lines of their own (see
+[INFO sections](topics/info.md)).
 The indexes themselves exist separate from the Valkey database itself. Applications don't directly modify an index,
 rather
 mutation operations on keys within the declared keyspace of an index automatically update the index with the labels of

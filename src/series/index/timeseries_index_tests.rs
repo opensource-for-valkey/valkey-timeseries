@@ -198,12 +198,12 @@ mod tests {
         let pairs =
             |index: &TimeSeriesIndex| index.stats(None, 10).unwrap().total_label_value_pairs;
         // __name__=latency, region=us-east-1, region=eu-west-1
-        assert_eq!(index.series_and_term_counts(), (2, 3));
+        assert_eq!((index.counts(0).series, index.counts(0).terms), (2, 3));
         assert_eq!(pairs(&index), 3);
 
         // The key vanished without the index hearing of it: a read marks its id stale.
         index.mark_ids_as_stale(&[lost.id]);
-        assert_eq!(index.series_and_term_counts(), (1, 3));
+        assert_eq!((index.counts(0).series, index.counts(0).terms), (1, 3));
         assert_eq!(
             pairs(&index),
             2,
@@ -213,7 +213,7 @@ mod tests {
         index.with_postings_mut(&mut (), |postings, _| {
             while postings.remove_stale_ids(None, 100).is_some() {}
         });
-        assert_eq!(index.series_and_term_counts(), (1, 2));
+        assert_eq!((index.counts(0).series, index.counts(0).terms), (1, 2));
         assert_eq!(pairs(&index), 2);
     }
 

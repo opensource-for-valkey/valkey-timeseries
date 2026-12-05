@@ -43,7 +43,7 @@ TS._DEBUG <subcommand> [arguments]</subcommand>
 | `HELP`            | Display available subcommands and brief descriptions    |
 | `METRICS`         | Report this node's module metrics, or reset them        |
 | `STRINGPOOLSTATS` | Report statistics for the global string interning pool  |
-| `INDEXMEMORY`     | Report the label index's heap footprint (fields as in `INFO ts_index`; each `*Bytes` field is followed by a `*BytesHuman` string such as `1.21M`). `postingsBytes` is an approximation from each bitmap's shape, not a measurement: it reads high on lists the optimizer has just shrunk, reads low after removals until the optimizer compacts the lists they emptied, and does not count allocator size classes or the extra tree levels ids from several epochs add. For the exact figure, `INFO ts_index` reports `ts_index_roaring_bytes`, the process-wide heap of all posting bitmaps, including those queries hold while running. With a node target other than `LOCAL`, the bytes and `series` are summed over the nodes asked, which is exact since each series lives on one shard; `databases` counts each database once, however many shards hold it; and the term count is reported as `shardTerms`, summed over shards, so a term stored on several shards (`env=prod`) counts once per shard. Distinct terms across the cluster come from `TS.LABELSTATS` |
+| `INDEXMEMORY`     | Report the label index's heap footprint (fields as in `INFO ts_index`, without its per-database `ts_index_db<N>` lines; `series` counts every series in the index, including those a slot import has not published yet, as `ts_index_series` does; each `*Bytes` field is followed by a `*BytesHuman` string such as `1.21M`). `postingsBytes` is an approximation from each bitmap's shape, not a measurement: it reads high on lists the optimizer has just shrunk, reads low after removals until the optimizer compacts the lists they emptied, and does not count allocator size classes or the extra tree levels ids from several epochs add. For the exact figure, `INFO ts_index` reports `ts_index_roaring_bytes`, the process-wide heap of all posting bitmaps, including those queries hold while running. With a node target other than `LOCAL`, the bytes and `series` are summed over the nodes asked, which is exact since each series lives on one shard; `databases` counts each database once, however many shards hold it; and the term count is reported as `shardTerms`, summed over shards, so a term stored on several shards (`env=prod`) counts once per shard. Distinct terms across the cluster come from `TS.LABELSTATS` |
 | `INFLIGHT`        | List this node's fan-out requests still waiting on peers |
 | `PEER_REQUESTS`   | Count, or list with `VERBOSE`, the fan-out requests this node is serving for peers (cluster mode only) |
 | `QUERYINDEX`      | Query this node's local index only, without cluster fan-out |
@@ -119,7 +119,7 @@ like any other. A reply is not an atomic snapshot, on one node or across nodes: 
 straddle an update.
 
 The `INFO ts_<section>` mirrors described under each section below also go into the server's crash
-report, with `ts_compaction`. `ts_index` does not: it walks the label index under locks the
+report, with `ts_compaction`. `ts_index` does not: it reads the label index under locks the
 crashing thread may hold, so the crash report leaves it out rather than risk hanging. For the
 same reason a crash report never initializes anything: the module builds its metrics when it
 loads, so the mirrored sections appear in every crash report except one raised while the module
@@ -436,6 +436,7 @@ Maintenance work on this node. Select it with `TS._DEBUG METRICS task` or
 | `retention_trim` | Periodic retention trimming (10 s) |
 | `tombstone_sweep` | Periodic stale-ID (tombstone) cleanup (20 s) |
 | `optimize_index` | Periodic postings optimization (60 s) |
+| `measure_index_memory` | Periodic measurement of every database's label index for `INFO ts_index` (30 s) |
 
 Periodic intervals (and the 300 s empty-database cleanup) are elapsed time, independent of `hz` and
 `dynamic-hz`: the server cron frequency only bounds how late a run starts, by at most one cron

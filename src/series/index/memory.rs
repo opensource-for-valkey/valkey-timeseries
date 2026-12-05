@@ -11,16 +11,25 @@
 //! [`bitmap_heap_size`] adds the structure around it from CRoaring's layout: per container it
 //! costs more than the payload on a sparse posting list. The two structures that cannot be
 //! asked — the adaptive radix tree holding the term dictionary and the `BTreeMap` holding the
-//! forward map — contribute their entries' bytes without their internal node overhead, so the
-//! totals are a floor rather than an exact figure. `INFO` labels them accordingly.
+//! forward map — contribute their entries' bytes without their internal node overhead, which
+//! reads low, while a bitmap estimate can read high or low (see `roaring64_structure_bytes`):
+//! the totals are estimates, not bounds. `INFO` and its docs say so.
+//!
+//! A walk is O(terms), so `INFO`, which runs on the main thread, does not walk: it reports the
+//! last measurement ([`measured_index_memory`]). Every walk of a database records one; the
+//! `measure_index_memory` task walks every database off the main thread on a schedule, and
+//! `TS._DEBUG INDEXMEMORY` walks on demand.
 
 use super::index_key::IndexKey;
 use super::postings::{KeyType, Postings, PostingsBitmap};
 use super::{TIMESERIES_INDEX, TimeSeriesIndex};
+use crate::common::sync::lock;
 use crate::series::SeriesRef;
+use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::ops::Bound;
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A breakdown of the label index's heap footprint, in bytes.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +67,7 @@ impl IndexMemory {
 }
 
 /// Bytes `bitmap` occupies: its containers' payload plus the structure CRoaring keeps around
-/// them (see [`roaring64_structure_bytes`]).
+/// them (see `roaring64_structure_bytes`).
 ///
 /// `statistics()` walks the containers rather than the values, so this is proportional to
 /// `cardinality / 65536`, not to the cardinality itself.
@@ -269,35 +278,108 @@ impl TimeSeriesIndex {
     }
 }
 
+/// The last walk of each database's index, for `INFO`.
+struct MeasuredMemory {
+    /// By database: the index's generation when the walk began, and what the walk found. A
+    /// flush replaces the index and a `SWAPDB` changes its generation, so a measurement whose
+    /// generation is no longer the index's describes other contents and is not reported.
+    by_db: BTreeMap<i32, (u64, IndexMemory)>,
+    /// Unix seconds when the last walk of every database finished; 0 before the first.
+    measured_at: u64,
+}
+
+static MEASURED: Mutex<MeasuredMemory> = Mutex::new(MeasuredMemory {
+    by_db: BTreeMap::new(),
+    measured_at: 0,
+});
+
+/// Walks `index` (database `db`'s) and records the result for `INFO`.
+fn measure(db: i32, index: &TimeSeriesIndex) -> IndexMemory {
+    let generation = index.generation();
+    let memory = index.memory_usage();
+    record(db, generation, memory);
+    memory
+}
+
+/// Records a walk of `db`'s index begun at `generation`, unless the database has moved on to
+/// other contents since (a flush or `SWAPDB` during the walk): a walk of those may already have
+/// recorded, and this late one would replace it with figures `INFO` no longer reports. Checked
+/// under the lock, so it cannot land between another walk's check and its insert.
+fn record(db: i32, generation: u64, memory: IndexMemory) {
+    let mut measured = lock(&MEASURED);
+    if still_measures(db, generation) {
+        measured.by_db.insert(db, (generation, memory));
+    }
+}
+
+fn now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// The footprint of `db`'s index; all zeroes, `db_count` included, if it has none. Looks the
 /// index up rather than going through `get_db_index`, which would create an empty one.
 pub fn db_index_memory_usage(db: i32) -> IndexMemory {
     TIMESERIES_INDEX
         .pin()
         .get(&db)
-        .map(TimeSeriesIndex::memory_usage)
+        .map(|index| measure(db, index))
         .unwrap_or_default()
 }
 
-/// The footprint of each database's index, by database number, in no particular order.
+/// The footprint of each database's index, by database number, in no particular order. Records
+/// each database's measurement for `INFO`, and forgets those of databases that no longer hold
+/// an index.
 pub fn index_memory_by_db() -> Vec<(i32, IndexMemory)> {
-    TIMESERIES_INDEX
-        .pin()
+    let map = TIMESERIES_INDEX.pin();
+    let by_db = map
         .iter()
-        .map(|(&db, index)| (db, index.memory_usage()))
-        .collect()
+        .map(|(&db, index)| (db, measure(db, index)))
+        .collect();
+    let mut measured = lock(&MEASURED);
+    measured.by_db.retain(|db, _| map.contains_key(db));
+    measured.measured_at = now_seconds();
+    by_db
 }
 
-/// One database's index sizes, each read in O(1).
+/// The last measured footprint of every database's index, summed, and when the last walk of
+/// every database finished (Unix seconds, 0 if none has). Walks nothing: O(databases).
+///
+/// A database counts only while it holds the index its measurement walked: one flushed or
+/// swapped since counts nothing until it is measured again, and one that gained an index
+/// since its last measurement waits for its first.
+pub fn measured_index_memory() -> (IndexMemory, u64) {
+    let measured = lock(&MEASURED);
+    let mut total = IndexMemory::default();
+    for (&db, &(generation, memory)) in &measured.by_db {
+        if still_measures(db, generation) {
+            total.merge(memory);
+        }
+    }
+    (total, measured.measured_at)
+}
+
+/// Whether `db` still holds the index a measurement taken at `generation` walked.
+fn still_measures(db: i32, generation: u64) -> bool {
+    TIMESERIES_INDEX
+        .pin()
+        .get(&db)
+        .is_some_and(|index| index.generation() == generation)
+}
+
+/// One database's index sizes, read in O(1) under one lock ([`TimeSeriesIndex::counts`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexCounts {
     pub db: i32,
     /// Series a read may see ([`TimeSeriesIndex::count`]): hidden ones, a slot import's still in
     /// flight, are left out.
     pub series: usize,
-    /// Terms in the dictionary, including pairs whose only series are stale and not yet swept
-    /// ([`TimeSeriesIndex::series_and_term_counts`]).
+    /// Terms in the dictionary, including pairs whose only series are stale and not yet swept.
     pub terms: usize,
+    /// Every series in the index, hidden ones included.
+    pub indexed: usize,
 }
 
 /// [`IndexCounts`] for every database holding an index, by database number. Takes each
@@ -306,20 +388,18 @@ pub fn index_counts_by_db() -> Vec<IndexCounts> {
     let mut counts: Vec<_> = TIMESERIES_INDEX
         .pin()
         .iter()
-        .map(|(&db, index)| {
-            let (series, terms) = index.series_and_term_counts();
-            IndexCounts { db, series, terms }
-        })
+        .map(|(&db, index)| index.counts(db))
         .collect();
     counts.sort_unstable_by_key(|counts| counts.db);
     counts
 }
 
-/// The footprint of every database's index, summed.
+/// The footprint of every database's index, summed. Records each database's measurement for
+/// `INFO`, and forgets those of databases that no longer hold an index.
 pub fn index_memory_usage() -> IndexMemory {
     let mut total = IndexMemory::default();
-    for index in TIMESERIES_INDEX.pin().values() {
-        total.merge(index.memory_usage());
+    for (_, memory) in index_memory_by_db() {
+        total.merge(memory);
     }
     total
 }
@@ -455,6 +535,72 @@ mod tests {
             Instant::now() + Duration::from_secs(3600),
         );
         assert_eq!(memory.term_count, 200, "the 200 `uniq` values");
+    }
+
+    #[test]
+    // The task tests clear the whole index map.
+    #[serial_test::serial]
+    fn a_measurement_counts_only_while_its_index_stands() {
+        use crate::series::index::{clear_timeseries_index, get_db_index};
+        // Database numbers no other test touches: the index map is process-global.
+        const DB: i32 = 0x1d_e5;
+        const OTHER: i32 = 0x1d_e6;
+        let measured = |db| lock(&MEASURED).by_db.get(&db).copied();
+
+        for db in [DB, OTHER] {
+            let mut series = TimeSeries::new();
+            series.id = 1;
+            series.labels = MetricName::new(&[Label::new("env", "prod")]);
+            get_db_index(db).index_timeseries(&series, b"k");
+        }
+        let walked = db_index_memory_usage(DB);
+        let (generation, memory) = measured(DB).expect("recorded");
+        assert_eq!(memory, walked);
+        assert!(still_measures(DB, generation));
+
+        // A swap moves other contents in under a new generation.
+        get_db_index(DB).swap(&get_db_index(OTHER));
+        assert!(!still_measures(DB, generation));
+
+        // So does a flush, which drops the index altogether.
+        let (generation, _) = {
+            db_index_memory_usage(DB);
+            measured(DB).unwrap()
+        };
+        clear_timeseries_index(DB);
+        assert!(!still_measures(DB, generation));
+        clear_timeseries_index(OTHER);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_walk_that_outlives_its_index_does_not_replace_a_newer_measurement() {
+        use crate::series::index::{clear_timeseries_index, get_db_index};
+        const DB: i32 = 0x1d_e7;
+        const OTHER: i32 = 0x1d_e8;
+        let index_one = |db| {
+            let mut series = TimeSeries::new();
+            series.id = 1;
+            series.labels = MetricName::new(&[Label::new("env", "prod")]);
+            get_db_index(db).index_timeseries(&series, b"k");
+        };
+        index_one(DB);
+        index_one(OTHER);
+
+        // A background walk begins on the index as it stands.
+        let late = get_db_index(DB).generation();
+        // A SWAPDB lands mid-walk, and an on-demand walk of the new contents records first.
+        get_db_index(DB).swap(&get_db_index(OTHER));
+        let newer = db_index_memory_usage(DB);
+        assert!(newer.series_count > 0);
+        // The late walk finishes: it must not replace the newer measurement.
+        record(DB, late, IndexMemory::default());
+        let (generation, memory) = lock(&MEASURED).by_db.get(&DB).copied().unwrap();
+        assert_eq!(memory, newer);
+        assert!(still_measures(DB, generation));
+
+        clear_timeseries_index(DB);
+        clear_timeseries_index(OTHER);
     }
 
     #[test]

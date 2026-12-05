@@ -87,6 +87,16 @@ class TestMemoryReporting(ValkeyTimeSeriesTestCaseBase):
             if k.startswith("ts_") and str(v).lstrip("-").isdigit()
         }
 
+    @staticmethod
+    def _measure_index(client):
+        """Measures every database's index now. `INFO ts_index` reports the last measurement,
+        which the module takes every 30 s; `TS._DEBUG INDEXMEMORY ALLDBS` takes one on demand."""
+        client.execute_command("CONFIG", "SET", "ts.debug-mode", "yes")
+        try:
+            client.execute_command("TS._DEBUG", "INDEXMEMORY", "ALLDBS")
+        finally:
+            client.execute_command("CONFIG", "SET", "ts.debug-mode", "no")
+
     def _fill(self, client, key: str, samples: int):
         pipe = client.pipeline(transaction=False)
         for i in range(samples):
@@ -246,6 +256,7 @@ class TestMemoryReporting(ValkeyTimeSeriesTestCaseBase):
                 "TS.CREATE", f"mem:idx{i}", "LABELS", *LONG_LABELS, "uniq", f"series_{i}"
             )
 
+        self._measure_index(client)
         filled = self._info_ints(client)
         assert filled["ts_index_series"] == 200
         assert filled["ts_index_terms"] > 0
@@ -326,6 +337,7 @@ class TestMemoryReporting(ValkeyTimeSeriesTestCaseBase):
             client.execute_command(
                 "TS.CREATE", f"mem:drop{i}", "LABELS", *LONG_LABELS, "uniq", f"series_{i}"
             )
+        self._measure_index(client)
         assert self._info_ints(client)["ts_index_bytes"] > 0
 
         client.execute_command("FLUSHALL")
@@ -400,3 +412,29 @@ class TestMemoryReporting(ValkeyTimeSeriesTestCaseBase):
             assert line["terms"] == count + 1
         assert "ts_index_db2" not in info
         assert info["ts_index_series"] == 37
+
+    def test_info_reports_the_last_measurement_without_walking(self):
+        """`INFO ts_index` reports the bytes the last measurement found, and when it finished;
+        its counts are live. The module measures every 30 s on its own."""
+        client = self.server.get_new_client()
+        wait_for_true(lambda: self._info_ints(client)["ts_index_memory_measured_timestamp_seconds"] > 0)
+        for i in range(100):
+            client.execute_command("TS.CREATE", f"mem:measure{i}", "LABELS", "uniq", f"s{i}")
+
+        info = self._info_ints(client)
+        # The counts don't wait for a measurement.
+        assert info["ts_index_series"] == 100
+        assert info["ts_index_terms"] == 100
+
+        # The next scheduled measurement sees the new series.
+        wait_for_true(lambda: self._info_ints(client)["ts_index_id_to_key_bytes"] > 0, timeout=45)
+        measured = self._info_ints(client)
+        assert measured["ts_index_memory_measured_timestamp_seconds"] >= (
+            info["ts_index_memory_measured_timestamp_seconds"]
+        )
+
+        # A flushed database stops counting at once, without waiting for one.
+        client.execute_command("FLUSHALL")
+        after = self._info_ints(client)
+        assert after["ts_index_bytes"] == 0 and after["ts_index_series"] == 0
+
