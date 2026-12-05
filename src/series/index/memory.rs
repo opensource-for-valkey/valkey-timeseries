@@ -279,6 +279,15 @@ pub fn db_index_memory_usage(db: i32) -> IndexMemory {
         .unwrap_or_default()
 }
 
+/// The footprint of each database's index, by database number, in no particular order.
+pub fn index_memory_by_db() -> Vec<(i32, IndexMemory)> {
+    TIMESERIES_INDEX
+        .pin()
+        .iter()
+        .map(|(&db, index)| (db, index.memory_usage()))
+        .collect()
+}
+
 /// The footprint of every database's index, summed.
 pub fn index_memory_usage() -> IndexMemory {
     let mut total = IndexMemory::default();

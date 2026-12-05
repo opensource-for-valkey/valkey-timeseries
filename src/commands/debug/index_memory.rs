@@ -36,8 +36,8 @@ pub(super) fn index_memory(ctx: &Context, args: &mut CommandArgIterator) -> Valk
         return Ok(());
     }
 
-    let memory = local_index_memory(get_current_db(ctx), all_dbs);
-    reply_with_index_memory(ctx, &memory, 1);
+    let local = local_index_memory(get_current_db(ctx), all_dbs);
+    reply_with_index_memory(ctx, &local.memory, 1, false);
     Ok(())
 }
 
@@ -45,7 +45,16 @@ pub(super) fn index_memory(ctx: &Context, args: &mut CommandArgIterator) -> Valk
 /// both reply with the same shape. The fields are those of `INFO ts_index`;
 /// `nodes` is how many nodes the figures were summed over. Each `*Bytes` field is followed by a
 /// `*BytesHuman` string rendering it as `INFO` does (`1.21M`).
-pub(super) fn reply_with_index_memory(ctx: &Context, memory: &IndexMemory, nodes: usize) {
+///
+/// A fan-out (`fanout`) names the term count `shardTerms` rather than `terms`: it is summed over
+/// shards, so a term stored on several shards counts once per shard, and is not the number of
+/// distinct terms in the cluster.
+pub(super) fn reply_with_index_memory(
+    ctx: &Context,
+    memory: &IndexMemory,
+    nodes: usize,
+    fanout: bool,
+) {
     let bytes = [
         ("totalBytes", "totalBytesHuman", memory.total_bytes()),
         ("termsBytes", "termsBytesHuman", memory.terms_bytes),
@@ -58,7 +67,10 @@ pub(super) fn reply_with_index_memory(ctx: &Context, memory: &IndexMemory, nodes
         ),
     ];
     let counts = [
-        ("terms", memory.term_count),
+        (
+            if fanout { "shardTerms" } else { "terms" },
+            memory.term_count,
+        ),
         ("series", memory.series_count),
         ("databases", memory.db_count),
         ("nodes", nodes),

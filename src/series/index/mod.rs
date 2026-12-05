@@ -22,7 +22,7 @@ use crate::series::{SeriesGuardMut, SeriesRef, TimeSeries, try_get_timeseries_mu
 pub use batched_querier::*;
 pub use index_key::IndexKey;
 pub use key_list::KeyList;
-pub use memory::{IndexMemory, db_index_memory_usage, index_memory_usage};
+pub use memory::{IndexMemory, db_index_memory_usage, index_memory_by_db, index_memory_usage};
 pub use posting_stats::*;
 pub use postings::PostingsBitmap;
 pub use querier::*;

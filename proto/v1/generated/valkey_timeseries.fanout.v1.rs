@@ -985,7 +985,10 @@ pub struct StringPoolStatsResponse {
 /// `terms_bytes` and `id_to_key_bytes` omit the internal node overhead of the
 /// structures holding them, so the totals are a floor. The total is not shipped:
 /// the coordinator recomputes it from the summed parts.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+/// `dbs` names the databases measured that hold an index. The coordinator counts
+/// their union rather than summing `db_count`, which would count a database once
+/// per shard.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct IndexMemoryResponse {
     #[prost(uint64, tag = "1")]
     pub db_count: u64,
@@ -1001,6 +1004,8 @@ pub struct IndexMemoryResponse {
     pub id_to_key_bytes: u64,
     #[prost(uint64, tag = "7")]
     pub bookkeeping_bytes: u64,
+    #[prost(int32, repeated, tag = "8")]
+    pub dbs: ::prost::alloc::vec::Vec<i32>,
 }
 /// A cumulative histogram: `bounds\[i\]` is bucket i's upper bound (the last one
 /// is +Inf) and `cumulative_counts\[i\]` the observations at or below it.
