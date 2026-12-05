@@ -189,6 +189,35 @@ mod tests {
     }
 
     #[test]
+    fn term_count_keeps_stale_pairs_until_the_sweep() {
+        let index = TimeSeriesIndex::new();
+        let kept = create_series_from_metric_name(r#"latency{region="us-east-1"}"#);
+        let lost = create_series_from_metric_name(r#"latency{region="eu-west-1"}"#);
+        index.index_timeseries(&kept, b"kept");
+        index.index_timeseries(&lost, b"lost");
+        let pairs =
+            |index: &TimeSeriesIndex| index.stats(None, 10).unwrap().total_label_value_pairs;
+        // __name__=latency, region=us-east-1, region=eu-west-1
+        assert_eq!(index.series_and_term_counts(), (2, 3));
+        assert_eq!(pairs(&index), 3);
+
+        // The key vanished without the index hearing of it: a read marks its id stale.
+        index.mark_ids_as_stale(&[lost.id]);
+        assert_eq!(index.series_and_term_counts(), (1, 3));
+        assert_eq!(
+            pairs(&index),
+            2,
+            "LABELSTATS leaves the stale-only pair out at once"
+        );
+
+        index.with_postings_mut(&mut (), |postings, _| {
+            while postings.remove_stale_ids(None, 100).is_some() {}
+        });
+        assert_eq!(index.series_and_term_counts(), (1, 2));
+        assert_eq!(pairs(&index), 2);
+    }
+
+    #[test]
     fn test_stats_empty_index() {
         let index = TimeSeriesIndex::new();
 

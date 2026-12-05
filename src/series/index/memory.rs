@@ -295,7 +295,8 @@ pub struct IndexCounts {
     /// Series a read may see ([`TimeSeriesIndex::count`]): hidden ones, a slot import's still in
     /// flight, are left out.
     pub series: usize,
-    /// Terms in the dictionary ([`TimeSeriesIndex::term_count`]).
+    /// Terms in the dictionary, including pairs whose only series are stale and not yet swept
+    /// ([`TimeSeriesIndex::series_and_term_counts`]).
     pub terms: usize,
 }
 
@@ -305,10 +306,9 @@ pub fn index_counts_by_db() -> Vec<IndexCounts> {
     let mut counts: Vec<_> = TIMESERIES_INDEX
         .pin()
         .iter()
-        .map(|(&db, index)| IndexCounts {
-            db,
-            series: index.count(),
-            terms: index.term_count(),
+        .map(|(&db, index)| {
+            let (series, terms) = index.series_and_term_counts();
+            IndexCounts { db, series, terms }
         })
         .collect();
     counts.sort_unstable_by_key(|counts| counts.db);

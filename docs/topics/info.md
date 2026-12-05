@@ -40,9 +40,10 @@ scraper should skip it.
 The label index maps labels to series. It is module state, not part of any key, so neither
 `MEMORY USAGE` nor `TS.INFO` sees it.
 
-Reading this section walks every database's term dictionary with the GIL held: the node runs no
-other command until the walk finishes, and the time it takes grows with the number of terms. Poll
-it sparingly on a large index. The per-database lines are the exception: each is O(1).
+Reading this section walks every database's term dictionary and series map with the GIL held: the
+node runs no other command until the walk finishes, and the time it takes grows with the number of
+terms and series. Poll it sparingly on a large index. The per-database lines are the exception:
+each is O(1).
 
 | Field | Kind | Unit | Description |
 |-------|------|------|-------------|
@@ -57,7 +58,10 @@ it sparingly on a large index. The per-database lines are the exception: each is
 | `ts_index_databases` | gauge | databases | Databases holding an index |
 | `ts_index_db<N>` | gauges | | One line per database holding an index: `series=<n>,terms=<n>` |
 
-The byte figures are a floor: the two trees report their entries' bytes but not their nodes.
+The byte figures are estimates, not bounds. The two trees report their entries' bytes but not
+their nodes, which reads low. The posting bitmaps are estimated from their shape: a list the index
+optimizer has just trimmed reads high, and one that removals have emptied reads low until the
+optimizer reaches it. For CRoaring's exact heap, read `ts_index_roaring_bytes`.
 
 Each `ts_index_db<N>` line has the shape of the server's `# Keyspace` lines:
 
@@ -67,15 +71,22 @@ ts_index_db1:series=250,terms=31
 ```
 
 `series` counts the series a read of that database sees, so it leaves out series hidden by a slot
-import in flight; it matches a bare `TS.CARD` on that database. `terms` counts that database's
-`label=value` pairs. A database is listed while the module holds an index for it; the module
-drops an empty index within five minutes.
+import in flight; it matches `TS.CARD LOCAL` on that database (a bare `TS.CARD` in a cluster sums
+every shard; both need read permission on every key). `terms` counts that database's
+`label=value` pairs. It can run ahead of `TS.LABELSTATS` for a while: when a series vanishes from
+the keyspace without the index hearing of it, its pairs stay in the dictionary until the
+background sweep of stale ids removes them, while `TS.LABELSTATS` leaves them out at once. A
+database is listed while the module holds an index for it; the module drops an empty index within
+five minutes.
 
 Across a cluster, `series` adds up exactly over the primaries: each series lives on one shard.
 `terms` does not: a label such as `env=prod` stored on three shards counts three times. For the
 distinct terms of a database across the cluster, use `TS.LABELSTATS`.
 
-`TS._DEBUG INDEXMEMORY` reports the same figures for one database, or every database, on demand.
+`TS._DEBUG INDEXMEMORY` reports a database's figures on demand, with one difference: its `series`
+counts every series in the index, including those a slot import has not published yet, like
+`ts_index_series`. While a slot migration is importing, it can exceed the `series` of the
+database's line.
 
 ## ts_compaction
 
