@@ -49,6 +49,13 @@ pub(super) fn plan(filters: &[LabelFilter]) -> SmallVec<[Planned<'_>; 4]> {
         cost: filters[i].cost(),
     };
 
+    // Most selectors have a few filters on distinct labels: comparing their pairs costs less
+    // than collecting and sorting them.
+    let few = filters.len() <= PAIRWISE_MAX;
+    if few && !shares_a_label(filters) {
+        return (0..filters.len()).map(single).collect();
+    }
+
     // The groupable filters ordered by label, then position, so the filters on one label are
     // adjacent: one sort instead of comparing every pair, which a selector with many labels
     // would make quadratic.
@@ -56,9 +63,10 @@ pub(super) fn plan(filters: &[LabelFilter]) -> SmallVec<[Planned<'_>; 4]> {
         .filter(|&i| groupable(&filters[i]))
         .collect();
     by_label.sort_unstable_by(|&a, &b| filters[a].label.cmp(&filters[b].label).then(a.cmp(&b)));
-    if by_label
-        .windows(2)
-        .all(|w| filters[w[0]].label != filters[w[1]].label)
+    if !few
+        && by_label
+            .windows(2)
+            .all(|w| filters[w[0]].label != filters[w[1]].label)
     {
         return (0..filters.len()).map(single).collect();
     }
@@ -125,6 +133,19 @@ fn group<'f>(
         subtracting,
         cost,
     }
+}
+
+/// Up to this many filters, [`plan`] looks for a shared label by comparing pairs.
+const PAIRWISE_MAX: usize = 8;
+
+/// Whether two groupable filters share a label, by comparing every pair: for few filters only.
+fn shares_a_label(filters: &[LabelFilter]) -> bool {
+    filters.iter().enumerate().any(|(i, a)| {
+        groupable(a)
+            && filters[i + 1..]
+                .iter()
+                .any(|b| groupable(b) && a.label == b.label)
+    })
 }
 
 /// `.*` and its negation are answered without reading the label, so they never join a group.
@@ -211,10 +232,16 @@ pub(super) fn value_source<'f>(members: &[&'f LabelFilter]) -> GroupSource<'f> {
 /// instead of a scan of the list per value.
 const SCANNED_LIST_MAX: usize = 16;
 
+/// The per-value tests of a group's read. Usually every member is tested as written, and the
+/// read runs exactly those filters; only a long list gets a test of its own.
+pub(super) enum MemberTests<'f> {
+    Filters(SmallVec<[&'f LabelFilter; 4]>),
+    /// Boxed: only a group with a long list builds it.
+    Mixed(Box<[MemberTest<'f>]>),
+}
+
 /// One member's test of each value a group's read visits.
 pub(super) enum MemberTest<'f> {
-    /// Every visited value passes: the member supplied them.
-    Implied,
     Filter(&'f LabelFilter),
     /// The value is one of these (`!negated`) or none of them (`negated`).
     In {
@@ -222,17 +249,17 @@ pub(super) enum MemberTest<'f> {
         negated: bool,
     },
     /// The value starts with one of these (`!negated`) or none of them (`negated`); see
-    /// [`minimal_prefixes`].
+    /// [`minimal_prefixes`]. Boxed so the variant stays small.
     StartsWith {
-        prefixes: SmallVec<[&'f str; 8]>,
+        prefixes: Box<[&'f str]>,
         negated: bool,
     },
 }
 
 impl MemberTest<'_> {
+    #[inline]
     pub(super) fn passes(&self, value: &str) -> bool {
         match self {
-            MemberTest::Implied => true,
             MemberTest::Filter(filter) => filter.matches(value),
             MemberTest::In { values, negated } => values.contains(value) != *negated,
             MemberTest::StartsWith { prefixes, negated } => {
@@ -245,40 +272,62 @@ impl MemberTest<'_> {
     }
 }
 
-/// The per-value tests of a group's `members`, skipping `implied`, the one that supplies the
-/// values the read visits.
+/// Whether `filter` is a list long enough to get a [`MemberTest`] of its own.
+fn is_long_list(filter: &LabelFilter) -> bool {
+    match &filter.matcher {
+        PredicateMatch::Equal(PredicateValue::List(list))
+        | PredicateMatch::NotEqual(PredicateValue::List(list))
+        | PredicateMatch::StartsWith(PredicateValue::List(list))
+        | PredicateMatch::NotStartsWith(PredicateValue::List(list)) => {
+            list.len() > SCANNED_LIST_MAX
+        }
+        _ => false,
+    }
+}
+
+/// The per-value tests of a group's `members`, without `implied`, the one that supplies the
+/// values the read visits: every one of them already passes it.
 pub(super) fn member_tests<'f>(
     members: &[&'f LabelFilter],
     implied: Option<usize>,
-) -> SmallVec<[MemberTest<'f>; 4]> {
-    let long = |list: &[String]| list.len() > SCANNED_LIST_MAX;
-    members
+) -> MemberTests<'f> {
+    let tested: SmallVec<[&LabelFilter; 4]> = members
         .iter()
         .enumerate()
-        .map(|(k, filter)| match &filter.matcher {
-            _ if implied == Some(k) => MemberTest::Implied,
-            // A list this long is not empty, so it matches exactly its members.
-            PredicateMatch::Equal(PredicateValue::List(list))
-            | PredicateMatch::NotEqual(PredicateValue::List(list))
-                if long(list) =>
-            {
-                MemberTest::In {
-                    values: list.iter().map(String::as_str).collect(),
-                    negated: matches!(filter.matcher, PredicateMatch::NotEqual(_)),
+        .filter(|&(k, _)| implied != Some(k))
+        .map(|(_, &filter)| filter)
+        .collect();
+    if !tested.iter().any(|f| is_long_list(f)) {
+        return MemberTests::Filters(tested);
+    }
+    MemberTests::Mixed(
+        tested
+            .into_iter()
+            .map(|filter| match &filter.matcher {
+                // A list this long is not empty, so it matches exactly its members.
+                PredicateMatch::Equal(PredicateValue::List(list))
+                | PredicateMatch::NotEqual(PredicateValue::List(list))
+                    if is_long_list(filter) =>
+                {
+                    MemberTest::In {
+                        values: list.iter().map(String::as_str).collect(),
+                        negated: matches!(filter.matcher, PredicateMatch::NotEqual(_)),
+                    }
                 }
-            }
-            PredicateMatch::StartsWith(PredicateValue::List(list))
-            | PredicateMatch::NotStartsWith(PredicateValue::List(list))
-                if long(list) =>
-            {
-                MemberTest::StartsWith {
-                    prefixes: minimal_prefixes(list.iter().map(String::as_str)),
-                    negated: matches!(filter.matcher, PredicateMatch::NotStartsWith(_)),
+                PredicateMatch::StartsWith(PredicateValue::List(list))
+                | PredicateMatch::NotStartsWith(PredicateValue::List(list))
+                    if is_long_list(filter) =>
+                {
+                    MemberTest::StartsWith {
+                        prefixes: minimal_prefixes(list.iter().map(String::as_str))
+                            .into_boxed_slice(),
+                        negated: matches!(filter.matcher, PredicateMatch::NotStartsWith(_)),
+                    }
                 }
-            }
-            _ => MemberTest::Filter(filter),
-        })
-        .collect()
+                _ => MemberTest::Filter(filter),
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -379,6 +428,23 @@ mod tests {
     }
 
     #[test]
+    fn many_filters_group_as_few_do() {
+        // Past `PAIRWISE_MAX` the shared labels are found by sorting; the plan is the same.
+        let mut filters = vec![
+            f(MatchOp::RegexEqual, "pod", "api-.*"),
+            f(MatchOp::RegexNotEqual, "zone", ".*a"),
+        ];
+        filters.extend((0..PAIRWISE_MAX).map(|i| f(MatchOp::Equal, &format!("l{i}"), "x")));
+        filters.push(f(MatchOp::NotEqual, "pod", "api-0"));
+        filters.push(f(MatchOp::RegexNotEqual, "zone", ".*b"));
+        assert!(filters.len() > PAIRWISE_MAX);
+
+        let mut want = vec![(true, false, 2), (true, true, 2)];
+        want.extend((0..PAIRWISE_MAX).map(|_| (false, false, 1)));
+        assert_eq!(shape(&filters), want);
+    }
+
+    #[test]
     fn many_distinct_labels_plan_one_step_each() {
         let filters: Vec<LabelFilter> = (0..10_000)
             .map(|i| f(MatchOp::RegexEqual, &format!("l{i}"), ".*x.*"))
@@ -420,7 +486,9 @@ mod tests {
             list(MatchOp::NotStartsWith, &words),
         ];
         let members: Vec<&LabelFilter> = filters.iter().collect();
-        let tests = member_tests(&members, None);
+        let MemberTests::Mixed(tests) = member_tests(&members, None) else {
+            panic!("long lists get tests of their own");
+        };
         assert!(tests.iter().all(|t| !matches!(t, MemberTest::Filter(_))));
 
         let probes = [

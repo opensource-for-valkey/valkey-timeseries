@@ -7,7 +7,7 @@
 //! without running a predicate over label values. Filters sharing a label are first folded into
 //! one read of its values; see [`super::label_groups`].
 
-use super::label_groups::{Planned, Step, member_tests, plan, value_source};
+use super::label_groups::{MemberTests, Planned, Step, member_tests, plan, value_source};
 use super::terms::{Terms, ValueSource, union_cow};
 use super::{EMPTY_BITMAP, Postings, PostingsBitmap};
 use crate::labels::filters::{FilterList, LabelFilter, PredicateMatch, SeriesSelector};
@@ -60,12 +60,20 @@ impl<'a> Terms<'a> {
                 // Every series whose value passes every member.
                 Step::Group(members) if !matches_empty => {
                     let source = value_source(&members);
-                    let tests = member_tests(&members, source.implied);
-                    let it = self.postings_for_values_where(
-                        &members[0].label,
-                        &source.values,
-                        |value| tests.iter().all(|t| t.passes(value)),
-                    );
+                    let (label, values) = (&members[0].label, &source.values);
+                    // One closure per kind, so the usual one runs the filters directly.
+                    let it = match member_tests(&members, source.implied) {
+                        MemberTests::Filters(tests) => {
+                            self.postings_for_values_where(label, values, |value| {
+                                tests.iter().all(|t| t.matches(value))
+                            })
+                        }
+                        MemberTests::Mixed(tests) => {
+                            self.postings_for_values_where(label, values, |value| {
+                                tests.iter().all(|t| t.passes(value))
+                            })
+                        }
+                    };
                     if it.is_empty() {
                         return Ok(Cow::Borrowed(&*EMPTY_BITMAP));
                     }
@@ -74,12 +82,19 @@ impl<'a> Terms<'a> {
                 }
                 // Every series carrying the label with a value some member rejects.
                 Step::Group(members) => {
-                    let tests = member_tests(&members, None);
-                    not_its.push(self.postings_for_values_where(
-                        &members[0].label,
-                        &ValueSource::All,
-                        |value| tests.iter().any(|t| !t.passes(value)),
-                    ));
+                    let label = &members[0].label;
+                    not_its.push(match member_tests(&members, None) {
+                        MemberTests::Filters(tests) => {
+                            self.postings_for_values_where(label, &ValueSource::All, |value| {
+                                tests.iter().any(|t| !t.matches(value))
+                            })
+                        }
+                        MemberTests::Mixed(tests) => {
+                            self.postings_for_values_where(label, &ValueSource::All, |value| {
+                                tests.iter().any(|t| !t.passes(value))
+                            })
+                        }
+                    });
                     continue;
                 }
             };
