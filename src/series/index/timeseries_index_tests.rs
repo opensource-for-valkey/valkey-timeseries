@@ -1064,6 +1064,8 @@ mod tests {
     }
 
     #[test]
+    // The task tests clear the whole index map.
+    #[serial_test::serial]
     fn a_read_of_a_db_without_an_index_creates_none() {
         use crate::series::index::{
             EMPTY_INDEX, TIMESERIES_INDEX, clear_timeseries_index, get_db_index, read_db_index,
@@ -1091,6 +1093,22 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "shared empty index")]
+    fn mutable_postings_of_a_read_guard_panic_in_every_build() {
+        use crate::series::index::read_db_index;
+        const DB: i32 = 0x2e_05;
+        drop(read_db_index(DB).get_postings_mut());
+    }
+
+    #[test]
+    #[should_panic(expected = "shared empty index")]
+    fn a_postings_closure_on_a_read_guard_panics_in_every_build() {
+        use crate::series::index::read_db_index;
+        const DB: i32 = 0x2e_06;
+        read_db_index(DB).with_postings_mut(&mut (), |_, _| ());
+    }
+
+    #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "shared empty index")]
     fn a_write_through_a_read_guard_panics_in_debug_builds() {
@@ -1101,6 +1119,8 @@ mod tests {
     }
 
     #[test]
+    // The task tests clear the whole index map.
+    #[serial_test::serial]
     fn a_plan_of_an_unindexed_db_survives_the_db_gaining_an_index() {
         use crate::series::index::{
             SeriesCursor, SeriesSelection, clear_timeseries_index, ensure_generation, get_db_index,

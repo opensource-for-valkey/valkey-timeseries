@@ -229,8 +229,10 @@ impl TimeSeriesIndex {
         PostingsReadGuard::new(guard)
     }
 
+    /// Panics on the shared empty index, in every build: a guard can't be refused, and a write
+    /// through it would show up in every database without an index.
     pub fn get_postings_mut(&'_ self) -> PostingsWriteGuard<'_> {
-        debug_assert!(
+        assert!(
             !self.is_shared_empty(),
             "a write reached the shared empty index"
         );
@@ -586,7 +588,8 @@ impl TimeSeriesIndex {
     where
         F: FnOnce(&mut Postings, &mut STATE) -> R,
     {
-        debug_assert!(
+        // See `get_postings_mut`.
+        assert!(
             !self.is_shared_empty(),
             "a write reached the shared empty index"
         );

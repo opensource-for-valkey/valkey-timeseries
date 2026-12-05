@@ -15,7 +15,7 @@ use blart::AsBytes;
 use croaring::bitmap64::Bitmap64Iterator;
 use orx_parallel::Par;
 use smallvec::SmallVec;
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 use valkey_module::{AclPermissions, Context, ValkeyError, ValkeyResult, ValkeyString};
 
 /// Apply `TS.MDEL` on this node and propagate its *effects* to this node's replicas and AOF.
@@ -279,13 +279,9 @@ fn fetch_series_batch<'a>(
         }
     }
 
-    if !stale_ids.is_empty() {
-        let mut postings_guard = index.get_postings_mut();
-        let postings = postings_guard.deref_mut();
-        for id in stale_ids {
-            postings.mark_id_as_stale(id);
-        }
-    }
+    // `index` came from a read, so it may be the shared empty index; `mark_ids_as_stale`
+    // leaves that one alone.
+    index.mark_ids_as_stale(&stale_ids);
 
     (result, keys)
 }
