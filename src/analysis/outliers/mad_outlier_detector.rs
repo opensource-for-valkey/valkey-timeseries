@@ -113,8 +113,12 @@ impl AnomalyDetector for MadOutlierDetector {
             lower_fence: self.lower_fence,
             upper_fence: self.upper_fence,
             // The fences are `median ± k * mad`, and deviation is measured from
-            // the median.
-            center_line: self.is_trained.then_some(self.median),
+            // the median. A fit on all-missing data leaves it NaN, which is not
+            // a fitted center.
+            center_line: self
+                .is_trained
+                .then_some(self.median)
+                .filter(|median| median.is_finite()),
         })
     }
 
@@ -247,6 +251,19 @@ mod tests {
         };
         assert_eq!(center, 2.0);
         assert!((upper_fence - center - (center - lower_fence)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unusable_fit_reports_no_center_line() {
+        let mut detector = MadOutlierDetector::default();
+        detector.train(&[f64::NAN, f64::NAN, f64::NAN]).unwrap();
+        assert!(matches!(
+            detector.model_info(),
+            Some(MethodInfo::Fenced {
+                center_line: None,
+                ..
+            })
+        ));
     }
 
     #[test]
