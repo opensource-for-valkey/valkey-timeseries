@@ -77,7 +77,13 @@ impl AnomalyDetector for ZScoreOutlierDetector {
         Some(MethodInfo::Fenced {
             lower_fence: self.lower_fence,
             upper_fence: self.upper_fence,
-            center_line: None,
+            // The fences are `mean ± delta`, and deviation is measured from the
+            // mean. Untrained, `mean` is the 0.0 default, and a fit without two
+            // finite observations leaves it NaN: neither is a fitted center.
+            center_line: self
+                .is_trained
+                .then_some(self.mean)
+                .filter(|mean| mean.is_finite()),
         })
     }
 
@@ -166,6 +172,44 @@ mod tests {
             assert!(result.anomalies.is_empty(), "{data:?}");
             assert_eq!(result.scores, vec![0.0; 3], "{data:?}");
         }
+    }
+
+    #[test]
+    fn model_info_reports_the_mean_as_center_line() {
+        let ts = [1.0, 2.0, 3.0, 4.0, 10.0];
+        let mut detector = ZScoreOutlierDetector::new(2.0);
+        assert!(matches!(
+            detector.model_info(),
+            Some(MethodInfo::Fenced {
+                center_line: None,
+                ..
+            })
+        ));
+
+        detector.train(&ts).unwrap();
+        let Some(MethodInfo::Fenced {
+            lower_fence,
+            upper_fence,
+            center_line: Some(center),
+        }) = detector.model_info()
+        else {
+            panic!("a trained z-score detector reports a center line");
+        };
+        assert_eq!(center, 4.0);
+        assert!((upper_fence - center - (center - lower_fence)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unusable_fit_reports_no_center_line() {
+        let mut detector = ZScoreOutlierDetector::new(3.0);
+        detector.train(&[5.0, f64::NAN]).unwrap();
+        assert!(matches!(
+            detector.model_info(),
+            Some(MethodInfo::Fenced {
+                center_line: None,
+                ..
+            })
+        ));
     }
 
     #[test]
