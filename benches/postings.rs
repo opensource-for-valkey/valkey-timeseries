@@ -311,12 +311,50 @@ fn bench_union_mixed(c: &mut Criterion) {
     group.finish();
 }
 
+/// A literal list of hosts, as a dashboard's multi-select sends it: one union of that many
+/// one-id postings, ids spread over the fleet and listed out of id order.
+fn bench_host_list(c: &mut Criterion) {
+    let mut group = c.benchmark_group("postings_host_list");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3));
+
+    for size in FLEET_SIZES {
+        let index = build_index(size);
+        let postings = index.get_postings();
+        for hosts in [8u64, 24, 64, 256] {
+            let stride = size / hosts;
+            // every `stride`-th series, listed with the halves swapped
+            let ids = (0..hosts).map(|i| 1 + ((i + hosts / 2) % hosts) * stride);
+            let list = ids.map(|id| format!("h{id}")).collect::<Vec<_>>().join("|");
+            let selector = parse_selector(&format!(r#"{{host=~"{list}"}}"#));
+            let matched = postings
+                .postings_for_selector(&selector)
+                .unwrap()
+                .cardinality();
+            assert_eq!(matched, hosts, "{hosts} hosts at {size}");
+            group.bench_with_input(
+                BenchmarkId::new(format!("hosts_{hosts}"), size),
+                &selector,
+                |b, selector| {
+                    b.iter(|| {
+                        let result = postings.postings_for_selector(black_box(selector)).unwrap();
+                        black_box(result.cardinality())
+                    })
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_selectors,
     bench_series_id_by_labels,
     bench_same_label,
     bench_same_label_long_lists,
-    bench_union_mixed
+    bench_union_mixed,
+    bench_host_list
 );
 criterion_main!(benches);
