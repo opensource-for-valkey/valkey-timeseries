@@ -257,11 +257,66 @@ fn bench_same_label_long_lists(c: &mut Criterion) {
     group.finish();
 }
 
+/// Labels for the mixed-union fleet: `tier` puts 90 % of series on one value, about 1 % on each of
+/// seven others and the rest on a value of their own; `tier1` is the same with one series alone.
+fn mixed_labels(id: u64) -> [(String, String); 2] {
+    let shared = |id: u64| {
+        if !id.is_multiple_of(10) {
+            Some("a".to_string())
+        } else if (id / 10) % 10 < 7 {
+            Some(format!("b{}", (id / 10) % 10))
+        } else {
+            None
+        }
+    };
+    let tier = shared(id).unwrap_or_else(|| format!("u{id}"));
+    let tier1 = shared(id).unwrap_or_else(|| if id == 80 { "u".into() } else { "a".into() });
+    [("tier".into(), tier), ("tier1".into(), tier1)]
+}
+
+/// One walk over a label whose values mix one dense posting, a few small ones and one-id ones:
+/// the union keeps a large accumulator while it gathers the one-id postings.
+fn bench_union_mixed(c: &mut Criterion) {
+    let mut group = c.benchmark_group("postings_union_mixed");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3));
+
+    // At 1M the dense value spans 16 roaring containers, so copying the accumulator costs more.
+    for size in FLEET_SIZES {
+        let index = TimeSeriesIndex::new();
+        for id in 1..=size {
+            let mut ts = TimeSeries::new();
+            ts.id = id;
+            ts.labels = metric_name(&mixed_labels(id));
+            index.index_timeseries(&ts, format!("ts:{id}").as_bytes());
+        }
+        let postings = index.get_postings();
+        // `.*[^z]` walks every value and keeps each one.
+        bench_filters(
+            &mut group,
+            &postings,
+            "many_one_id",
+            size,
+            &[r#"tier=~".*[^z]""#],
+        );
+        bench_filters(
+            &mut group,
+            &postings,
+            "one_one_id",
+            size,
+            &[r#"tier1=~".*[^z]""#],
+        );
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_selectors,
     bench_series_id_by_labels,
     bench_same_label,
-    bench_same_label_long_lists
+    bench_same_label_long_lists,
+    bench_union_mixed
 );
 criterion_main!(benches);
