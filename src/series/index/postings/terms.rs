@@ -130,10 +130,20 @@ impl<'a> Terms<'a> {
             return self.mask_cow(multi);
         }
         singles.sort_unstable();
-        let mut acc = PostingsBitmap::of(&singles);
-        if !multi.is_empty() {
-            acc.or_inplace(&multi);
-        }
+        let singles = PostingsBitmap::of(&singles);
+        // Merge into whichever side is already owned: the accumulated union can be far larger
+        // than the gathered ids, and copying it into their bitmap would cost a second union.
+        let mut acc = match multi {
+            Cow::Owned(mut acc) => {
+                acc.or_inplace(&singles);
+                acc
+            }
+            Cow::Borrowed(multi) => {
+                let mut acc = singles;
+                acc.or_inplace(multi);
+                acc
+            }
+        };
         self.mask(&mut acc);
         Cow::Owned(acc)
     }
@@ -560,6 +570,36 @@ mod tests {
             ids(&terms.postings_for_label_values("pod", &values)),
             [18, 19, 20]
         );
+    }
+
+    #[test]
+    fn union_of_merges_one_id_bitmaps_into_a_large_accumulator() {
+        // One dense value, seven small multi-id values, then one-id values: the shape where
+        // the accumulated union is owned and much larger than the gathered ids.
+        let mut postings = Postings::default();
+        for id in 1..=5_000u64 {
+            postings.add_posting_for_label_value(id, "tier", "a");
+        }
+        for (k, value) in ["b0", "b1", "b2", "b3", "b4", "b5", "b6"]
+            .iter()
+            .enumerate()
+        {
+            for id in [6_000 + k as u64, 7_000 + k as u64] {
+                postings.add_posting_for_label_value(id, "tier", value);
+            }
+        }
+        for id in [9_003u64, 9_001, 9_002] {
+            postings.add_posting_for_label_value(id, "tier", &format!("u{}", 10_000 - id));
+        }
+        postings.mark_ids_as_stale(&[42, 9_002]);
+        let terms = postings.terms();
+        let all = terms.postings_for_all_label_values("tier");
+
+        let mut want: Vec<u64> = (1..=5_000).filter(|&id| id != 42).collect();
+        want.extend((0..7).flat_map(|k| [6_000 + k, 7_000 + k]));
+        want.extend([9_001, 9_003]);
+        want.sort_unstable();
+        assert_eq!(ids(&all), want);
     }
 
     #[test]
