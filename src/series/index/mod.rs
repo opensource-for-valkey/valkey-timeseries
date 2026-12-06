@@ -23,8 +23,8 @@ pub use batched_querier::*;
 pub use index_key::IndexKey;
 pub use key_list::KeyList;
 pub use memory::{
-    IndexCounts, IndexMemory, db_index_memory_usage, index_counts_by_db, index_memory_by_db,
-    index_memory_usage, measured_index_memory,
+    IndexCounts, IndexMemory, MeasuredIndexMemory, db_index_memory_usage, index_counts_by_db,
+    index_memory_by_db, index_memory_usage, measured_index_memory,
 };
 pub use posting_stats::*;
 pub use postings::PostingsBitmap;
