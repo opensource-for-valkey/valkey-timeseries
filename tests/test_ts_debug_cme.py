@@ -9,6 +9,7 @@ import time
 
 import pytest
 from valkey import ResponseError, Valkey, ValkeyCluster
+from valkey.exceptions import TimeoutError as ValkeyTimeoutError
 
 from common import SERVER_VERSION, bytes_to_human
 from valkey_timeseries_test_case import ValkeyTimeSeriesClusterTestCaseDebugMode
@@ -1000,15 +1001,29 @@ class TestIndexMemoryMultiDbCME(ValkeyTimeSeriesClusterTestCaseDebugMode):
         """A fan-out waiting on a peer is listed with the database its client selected."""
         self.populate()
         coordinator = self.client_for_primary(0)
-        # A read may go to shard 1's primary or its replica, so both sleep.
+        # A read may go to shard 1's primary or its replica, so both sleep. Connected up front,
+        # so a thread only has the command left to send.
         group = self.get_replication_group(1)
+        nodes = [group.primary, *group.replicas]
+        clients = [Valkey(host=node.server.bind_ip, port=node.server.port) for node in nodes]
+        for client in clients:
+            client.ping()
         sleepers = [
-            threading.Thread(target=lambda node=node: Valkey(
-                host=node.server.bind_ip, port=node.server.port).execute_command(
-                    'DEBUG', 'SLEEP', 1))
-            for node in [group.primary, *group.replicas]
+            threading.Thread(target=lambda client=client: client.execute_command(
+                'DEBUG', 'SLEEP', 2))
+            for client in clients
         ]
         result = {}
+
+        def asleep(node):
+            probe = Valkey(host=node.server.bind_ip, port=node.server.port, socket_timeout=0.1)
+            try:
+                probe.ping()
+                return False
+            except ValkeyTimeoutError:
+                return True
+            finally:
+                probe.close()
 
         def run_mrange():
             client = self.new_client_for_primary(0)
@@ -1017,7 +1032,9 @@ class TestIndexMemoryMultiDbCME(ValkeyTimeSeriesClusterTestCaseDebugMode):
 
         for sleeper in sleepers:
             sleeper.start()
-        time.sleep(0.2)
+        # The query starts only once every node it may wait on is asleep.
+        for node in nodes:
+            wait_for_true(lambda node=node: asleep(node))
         query = threading.Thread(target=run_mrange)
         query.start()
         try:
