@@ -57,6 +57,8 @@ struct InFlightRequest {
     id: u64,
     /// The fanout operation's name, for `TS._DEBUG INFLIGHT`.
     command: &'static str,
+    /// The database the request was issued in, which the peers select to serve it.
+    db: i32,
     started: Instant,
     /// How many remote targets the request was sent to.
     remote_targets: usize,
@@ -204,6 +206,7 @@ pub(crate) fn inflight_request_count() -> usize {
 pub(crate) struct InflightSummary {
     pub id: u64,
     pub command: &'static str,
+    pub db: i32,
     pub age: Duration,
     pub remote_targets: usize,
     pub outstanding: u64,
@@ -219,6 +222,7 @@ pub(crate) fn inflight_requests() -> Vec<InflightSummary> {
         .map(|request| InflightSummary {
             id: request.id,
             command: request.command,
+            db: request.db,
             age: request.started.elapsed(),
             remote_targets: request.remote_targets,
             outstanding: request.outstanding.load(Ordering::Acquire),
@@ -466,6 +470,7 @@ pub(super) fn send_cluster_request(
     let request = InFlightRequest {
         id,
         command: handler,
+        db,
         started: Instant::now(),
         remote_targets: node_count,
         response_handler,
@@ -870,7 +875,7 @@ fn request_received(
     let (request_id, db) = (header.request_id, header.db);
 
     // A blocking thread: the handler takes the GIL (R1 in `common::threads`).
-    let registration = PeerRequest::register(sender, request_id, &operation, received);
+    let registration = PeerRequest::register(sender, request_id, db, &operation, received);
     let queued = PEER_REQUEST_EXECUTOR.try_spawn(move || {
         process_request_message(
             header,
@@ -900,6 +905,8 @@ static PEER_REQUESTS: LazyLock<HashMap<(NodeId, u64), Arc<PeerRequestEntry>>> =
 /// What [`PEER_REQUESTS`] knows about one request.
 struct PeerRequestEntry {
     command: &'static str,
+    /// The database the requester issued the request in, which its handler selects.
+    db: i32,
     received: Instant,
     /// [`RegisteredOperation::cancellable`]. A write is not: abandoning it part-way would leave
     /// it half applied, so a cancel never marks it and its handler never sees the flag.
@@ -922,6 +929,7 @@ pub(crate) struct PeerRequestSummary {
     pub sender: NodeId,
     pub id: u64,
     pub command: &'static str,
+    pub db: i32,
     pub age: Duration,
     pub running: bool,
     pub cancellable: bool,
@@ -937,6 +945,7 @@ pub(crate) fn peer_requests() -> Vec<PeerRequestSummary> {
             sender,
             id,
             command: entry.command,
+            db: entry.db,
             age: entry.received.elapsed(),
             running: entry.running.load(Ordering::Relaxed),
             cancellable: entry.cancellable,
@@ -958,12 +967,14 @@ impl PeerRequest {
     fn register(
         sender: NodeId,
         request_id: u64,
+        db: i32,
         operation: &RegisteredOperation,
         received: Instant,
     ) -> Self {
         let key = (sender, request_id);
         let entry = Arc::new(PeerRequestEntry {
             command: operation.name,
+            db,
             received,
             cancellable: operation.cancellable,
             running: AtomicBool::new(false),
@@ -1282,6 +1293,7 @@ mod tests {
         let request = InFlightRequest {
             id: 1,
             command: "test",
+            db: 0,
             started: Instant::now(),
             remote_targets: 1,
             targets: Arc::new(HashSet::from_iter([target])),
@@ -1329,7 +1341,7 @@ mod tests {
     }
 
     fn register_read(sender: NodeId, request_id: u64) -> PeerRequest {
-        PeerRequest::register(sender, request_id, &operation(true), Instant::now())
+        PeerRequest::register(sender, request_id, 0, &operation(true), Instant::now())
     }
 
     fn listed(sender: NodeId, request_id: u64) -> Option<PeerRequestSummary> {
@@ -1342,10 +1354,11 @@ mod tests {
     #[test]
     fn a_write_is_tracked_but_never_cancelled() {
         let sender = node_id(b'f');
-        let request = PeerRequest::register(sender, 13, &operation(false), Instant::now());
+        let request = PeerRequest::register(sender, 13, 3, &operation(false), Instant::now());
 
         let summary = listed(sender, 13).expect("a write is tracked");
         assert_eq!(summary.command, "test");
+        assert_eq!(summary.db, 3, "the requester's database");
         assert!(!summary.cancellable && !summary.running && !summary.cancelled);
         assert!(peer_request_count() >= 1);
 
@@ -1385,7 +1398,7 @@ mod tests {
             run: reports_running_then_gives_up,
             cancellable: false,
         };
-        let registration = PeerRequest::register(sender, 15, &write, Instant::now());
+        let registration = PeerRequest::register(sender, 15, 0, &write, Instant::now());
         assert!(!listed(sender, 15).unwrap().running);
         registration.entry.cancelled.store(true, Ordering::Relaxed);
 

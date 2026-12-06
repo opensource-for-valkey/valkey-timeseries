@@ -16,7 +16,7 @@ use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, V
 
 /// Lists this node's fanout RPCs that still have remote shares outstanding, oldest first: one
 /// map per request with `id` (a string: ids span the full `u64` range),
-/// `command`, `ageMs`, `remoteTargets` and `outstanding`.
+/// `command`, `db` (the database it was issued in), `ageMs`, `remoteTargets` and `outstanding`.
 ///
 /// TS._DEBUG INFLIGHT
 ///
@@ -28,11 +28,13 @@ fn inflight(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
     let requests = inflight_requests();
     reply_with_array(ctx, requests.len());
     for request in &requests {
-        reply_with_map(ctx, 5);
+        reply_with_map(ctx, 6);
         reply_with_str(ctx, "id");
         reply_with_bulk_string(ctx, &request.id.to_string());
         reply_with_str(ctx, "command");
         reply_with_str(ctx, request.command);
+        reply_with_str(ctx, "db");
+        reply_with_integer(ctx, request.db.into());
         reply_with_str(ctx, "ageMs");
         reply_with_integer(ctx, request.age.as_millis().min(i64::MAX as u128) as i64);
         reply_with_str(ctx, "remoteTargets");
@@ -45,8 +47,8 @@ fn inflight(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
 
 /// The fanout requests from peers that this node is serving, queued or running, writes
 /// included: their number, or with `VERBOSE` one map per request, oldest first, with `sender`,
-/// `id` (a string: ids span the full `u64` range), `command`, `ageMs`, `state` (`queued` or
-/// `running`), `cancellable` and `cancelled`.
+/// `id` (a string: ids span the full `u64` range), `command`, `db` (the database the requester
+/// issued it in), `ageMs`, `state` (`queued` or `running`), `cancellable` and `cancelled`.
 ///
 /// TS._DEBUG PEER_REQUESTS [VERBOSE]
 ///
@@ -76,13 +78,15 @@ fn peer_requests_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResu
     let requests = peer_requests();
     reply_with_array(ctx, requests.len());
     for request in &requests {
-        reply_with_map(ctx, 7);
+        reply_with_map(ctx, 8);
         reply_with_str(ctx, "sender");
         reply_with_bulk_string(ctx, request.sender.as_str());
         reply_with_str(ctx, "id");
         reply_with_bulk_string(ctx, &request.id.to_string());
         reply_with_str(ctx, "command");
         reply_with_str(ctx, request.command);
+        reply_with_str(ctx, "db");
+        reply_with_integer(ctx, request.db.into());
         reply_with_str(ctx, "ageMs");
         reply_with_integer(ctx, request.age.as_millis().min(i64::MAX as u128) as i64);
         reply_with_str(ctx, "state");

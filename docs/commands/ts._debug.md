@@ -543,12 +543,13 @@ TS._DEBUG INFLIGHT
 
 ### Return Value
 
-An array with one map of 5 fields per request:
+An array with one map of 6 fields per request:
 
 | Field           | Type    | Description                                                             |
 |-----------------|---------|-------------------------------------------------------------------------|
 | `id`            | string  | The request id (a string: ids span the full unsigned 64-bit range)      |
 | `command`       | string  | The fan-out operation, such as `cmd:mrange`                             |
+| `db`            | integer | The database the request was issued in, which the peers select to serve it |
 | `ageMs`         | integer | Milliseconds since the request was sent                                 |
 | `remoteTargets` | integer | Peers the request was sent to                                           |
 | `outstanding`   | integer | Peers that have not answered yet                                        |
@@ -574,7 +575,7 @@ TS._DEBUG PEER_REQUESTS [VERBOSE]
 ### Return Value
 
 Without `VERBOSE`, an integer: the number of requests queued or running, the same value as the
-`fanout_serving` gauge. With `VERBOSE`, an array with one map of 7 fields per request, oldest
+`fanout_serving` gauge. With `VERBOSE`, an array with one map of 8 fields per request, oldest
 first:
 
 | Field         | Type    | Description                                                                 |
@@ -582,6 +583,7 @@ first:
 | `sender`      | string  | The node id of the requester                                                |
 | `id`          | string  | The request id (a string: ids span the full unsigned 64-bit range); unique per sender only |
 | `command`     | string  | The fan-out operation, such as `cmd:mrange` or `cmd:mdel`                   |
+| `db`          | integer | The database the requester issued it in, which this node selects to serve it |
 | `ageMs`       | integer | Milliseconds since the request arrived                                      |
 | `state`       | string  | `queued` while it waits for a fan-out worker, `running` once one has it     |
 | `cancellable` | boolean | Whether the requester may cancel it: reads may be, writes such as `cmd:mdel` never are |
