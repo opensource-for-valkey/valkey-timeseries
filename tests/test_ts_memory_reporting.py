@@ -390,8 +390,9 @@ class TestMemoryReporting(ValkeyTimeSeriesTestCaseBase):
         assert client.execute_command("TS.CARD", "FILTER", "env=prod") == 1
 
     def test_info_reports_each_database_on_its_own_line(self):
-        """`ts_index_db<N>:series=..,terms=..`, one per database holding an index, each counting
-        what `TS.CARD` and `TS.LABELSTATS` see on that database."""
+        """`ts_index_db<N>:series=..,terms=..,bytes=..`, one per database holding an index, each
+        counting what `TS.CARD` and `TS.LABELSTATS` see on that database, with its share of
+        `ts_index_bytes` as last measured."""
         client = self.server.get_new_client()
         for db, count in ((0, 30), (1, 7)):
             client.execute_command("SELECT", db)
@@ -406,12 +407,40 @@ class TestMemoryReporting(ValkeyTimeSeriesTestCaseBase):
             client.execute_command("SELECT", db)
             stats = client.execute_command("TS.LABELSTATS")
             stats = {stats[i]: stats[i + 1] for i in range(0, len(stats), 2)}
-            assert line == {"series": count, "terms": stats[b"totalLabelValuePairs"]}, db
+            assert line.keys() == {"series", "terms", "bytes"}, db
+            assert line["series"] == count, db
+            assert line["terms"] == stats[b"totalLabelValuePairs"], db
             assert line["series"] == client.execute_command("TS.CARD")
             # `env` once, plus one `uniq` value per series.
             assert line["terms"] == count + 1
         assert "ts_index_db2" not in info
         assert info["ts_index_series"] == 37
+
+        # Bytes are as last measured: a measurement fills in each database's share, and the
+        # shares add up to the total.
+        self._measure_index(client)
+        info = client.execute_command("INFO", "ts_index")
+        lines = {db: info[f"ts_index_db{db}"] for db in (0, 1)}
+        assert all(line["bytes"] > 0 for line in lines.values()), lines
+        assert lines[0]["bytes"] > lines[1]["bytes"]
+        assert sum(line["bytes"] for line in lines.values()) == int(info["ts_index_bytes"])
+
+        # One database measured on demand reports what its line then reads.
+        client.execute_command("SELECT", 1)
+        client.execute_command("CONFIG", "SET", "ts.debug-mode", "yes")
+        try:
+            flat = client.execute_command("TS._DEBUG", "INDEXMEMORY")
+        finally:
+            client.execute_command("CONFIG", "SET", "ts.debug-mode", "no")
+        memory = {flat[i].decode(): flat[i + 1] for i in range(0, len(flat), 2)}
+        line = client.execute_command("INFO", "ts_index")["ts_index_db1"]
+        assert line["bytes"] == memory["totalBytes"]
+
+        # A flushed database reads 0 bytes until it is measured again.
+        client.execute_command("FLUSHDB")
+        client.execute_command("TS.CREATE", "mem:perdb1:again", "LABELS", "env", "db1")
+        line = client.execute_command("INFO", "ts_index")["ts_index_db1"]
+        assert (line["series"], line["bytes"]) == (1, 0)
 
     def test_info_reports_the_last_measurement_without_walking(self):
         """`INFO ts_index` reports the bytes the last measurement found, and when it finished;

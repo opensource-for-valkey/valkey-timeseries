@@ -11,7 +11,7 @@
 use crate::common::humanize::bytes_to_human;
 use crate::common::metrics::{self, MetricValue, Section};
 use crate::series::index::{
-    IndexCounts, index_counts_by_db, measured_index_memory, roaring_heap_bytes,
+    IndexCounts, MeasuredIndexMemory, index_counts_by_db, measured_index_memory, roaring_heap_bytes,
 };
 use crate::series::{COMPACTION_FAILURES, COMPACTION_POLICY_SKIPS, COMPACTION_STATE_REBUILDS};
 use metered::Scalar;
@@ -78,7 +78,7 @@ fn write_section(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InfoSection {
     /// `ts_index`: the postings index's memory, as last measured, and each database's series and
-    /// term counts.
+    /// term counts and measured bytes.
     Index,
     /// `ts_compaction`: compaction failures and state rebuilds.
     Compaction,
@@ -180,7 +180,8 @@ impl InfoSection {
 /// `ts_index`. Walks nothing: the byte figures are the last measurement (see
 /// [`measured_index_memory`]), and the counts are O(1) per database.
 fn index_fields() -> Vec<(String, InfoValue)> {
-    let (index, measured_at) = measured_index_memory();
+    let measured = measured_index_memory();
+    let index = measured.total();
     let counts = index_counts_by_db();
     let mut fields = Vec::new();
     // `index_bytes` is the sum of the four parts. It is a gauge, so `total` stays out of its
@@ -213,23 +214,35 @@ fn index_fields() -> Vec<(String, InfoValue)> {
     }
     fields.push((
         "index_memory_measured_timestamp_seconds".to_owned(),
-        measured_at.into(),
+        measured.measured_at.into(),
     ));
-    fields.extend(per_db_fields(&counts));
+    fields.extend(per_db_fields(&counts, &measured));
     fields
 }
 
 /// One `index_db<N>` field per database holding an index, in the shape of the server's
-/// `# Keyspace` lines: `ts_index_db0:series=121197,terms=6728`. Both counts are O(1), so these
-/// cost no walk. `series` leaves out series hidden by a slot import in flight; the
-/// all-database `index_series` above counts them.
-fn per_db_fields(counts: &[IndexCounts]) -> Vec<(String, InfoValue)> {
+/// `# Keyspace` lines: `ts_index_db0:series=121197,terms=6728,bytes=12314582`. Both counts are
+/// O(1), and `bytes` is the database's `index_bytes` as last measured, 0 until its first
+/// measurement, so these cost no walk. `series` leaves out series hidden by a slot import in
+/// flight; the all-database `index_series` above counts them.
+fn per_db_fields(
+    counts: &[IndexCounts],
+    measured: &MeasuredIndexMemory,
+) -> Vec<(String, InfoValue)> {
     counts
         .iter()
         .map(|counts| {
+            let bytes = measured
+                .by_db
+                .get(&counts.db)
+                .map_or(0, |memory| memory.total_bytes());
             (
                 format!("index_db{}", counts.db),
-                format!("series={},terms={}", counts.series, counts.terms).into(),
+                format!(
+                    "series={},terms={},bytes={bytes}",
+                    counts.series, counts.terms
+                )
+                .into(),
             )
         })
         .collect()
@@ -371,6 +384,7 @@ mod tests {
 
     #[test]
     fn per_db_fields_read_like_keyspace_lines() {
+        use crate::series::index::IndexMemory;
         let counts = [
             IndexCounts {
                 db: 0,
@@ -385,7 +399,31 @@ mod tests {
                 indexed: 0,
             },
         ];
-        let fields: Vec<_> = per_db_fields(&counts)
+        let measured = MeasuredIndexMemory {
+            // Database 3 has no measurement yet; database 5 has one but no index any more.
+            by_db: [
+                (
+                    0,
+                    IndexMemory {
+                        terms_bytes: 300_000,
+                        postings_bytes: 9_000_000,
+                        id_to_key_bytes: 3_000_000,
+                        bookkeeping_bytes: 14_582,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    5,
+                    IndexMemory {
+                        terms_bytes: 1,
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into(),
+            measured_at: 1,
+        };
+        let fields: Vec<_> = per_db_fields(&counts, &measured)
             .into_iter()
             .map(|(name, value)| match value {
                 InfoValue::String(value) => (name, value),
@@ -397,9 +435,12 @@ mod tests {
             [
                 (
                     "index_db0".to_owned(),
-                    "series=121197,terms=6728".to_owned()
+                    "series=121197,terms=6728,bytes=12314582".to_owned()
                 ),
-                ("index_db3".to_owned(), "series=0,terms=0".to_owned()),
+                (
+                    "index_db3".to_owned(),
+                    "series=0,terms=0,bytes=0".to_owned()
+                ),
             ]
         );
     }

@@ -67,7 +67,7 @@ last measurement counts no bytes until it is measured again, and so does one cre
 | `ts_index_series` | gauge | series | Series in the index, summed over databases, including series a slot import has not published yet |
 | `ts_index_databases` | gauge | databases | Databases holding an index |
 | `ts_index_memory_measured_timestamp_seconds` | gauge | seconds | Unix time the last measurement of every database finished, or 0 before the first |
-| `ts_index_db<N>` | string | | One line per database holding an index: `series=<n>,terms=<n>`, two gauges a scraper parses out of the string |
+| `ts_index_db<N>` | string | | One line per database holding an index: `series=<n>,terms=<n>,bytes=<n>`, three gauges a scraper parses out of the string |
 
 The byte figures are estimates, not bounds. The two trees report their entries' bytes but not
 their nodes, which reads low. The posting bitmaps are estimated from their shape: a list the index
@@ -78,8 +78,8 @@ current; the bytes are as last measured.
 Each `ts_index_db<N>` line has the shape of the server's `# Keyspace` lines:
 
 ```
-ts_index_db0:series=121197,terms=6728
-ts_index_db1:series=250,terms=31
+ts_index_db0:series=121197,terms=6728,bytes=12314582
+ts_index_db1:series=250,terms=31,bytes=41210
 ```
 
 `series` counts the series a read of that database sees, so it leaves out series hidden by a slot
@@ -91,9 +91,17 @@ background sweep of stale ids removes them, while `TS.LABELSTATS` leaves them ou
 database is listed while the module holds an index for it; the module drops an empty index within
 five minutes.
 
-Across a cluster, `series` adds up exactly over the primaries: each series lives on one shard.
-`terms` does not: a label such as `env=prod` stored on three shards counts three times. For the
-distinct terms of a database across the cluster, use `TS.LABELSTATS`.
+`bytes` is that database's share of `ts_index_bytes`, from the same measurement and with the same
+caveats: it is as last measured, while the two counts are current. The lines' `bytes` add up to
+`ts_index_bytes`. A database reads `bytes=0` until it is first measured, and again after a flush or
+`SWAPDB` until it is measured again; `ts_index_memory_measured_timestamp_seconds` covers every
+database, so a database whose `bytes` is 0 while its `series` is not has not been measured since
+that time.
+
+Across a cluster, `series` and `bytes` add up exactly over the primaries: each series lives on one
+shard, and each shard measures its own index. `terms` does not: a label such as `env=prod` stored
+on three shards counts three times. For the distinct terms of a database across the cluster, use
+`TS.LABELSTATS`.
 
 `TS._DEBUG INDEXMEMORY` reports a database's figures on demand, with one difference: its `series`
 counts every series in the index, including those a slot import has not published yet, like
