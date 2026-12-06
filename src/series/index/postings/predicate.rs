@@ -82,6 +82,26 @@ impl<'a> Terms<'a> {
     }
 }
 
+/// Whether [`Terms::inverse_postings_for_filter`] answers `filter` by testing every value of its
+/// label, rather than by key lookups, a prefix range or an unfiltered union. Keep in step with it.
+pub(super) fn inverse_walks_all_values(filter: &LabelFilter) -> bool {
+    match &filter.matcher {
+        PredicateMatch::NotEqual(_)
+        | PredicateMatch::MatchAll
+        | PredicateMatch::MatchNone
+        | PredicateMatch::HasLabel
+        | PredicateMatch::LacksLabel
+        | PredicateMatch::NotStartsWith(_) => false,
+        PredicateMatch::Equal(PredicateValue::String(s)) => !s.is_empty(),
+        PredicateMatch::Equal(_)
+        | PredicateMatch::RegexEqual(_)
+        | PredicateMatch::RegexNotEqual(_)
+        | PredicateMatch::StartsWith(_)
+        | PredicateMatch::Contains(_)
+        | PredicateMatch::NotContains(_) => true,
+    }
+}
+
 fn handle_equal_match<'a>(
     ix: Terms<'a>,
     label: &str,

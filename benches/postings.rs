@@ -135,5 +135,226 @@ fn bench_series_id_by_labels(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_selectors, bench_series_id_by_labels);
+/// Several filters on one label, `host` (one value per series). Each case lists its filters;
+/// some share a label and some, as controls, do not.
+const SAME_LABEL_CASES: &[(&str, &[&str])] = &[
+    // two full walks that must both match
+    ("two_regex_walks", &[r#"host=~".*1.*""#, r#"host=~".*2.*""#]),
+    // an include with a prefix and an exclude that walks every value
+    (
+        "prefix_include_exclude",
+        &[r#"host=~"h1.*""#, r#"host!~".*7""#],
+    ),
+    // two excludes that each walk every value
+    (
+        "two_exclude_walks",
+        &[r#"__name__="cpu""#, r#"host!~".*1""#, r#"host!~".*2""#],
+    ),
+    // literal values next to a walk
+    (
+        "values_and_walk",
+        &[r#"host=~"h1|h2|h3""#, r#"host!~".*2""#],
+    ),
+    // presence check next to a walk
+    ("present_and_walk", &[r#"host!="""#, r#"host=~".*7""#]),
+    // control: one walk, the other filter on another label
+    (
+        "control_walk_other_label",
+        &[r#"host=~".*1.*""#, r#"region="r1""#],
+    ),
+];
+
+fn selector_text(filters: &[&str]) -> String {
+    format!("{{{}}}", filters.join(", "))
+}
+
+fn bench_same_label(c: &mut Criterion) {
+    let mut group = c.benchmark_group("postings_same_label");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3));
+
+    for size in FLEET_SIZES {
+        let index = build_index(size);
+        let postings = index.get_postings();
+        for &(case, filters) in SAME_LABEL_CASES {
+            bench_filters(&mut group, &postings, case, size, filters);
+        }
+    }
+    group.finish();
+}
+
+/// Times the selector made of `filters` after checking it selects what intersecting each
+/// filter's own result selects. One filter alone never shares a read, so that intersection is
+/// the answer whatever the planner does with several.
+fn bench_filters(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    postings: &valkey_timeseries::series::index::PostingsReadGuard<'_>,
+    case: &str,
+    size: u64,
+    filters: &[&str],
+) {
+    let selector = parse_selector(&selector_text(filters));
+    let mut expected: Option<Vec<u64>> = None;
+    for filter in filters {
+        let alone = postings
+            .postings_for_selector(&parse_selector(&selector_text(&[filter])))
+            .unwrap();
+        expected = Some(match expected {
+            None => alone.iter().collect(),
+            Some(ids) => ids.into_iter().filter(|id| alone.contains(*id)).collect(),
+        });
+    }
+    let got: Vec<u64> = postings
+        .postings_for_selector(&selector)
+        .unwrap()
+        .iter()
+        .collect();
+    assert_eq!(Some(got), expected, "{case} at {size}");
+    group.bench_with_input(BenchmarkId::new(case, size), &selector, |b, selector| {
+        b.iter(|| {
+            let result = postings.postings_for_selector(black_box(selector)).unwrap();
+            black_box(result.cardinality())
+        })
+    });
+}
+
+/// Long literal lists on one label, where a per-value scan of a list would be quadratic.
+fn bench_same_label_long_lists(c: &mut Criterion) {
+    let mut group = c.benchmark_group("postings_same_label_long");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3));
+
+    let hosts = |ids: &mut dyn Iterator<Item = u64>| {
+        ids.map(|i| format!("h{i}")).collect::<Vec<_>>().join("|")
+    };
+    let values_2k = format!(r#"host=~"{}""#, hosts(&mut (1..=2_000)));
+    let odd_1k = format!(r#"host!~"{}""#, hosts(&mut (1..=2_000).step_by(2)));
+    let prefixes_1k = format!(
+        "host^=({})",
+        (1_000..2_000)
+            .map(|i| format!("h{i}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let cases: [(&str, [&str; 2]); 3] = [
+        // the equality supplies the values; only the exclusion needs testing
+        ("values_2k_minus_one", [&values_2k, r#"host!="h5""#]),
+        // a second long list tested on each of the first's values
+        ("values_2k_minus_odd_1k", [&values_2k, &odd_1k]),
+        // 1,000 prefixes supply the ranges; only the exclusion needs testing
+        ("prefixes_1k_minus_one", [&prefixes_1k, r#"host!="h1005""#]),
+    ];
+
+    for size in [10_000, 100_000] {
+        let index = build_index(size);
+        let postings = index.get_postings();
+        for (case, filters) in &cases {
+            bench_filters(&mut group, &postings, case, size, filters);
+        }
+    }
+    group.finish();
+}
+
+/// Labels for the mixed-union fleet: `tier` puts 90 % of series on one value, about 1 % on each of
+/// seven others and the rest on a value of their own; `tier1` is the same with one series alone.
+fn mixed_labels(id: u64) -> [(String, String); 2] {
+    let shared = |id: u64| {
+        if !id.is_multiple_of(10) {
+            Some("a".to_string())
+        } else if (id / 10) % 10 < 7 {
+            Some(format!("b{}", (id / 10) % 10))
+        } else {
+            None
+        }
+    };
+    let tier = shared(id).unwrap_or_else(|| format!("u{id}"));
+    let tier1 = shared(id).unwrap_or_else(|| if id == 80 { "u".into() } else { "a".into() });
+    [("tier".into(), tier), ("tier1".into(), tier1)]
+}
+
+/// One walk over a label whose values mix one dense posting, a few small ones and one-id ones:
+/// the union keeps a large accumulator while it gathers the one-id postings.
+fn bench_union_mixed(c: &mut Criterion) {
+    let mut group = c.benchmark_group("postings_union_mixed");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3));
+
+    // At 1M the dense value spans 16 roaring containers, so copying the accumulator costs more.
+    for size in FLEET_SIZES {
+        let index = TimeSeriesIndex::new();
+        for id in 1..=size {
+            let mut ts = TimeSeries::new();
+            ts.id = id;
+            ts.labels = metric_name(&mixed_labels(id));
+            index.index_timeseries(&ts, format!("ts:{id}").as_bytes());
+        }
+        let postings = index.get_postings();
+        // `.*[^z]` walks every value and keeps each one.
+        bench_filters(
+            &mut group,
+            &postings,
+            "many_one_id",
+            size,
+            &[r#"tier=~".*[^z]""#],
+        );
+        bench_filters(
+            &mut group,
+            &postings,
+            "one_one_id",
+            size,
+            &[r#"tier1=~".*[^z]""#],
+        );
+    }
+    group.finish();
+}
+
+/// A literal list of hosts, as a dashboard's multi-select sends it: one union of that many
+/// one-id postings, ids spread over the fleet and listed out of id order.
+fn bench_host_list(c: &mut Criterion) {
+    let mut group = c.benchmark_group("postings_host_list");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3));
+
+    for size in FLEET_SIZES {
+        let index = build_index(size);
+        let postings = index.get_postings();
+        for hosts in [8u64, 24, 64, 256] {
+            let stride = size / hosts;
+            // every `stride`-th series, listed with the halves swapped
+            let ids = (0..hosts).map(|i| 1 + ((i + hosts / 2) % hosts) * stride);
+            let list = ids.map(|id| format!("h{id}")).collect::<Vec<_>>().join("|");
+            let selector = parse_selector(&format!(r#"{{host=~"{list}"}}"#));
+            let matched = postings
+                .postings_for_selector(&selector)
+                .unwrap()
+                .cardinality();
+            assert_eq!(matched, hosts, "{hosts} hosts at {size}");
+            group.bench_with_input(
+                BenchmarkId::new(format!("hosts_{hosts}"), size),
+                &selector,
+                |b, selector| {
+                    b.iter(|| {
+                        let result = postings.postings_for_selector(black_box(selector)).unwrap();
+                        black_box(result.cardinality())
+                    })
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_selectors,
+    bench_series_id_by_labels,
+    bench_same_label,
+    bench_same_label_long_lists,
+    bench_union_mixed,
+    bench_host_list
+);
 criterion_main!(benches);

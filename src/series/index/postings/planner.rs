@@ -4,9 +4,11 @@
 //! subtracting sets, ordered so the intersecting ones run first (keeping the base of subtraction
 //! small and stable), and cheap matchers run before expensive ones. Degenerate matchers
 //! (`.*`, and the presence checks `l!=""` / `l=""` however they are spelled) are answered
-//! without running a predicate over label values.
+//! without running a predicate over label values. Filters sharing a label are first folded into
+//! one read of its values; see [`super::label_groups`].
 
-use super::terms::{Terms, union_cow};
+use super::label_groups::{MemberTests, Planned, Step, member_tests, plan, value_source};
+use super::terms::{Terms, ValueSource, union_cow};
 use super::{EMPTY_BITMAP, Postings, PostingsBitmap};
 use crate::labels::filters::{FilterList, LabelFilter, PredicateMatch, SeriesSelector};
 use smallvec::SmallVec;
@@ -42,11 +44,60 @@ impl<'a> Terms<'a> {
         // remove series (`not_its`, or nothing for `.*`). One that rejects "" needs the label
         // present and intersects (`its`), even when negative (`l!=""`, `l!~"a*"`). Intersecting
         // filters run first, cheapest first, so an empty one returns before any subtracting work.
-        let mut sorted_matchers: SmallVec<[(&LabelFilter, bool); 4]> =
-            filters.iter().map(|f| (f, f.matches_empty())).collect();
-        sorted_matchers.sort_by_key(|&(filter, matches_empty)| (matches_empty, filter.cost()));
+        // Filters on one label that would each read its values share one read; see
+        // `label_groups`.
+        let mut steps = plan(filters);
+        steps.sort_by_key(|step| (step.subtracting, step.cost));
 
-        for (filter, matches_empty) in sorted_matchers {
+        for Planned {
+            step,
+            subtracting: matches_empty,
+            ..
+        } in steps
+        {
+            let filter = match step {
+                Step::Filter(filter) => filter,
+                // Every series whose value passes every member.
+                Step::Group(members) if !matches_empty => {
+                    let source = value_source(&members);
+                    let (label, values) = (&members[0].label, &source.values);
+                    // One closure per kind, so the usual one runs the filters directly.
+                    let it = match member_tests(&members, source.implied) {
+                        MemberTests::Filters(tests) => {
+                            self.postings_for_values_where(label, values, |value| {
+                                tests.iter().all(|t| t.matches(value))
+                            })
+                        }
+                        MemberTests::Mixed(tests) => {
+                            self.postings_for_values_where(label, values, |value| {
+                                tests.iter().all(|t| t.passes(value))
+                            })
+                        }
+                    };
+                    if it.is_empty() {
+                        return Ok(Cow::Borrowed(&*EMPTY_BITMAP));
+                    }
+                    its.push(it);
+                    continue;
+                }
+                // Every series carrying the label with a value some member rejects.
+                Step::Group(members) => {
+                    let label = &members[0].label;
+                    not_its.push(match member_tests(&members, None) {
+                        MemberTests::Filters(tests) => {
+                            self.postings_for_values_where(label, &ValueSource::All, |value| {
+                                tests.iter().any(|t| !t.matches(value))
+                            })
+                        }
+                        MemberTests::Mixed(tests) => {
+                            self.postings_for_values_where(label, &ValueSource::All, |value| {
+                                tests.iter().any(|t| !t.passes(value))
+                            })
+                        }
+                    });
+                    continue;
+                }
+            };
             // `.*` and its spellings were turned into MatchAll / MatchNone when the pattern was
             // parsed; `l!=""`, `l=~".+"` and theirs into HasLabel, and `l=""`, `l!~".+"` and
             // theirs into LacksLabel.
@@ -707,6 +758,161 @@ mod tests {
             let filters = [job_a.clone(), filter("", matcher.clone())];
             let got = postings.postings_for_label_filters(&filters).unwrap();
             assert_eq!(got.iter().collect::<Vec<_>>(), want, "{matcher:?}");
+        }
+    }
+
+    /// Filters sharing a label are planned into one read (`label_groups`); every combination of
+    /// two or three from a pool, with and without a filter on another label, must select exactly
+    /// the series a per-series evaluation selects.
+    #[test]
+    fn filters_on_one_label_select_what_evaluating_each_series_selects() {
+        // (pod, job) per series id; "" means the series lacks the label.
+        let fleet: &[(&str, &str)] = &[
+            ("api-1", "a"),
+            ("api-2", "a"),
+            ("api-1-canary", "b"),
+            ("web-2", "a"),
+            ("web-2-canary", ""),
+            ("db", "b"),
+            ("", "a"),
+            ("", ""),
+            ("api-10", "b"),
+            ("apix", "a"),
+        ];
+        let mut postings = Postings::default();
+        for (i, &(pod, job)) in fleet.iter().enumerate() {
+            let id = i as u64 + 1;
+            postings.all_postings.add(id);
+            if !pod.is_empty() {
+                postings.add_posting_for_label_value(id, "pod", pod);
+            }
+            if !job.is_empty() {
+                postings.add_posting_for_label_value(id, "job", job);
+            }
+        }
+
+        let create = |op, value: &str| LabelFilter::create(op, "pod", value).unwrap();
+        let list = |op, values: &[&str]| {
+            let values: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+            LabelFilter::create_with_value(op, "pod", PredicateValue::from(values)).unwrap()
+        };
+        let pool = [
+            create(MatchOp::Equal, "api-1"),
+            create(MatchOp::NotEqual, "api-1"),
+            create(MatchOp::Equal, ""),
+            create(MatchOp::NotEqual, ""),
+            create(MatchOp::RegexEqual, "api-.*"),
+            create(MatchOp::RegexEqual, "api-1.*"),
+            create(MatchOp::RegexEqual, ".*-canary"),
+            create(MatchOp::RegexNotEqual, ".*-canary"),
+            create(MatchOp::RegexNotEqual, "api-.*"),
+            create(MatchOp::RegexEqual, "api-1|web-2"),
+            create(MatchOp::RegexEqual, "api-1|"),
+            create(MatchOp::RegexNotEqual, "db|"),
+            create(MatchOp::RegexEqual, ".*2.*"),
+            create(MatchOp::RegexEqual, ".*"),
+            create(MatchOp::RegexNotEqual, ".*"),
+            create(MatchOp::StartsWith, "api"),
+            list(MatchOp::StartsWith, &["web", "api-1", "api"]),
+            list(MatchOp::StartsWith, &["db", "api-1", "web-2-", "api-1"]),
+            list(MatchOp::Equal, &["api-1", "db", "absent"]),
+            create(MatchOp::NotStartsWith, "web"),
+            create(MatchOp::Contains, "-1"),
+            create(MatchOp::NotContains, "canary"),
+        ];
+        let other = LabelFilter::create(MatchOp::Equal, "job", "a").unwrap();
+
+        let check = |filters: &[LabelFilter]| {
+            let want: Vec<u64> = fleet
+                .iter()
+                .enumerate()
+                .filter(|(_, (pod, job))| {
+                    filters.iter().all(|f| {
+                        let value = if f.label == "pod" { pod } else { job };
+                        f.matches(value)
+                    })
+                })
+                .map(|(i, _)| i as u64 + 1)
+                .collect();
+            let got = postings.postings_for_label_filters(filters).unwrap();
+            assert_eq!(got.iter().collect::<Vec<_>>(), want, "{filters:?}");
+        };
+
+        let n = pool.len();
+        for i in 0..n {
+            for j in i + 1..n {
+                check(&[pool[i].clone(), pool[j].clone()]);
+                check(&[pool[i].clone(), other.clone(), pool[j].clone()]);
+                for k in j + 1..n {
+                    check(&[pool[i].clone(), pool[j].clone(), pool[k].clone()]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_lists_in_a_group_select_what_each_series_passes() {
+        // 10,000 names in an equality and in a prefix list, each grouped with an exclusion: the
+        // source member is not retested per value and covered prefixes are dropped in one pass.
+        let mut postings = Postings::default();
+        for id in 0..200u64 {
+            postings.all_postings.add(id);
+            postings.add_posting_for_label_value(id, "host", &format!("h{:05}", id * 7));
+        }
+        let names: Vec<String> = (0..10_000).map(|i| format!("h{i:05}")).collect();
+        let excluded = "h00070";
+
+        let equal = LabelFilter::create_with_value(
+            MatchOp::Equal,
+            "host",
+            PredicateValue::from(names.clone()),
+        )
+        .unwrap();
+        let mut prefixes: Vec<String> = names.iter().rev().map(|n| n[..5].to_string()).collect();
+        prefixes.push("h0".to_string());
+        let starts_with = LabelFilter::create_with_value(
+            MatchOp::StartsWith,
+            "host",
+            PredicateValue::from(prefixes),
+        )
+        .unwrap();
+        let not_excluded = LabelFilter::create(MatchOp::NotEqual, "host", excluded).unwrap();
+        // Long lists that do not supply the values: tested through a set or sorted prefixes.
+        let odd: Vec<String> = names.iter().skip(1).step_by(2).cloned().collect();
+        let not_odd =
+            LabelFilter::create_with_value(MatchOp::NotEqual, "host", PredicateValue::from(odd))
+                .unwrap();
+        let high: Vec<String> = (5..10).map(|d| format!("h0{d}")).collect();
+        let high: Vec<String> = high.iter().cycle().take(40).cloned().collect();
+        let not_high = LabelFilter::create_with_value(
+            MatchOp::NotStartsWith,
+            "host",
+            PredicateValue::from(high),
+        )
+        .unwrap();
+
+        let want: Vec<u64> = (0..200u64)
+            .filter(|id| id * 7 < 10_000 && id * 7 != 70)
+            .collect();
+        let want_even_low: Vec<u64> = want
+            .iter()
+            .copied()
+            .filter(|id| (id * 7) % 2 == 0 && id * 7 < 5_000)
+            .collect();
+        for source in [equal, starts_with] {
+            let got = postings
+                .postings_for_label_filters(&[source.clone(), not_excluded.clone()])
+                .unwrap();
+            assert_eq!(got.iter().collect::<Vec<_>>(), want);
+            let got = postings
+                .postings_for_label_filters(&[
+                    not_odd.clone(),
+                    source,
+                    not_high.clone(),
+                    not_excluded.clone(),
+                ])
+                .unwrap();
+            assert_eq!(got.iter().collect::<Vec<_>>(), want_even_low);
         }
     }
 }
