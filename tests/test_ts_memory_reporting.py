@@ -435,12 +435,9 @@ class TestMemoryReporting(ValkeyTimeSeriesTestCaseBase):
         memory = {flat[i].decode(): flat[i + 1] for i in range(0, len(flat), 2)}
         line = client.execute_command("INFO", "ts_index")["ts_index_db1"]
         assert line["bytes"] == memory["totalBytes"]
-
-        # A flushed database reads 0 bytes until it is measured again.
-        client.execute_command("FLUSHDB")
-        client.execute_command("TS.CREATE", "mem:perdb1:again", "LABELS", "env", "db1")
-        line = client.execute_command("INFO", "ts_index")["ts_index_db1"]
-        assert (line["series"], line["bytes"]) == (1, 0)
+        # That a database recreated since its last measurement reads `bytes=0` is a unit test
+        # (`a_measurement_counts_only_while_its_index_stands`): here the scheduled measurement
+        # could land between the write and the `INFO`.
 
     def test_info_reports_the_last_measurement_without_walking(self):
         """`INFO ts_index` reports the bytes the last measurement found, and when it finished;

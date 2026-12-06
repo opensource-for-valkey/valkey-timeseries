@@ -594,6 +594,18 @@ mod tests {
         };
         clear_timeseries_index(DB);
         assert!(!still_measures(DB, generation));
+
+        // A database written to again after a flush holds a new index, which goes unlisted
+        // (`INFO` reads `bytes=0`) until it is measured.
+        let mut series = TimeSeries::new();
+        series.id = 2;
+        series.labels = MetricName::new(&[Label::new("env", "prod")]);
+        get_db_index(DB).index_timeseries(&series, b"k2");
+        assert!(!measured_index_memory().by_db.contains_key(&DB));
+        let walked = db_index_memory_usage(DB);
+        assert_eq!(measured_index_memory().by_db.get(&DB), Some(&walked));
+
+        clear_timeseries_index(DB);
         clear_timeseries_index(OTHER);
     }
 
