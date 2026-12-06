@@ -102,10 +102,40 @@ impl<'a> Terms<'a> {
         self,
         bitmaps: impl Iterator<Item = &'a PostingsBitmap>,
     ) -> Cow<'a, PostingsBitmap> {
-        let acc = bitmaps.fold(Cow::Borrowed(&*EMPTY_BITMAP), |acc, bmp| {
-            union_cow(acc, Cow::Borrowed(bmp))
-        });
-        self.mask_cow(acc)
+        let mut bitmaps = bitmaps.filter(|bmp| !bmp.is_empty());
+        let Some(first) = bitmaps.next() else {
+            return Cow::Borrowed(&*EMPTY_BITMAP);
+        };
+        let Some(second) = bitmaps.next() else {
+            return self.mask_cow(Cow::Borrowed(first));
+        };
+
+        // A per-series label gives one id per value, in key order rather than id order: adding
+        // those one at a time lands mid-way into an array container, quadratic below 4,096 ids.
+        // Past the first few, gather them, sort once, and build their bitmap by appending. The
+        // rest union as before: the first stays borrowed, so two cost one `or`, not a copy too.
+        let mut multi = Cow::Borrowed(&*EMPTY_BITMAP);
+        let mut singles: Vec<u64> = Vec::new();
+        for (i, bmp) in [first, second].into_iter().chain(bitmaps).enumerate() {
+            match if i < UNION_DIRECT_MAX {
+                None
+            } else {
+                singleton(bmp)
+            } {
+                Some(id) => singles.push(id),
+                None => multi = union_cow(multi, Cow::Borrowed(bmp)),
+            }
+        }
+        if singles.is_empty() {
+            return self.mask_cow(multi);
+        }
+        singles.sort_unstable();
+        let mut acc = PostingsBitmap::of(&singles);
+        if !multi.is_empty() {
+            acc.or_inplace(&multi);
+        }
+        self.mask(&mut acc);
+        Cow::Owned(acc)
     }
 
     /// Return postings for a key (borrowed if possible), applying stale removal.
@@ -220,15 +250,20 @@ impl<'a> Terms<'a> {
             }
             ValueSource::Prefixes(prefixes) => {
                 // A prefix that extends another (or repeats it) lies inside that one's range,
-                // so only the shortest are walked.
-                minimal_prefixes(prefixes.iter().copied()).into_iter().fold(
-                    Cow::Borrowed(&*EMPTY_BITMAP),
-                    |acc, prefix| {
-                        union_cow(
-                            acc,
-                            self.postings_by_prefix_and_predicate(name, prefix, &keep),
-                        )
-                    },
+                // so only the shortest are walked. One union over every walk, not one per
+                // prefix folded together.
+                let start_pos = name.len() + 1;
+                let keep = &keep;
+                self.union_of(
+                    minimal_prefixes(prefixes.iter().copied())
+                        .into_iter()
+                        .flat_map(move |prefix| {
+                            let search_prefix = KeyBuffer::for_label_value_prefix(name, prefix);
+                            self.index
+                                .prefix(&search_prefix)
+                                .filter(move |(key, _)| keep(key.sub_string(start_pos)))
+                                .map(|(_, map)| map)
+                        }),
                 )
             }
             ValueSource::All => {
@@ -363,6 +398,18 @@ pub(super) enum ValueSource<'f> {
     All,
 }
 
+/// Up to this many bitmaps, [`Terms::union_of`] folds them in without testing for one-id
+/// bitmaps: a few cost less than that test.
+const UNION_DIRECT_MAX: usize = 8;
+
+/// The id of a one-id bitmap. Two lookups whatever its size, unlike `cardinality()`, which
+/// visits every container.
+#[inline]
+fn singleton(bmp: &PostingsBitmap) -> Option<u64> {
+    let min = bmp.minimum()?;
+    (bmp.maximum() == Some(min)).then_some(min)
+}
+
 /// `a | b`, borrowing whichever side is the whole answer and reusing an owned side's buffer
 /// otherwise.
 pub(super) fn union_cow<'a>(
@@ -448,6 +495,119 @@ mod tests {
         assert_eq!(job.iter().collect::<Vec<_>>(), vec![1]);
         let by_prefix = terms.postings_by_prefix("job", "a");
         assert_eq!(by_prefix.iter().collect::<Vec<_>>(), vec![1]);
+    }
+
+    fn ids(bmp: &PostingsBitmap) -> Vec<u64> {
+        bmp.iter().collect()
+    }
+
+    #[test]
+    fn union_of_one_id_bitmaps_out_of_id_order() {
+        // Keys sort in reverse id order, so the walk meets the ids descending.
+        let mut postings = Postings::default();
+        for id in 1..=5_000u64 {
+            postings.add_posting_for_label_value(id, "host", &format!("h{:05}", 10_000 - id));
+        }
+        let terms = postings.terms();
+        let all = terms.postings_for_all_label_values("host");
+        assert_eq!(ids(&all), (1..=5_000).collect::<Vec<_>>());
+
+        let some = terms.postings_for_label_matching("host", &mut (), |v, _| v.ends_with('7'));
+        let want: Vec<u64> = (1..=5_000).filter(|id| (10_000 - id) % 10 == 7).collect();
+        assert_eq!(ids(&some), want);
+    }
+
+    #[test]
+    fn union_of_mixes_one_id_and_multi_id_bitmaps() {
+        // Values `a`..`p` sort in key order; ids run against it so the one-id bitmaps past
+        // `UNION_DIRECT_MAX` arrive out of id order. `e` and `m` hold several ids, overlapping
+        // some one-id values.
+        let mut postings = Postings::default();
+        let mut want = Vec::new();
+        for (i, value) in ('a'..='p').enumerate() {
+            let value = value.to_string();
+            match value.as_str() {
+                "e" => {
+                    for id in [1, 15, 70_000] {
+                        postings.add_posting_for_label_value(id, "pod", &value);
+                        want.push(id);
+                    }
+                }
+                "m" => {
+                    for id in [3, 4, 100] {
+                        postings.add_posting_for_label_value(id, "pod", &value);
+                        want.push(id);
+                    }
+                }
+                _ => {
+                    let id = 20 - i as u64;
+                    postings.add_posting_for_label_value(id, "pod", &value);
+                    want.push(id);
+                }
+            }
+        }
+        const { assert!(16 > UNION_DIRECT_MAX) };
+        want.sort_unstable();
+        want.dedup();
+        let terms = postings.terms();
+        let all = terms.postings_for_all_label_values("pod");
+        assert!(matches!(all, Cow::Owned(_)));
+        assert_eq!(ids(&all), want);
+
+        // only one-id bitmaps, and a value named twice
+        let values: Vec<String> = ["c", "a", "b", "a"].map(String::from).to_vec();
+        assert_eq!(
+            ids(&terms.postings_for_label_values("pod", &values)),
+            [18, 19, 20]
+        );
+    }
+
+    #[test]
+    fn prefix_walks_union_once() {
+        // 3 prefixes x 10 one-id values: past `UNION_DIRECT_MAX` in all, in no prefix alone.
+        let mut postings = Postings::default();
+        for (p, prefix) in ["x", "y", "z"].iter().enumerate() {
+            for v in 0..10u64 {
+                let id = 100 - (p as u64 * 10 + v);
+                postings.add_posting_for_label_value(id, "host", &format!("{prefix}{v}"));
+            }
+        }
+        postings.add_posting_for_label_value(500, "host", "w0");
+        postings.mark_ids_as_stale(&[80]);
+        let terms = postings.terms();
+        let source = ValueSource::Prefixes(smallvec::smallvec!["z", "x", "x1"]);
+        let got = terms.postings_for_values_where("host", &source, |v| !v.ends_with('5'));
+        // x0..x9 -> 100..91, z0..z9 -> 80..71; drop *5 (95, 75) and stale 80
+        let mut want: Vec<u64> = (71..=100).filter(|id| !(81..=90).contains(id)).collect();
+        want.retain(|id| ![95, 75, 80].contains(id));
+        assert_eq!(ids(&got), want);
+    }
+
+    #[test]
+    fn union_of_masks_stale_one_id_bitmaps() {
+        let mut postings = Postings::default();
+        for id in 1..=10 {
+            postings.add_posting_for_label_value(id, "host", &format!("h{}", 11 - id));
+        }
+        postings.add_posting_for_label_value(11, "host", "multi");
+        postings.add_posting_for_label_value(12, "host", "multi");
+        postings.mark_ids_as_stale(&[4, 12]);
+        let all = postings.terms().postings_for_all_label_values("host");
+        assert_eq!(ids(&all), [1, 2, 3, 5, 6, 7, 8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn union_of_borrows_the_only_non_empty_bitmap() {
+        let mut postings = Postings::default();
+        postings.add_posting_for_label_value(1, "job", "api");
+        postings.add_posting_for_label_value(2, "job", "web");
+        postings.add_posting_for_label_value(3, "job", "web");
+        // an emptied bitmap whose key is still indexed
+        let api = super::super::IndexKey::for_label_value("job", "api");
+        postings.label_index.get_mut(&api).unwrap().remove(1);
+        let web = postings.terms().postings_for_all_label_values("job");
+        assert!(matches!(web, Cow::Borrowed(_)));
+        assert_eq!(ids(&web), [2, 3]);
     }
 
     fn ids_with(postings: &Postings, labels: &[Label]) -> Vec<SeriesRef> {
