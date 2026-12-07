@@ -9,6 +9,7 @@ import time
 
 import pytest
 from valkey import ResponseError, Valkey, ValkeyCluster
+from valkey.exceptions import TimeoutError as ValkeyTimeoutError
 
 from common import SERVER_VERSION, bytes_to_human
 from valkey_timeseries_test_case import ValkeyTimeSeriesClusterTestCaseDebugMode
@@ -706,8 +707,10 @@ class TestFanoutStatsCME(ValkeyTimeSeriesClusterTestCaseDebugMode):
             wait_for_true(lambda: coordinator.execute_command('TS._DEBUG', 'INFLIGHT') != [])
             [entry] = coordinator.execute_command('TS._DEBUG', 'INFLIGHT')
             fields = {entry[i].decode(): entry[i + 1] for i in range(0, len(entry), 2)}
-            assert list(fields) == ['id', 'command', 'ageMs', 'remoteTargets', 'outstanding']
+            assert list(fields) == [
+                'id', 'command', 'db', 'ageMs', 'remoteTargets', 'outstanding']
             assert fields['command'] == b'cmd:mrange'
+            assert fields['db'] == 0
             assert int(fields['id'])
             assert fields['remoteTargets'] == self.CLUSTER_SIZE - 1
             assert 1 <= fields['outstanding'] <= self.CLUSTER_SIZE - 1
@@ -993,6 +996,57 @@ class TestIndexMemoryMultiDbCME(ValkeyTimeSeriesClusterTestCaseDebugMode):
         coordinator.select(5)
         empty = index_memory(coordinator, 'CLUSTER')
         assert (empty['series'], empty['databases']) == (0, 0)
+
+    def test_inflight_reports_the_selected_db(self):
+        """A fan-out waiting on a peer is listed with the database its client selected."""
+        self.populate()
+        coordinator = self.client_for_primary(0)
+        # A read may go to shard 1's primary or its replica, so both sleep. Connected up front,
+        # so a thread only has the command left to send.
+        group = self.get_replication_group(1)
+        nodes = [group.primary, *group.replicas]
+        clients = [Valkey(host=node.server.bind_ip, port=node.server.port) for node in nodes]
+        for client in clients:
+            client.ping()
+        sleepers = [
+            threading.Thread(target=lambda client=client: client.execute_command(
+                'DEBUG', 'SLEEP', 2))
+            for client in clients
+        ]
+        result = {}
+
+        def asleep(node):
+            probe = Valkey(host=node.server.bind_ip, port=node.server.port, socket_timeout=0.1)
+            try:
+                probe.ping()
+                return False
+            except ValkeyTimeoutError:
+                return True
+            finally:
+                probe.close()
+
+        def run_mrange():
+            client = self.new_client_for_primary(0)
+            client.select(1)
+            result['reply'] = client.execute_command('TS.MRANGE', '-', '+', 'FILTER', 'env=db1')
+
+        for sleeper in sleepers:
+            sleeper.start()
+        # The query starts only once every node it may wait on is asleep.
+        for node in nodes:
+            wait_for_true(lambda node=node: asleep(node))
+        query = threading.Thread(target=run_mrange)
+        query.start()
+        try:
+            wait_for_true(lambda: coordinator.execute_command('TS._DEBUG', 'INFLIGHT') != [])
+            [entry] = coordinator.execute_command('TS._DEBUG', 'INFLIGHT')
+            fields = {entry[i].decode(): entry[i + 1] for i in range(0, len(entry), 2)}
+            assert (fields['command'], fields['db']) == (b'cmd:mrange', 1)
+        finally:
+            for sleeper in sleepers:
+                sleeper.join()
+            query.join()
+        assert len(result['reply']) == self.SERIES_PER_SHARD[1] * self.CLUSTER_SIZE
 
 
 class TestRefreshClusterMapCME(ValkeyTimeSeriesClusterTestCaseDebugMode):
