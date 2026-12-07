@@ -105,7 +105,7 @@ TS._DEBUG HELP
  1) "TS._DEBUG METRICS [section ...] [VERBOSE] [LOCAL|PRIMARY|CLUSTER|HASHTAG <tags>]"
  2) "Show this node's module metrics, optionally for the named sections only (VERBOSE adds kind and description); CLUSTER sums counters and histograms over every node and lists gauges per node (PRIMARY over shard primaries; HASHTAG over the primaries of the shards owning those tags)"
  3) "TS._DEBUG METRICS RESET [LOCAL|PRIMARY|CLUSTER|HASHTAG <tags>]"
- 4) "Start this node's metric counters and histograms over (gauges are left alone), or every node's with CLUSTER"
+ 4) "Start this node's metric counters and histograms over (gauges are left alone), or every node's with CLUSTER (PRIMARY: shard primaries; HASHTAG: the primaries of the shards owning those tags)"
  ...
 ```
 
@@ -122,6 +122,10 @@ Each node counts what happens on it, and `METRICS` reports the connected node's 
 counters and histograms are summed, and each gauge's value becomes a map with one value per node
 (summing refresh intervals or queue depths across nodes would hide which node they describe).
 Every node must have `debug-mode` enabled, or a `CLUSTER` request fails.
+
+A node whose build lacks a section, such as an older build during a rolling upgrade, reports
+nothing for it and the request still succeeds, so the combined values leave that node out. Its
+`INFO` may still carry the counters: an older build's `INFO ts_compaction` does.
 
 The cluster view counts itself: the fan-out that collects it is an operation on the coordinator,
 like any other. A reply is not an atomic snapshot, on one node or across nodes: two values may
@@ -147,7 +151,7 @@ TS._DEBUG METRICS RESET [LOCAL | PRIMARY | CLUSTER | HASHTAG hash_tag,...]
 |-----------|----------|-----------------------------------------------------------------------------------------------|
 | `section` | No       | Report only these sections (case-insensitive, repeatable). An unknown name is an error that lists the valid ones |
 | `VERBOSE` | No       | Report each metric's section, kind and description alongside its value                         |
-| `RESET`   | No       | Start the connected node's counters and histograms over from zero. Gauges are left alone. Takes no other argument but a node target |
+| `RESET`   | No       | Start the counters and histograms of the nodes the target selects (the connected node by default) over from zero. Gauges are left alone. Takes no other argument but a node target |
 | `LOCAL`   | No       | Report (or reset) the connected node only. The default |
 | `PRIMARY` | No       | Report (or reset) every shard primary, replicas left out. These are the nodes an `INFO` reader that polls only primaries sees, so the two can be compared |
 | `CLUSTER` | No       | Report (or reset) every node, replicas included, instead of the connected one |
@@ -265,9 +269,9 @@ its open bucket from the source, but a closed bucket lost to the failure is not 
 
 | Name | Kind | Description |
 |------|------|-------------|
-| `compaction_failures_total` | counter | Rule applications that returned an error; the destination may be missing a bucket its source should have produced |
+| `compaction_failures_total` | counter | Rule applications that returned an error, and rules skipped because their destination was in use; the destination may be missing a bucket its source should have produced |
 | `compaction_policy_skipped_total` | counter | `ts-compaction-policy` destinations not created because, in cluster mode, they would hash to another slot than their source |
-| `compaction_state_rebuilds_total` | counter | Open buckets of `dirty` rules rebuilt from their source |
+| `compaction_state_rebuilds_total` | counter | Writes that found a rule `dirty` and began rebuilding its open bucket from the source; counted whether or not the rebuild then succeeds |
 
 The same metrics are in `INFO ts_compaction`, each prefixed `ts_`
 (`ts_compaction_failures_total`), without the `debug-mode` gate. `INFO` counts since module

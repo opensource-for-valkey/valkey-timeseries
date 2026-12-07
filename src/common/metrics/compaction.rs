@@ -1,5 +1,5 @@
-//! `compaction`: rule applications that failed, open buckets rebuilt, and policy destinations
-//! skipped.
+//! `compaction`: rule applications that failed or were skipped, open-bucket rebuilds begun, and
+//! policy destinations skipped.
 //!
 //! The counters live with the compaction code (`series::compaction`), which counts them; this
 //! section only registers them, so `TS._DEBUG METRICS` and `INFO ts_compaction` read the same
@@ -11,13 +11,17 @@ use metered::entry::counter;
 
 pub(super) fn register(registry: &mut Registry<'static>) {
     registry.register(counter("failures").source(&COMPACTION_FAILURES).help(
-        "Compaction rule applications that returned an error; the destination may be missing a \
-         bucket its source should have produced",
+        "Compaction rule applications that returned an error, and rules skipped because their \
+         destination was in use; the destination may be missing a bucket its source should have \
+         produced",
     ));
     registry.register(
         counter("state_rebuilds")
             .source(&COMPACTION_STATE_REBUILDS)
-            .help("Open buckets of dirty compaction rules rebuilt from their source"),
+            .help(
+                "Writes that found a compaction rule dirty and began rebuilding its open bucket \
+                 from the source; counted whether or not the rebuild then succeeds",
+            ),
     );
     registry.register(
         counter("policy_skipped")
