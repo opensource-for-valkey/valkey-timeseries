@@ -46,6 +46,10 @@ jobs:
       - name: Audit dependencies
         run: cargo audit
 
+      # tools/server_bench is its own workspace with its own lockfile.
+      - name: Audit server_bench dependencies
+        run: cargo audit -f tools/server_bench/Cargo.lock
+
   build-ubuntu-latest:
     runs-on: ubuntu-latest
     strategy:

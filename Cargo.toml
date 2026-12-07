@@ -43,7 +43,7 @@ rand = { version = "0.10" }
 # Label search cursors (`commands::label_search_cursor`): base64url JSON. `float_roundtrip` parses
 # a cursor's score back to the exact `f64` it was written from.
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 rand_distr = { version = "0.6", optional = true }
 smallvec = "1.16"
 speedate = "0.18"
