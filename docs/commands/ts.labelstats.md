@@ -57,8 +57,10 @@ instead of over the whole index.
   A caller without read access to every key gets `totalSeries` and `approximate` only from `TOTALS` without `FILTER`,
   instead of an error. `totalLabels` and `totalLabelValuePairs` are left out: a caller who can write one key could
   otherwise add a probe label and watch whether the totals grow, and so learn which label names and values exist in
-  keys it cannot read. With `FILTER`, `TOTALS` takes the same all-keys gate as the full report. In a cluster, every
-  shard applies its own ACL rules, including database (`db=`) rules.
+  keys it cannot read. With `FILTER`, `TOTALS` takes the same all-keys gate as the full report. In a cluster, the
+  node that receives the command decides between the full totals and the series count, from its own ACL rules. Every
+  shard then applies its own rules, including database (`db=`) rules: when the receiving node grants every key but a
+  shard does not, that shard refuses its share of the full totals and the command fails with a permission error.
 
 - `HASHTAG <hash_tag,...>`
   In cluster mode, restricts fan-out to the nodes owning the comma-separated hash tags. It has no effect on standalone
@@ -84,7 +86,8 @@ instead of over the whole index.
 ## Notes
 
 - In cluster mode, each shard checks the caller's metadata permissions under the module lock
-  (for `TOTALS` without `FILTER`, a caller without that access gets the series count only),
+  (for `TOTALS` without `FILTER`, a caller the receiving node does not grant that access gets
+  the series count only; a shard that refuses a caller the receiving node granted fails the command),
   then releases it before planning selectors and scanning the postings. Cardinality counts and
   distinct-label totals come from the same scan, which gives the postings lock back between
   batches.
@@ -112,7 +115,8 @@ Number of distinct `label=value` pairs in the index.
 Only with `TOTALS`. True (`1` in RESP2) when `totalLabelValuePairs` is a cluster estimate that the shards' exact
 counts could not pin; false on a standalone server, with `LOCAL`, and when only one shard holds matching series.
 
-For a caller without read access to every key, unfiltered `TOTALS` reply with `totalSeries` and `approximate` only.
+For a caller without read access to every key on the node that receives the command, unfiltered `TOTALS` reply with
+`totalSeries` and `approximate` only.
 
 ### `seriesCountByMetricName`
 
