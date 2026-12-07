@@ -58,7 +58,7 @@ pub fn ts_labelstats_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
         if series_only {
             reply_with_label_totals(&reply_ctx, index.count() as u64, None, false);
         } else {
-            let totals = index.label_totals_by_selectors(&options.filters, false)?;
+            let totals = index.label_totals_by_selectors(&options.filters, false, &|| false)?;
             let distinct = (totals.label_names.len() as u64, totals.pair_count);
             reply_with_label_totals(&reply_ctx, totals.series_count, Some(distinct), false);
         }

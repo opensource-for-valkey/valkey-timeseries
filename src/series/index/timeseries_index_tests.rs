@@ -1192,7 +1192,9 @@ mod tests {
     fn label_totals_agree_with_stats() {
         let index = totals_fixture();
         let stats = index.stats_by_selectors(&[], None, usize::MAX).unwrap();
-        let totals = index.label_totals_by_selectors(&[], true).unwrap();
+        let totals = index
+            .label_totals_by_selectors(&[], true, &|| false)
+            .unwrap();
         assert_eq!(totals.series_count, stats.series_count);
         assert_eq!(totals.label_names.len(), stats.label_count);
         assert_eq!(totals.pair_count as usize, stats.total_label_value_pairs);
@@ -1202,7 +1204,7 @@ mod tests {
         );
         assert!(
             index
-                .label_totals_by_selectors(&[], false)
+                .label_totals_by_selectors(&[], false, &|| false)
                 .unwrap()
                 .pairs
                 .is_none()
@@ -1213,10 +1215,29 @@ mod tests {
     fn label_totals_of_a_filter_matching_nothing_are_zero() {
         let index = totals_fixture();
         let selectors = [SeriesSelector::parse(r#"latency{region="nowhere"}"#).unwrap()];
-        let totals = index.label_totals_by_selectors(&selectors, true).unwrap();
+        let totals = index
+            .label_totals_by_selectors(&selectors, true, &|| false)
+            .unwrap();
         assert_eq!((totals.series_count, totals.pair_count), (0, 0));
         assert!(totals.label_names.is_empty());
         assert!(totals.pairs.unwrap().is_empty());
+    }
+
+    /// A scan that finishes in one batch is answered, however late: only a read with batches
+    /// still to come is abandoned.
+    #[test]
+    fn a_finished_label_scan_is_answered_after_expiry() {
+        let index = TimeSeriesIndex::new();
+        for i in 0..3 {
+            let series = create_series_from_metric_name(&format!(r#"up{{host="h{i}"}}"#));
+            index.index_timeseries(&series, format!("series-{i}").as_bytes());
+        }
+        let census = index.label_census_by_selectors(&[], &|| true).unwrap();
+        assert_eq!(census.series_count, 3);
+        let totals = index
+            .label_totals_by_selectors(&[], false, &|| true)
+            .unwrap();
+        assert_eq!(totals.pair_count, 4);
     }
 
     #[test]
@@ -1226,7 +1247,9 @@ mod tests {
             let series = create_series_from_metric_name(&format!(r#"up{{host="h{i}"}}"#));
             index.index_timeseries(&series, format!("series-{i}").as_bytes());
         }
-        let totals = index.label_totals_by_selectors(&[], true).unwrap();
+        let totals = index
+            .label_totals_by_selectors(&[], true, &|| false)
+            .unwrap();
         assert_eq!(totals.pair_count, 51);
         assert_eq!(totals.label_names, ["__name__", "host"]);
         let estimate = totals.pairs.unwrap().estimate();

@@ -123,8 +123,9 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
         let series_only = req.series_only && matchers.is_empty();
         {
             // Locking selects the request's database and checks the caller may use it (its
-            // `db=` rules) on this node, so it runs for every request.
-            let ctx = ctx.lock()?;
+            // `db=` rules) on this node, so it runs for every request. A request whose
+            // requester gave up while this share waited for the lock stops here.
+            let ctx = ctx.lock_unexpired()?;
             // The coordinator checked its own node; each shard enforces its own ACL rules.
             if !series_only {
                 check_metadata_permissions(&ctx)?;
@@ -137,7 +138,7 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
                 ..Default::default()
             });
         }
-        let totals = index.label_totals_by_selectors(&matchers, true)?;
+        let totals = index.label_totals_by_selectors(&matchers, true, &|| ctx.expired())?;
         Ok(totals.into())
     }
 

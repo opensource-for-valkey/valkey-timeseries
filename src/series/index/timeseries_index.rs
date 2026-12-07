@@ -391,28 +391,34 @@ impl TimeSeriesIndex {
     /// each, from one scan with bounded postings-lock holds and no module lock required. A
     /// fan-out shard's statistics: the coordinator sums these and ranks the totals, which a
     /// shard's own top-N could not establish. Names and values come in index order.
+    ///
+    /// `expired` is asked between batches; once it says so, the scan stops with
+    /// [`FANOUT_REQUESTER_GAVE_UP`](error_consts::FANOUT_REQUESTER_GAVE_UP).
     pub fn label_census_by_selectors(
         &self,
         selectors: &[SeriesSelector],
+        expired: &dyn Fn() -> bool,
     ) -> ValkeyResult<LabelCensus> {
         self.read_without_swap(|| {
             let matching = self.matching_postings(selectors)?;
-            Ok(self.collect_census(matching.as_ref()))
+            self.collect_census(matching.as_ref(), expired)
         })
     }
 
     /// The distinct totals of the series matching `selectors`: series, label names and
     /// label-value pairs, with a sketch of the pairs when `with_sketch`. A `TS.LABELSTATS TOTALS`
-    /// read: one scan like [`Self::label_census_by_selectors`], but nothing per value is kept.
+    /// read: one scan like [`Self::label_census_by_selectors`], but nothing per value is kept,
+    /// and it stops the same way once `expired` says so.
     pub fn label_totals_by_selectors(
         &self,
         selectors: &[SeriesSelector],
         with_sketch: bool,
+        expired: &dyn Fn() -> bool,
     ) -> ValkeyResult<LabelTotals> {
         // A retry after SWAPDB starts a fresh sketch: `collect_totals` builds it per attempt.
         self.read_without_swap(|| {
             let matching = self.matching_postings(selectors)?;
-            Ok(self.collect_totals(matching.as_ref(), with_sketch))
+            self.collect_totals(matching.as_ref(), with_sketch, expired)
         })
     }
 
@@ -447,7 +453,7 @@ impl TimeSeriesIndex {
     /// (the metric name when `Some("")`; the list is `None` when `label` is), and `limit` bounds
     /// the length of each top-N list.
     pub fn stats(&self, label: Option<&str>, limit: usize) -> ValkeyResult<PostingsStats> {
-        self.read_without_swap(|| Ok(self.collect_stats(None, label, limit)))
+        self.read_without_swap(|| self.collect_stats(None, label, limit))
     }
 
     /// [`TimeSeriesIndex::stats`], restricted to the series matching `filters` (AND-ed together).
@@ -471,7 +477,7 @@ impl TimeSeriesIndex {
                 let inner = read_lock(&self.inner);
                 inner.postings_for_label_filters(filters)?.into_owned()
             };
-            Ok(self.collect_stats(Some(&matching), label, limit))
+            self.collect_stats(Some(&matching), label, limit)
         })
     }
 
@@ -485,7 +491,7 @@ impl TimeSeriesIndex {
     ) -> ValkeyResult<PostingsStats> {
         self.read_without_swap(|| {
             let matching = self.matching_postings(selectors)?;
-            Ok(self.collect_stats(matching.as_ref(), label, limit))
+            self.collect_stats(matching.as_ref(), label, limit)
         })
     }
 
@@ -499,6 +505,7 @@ impl TimeSeriesIndex {
         limit: usize,
     ) -> PostingsStats {
         self.collect_stats(matching, label, limit)
+            .expect("a scan that never expires cannot fail")
     }
 
     /// The shared body of the `stats` family. When `matching` is given, each posting list is
@@ -508,30 +515,35 @@ impl TimeSeriesIndex {
         matching: Option<&PostingsBitmap>,
         focus_label: Option<&str>,
         limit: usize,
-    ) -> PostingsStats {
+    ) -> ValkeyResult<PostingsStats> {
         let mut stats = StatsBuilder::new(focus_label, limit);
         if matching.is_some_and(PostingsBitmap::is_empty) {
             // A filter matched nothing, so there are no series, no labels and no label-value pairs
             // to report. Still report the (empty) focus-label list when one was asked for.
-            return stats.finish(0);
+            return Ok(stats.finish(0));
         }
         let series_count = self.series_count_within(matching);
         // Label names may not contain `=`, so a name's keys sit together in the byte-ordered
         // label index, as the builder needs, and each `IndexKey` holds `name=value` already.
-        self.scan_label_pairs(matching, |name, value, key, count| {
+        // A local read: no requester to give up on it.
+        self.scan_label_pairs(matching, &|| false, |name, value, key, count| {
             stats.add(name, value, key.as_str(), count);
-        });
-        stats.finish(series_count)
+        })?;
+        Ok(stats.finish(series_count))
     }
 
     /// [`TimeSeriesIndex::label_census_by_selectors`] over a resolved set of series.
-    fn collect_census(&self, matching: Option<&PostingsBitmap>) -> LabelCensus {
+    fn collect_census(
+        &self,
+        matching: Option<&PostingsBitmap>,
+        expired: &dyn Fn() -> bool,
+    ) -> ValkeyResult<LabelCensus> {
         if matching.is_some_and(PostingsBitmap::is_empty) {
-            return LabelCensus::default();
+            return Ok(LabelCensus::default());
         }
         let series_count = self.series_count_within(matching);
         let mut labels: Vec<LabelValues> = Vec::new();
-        self.scan_label_pairs(matching, |name, value, _, count| {
+        self.scan_label_pairs(matching, expired, |name, value, _, count| {
             let entry = (value.to_owned(), count);
             match labels.last_mut() {
                 Some(label) if label.name == name => label.values.push(entry),
@@ -540,24 +552,29 @@ impl TimeSeriesIndex {
                     values: vec![entry],
                 }),
             }
-        });
-        LabelCensus {
+        })?;
+        Ok(LabelCensus {
             series_count,
             labels,
-        }
+        })
     }
 
     /// [`TimeSeriesIndex::label_totals_by_selectors`] over a resolved set of series.
-    fn collect_totals(&self, matching: Option<&PostingsBitmap>, with_sketch: bool) -> LabelTotals {
+    fn collect_totals(
+        &self,
+        matching: Option<&PostingsBitmap>,
+        with_sketch: bool,
+        expired: &dyn Fn() -> bool,
+    ) -> ValkeyResult<LabelTotals> {
         let mut totals = LabelTotals {
             pairs: with_sketch.then(new_pair_sketch),
             ..Default::default()
         };
         if matching.is_some_and(PostingsBitmap::is_empty) {
-            return totals;
+            return Ok(totals);
         }
         totals.series_count = self.series_count_within(matching);
-        self.scan_label_pairs(matching, |name, _, key, _| {
+        self.scan_label_pairs(matching, expired, |name, _, key, _| {
             // Names arrive grouped (see `collect_stats`), so a new name is a new run.
             if totals.label_names.last().is_none_or(|last| last != name) {
                 totals.label_names.push(name.to_owned());
@@ -566,8 +583,8 @@ impl TimeSeriesIndex {
             if let Some(sketch) = totals.pairs.as_mut() {
                 sketch_pair(sketch, key.as_str());
             }
-        });
-        totals
+        })?;
+        Ok(totals)
     }
 
     /// How many visible series `matching` holds, or the index when it is `None`. `matching` may
@@ -583,12 +600,15 @@ impl TimeSeriesIndex {
 
     /// Calls `visit(name, value, key, count)` for each label-index key, in key order, with the
     /// number of visible series (within `matching`, when given) it holds; keys holding none are
-    /// skipped. Gives the postings lock back every [`STATS_BATCH_SIZE`] keys.
+    /// skipped. Gives the postings lock back every [`STATS_BATCH_SIZE`] keys, and between two
+    /// batches stops with [`FANOUT_REQUESTER_GAVE_UP`](error_consts::FANOUT_REQUESTER_GAVE_UP)
+    /// once `expired` says the fan-out requester has given up. A finished scan is never refused.
     fn scan_label_pairs(
         &self,
         matching: Option<&PostingsBitmap>,
+        expired: &dyn Fn() -> bool,
         mut visit: impl FnMut(&str, &str, &IndexKey, u64),
-    ) {
+    ) -> ValkeyResult<()> {
         let mut iterator = BatchIterator::new(self, STATS_BATCH_SIZE, matching);
         while !iterator.is_complete() {
             iterator.next_batch(|key, count| {
@@ -596,7 +616,11 @@ impl TimeSeriesIndex {
                     visit(name, value, key, count);
                 }
             });
+            if !iterator.is_complete() && expired() {
+                return Err(ValkeyError::Str(error_consts::FANOUT_REQUESTER_GAVE_UP));
+            }
         }
+        Ok(())
     }
 
     pub fn count(&self) -> usize {
@@ -1000,13 +1024,15 @@ mod tests {
                 ),
                 expected
             );
-            let census = index.label_census_by_selectors(&selectors).unwrap();
+            let census = index
+                .label_census_by_selectors(&selectors, &|| false)
+                .unwrap();
             let pairs: usize = census.labels.iter().map(|label| label.values.len()).sum();
             assert_eq!((census.series_count, census.labels.len(), pairs), expected);
         }
 
         let census = index
-            .label_census_by_selectors(&[SeriesSelector::parse("scope=yes").unwrap()])
+            .label_census_by_selectors(&[SeriesSelector::parse("scope=yes").unwrap()], &|| false)
             .unwrap();
         let census: Vec<_> = census
             .labels
@@ -1122,11 +1148,33 @@ mod tests {
         );
     }
 
+    /// Once the fan-out requester has given up, a census or totals scan stops after the batch
+    /// in hand instead of reading the rest of the index.
+    #[test]
+    fn label_scans_stop_between_batches_once_expired() {
+        let (index, _) = label_name_fixture();
+        let asked = std::cell::Cell::new(0);
+        let expired = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let gave_up = |err: ValkeyError| matches!(err, ValkeyError::Str(msg) if msg == error_consts::FANOUT_REQUESTER_GAVE_UP);
+
+        let err = index.label_census_by_selectors(&[], &expired).err();
+        assert!(err.is_some_and(gave_up), "census was not abandoned");
+        assert_eq!(asked.get(), 1, "census read past its first batch");
+
+        asked.set(0);
+        let err = index.label_totals_by_selectors(&[], true, &expired).err();
+        assert!(err.is_some_and(gave_up), "totals were not abandoned");
+        assert_eq!(asked.get(), 1, "totals read past their first batch");
+    }
+
     /// A name whose values span several scan batches is still one census entry.
     #[test]
     fn census_lists_each_name_once_across_batches() {
         let (index, expected) = label_name_fixture();
-        let census = index.label_census_by_selectors(&[]).unwrap();
+        let census = index.label_census_by_selectors(&[], &|| false).unwrap();
         assert_eq!(census.series_count, 1200);
 
         let mut names = AHashMap::new();

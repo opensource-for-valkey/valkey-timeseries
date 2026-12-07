@@ -62,7 +62,8 @@ impl FanoutClientCommand for LabelStatsFanoutCommand {
         let matchers = deserialize_matchers_list(Some(req.filters))?;
 
         {
-            let ctx = ctx.lock()?;
+            // A request whose requester gave up while this share waited for the lock stops here.
+            let ctx = ctx.lock_unexpired()?;
             // The coordinator checked its own node; each shard enforces its own ACL rules.
             check_metadata_permissions(&ctx)?;
         }
@@ -72,7 +73,8 @@ impl FanoutClientCommand for LabelStatsFanoutCommand {
         // global one (a value second everywhere can win overall), so the coordinator ranks after
         // summing. That makes the reply linear in the shard's distinct label-value pairs; a
         // high-cardinality label (a per-series `host` or `uid`) costs about one value per series.
-        let census = read_db_index(ctx.db()).label_census_by_selectors(&matchers)?;
+        let census =
+            read_db_index(ctx.db()).label_census_by_selectors(&matchers, &|| ctx.expired())?;
         Ok(census.into())
     }
 
