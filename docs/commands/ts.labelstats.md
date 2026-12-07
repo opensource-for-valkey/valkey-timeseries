@@ -66,13 +66,14 @@ instead of over the whole index.
 
 - `LOCAL`
   In cluster mode, reports on the series held by the node that receives the command, without fanning out. Mutually
-  exclusive with `HASHTAG`; no effect on standalone servers. `HASHTAG`, `LOCAL` and `TOTALS` are the only options that may
+  exclusive with `HASHTAG`; no effect on standalone servers. `HASHTAG` and `LOCAL` are the only options that may
   follow the `FILTER` list.
 
 - `FILTER <selector> [selector ...]`  
   Restricts the report to the series matching every listed selector. See
   [filter syntax](../topics/filter-syntax.md). The list is variadic and ends only at `HASHTAG`,
-  `LOCAL`, `TOTALS` or the end of the arguments, so `LABEL` and `LIMIT` have to precede `FILTER`. At least one selector must follow `FILTER`, and the list must contain at least one
+  `LOCAL` or the end of the arguments, so `TOTALS`, `LABEL` and `LIMIT` have to precede `FILTER`: after it, `totals`
+  is read as a selector for the metric of that name. At least one selector must follow `FILTER`, and the list must contain at least one
   positive matcher — a list of only negative matchers such as `region!=us` is rejected with
   `TSDB: please provide at least one matcher`.
 
