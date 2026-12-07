@@ -3,7 +3,7 @@ from valkey import ResponseError, Valkey, ValkeyCluster
 
 from valkey_timeseries_test_case import ValkeyTimeSeriesClusterTestCase
 from valkeytestframework.conftest import resource_port_tracker
-from common import SERVER_VERSION, LabelSearchResponse, parse_stats_response
+from common import SERVER_VERSION, LabelSearchResponse, parse_labelstats_totals, parse_stats_response
 
 
 # Keys placed deterministically on distinct shards of a 3-primary cluster.
@@ -436,6 +436,23 @@ class TestTimeSeriesAclCluster(ValkeyTimeSeriesClusterTestCase):
             assert parse_stats_response(reader.execute_command('TS.LABELSTATS'))['totalSeries'] == 3
         finally:
             reader.close()
+
+    def test_unfiltered_labelstats_totals_need_no_all_keys_access(self):
+        """Unfiltered TOTALS skip the all-keys gate on the coordinator and on every shard;
+        TOTALS with FILTER keep it."""
+        cluster = self.new_cluster_client()
+        self._setup_per_shard_data(cluster)
+        self._create_user_on_all_primaries('totals-reader', 'pw', '+ts.labelstats', PATTERN_SHARD0)
+        for coordinator in range(self.CLUSTER_SIZE):
+            reader = self._get_primary_user_client(coordinator, 'totals-reader', 'pw')
+            try:
+                totals = parse_labelstats_totals(reader.execute_command('TS.LABELSTATS', 'TOTALS'))
+                # name, host, only0..2; name=cpu on every shard counts once among the 7 pairs.
+                assert (totals['totalSeries'], totals['totalLabels'], totals['totalLabelValuePairs']) == (3, 5, 7)
+                with pytest.raises(ResponseError, match='permission'):
+                    reader.execute_command('TS.LABELSTATS', 'TOTALS', 'FILTER', 'name=cpu')
+            finally:
+                reader.close()
 
     def test_labelvalues_requires_all_keys_read_permission(self):
         """TS.LABELVALUES exposes metadata that could leak across keys, so it

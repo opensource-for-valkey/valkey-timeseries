@@ -2,6 +2,7 @@ use crate::commands::command_parser::LabelStatsOptions;
 use crate::commands::command_parser::{CommandArgToken, parse_command_arg_token};
 use crate::commands::parse_stats_command_args;
 use crate::commands::ts_labelstats_fanout_command::LabelStatsFanoutCommand;
+use crate::commands::ts_labelstats_totals_fanout_command::LabelTotalsFanoutCommand;
 use crate::common::acl::check_metadata_permissions;
 use crate::common::replies::ReplyContext;
 use crate::fanout::{FanoutClientCommand, is_clustered};
@@ -56,6 +57,10 @@ pub fn ts_labelstats_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
             false,
         );
         return Ok(ValkeyValue::NoReply);
+    }
+
+    if options.totals && is_clustered(ctx) && !options.local {
+        return LabelTotalsFanoutCommand::new(options).exec(ctx);
     }
 
     if is_clustered(ctx) && !options.local {

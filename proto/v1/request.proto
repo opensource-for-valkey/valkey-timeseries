@@ -101,6 +101,11 @@ message StatsRequest {
   repeated SeriesSelector filters = 1;
 }
 
+// TS.LABELSTATS TOTALS: the distinct totals only, no ranked lists.
+message LabelTotalsRequest {
+  repeated SeriesSelector filters = 1;
+}
+
 message MultiRangeRequest {
   RangeRequest range = 1;
   repeated SeriesSelector filters = 2;

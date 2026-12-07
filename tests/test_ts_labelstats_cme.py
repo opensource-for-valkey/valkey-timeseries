@@ -1,7 +1,7 @@
 from valkey import ValkeyCluster
 from valkeytestframework.conftest import resource_port_tracker
 from valkey_timeseries_test_case import ValkeyTimeSeriesClusterTestCase
-from common import parse_stats_response
+from common import parse_labelstats_totals, parse_stats_response
 
 
 class TestTsStatsCluster(ValkeyTimeSeriesClusterTestCase):
@@ -582,3 +582,59 @@ class TestTsStatsCluster(ValkeyTimeSeriesClusterTestCase):
 
         assert focus_label_counts.get(b'dc1') == 10
         assert focus_label_counts.get(b'dc2') == 10
+
+    def get_totals(self, *args):
+        client = self.new_client_for_primary(0)
+        return parse_labelstats_totals(client.execute_command('TS.LABELSTATS', 'TOTALS', *args))
+
+    def create_totals_fixture(self):
+        """Two series on each primary. env=prod and __name__=cpu are on every shard, so the
+        shards' summed pair counts exceed the distinct total."""
+        cluster: ValkeyCluster = self.new_cluster_client()
+        for i, tag in enumerate(self.tag_per_primary(cluster)):
+            for j in range(2):
+                cluster.execute_command(
+                    'TS.CREATE', f'totals:{{{tag}}}:{j}',
+                    'LABELS', '__name__', 'cpu', 'env', 'prod', 'host', f'h{i}-{j}', 'shard', f's{i}',
+                )
+
+    def test_totals_cluster_matches_full_stats(self):
+        """The merged estimate rounds to the exact distinct total at this size, and the reply
+        says it is an estimate because the shards' counts overlap."""
+        self.create_totals_fixture()
+        full = self.get_stats(limit=1000)
+        totals = self.get_totals()
+        assert totals == {
+            'totalSeries': full['totalSeries'],
+            'totalLabels': full['totalLabels'],
+            'totalLabelValuePairs': full['totalLabelValuePairs'],
+            'approximate': 1,
+        }
+        # __name__=cpu, env=prod, six hosts, three shard values.
+        assert totals['totalLabelValuePairs'] == 11
+
+        filtered = self.get_stats(filters=['shard=s0'])
+        assert self.get_totals('FILTER', 'shard=s0') == {
+            'totalSeries': filtered['totalSeries'],
+            'totalLabels': filtered['totalLabels'],
+            'totalLabelValuePairs': filtered['totalLabelValuePairs'],
+            'approximate': 0,
+        }
+
+    def test_totals_cluster_filter_matches_nothing(self):
+        self.create_totals_fixture()
+        assert self.get_totals('FILTER', 'env=nowhere') == {
+            'totalSeries': 0, 'totalLabels': 0, 'totalLabelValuePairs': 0, 'approximate': 0,
+        }
+
+    def test_totals_cluster_hashtag_scopes_fanout(self):
+        cluster: ValkeyCluster = self.new_cluster_client()
+        tag1, tag2 = self.tag_per_primary(cluster)[:2]
+        cluster.execute_command('TS.CREATE', f'stats:tagged:{{{tag1}}}', 'LABELS', 'scope', 'tagged', 'region', 'one')
+        cluster.execute_command('TS.CREATE', f'stats:tagged:{{{tag2}}}', 'LABELS', 'scope', 'tagged', 'region', 'two')
+
+        one = self.get_totals('HASHTAG', tag1, 'FILTER', 'scope=tagged')
+        assert (one['totalSeries'], one['totalLabelValuePairs'], one['approximate']) == (1, 2, 0)
+        both = self.get_totals('FILTER', 'scope=tagged', 'HASHTAG', f'{tag1},{tag2}')
+        assert (both['totalSeries'], both['totalLabelValuePairs'], both['approximate']) == (2, 3, 1)
+

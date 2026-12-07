@@ -105,6 +105,16 @@ message StatsResponse {
   uint64 series_count = 1;
   repeated LabelValueCounts labels = 2;
 }
+
+// A shard's label totals. pairs_sketch is an Apache DataSketches CPC sketch
+// (lg_k 11, default seed) of the shard's name=value pairs; pair_count is their
+// exact number, which bounds the coordinator's union estimate.
+message LabelTotalsResponse {
+  uint64 series_count = 1;
+  repeated string label_names = 2;
+  uint64 pair_count = 3;
+  bytes pairs_sketch = 4;
+}
 // One bucket of a node's interning pool. `key` is the bucket's grouping value —
 // the external reference count or the string length — and is unused for the
 // pool-wide total.
