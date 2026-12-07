@@ -43,19 +43,22 @@ instead of over the whole index.
 
 - `TOTALS`
   Returns only `totalSeries`, `totalLabels` and `totalLabelValuePairs`, plus `approximate`, without the ranked
-  sections. Cannot be combined with `LABEL` or `LIMIT` (`TSDB: TOTALS cannot be combined with LABEL or LIMIT`).
+  sections. Cannot be combined with `LABEL` or `LIMIT` (`TSDB: TOTALS cannot be combined with LABEL or LIMIT`). Like
+  `HASHTAG` and `LOCAL`, it may follow the `FILTER` list.
   On a standalone server, and with `LOCAL`, all three totals are exact.
 
   In cluster mode each shard sends its series count, its label names, its exact pair count and a fixed-size
   [CPC sketch](https://datasketches.apache.org/docs/CPC/CpcSketches.html) of its `label=value` pairs, instead of every
-  pair with its counts. That makes the shard's reply at most about 1.3 KiB however many pairs it holds.
-  `totalSeries` and `totalLabels` stay exact. `totalLabelValuePairs` is the merged sketch's estimate, kept between
-  the largest shard's exact count and the sum of all shards' counts. Its typical error is about 1 %.
+  pair with its counts. The sketch is at most about 1.3 KiB however many pairs the shard holds; the label names come
+  on top. `totalSeries` and `totalLabels` stay exact. `totalLabelValuePairs` is the merged sketch's estimate, kept
+  between the largest shard's exact count and the sum of all shards' counts. Its typical error is about 1 %.
   `approximate` is true when those two bounds differ, that is when pairs could be shared between shards.
 
-  Without `FILTER`, `TOTALS` needs no read access to every key: it reveals only the counts the `ts_index_db<N>`
-  line of `INFO` already shows. With `FILTER` it takes the same all-keys gate as the full report, because counts
-  under a filter would reveal whether a label value exists.
+  A caller without read access to every key gets `totalSeries` and `approximate` only from `TOTALS` without `FILTER`,
+  instead of an error. `totalLabels` and `totalLabelValuePairs` are left out: a caller who can write one key could
+  otherwise add a probe label and watch whether the totals grow, and so learn which label names and values exist in
+  keys it cannot read. With `FILTER`, `TOTALS` takes the same all-keys gate as the full report. In a cluster, every
+  shard applies its own ACL rules, including database (`db=`) rules.
 
 - `HASHTAG <hash_tag,...>`
   In cluster mode, restricts fan-out to the nodes owning the comma-separated hash tags. It has no effect on standalone
@@ -63,13 +66,13 @@ instead of over the whole index.
 
 - `LOCAL`
   In cluster mode, reports on the series held by the node that receives the command, without fanning out. Mutually
-  exclusive with `HASHTAG`; no effect on standalone servers. `HASHTAG` and `LOCAL` are the only options that may follow
-  the `FILTER` list.
+  exclusive with `HASHTAG`; no effect on standalone servers. `HASHTAG`, `LOCAL` and `TOTALS` are the only options that may
+  follow the `FILTER` list.
 
 - `FILTER <selector> [selector ...]`  
   Restricts the report to the series matching every listed selector. See
   [filter syntax](../topics/filter-syntax.md). The list is variadic and ends only at `HASHTAG`,
-  `LOCAL` or the end of the arguments, so `LABEL` and `LIMIT` have to precede `FILTER`. At least one selector must follow `FILTER`, and the list must contain at least one
+  `LOCAL`, `TOTALS` or the end of the arguments, so `LABEL` and `LIMIT` have to precede `FILTER`. At least one selector must follow `FILTER`, and the list must contain at least one
   positive matcher — a list of only negative matchers such as `region!=us` is rejected with
   `TSDB: please provide at least one matcher`.
 
@@ -80,7 +83,7 @@ instead of over the whole index.
 ## Notes
 
 - In cluster mode, each shard checks the caller's metadata permissions under the module lock
-  (except for `TOTALS` without `FILTER`),
+  (for `TOTALS` without `FILTER`, a caller without that access gets the series count only),
   then releases it before planning selectors and scanning the postings. Cardinality counts and
   distinct-label totals come from the same scan, which gives the postings lock back between
   batches.
@@ -107,6 +110,8 @@ Number of distinct `label=value` pairs in the index.
 
 Only with `TOTALS`. True (`1` in RESP2) when `totalLabelValuePairs` is a cluster estimate that the shards' exact
 counts could not pin; false on a standalone server, with `LOCAL`, and when only one shard holds matching series.
+
+For a caller without read access to every key, unfiltered `TOTALS` reply with `totalSeries` and `approximate` only.
 
 ### `seriesCountByMetricName`
 

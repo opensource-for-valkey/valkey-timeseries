@@ -620,6 +620,13 @@ class TestTsStats(ValkeyTimeSeriesTestCaseBase):
         # TOTALS given twice is accepted.
         assert self.get_totals('TOTALS')['totalSeries'] == 3
 
+    def test_totals_may_follow_the_filter_list(self):
+        """TOTALS ends the FILTER list rather than being read as a metric-name selector."""
+        self.create_totals_fixture()
+        assert self.client.execute_command('TS.LABELSTATS', 'FILTER', 'region=us', 'TOTALS') == \
+            self.client.execute_command('TS.LABELSTATS', 'TOTALS', 'FILTER', 'region=us')
+        assert self.get_totals('FILTER', 'region=us')['totalSeries'] == 2
+
     def test_totals_rejects_label_and_limit(self):
         error = 'TOTALS cannot be combined with LABEL or LIMIT'
         for args in (

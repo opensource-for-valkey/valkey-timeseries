@@ -1763,8 +1763,8 @@ pub struct LabelStatsOptions {
 
 /// Parses `TS.LABELSTATS [TOTALS | [LABEL <label>] [LIMIT <n>]] [HASHTAG hash_tag,... | LOCAL] [FILTER filterExpr [filterExpr ...]]`.
 ///
-/// `FILTER` is variadic; `HASHTAG` and `LOCAL` are its only terminating options, so they may also
-/// appear after the filter list. `LABEL` or `LIMIT` after `FILTER` would be read as selector
+/// `FILTER` is variadic; `HASHTAG`, `LOCAL` and `TOTALS` are its only terminating options, so they
+/// may also appear after the filter list. `LABEL` or `LIMIT` after `FILTER` would be read as selector
 /// expressions.
 pub(super) fn parse_stats_command_args(
     args: &mut CommandArgIterator,
@@ -1800,7 +1800,11 @@ pub(super) fn parse_stats_command_args(
             CommandArgToken::Filter => {
                 options.filters = parse_series_selector_list(
                     args,
-                    &[CommandArgToken::HashTag, CommandArgToken::Local],
+                    &[
+                        CommandArgToken::HashTag,
+                        CommandArgToken::Local,
+                        CommandArgToken::Totals,
+                    ],
                 )?;
             }
             _ => {

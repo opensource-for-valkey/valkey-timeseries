@@ -19,6 +19,8 @@ use valkey_module::{Context, Status, ValkeyResult};
 /// by the shards' exact counts: at least the largest, at most their sum.
 pub struct LabelTotalsFanoutCommand {
     options: LabelStatsOptions,
+    /// The caller may not read every key: report the series count alone.
+    series_only: bool,
     series_count: u64,
     label_names: AHashSet<String>,
     pairs: CpcUnion,
@@ -28,9 +30,10 @@ pub struct LabelTotalsFanoutCommand {
 }
 
 impl LabelTotalsFanoutCommand {
-    pub fn new(options: LabelStatsOptions) -> Self {
+    pub fn new(options: LabelStatsOptions, series_only: bool) -> Self {
         Self {
             options,
+            series_only,
             series_count: 0,
             label_names: AHashSet::new(),
             pairs: CpcUnion::new(PAIR_SKETCH_LG_K)
@@ -55,10 +58,13 @@ impl LabelTotalsFanoutCommand {
 
 impl Default for LabelTotalsFanoutCommand {
     fn default() -> Self {
-        Self::new(LabelStatsOptions {
-            totals: true,
-            ..Default::default()
-        })
+        Self::new(
+            LabelStatsOptions {
+                totals: true,
+                ..Default::default()
+            },
+            false,
+        )
     }
 }
 
@@ -114,13 +120,24 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
         req: LabelTotalsRequest,
     ) -> ValkeyResult<LabelTotalsResponse> {
         let matchers = deserialize_matchers_list(Some(req.filters))?;
-        if !matchers.is_empty() {
-            // The coordinator checked its own node; each shard enforces its own ACL rules.
-            // Unfiltered totals take no all-keys gate (see `totals_need_metadata_permissions`).
+        let series_only = req.series_only && matchers.is_empty();
+        {
+            // Locking selects the request's database and checks the caller may use it (its
+            // `db=` rules) on this node, so it runs for every request.
             let ctx = ctx.lock()?;
-            check_metadata_permissions(&ctx)?;
+            // The coordinator checked its own node; each shard enforces its own ACL rules.
+            if !series_only {
+                check_metadata_permissions(&ctx)?;
+            }
         }
-        let totals = read_db_index(ctx.db()).label_totals_by_selectors(&matchers, true)?;
+        let index = read_db_index(ctx.db());
+        if series_only {
+            return Ok(LabelTotalsResponse {
+                series_count: index.count() as u64,
+                ..Default::default()
+            });
+        }
+        let totals = index.label_totals_by_selectors(&matchers, true)?;
         Ok(totals.into())
     }
 
@@ -128,6 +145,7 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
         LabelTotalsRequest {
             filters: serialize_matchers_list(&self.options.filters)
                 .expect("serialize matchers list"),
+            series_only: self.series_only,
         }
     }
 
@@ -136,12 +154,15 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
     }
 
     fn on_response(&mut self, resp: Self::Response, _target: &NodeInfo) -> FanoutCommandResult {
+        self.series_count = self.series_count.saturating_add(resp.series_count);
+        if self.series_only {
+            return Ok(());
+        }
         let sketch = decode_pair_sketch(&resp.pairs_sketch)
             .map_err(|e| format!("TSDB: invalid label totals sketch from shard: {e}"))?;
         self.pairs
             .update(&sketch)
             .map_err(|e| format!("TSDB: invalid label totals sketch from shard: {e}"))?;
-        self.series_count = self.series_count.saturating_add(resp.series_count);
         self.label_names.extend(resp.label_names);
         self.max_pairs = self.max_pairs.max(resp.pair_count);
         self.sum_pairs = self.sum_pairs.saturating_add(resp.pair_count);
@@ -149,8 +170,12 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
     }
 
     fn reply(&mut self, ctx: &ReplyContext) -> Status {
+        if self.series_only {
+            reply_with_label_totals(ctx, self.series_count, None, false);
+            return Status::Ok;
+        }
         let (series, labels, pairs, approximate) = self.merged_totals();
-        reply_with_label_totals(ctx, series, labels, pairs, approximate);
+        reply_with_label_totals(ctx, series, Some((labels, pairs)), approximate);
         Status::Ok
     }
 }
