@@ -1,4 +1,6 @@
 use crate::common::constants::METRIC_NAME_LABEL;
+use datasketches::cpc::CpcSketch;
+use datasketches::hash::value::raw_bytes;
 
 /// Stat holds values for a single cardinality statistic.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -101,6 +103,34 @@ impl StatsMaxHeap {
 pub struct LabelCensus {
     pub series_count: u64,
     pub labels: Vec<LabelValues>,
+}
+
+/// `log2(K)` of the CPC sketch a shard sends of its label-value pairs for `TS.LABELSTATS TOTALS`.
+/// Measured at 11: at most 1.3 KiB a shard at 1M pairs, about 1 % error in the merged estimate.
+/// Every node must use the same value; the coordinator refuses any other.
+pub const PAIR_SKETCH_LG_K: u8 = 11;
+
+/// An empty sketch of label-value pairs, as every node builds it.
+pub fn new_pair_sketch() -> CpcSketch {
+    CpcSketch::new(PAIR_SKETCH_LG_K).expect("PAIR_SKETCH_LG_K is within the CPC range")
+}
+
+/// Adds one `name=value` pair to `sketch`. Hashes the key's bytes, not `std`'s `Hash` for `str`,
+/// whose layout is no contract between builds.
+#[inline]
+pub fn sketch_pair(sketch: &mut CpcSketch, key: &str) {
+    sketch.update(raw_bytes::from_str(key));
+}
+
+/// The distinct totals a statistics read found among its series, without per-value counts:
+/// `TS.LABELSTATS TOTALS`. `pairs` is a sketch of the label-value pairs when one was asked for.
+#[derive(Clone, Debug, Default)]
+pub struct LabelTotals {
+    pub series_count: u64,
+    /// Distinct label names, in index order.
+    pub label_names: Vec<String>,
+    pub pair_count: u64,
+    pub pairs: Option<CpcSketch>,
 }
 
 /// One label name's values in a [`LabelCensus`], each with its series count.

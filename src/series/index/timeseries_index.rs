@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
 
 use super::memory::IndexCounts;
-use super::posting_stats::{LabelCensus, LabelValues, PostingsStats, StatsBuilder};
+use super::posting_stats::{
+    LabelCensus, LabelTotals, LabelValues, PostingsStats, StatsBuilder, new_pair_sketch,
+    sketch_pair,
+};
 use super::postings::{Postings, PostingsBitmap};
 use crate::common::acl::KeyAccess;
 use crate::common::context::create_key_string;
@@ -398,6 +401,21 @@ impl TimeSeriesIndex {
         })
     }
 
+    /// The distinct totals of the series matching `selectors`: series, label names and
+    /// label-value pairs, with a sketch of the pairs when `with_sketch`. A `TS.LABELSTATS TOTALS`
+    /// read: one scan like [`Self::label_census_by_selectors`], but nothing per value is kept.
+    pub fn label_totals_by_selectors(
+        &self,
+        selectors: &[SeriesSelector],
+        with_sketch: bool,
+    ) -> ValkeyResult<LabelTotals> {
+        // A retry after SWAPDB starts a fresh sketch: `collect_totals` builds it per attempt.
+        self.read_without_swap(|| {
+            let matching = self.matching_postings(selectors)?;
+            Ok(self.collect_totals(matching.as_ref(), with_sketch))
+        })
+    }
+
     /// Run `read`, a read that gives the postings lock back between holds, again if `SWAPDB`
     /// exchanged this index's contents while it ran (see [`Self::generation`]). Such a read
     /// resumes in the other database's postings, so it would return one database's entries up
@@ -527,6 +545,29 @@ impl TimeSeriesIndex {
             series_count,
             labels,
         }
+    }
+
+    /// [`TimeSeriesIndex::label_totals_by_selectors`] over a resolved set of series.
+    fn collect_totals(&self, matching: Option<&PostingsBitmap>, with_sketch: bool) -> LabelTotals {
+        let mut totals = LabelTotals {
+            pairs: with_sketch.then(new_pair_sketch),
+            ..Default::default()
+        };
+        if matching.is_some_and(PostingsBitmap::is_empty) {
+            return totals;
+        }
+        totals.series_count = self.series_count_within(matching);
+        self.scan_label_pairs(matching, |name, _, key, _| {
+            // Names arrive grouped (see `collect_stats`), so a new name is a new run.
+            if totals.label_names.last().is_none_or(|last| last != name) {
+                totals.label_names.push(name.to_owned());
+            }
+            totals.pair_count += 1;
+            if let Some(sketch) = totals.pairs.as_mut() {
+                sketch_pair(sketch, key.as_str());
+            }
+        });
+        totals
     }
 
     /// How many visible series `matching` holds, or the index when it is `None`. `matching` may

@@ -581,6 +581,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "datasketches"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "664a39706515e5585618f0c835cac28b5038a5025f49d242fa788118e1acc588"
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2815,6 +2821,7 @@ dependencies = [
  "crc16",
  "criterion",
  "croaring",
+ "datasketches",
  "enum_dispatch",
  "get-size2",
  "hashify",
