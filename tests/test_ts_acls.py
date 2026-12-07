@@ -6,7 +6,7 @@ import time
 
 from valkey import ResponseError, Valkey
 
-from common import VALKEY_SERVER_PATH
+from common import VALKEY_SERVER_PATH, parse_labelstats_totals
 from valkey_timeseries_test_case import ValkeyTimeSeriesTestCaseBase
 from valkeytestframework.conftest import resource_port_tracker
 
@@ -480,6 +480,21 @@ class TestTimeSeriesACL(ValkeyTimeSeriesTestCaseBase):
         with pytest.raises(ResponseError, match="read permission"):
             scoped.execute_command("TS.LABELSTATS")
         assert self.client.execute_command("TS.LABELSTATS") is not None
+
+    def test_unfiltered_labelstats_totals_need_no_all_keys_access(self):
+        """TOTALS without FILTER reveals only the counts INFO's ts_index_db line already shows,
+        so it skips the all-keys gate. With FILTER, counts would probe for label values."""
+        self.client.execute_command("TS.CREATE", "abc:1", "LABELS", "team", "eng")
+        self.client.execute_command("TS.CREATE", "hr:1", "LABELS", "salary", "yes")
+        self.create_test_user("scoped_totals", "pw", ["+@all", "~abc*"])
+        scoped = self.get_user_client("scoped_totals", "pw")
+        totals = parse_labelstats_totals(scoped.execute_command("TS.LABELSTATS", "TOTALS"))
+        assert totals["totalSeries"] == 2
+        assert totals["totalLabelValuePairs"] == 2
+        with pytest.raises(ResponseError, match="read permission"):
+            scoped.execute_command("TS.LABELSTATS", "TOTALS", "FILTER", "salary=yes")
+        with pytest.raises(ResponseError, match="read permission"):
+            scoped.execute_command("TS.LABELSTATS")
 
     @pytest.mark.parametrize("pattern", ["~?", "~[*]", "~\\*"])
     def test_metadata_gate_needs_every_key_not_just_star(self, pattern):

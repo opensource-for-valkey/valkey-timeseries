@@ -2,7 +2,7 @@ import pytest
 from valkey import ResponseError, ValkeyCluster
 from valkeytestframework.conftest import resource_port_tracker
 from valkey_timeseries_test_case import ValkeyTimeSeriesClusterTestCase
-from common import LabelSearchResponse, parse_stats_response
+from common import LabelSearchResponse, parse_stats_response, parse_labelstats_totals
 
 LOCAL_WITH_HASHTAG = 'LOCAL and HASHTAG are mutually exclusive'
 
@@ -95,6 +95,13 @@ class TestTimeSeriesLocalCluster(ValkeyTimeSeriesClusterTestCase):
             for args in (('LOCAL', 'FILTER', 'scope=local'), ('FILTER', 'scope=local', 'LOCAL')):
                 stats = parse_stats_response(client.execute_command('TS.LABELSTATS', *args))
                 assert stats['totalSeries'] == 1
+                local = parse_labelstats_totals(client.execute_command('TS.LABELSTATS', 'TOTALS', *args))
+                assert local == {
+                    'totalSeries': 1,
+                    'totalLabels': stats['totalLabels'],
+                    'totalLabelValuePairs': stats['totalLabelValuePairs'],
+                    'approximate': 0,
+                }
 
             # TS.LABELVALUES / TS.METRICNAMES / TS.LABELNAMES.
             def search(*args):

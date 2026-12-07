@@ -1,3 +1,4 @@
+use crate::commands::command_parser::LabelStatsOptions;
 use crate::commands::command_parser::{CommandArgToken, parse_command_arg_token};
 use crate::commands::parse_stats_command_args;
 use crate::commands::ts_labelstats_fanout_command::LabelStatsFanoutCommand;
@@ -8,9 +9,10 @@ use crate::series::index::{PostingStat, PostingsStats, read_timeseries_index};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 /// `TS.LABELSTATS` without a `FILTER` block: the command name plus `LABEL <label>`,
-/// `LIMIT <n>`, and `HASHTAG <hash_tag,...>`. `FILTER` is variadic, so only the arguments
-/// preceding it are bounded.
-const MAX_FIXED_ARGS: usize = 7;
+/// `LIMIT <n>`, and `HASHTAG <hash_tag,...>`, and one more slot so that `TOTALS` beside `LABEL`
+/// and `LIMIT` reports the conflict rather than the arity. `FILTER` is variadic, so only the
+/// arguments preceding it are bounded.
+const MAX_FIXED_ARGS: usize = 8;
 
 acl_categories!(TS_LABELSTATS, "ts.labelstats", "read timeseries");
 /// https://prometheus.io/docs/prometheus/latest/querying/api/#tsdb-stats
@@ -36,8 +38,25 @@ pub fn ts_labelstats_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
     let options = parse_stats_command_args(&mut args)?;
 
     // Label statistics expose every label name and value in the keyspace, so they take
-    // the same all-keys gate as TS.LABELNAMES / TS.LABELVALUES.
-    check_metadata_permissions(ctx)?;
+    // the same all-keys gate as TS.LABELNAMES / TS.LABELVALUES. Unfiltered TOTALS are the
+    // exception: they reveal only the counts INFO's `ts_index_db<N>` line already shows.
+    if totals_need_metadata_permissions(&options) {
+        check_metadata_permissions(ctx)?;
+    }
+
+    if options.totals && (options.local || !is_clustered(ctx)) {
+        let totals =
+            read_timeseries_index(ctx).label_totals_by_selectors(&options.filters, false)?;
+        let reply_ctx = ReplyContext::new(ctx.ctx);
+        reply_with_label_totals(
+            &reply_ctx,
+            totals.series_count,
+            totals.label_names.len() as u64,
+            totals.pair_count,
+            false,
+        );
+        return Ok(ValkeyValue::NoReply);
+    }
 
     if is_clustered(ctx) && !options.local {
         let operation = LabelStatsFanoutCommand::new(options);
@@ -54,6 +73,32 @@ pub fn ts_labelstats_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
 
     reply_with_postings_stats(&reply_ctx, &stats);
     Ok(ValkeyValue::NoReply)
+}
+
+/// Whether the request needs the all-keys gate: everything but `TOTALS` without `FILTER`.
+/// Filtered counts would let a caller probe for label values it may not read.
+pub(super) fn totals_need_metadata_permissions(options: &LabelStatsOptions) -> bool {
+    !options.totals || !options.filters.is_empty()
+}
+
+/// The `TS.LABELSTATS TOTALS` reply: the three distinct totals, and whether the pair total is
+/// an estimate (a cluster merge the shards' exact counts could not pin).
+pub(super) fn reply_with_label_totals(
+    ctx: &ReplyContext,
+    series: u64,
+    labels: u64,
+    pairs: u64,
+    approximate: bool,
+) {
+    ctx.reply_with_map(4);
+    ctx.reply_with_string("totalSeries");
+    ctx.reply_with_integer(series as i64);
+    ctx.reply_with_string("totalLabels");
+    ctx.reply_with_integer(labels as i64);
+    ctx.reply_with_string("totalLabelValuePairs");
+    ctx.reply_with_integer(pairs as i64);
+    ctx.reply_with_string("approximate");
+    ctx.reply_with_bool(approximate);
 }
 
 pub(super) fn reply_with_postings_stats(ctx: &ReplyContext, stats: &PostingsStats) {

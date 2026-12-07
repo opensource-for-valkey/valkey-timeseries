@@ -125,6 +125,7 @@ command_arg_tokens! {
     Step => "STEP",
     HashTag => "HASHTAG",
     Timestamp => "TIMESTAMP",
+    Totals => "TOTALS",
     True => "TRUE",
     Uncompressed => "UNCOMPRESSED",
     WithLabels => "WITHLABELS",
@@ -1756,9 +1757,11 @@ pub struct LabelStatsOptions {
     pub tags: Vec<String>,
     /// `LOCAL`: answer from this node alone, skipping the cluster fan-out.
     pub local: bool,
+    /// `TOTALS`: reply with the distinct totals alone, without the ranked lists.
+    pub totals: bool,
 }
 
-/// Parses `TS.LABELSTATS [LABEL <label>] [LIMIT <n>] [HASHTAG hash_tag,... | LOCAL] [FILTER filterExpr [filterExpr ...]]`.
+/// Parses `TS.LABELSTATS [TOTALS | [LABEL <label>] [LIMIT <n>]] [HASHTAG hash_tag,... | LOCAL] [FILTER filterExpr [filterExpr ...]]`.
 ///
 /// `FILTER` is variadic; `HASHTAG` and `LOCAL` are its only terminating options, so they may also
 /// appear after the filter list. `LABEL` or `LIMIT` after `FILTER` would be read as selector
@@ -1770,6 +1773,7 @@ pub(super) fn parse_stats_command_args(
         limit: DEFAULT_STATS_RESULTS_LIMIT,
         ..Default::default()
     };
+    let mut limit_given = false;
 
     while let Some(arg) = args.next() {
         let token = parse_command_arg_token(arg.as_slice()).unwrap_or_default();
@@ -1777,7 +1781,11 @@ pub(super) fn parse_stats_command_args(
             CommandArgToken::Label => {
                 options.label = Some(args.next_string()?);
             }
+            CommandArgToken::Totals => {
+                options.totals = true;
+            }
             CommandArgToken::Limit => {
+                limit_given = true;
                 let next = args
                     .next_str()
                     .map_err(|_| ValkeyError::Str(error_consts::MISSING_LIMIT_VALUE))?;
@@ -1803,6 +1811,9 @@ pub(super) fn parse_stats_command_args(
     }
 
     check_local_and_hashtag(options.local, &options.tags)?;
+    if options.totals && (limit_given || options.label.is_some()) {
+        return Err(ValkeyError::Str(error_consts::TOTALS_WITH_LABEL_OR_LIMIT));
+    }
 
     Ok(options)
 }
