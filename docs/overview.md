@@ -157,6 +157,8 @@ ts_compaction` counts it in `ts_compaction_policy_skipped_total`.
 * `TS.LABELSTATS`: Get statistics about label usage in the index. Cluster reads release the
   module lock after checking permissions, then compute counts and distinct-label totals in
   one batched scan. Writes can affect later batches, so the result is not a database snapshot.
+  `TOTALS` returns only the distinct totals; in a cluster, shards send fixed-size CPC sketches
+  instead of every label-value pair, so the pair total is an estimate (about 1 % error).
 
 `TS.LABELNAMES`, `TS.LABELVALUES` and `TS.METRICNAMES` search with either `SEARCH` terms,
 which are ORed together, or one `SEARCH_EXPR` boolean expression such as
