@@ -525,3 +525,21 @@ def bytes_to_human(n: int) -> str:
         if n < 1024 ** (exp + 1):
             return f"{n / 1024 ** exp:.2f}{unit}"
     return f"{n}B"
+
+
+def parse_labelstats_totals(response):
+    """`TS.LABELSTATS TOTALS` as a dict of int fields, from a RESP2 flat list or a RESP3 map.
+
+    `approximate` is a boolean on RESP3 and 1/0 on RESP2; both become an int.
+    """
+    if isinstance(response, dict):
+        items = response.items()
+    else:
+        items = zip(response[::2], response[1::2])
+    totals = {}
+    for key, value in items:
+        if isinstance(key, bytes):
+            key = key.decode()
+        totals[key] = int(value)
+    return totals
+

@@ -101,6 +101,14 @@ message StatsRequest {
   repeated SeriesSelector filters = 1;
 }
 
+// TS.LABELSTATS TOTALS: the distinct totals only, no ranked lists.
+message LabelTotalsRequest {
+  repeated SeriesSelector filters = 1;
+  // The caller may not read every key: send only the series count. Set only
+  // without filters; a shard gates anything else on all-keys read access.
+  bool series_only = 2;
+}
+
 message MultiRangeRequest {
   RangeRequest range = 1;
   repeated SeriesSelector filters = 2;

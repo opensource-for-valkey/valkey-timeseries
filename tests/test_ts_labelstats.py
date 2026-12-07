@@ -1,7 +1,7 @@
 import pytest
 from valkey import ResponseError
 from valkeytestframework.util.waiters import *
-from common import parse_stats_response
+from common import parse_labelstats_totals, parse_stats_response
 from valkeytestframework.conftest import resource_port_tracker
 from valkey_timeseries_test_case import ValkeyTimeSeriesTestCaseBase
 
@@ -291,10 +291,10 @@ class TestTsStats(ValkeyTimeSeriesTestCaseBase):
     def test_stats_wrong_arity(self):
         """Test TS.LABELSTATS with the wrong number of arguments."""
         with pytest.raises(ResponseError, match='wrong number of arguments'):
-            # LIMIT, LABEL, and HASHTAG fill every fixed slot; the trailing 4
-            # pushes the fixed-argument count past MAX_FIXED_ARGS.
+            # LIMIT, LABEL, HASHTAG and the slot kept for TOTALS fill every fixed
+            # slot; the trailing 5 pushes the count past MAX_FIXED_ARGS.
             self.client.execute_command(
-                'TS.LABELSTATS', 'LIMIT', 10, 'LABEL', 'status', 'HASHTAG', '{tag}', 4
+                'TS.LABELSTATS', 'LIMIT', 10, 'LABEL', 'status', 'HASHTAG', '{tag}', 4, 5
             )
 
     def test_stats_after_series_deletion(self):
@@ -583,3 +583,63 @@ class TestTsStats(ValkeyTimeSeriesTestCaseBase):
         # LIMIT 1 applies to every top-N section.
         assert len(stats['seriesCountByMetricName']) == 1
         assert len(stats['seriesCountByFocusLabelValue']) == 1
+
+    def get_totals(self, *args):
+        return parse_labelstats_totals(self.client.execute_command('TS.LABELSTATS', 'TOTALS', *args))
+
+    def create_totals_fixture(self):
+        self.client.execute_command('TS.CREATE', 'ts1', 'LABELS', '__name__', 'latency', 'region', 'us', 'host', 'A')
+        self.client.execute_command('TS.CREATE', 'ts2', 'LABELS', '__name__', 'latency', 'region', 'us', 'host', 'B')
+        self.client.execute_command('TS.CREATE', 'ts3', 'LABELS', '__name__', 'latency', 'region', 'eu', 'host', 'A')
+
+    def test_totals_match_full_stats(self):
+        """TOTALS returns the full reply's three totals, exact on a single node."""
+        self.create_totals_fixture()
+        full = self.get_stats()
+        assert self.get_totals() == {
+            'totalSeries': full['totalSeries'],
+            'totalLabels': full['totalLabels'],
+            'totalLabelValuePairs': full['totalLabelValuePairs'],
+            'approximate': 0,
+        }
+        assert self.get_totals()['totalLabelValuePairs'] == 5
+
+        filtered = self.get_stats(filters=['region=us'])
+        assert self.get_totals('FILTER', 'region=us') == {
+            'totalSeries': filtered['totalSeries'],
+            'totalLabels': filtered['totalLabels'],
+            'totalLabelValuePairs': filtered['totalLabelValuePairs'],
+            'approximate': 0,
+        }
+
+    def test_totals_with_filter_matching_nothing(self):
+        self.create_totals_fixture()
+        assert self.get_totals('FILTER', 'region=nowhere') == {
+            'totalSeries': 0, 'totalLabels': 0, 'totalLabelValuePairs': 0, 'approximate': 0,
+        }
+        # TOTALS given twice is accepted.
+        assert self.get_totals('TOTALS')['totalSeries'] == 3
+
+    def test_totals_after_filter_is_a_metric_name(self):
+        """TOTALS must precede FILTER: after it, `totals` selects the metric of that name, so a
+        filter that names it keeps its meaning."""
+        self.create_totals_fixture()
+        self.client.execute_command('TS.CREATE', 'ts4', 'LABELS', '__name__', 'totals', 'region', 'us')
+        stats = self.get_stats(filters=['region=us', 'totals'])
+        assert stats['totalSeries'] == 1
+        assert stats['seriesCountByMetricName'] == [['totals', 1]]
+        assert self.get_totals('FILTER', 'region=us')['totalSeries'] == 3
+
+    def test_totals_rejects_label_and_limit(self):
+        error = 'TOTALS cannot be combined with LABEL or LIMIT'
+        for args in (
+            ('TOTALS', 'LABEL', 'region'),
+            ('TOTALS', 'LIMIT', 5),
+            ('LABEL', 'region', 'TOTALS'),
+            ('LIMIT', 5, 'TOTALS'),
+            # Eight fixed arguments: the conflict, not the arity, is reported.
+            ('TOTALS', 'LABEL', 'x', 'LIMIT', 5, 'HASHTAG', '{t}'),
+        ):
+            with pytest.raises(ResponseError, match=error):
+                self.client.execute_command('TS.LABELSTATS', *args)
+

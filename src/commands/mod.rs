@@ -57,6 +57,7 @@ mod ts_label_search_fanout_command;
 mod ts_labelnames;
 mod ts_labelstats;
 mod ts_labelstats_fanout_command;
+mod ts_labelstats_totals_fanout_command;
 mod ts_labelvalues;
 mod ts_madd;
 mod ts_mdel;
@@ -94,6 +95,7 @@ use debug::{IndexMemoryFanoutCommand, MetricsFanoutCommand, StringPoolStatsFanou
 use ts_card_fanout_command::CardFanoutCommand;
 use ts_label_search_fanout_command::LabelSearchFanoutCommand;
 use ts_labelstats_fanout_command::LabelStatsFanoutCommand;
+use ts_labelstats_totals_fanout_command::LabelTotalsFanoutCommand;
 use ts_mdel_fanout_command::MDelFanoutCommand;
 use ts_mget_fanout_command::MGetFanoutCommand;
 use ts_mrange_fanout_command::MRangeFanoutCommand;
@@ -102,6 +104,7 @@ use ts_querylabels_fanout_command::QueryLabelsFanoutCommand;
 
 pub(crate) fn register_fanout_operations() -> ValkeyResult<()> {
     register_fanout_operation::<LabelStatsFanoutCommand>()?;
+    register_fanout_operation::<LabelTotalsFanoutCommand>()?;
     register_fanout_operation::<CardFanoutCommand>()?;
     register_fanout_operation::<LabelSearchFanoutCommand>()?;
     register_fanout_operation::<MDelFanoutCommand>()?;

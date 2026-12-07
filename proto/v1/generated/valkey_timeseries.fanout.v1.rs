@@ -600,6 +600,16 @@ pub struct StatsRequest {
     #[prost(message, repeated, tag = "1")]
     pub filters: ::prost::alloc::vec::Vec<SeriesSelector>,
 }
+/// TS.LABELSTATS TOTALS: the distinct totals only, no ranked lists.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LabelTotalsRequest {
+    #[prost(message, repeated, tag = "1")]
+    pub filters: ::prost::alloc::vec::Vec<SeriesSelector>,
+    /// The caller may not read every key: send only the series count. Set only
+    /// without filters; a shard gates anything else on all-keys read access.
+    #[prost(bool, tag = "2")]
+    pub series_only: bool,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MultiRangeRequest {
     #[prost(message, optional, tag = "1")]
@@ -933,6 +943,20 @@ pub struct StatsResponse {
     pub series_count: u64,
     #[prost(message, repeated, tag = "2")]
     pub labels: ::prost::alloc::vec::Vec<LabelValueCounts>,
+}
+/// A shard's label totals. pairs_sketch is an Apache DataSketches CPC sketch
+/// (lg_k 11, default seed) of the shard's name=value pairs; pair_count is their
+/// exact number, which bounds the coordinator's union estimate.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LabelTotalsResponse {
+    #[prost(uint64, tag = "1")]
+    pub series_count: u64,
+    #[prost(string, repeated, tag = "2")]
+    pub label_names: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(uint64, tag = "3")]
+    pub pair_count: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub pairs_sketch: ::prost::alloc::vec::Vec<u8>,
 }
 /// One bucket of a node's interning pool. `key` is the bucket's grouping value —
 /// the external reference count or the string length — and is unused for the

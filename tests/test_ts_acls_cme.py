@@ -3,7 +3,7 @@ from valkey import ResponseError, Valkey, ValkeyCluster
 
 from valkey_timeseries_test_case import ValkeyTimeSeriesClusterTestCase
 from valkeytestframework.conftest import resource_port_tracker
-from common import SERVER_VERSION, LabelSearchResponse, parse_stats_response
+from common import SERVER_VERSION, LabelSearchResponse, parse_labelstats_totals, parse_stats_response
 
 
 # Keys placed deterministically on distinct shards of a 3-primary cluster.
@@ -437,6 +437,47 @@ class TestTimeSeriesAclCluster(ValkeyTimeSeriesClusterTestCase):
         finally:
             reader.close()
 
+    def test_restricted_users_get_only_the_series_count_from_totals(self):
+        """Without read access to every key, unfiltered TOTALS report the cluster's series
+        count alone; TOTALS with FILTER keep the all-keys gate."""
+        cluster = self.new_cluster_client()
+        self._setup_per_shard_data(cluster)
+        self._create_user_on_all_primaries('totals-reader', 'pw', '+ts.labelstats', PATTERN_SHARD0)
+        for coordinator in range(self.CLUSTER_SIZE):
+            reader = self._get_primary_user_client(coordinator, 'totals-reader', 'pw')
+            try:
+                totals = parse_labelstats_totals(reader.execute_command('TS.LABELSTATS', 'TOTALS'))
+                assert totals == {'totalSeries': 3, 'approximate': 0}
+                with pytest.raises(ResponseError, match='permission'):
+                    reader.execute_command('TS.LABELSTATS', 'TOTALS', 'FILTER', 'name=cpu')
+            finally:
+                reader.close()
+
+    def test_totals_check_metadata_permissions_on_every_shard(self):
+        """A shard whose own rules restrict the user refuses its share of the full totals,
+        even when the coordinator's rules grant every key."""
+        cluster = self.new_cluster_client()
+        self._setup_per_shard_data(cluster)
+        self._create_user_on_all_primaries('totals-reader', 'pw', '+ts.labelstats', '~*')
+        reader = self._get_primary_user_client(0, 'totals-reader', 'pw')
+        try:
+            totals = parse_labelstats_totals(reader.execute_command('TS.LABELSTATS', 'TOTALS'))
+            # name, host, only0..2; name=cpu on every shard counts once among the 7 pairs.
+            assert (totals['totalSeries'], totals['totalLabels'], totals['totalLabelValuePairs']) == (3, 5, 7)
+        finally:
+            reader.close()
+        self.client_for_primary(1).execute_command(
+            'ACL', 'SETUSER', 'totals-reader', 'RESETKEYS', PATTERN_SHARD1,
+        )
+        for coordinator in (0, 2):
+            reader = self._get_primary_user_client(coordinator, 'totals-reader', 'pw')
+            try:
+                for args in (('TOTALS',), ('TOTALS', 'FILTER', 'name=cpu')):
+                    with pytest.raises(ResponseError, match='permission'):
+                        reader.execute_command('TS.LABELSTATS', *args)
+            finally:
+                reader.close()
+
     def test_labelvalues_requires_all_keys_read_permission(self):
         """TS.LABELVALUES exposes metadata that could leak across keys, so it
         requires all-keys read access. A restricted user is denied; a `~*` user
@@ -553,6 +594,7 @@ class TestTimeSeriesDbAclCluster(ValkeyTimeSeriesClusterTestCase):
                 ("TS.MGET", "FILTER", "name=cpu"),
                 ("TS.MRANGE", "-", "+", "FILTER", "name=cpu"),
                 ("TS.QUERYINDEX", "name=cpu"),
+                ("TS.LABELSTATS", "TOTALS"),
             ):
                 with pytest.raises(ResponseError) as exc:
                     frank.execute_command(*command)
