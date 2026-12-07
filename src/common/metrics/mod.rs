@@ -6,9 +6,9 @@
 //! already keeps the value, the registry reads that state directly: a std atomic is a metered
 //! counter or gauge as it stands, and an executor's own counts are read through a closure.
 //! `TS._DEBUG METRICS` reports from the registries, and so does `INFO`: every section but
-//! `clustermap` and `exec` is mirrored as an `INFO ts_<section>` of its own (`ts_rdb`,
-//! `ts_blocked_read`, `ts_string_interning`, `ts_task`, `ts_asm`, `ts_index_reconciliation`,
-//! `ts_fanout`, `ts_chunk`), counters and gauges only, without the `METRICS RESET` baseline (see
+//! `clustermap` and `exec` is mirrored as an `INFO ts_<section>` of its own (`ts_compaction`,
+//! `ts_rdb`, `ts_blocked_read`, `ts_string_interning`, `ts_task`, `ts_asm`,
+//! `ts_index_reconciliation`, `ts_fanout`, `ts_chunk`), counters and gauges only, without the `METRICS RESET` baseline (see
 //! `common::module_info`).
 //!
 //! Collection is always on: a counter is one relaxed atomic add, a histogram observation a
@@ -42,6 +42,7 @@
 pub mod asm;
 pub mod chunk;
 pub mod clustermap;
+pub mod compaction;
 pub mod exec;
 pub mod fanout;
 pub mod index_reconciliation;
@@ -122,6 +123,9 @@ pub enum Section {
     Chunk,
     /// The cluster map fanouts pick their targets from: refreshes, staleness, age.
     Clustermap,
+    /// Compaction rules: applications that failed, open buckets rebuilt, policy destinations
+    /// skipped.
+    Compaction,
     /// Bounded executors: the lanes that run blocking, GIL-taking work off the main thread.
     Exec,
     /// Cluster fanout: operations this node coordinates, requests it serves for peers, and the
@@ -146,6 +150,7 @@ impl Section {
         Section::Asm,
         Section::Chunk,
         Section::Clustermap,
+        Section::Compaction,
         Section::Exec,
         Section::Fanout,
         Section::IndexReconciliation,
@@ -160,6 +165,7 @@ impl Section {
             Section::Asm => "asm",
             Section::Chunk => "chunk",
             Section::Clustermap => "clustermap",
+            Section::Compaction => "compaction",
             Section::Exec => "exec",
             Section::Fanout => "fanout",
             Section::IndexReconciliation => "index_reconciliation",
@@ -200,6 +206,7 @@ fn build_registry(section: Section) -> Registry<'static> {
         Section::Asm => asm::register(&mut registry),
         Section::Chunk => chunk::register(&mut registry),
         Section::Clustermap => clustermap::register(&mut registry),
+        Section::Compaction => compaction::register(&mut registry),
         Section::Exec => exec::register(&mut registry),
         Section::Fanout => fanout::register(&mut registry),
         Section::IndexReconciliation => index_reconciliation::register(&mut registry),

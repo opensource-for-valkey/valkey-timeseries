@@ -103,8 +103,8 @@ the same subscription on the primary.
 destination) marks the rule `dirty`; the next write to the source rebuilds the rule's open bucket
 from the source samples before applying itself. The command that hit the failure still succeeds
 and replicates — its write to the source is already committed — and the failure is logged. A
-closed bucket lost to the failure is not repaired. `INFO ts_compaction` reports `ts_compaction_failures_total` (applications that failed) and
-`ts_compaction_state_rebuilds_total` (dirty rules rebuilt), both since module start (with
+closed bucket lost to the failure is not repaired. `INFO ts_compaction` reports `ts_compaction_failures_total` (applications that failed or were skipped because the destination was in use) and
+`ts_compaction_state_rebuilds_total` (open-bucket rebuilds begun for dirty rules), both since module start (with
 `ts_compaction_policy_skipped_total`, below), and
 `TS.INFO key DEBUG` shows each rule's open-bucket state under `rulesState` (the last element of
 each entry is the `dirty` flag). A non-zero failure counter is the signal that a destination may

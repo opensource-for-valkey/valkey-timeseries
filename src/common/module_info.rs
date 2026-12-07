@@ -13,9 +13,7 @@ use crate::common::metrics::{self, MetricValue, Section};
 use crate::series::index::{
     IndexCounts, MeasuredIndexMemory, index_counts_by_db, measured_index_memory, roaring_heap_bytes,
 };
-use crate::series::{COMPACTION_FAILURES, COMPACTION_POLICY_SKIPS, COMPACTION_STATE_REBUILDS};
 use metered::Scalar;
-use std::sync::atomic::Ordering;
 use valkey_module::{
     InfoContext, InfoContextBuilderFieldBottomLevelValue as InfoValue, Status, ValkeyResult, raw,
 };
@@ -80,8 +78,6 @@ enum InfoSection {
     /// `ts_index`: the postings index's memory, as last measured, and each database's series and
     /// term counts and measured bytes.
     Index,
-    /// `ts_compaction`: compaction failures and state rebuilds.
-    Compaction,
     /// A `TS._DEBUG METRICS` section, mirrored under its own name.
     Metrics(Section),
 }
@@ -89,7 +85,7 @@ enum InfoSection {
 /// Every section, in emission order.
 const SECTIONS: &[InfoSection] = &[
     InfoSection::Index,
-    InfoSection::Compaction,
+    InfoSection::Metrics(Section::Compaction),
     InfoSection::Metrics(Section::Rdb),
     InfoSection::Metrics(Section::Read),
     InfoSection::Metrics(Section::StringInterning),
@@ -104,7 +100,6 @@ impl InfoSection {
     const fn name(self) -> &'static str {
         match self {
             InfoSection::Index => "index",
-            InfoSection::Compaction => "compaction",
             InfoSection::Metrics(section) => section.as_str(),
         }
     }
@@ -132,9 +127,9 @@ impl InfoSection {
     const fn crash_safe(self) -> bool {
         match self {
             InfoSection::Index => false,
-            InfoSection::Compaction => true,
             InfoSection::Metrics(section) => match section {
-                Section::Rdb
+                Section::Compaction
+                | Section::Rdb
                 | Section::Read
                 | Section::Chunk
                 | Section::Task
@@ -159,7 +154,7 @@ impl InfoSection {
     /// holds for [`Self::fields`].
     fn readable_in_crash_report(self) -> bool {
         match self {
-            InfoSection::Index | InfoSection::Compaction => true,
+            InfoSection::Index => true,
             InfoSection::Metrics(_) => metrics::registries_built(),
         }
     }
@@ -167,7 +162,6 @@ impl InfoSection {
     fn fields(self, for_crash_report: bool) -> Vec<(String, InfoValue)> {
         match self {
             InfoSection::Index => index_fields(),
-            InfoSection::Compaction => compaction_fields(),
             InfoSection::Metrics(section) if for_crash_report => {
                 // Never builds the registries; checked built before the section was opened.
                 info_fields_from(metrics::current_if_built(&[section]).unwrap_or_default())
@@ -246,23 +240,6 @@ fn per_db_fields(
             )
         })
         .collect()
-}
-
-fn compaction_fields() -> Vec<(String, InfoValue)> {
-    vec![
-        (
-            "compaction_failures_total".to_owned(),
-            COMPACTION_FAILURES.load(Ordering::Relaxed).into(),
-        ),
-        (
-            "compaction_state_rebuilds_total".to_owned(),
-            COMPACTION_STATE_REBUILDS.load(Ordering::Relaxed).into(),
-        ),
-        (
-            "compaction_policy_skipped_total".to_owned(),
-            COMPACTION_POLICY_SKIPS.load(Ordering::Relaxed).into(),
-        ),
-    ]
 }
 
 /// A metrics section's `INFO` fields: each counter and gauge under its
@@ -380,6 +357,22 @@ mod tests {
         let crash = emitted(true);
         assert_eq!(crash, all[1..]);
         assert!(!crash.contains(&"index"));
+    }
+
+    /// The section moved from hand-read atomics to the metrics registry; its INFO field names
+    /// are what scrapers already read.
+    #[test]
+    fn compaction_section_keeps_its_field_names() {
+        let mut names = field_names(Section::Compaction);
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "compaction_failures_total",
+                "compaction_policy_skipped_total",
+                "compaction_state_rebuilds_total"
+            ]
+        );
     }
 
     #[test]

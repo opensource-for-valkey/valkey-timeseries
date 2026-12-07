@@ -26,7 +26,7 @@ count twice).
 | `ts_fanout` | Cluster fan-out: operations, peer requests, bytes on the cluster bus | Node |
 | `ts_chunk` | Stored chunks that could not be read back | Node, all databases |
 
-All sections but `ts_index` and `ts_compaction` mirror a [`TS._DEBUG METRICS`](../commands/ts._debug.md#metrics)
+All sections but `ts_index` mirror a [`TS._DEBUG METRICS`](../commands/ts._debug.md#metrics)
 section of the same name: the same counters and gauges, each prefixed `ts_`, with their units and
 descriptions documented there. They leave out the duration histograms, which `INFO` has no
 shape for, and they ignore `METRICS RESET`: counters only ever increase from module start. The
@@ -110,11 +110,10 @@ database's line.
 
 ## ts_compaction
 
-| Field | Kind | Description |
-|-------|------|-------------|
-| `ts_compaction_failures_total` | counter | Rule applications that returned an error; the destination may be missing a bucket its source should have produced |
-| `ts_compaction_state_rebuilds_total` | counter | Open buckets of `dirty` rules rebuilt from their source |
-| `ts_compaction_policy_skipped_total` | counter | `ts-compaction-policy` destinations not created because, in cluster mode, they would hash to another slot than their source |
+Compaction rule failures, open-bucket rebuilds and skipped policy destinations: the
+[`compaction`](../commands/ts._debug.md#compaction) section of `TS._DEBUG METRICS`, with fields
+`ts_compaction_failures_total`, `ts_compaction_state_rebuilds_total` and
+`ts_compaction_policy_skipped_total`.
 
 ## Crash reports
 
