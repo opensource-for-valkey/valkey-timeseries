@@ -194,6 +194,16 @@ impl TimeSeriesIndex {
         inner.index_timeseries(ts, key);
     }
 
+    /// Gives a new series its id and indexes it under `key`.
+    pub fn index_new_timeseries(&self, ts: &mut TimeSeries, key: &[u8]) {
+        if self.refuses_writes() {
+            return;
+        }
+        let mut inner = write_lock(&self.inner);
+        ts.id = super::mint_series_id(&mut inner, &ts.labels);
+        inner.index_timeseries(ts, key);
+    }
+
     /// Move `series` from `old_key` to `new_key` (RENAME). The `unlink` callback has usually
     /// retired `old_key` already, in which case only the insert is left to do.
     pub fn reindex_timeseries(&self, series: &TimeSeries, old_key: &[u8], new_key: &[u8]) {

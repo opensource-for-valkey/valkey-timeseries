@@ -462,6 +462,8 @@ pub(in crate::series::index) fn deserialize(
         stale_ids: StaleSet::default(),
         hidden_ids: HiddenSet::default(),
         all_postings,
+        // Extents are not persisted: a group's next series opens a new one.
+        placement: Default::default(),
     })
 }
 

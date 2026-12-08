@@ -79,6 +79,11 @@ impl IdGenerator {
         self.state.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    /// Takes `count` consecutive ids and returns the first.
+    pub fn reserve(&self, count: u32) -> TimeseriesId {
+        self.state.fetch_add(count as u64, Ordering::Relaxed) + 1
+    }
+
     /// The high bits of the packed state: the generator's epoch, until a counter wrap carries
     /// into them.
     #[cfg(test)]
@@ -110,6 +115,11 @@ pub fn generate() -> TimeseriesId {
 
 pub fn next_timeseries_id() -> TimeseriesId {
     generate()
+}
+
+/// Takes `count` consecutive ids from the default generator and returns the first.
+pub fn reserve_ids(count: u32) -> TimeseriesId {
+    DEFAULT_GENERATOR.reserve(count)
 }
 
 #[cfg(test)]
@@ -238,6 +248,16 @@ mod tests {
         }
 
         assert_eq!(ids.len(), 1000, "Should have 1000 unique IDs");
+    }
+
+    #[test]
+    fn test_reserve_hands_out_a_run_no_later_call_overlaps() {
+        let generator = IdGenerator::with_epoch(42);
+        let before = generator.next_id();
+        let run = generator.reserve(8);
+        assert_eq!(run, before + 1, "the run starts at the next id");
+        assert_eq!(generator.next_id(), run + 8, "and the 8 ids are taken");
+        assert_eq!(IdGenerator::extract_epoch(run + 7), 42);
     }
 
     #[test]

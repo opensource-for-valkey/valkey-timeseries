@@ -59,6 +59,14 @@ mod tests {
     }
 
     #[test]
+    fn test_with_options_mints_an_id_and_the_unminted_form_leaves_it_to_the_index() {
+        let minted = TimeSeries::with_options(TimeSeriesOptions::default()).unwrap();
+        assert_ne!(minted.id, 0);
+        let unminted = TimeSeries::with_options_unminted(TimeSeriesOptions::default()).unwrap();
+        assert_eq!(unminted.id, 0);
+    }
+
+    #[test]
     fn test_add_first_sample() {
         let mut ts = TimeSeries::new();
         // Add first sample

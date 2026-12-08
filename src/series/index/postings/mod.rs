@@ -23,6 +23,7 @@ mod hidden;
 mod label_groups;
 mod maintenance;
 mod mutation;
+pub(in crate::series::index) mod placement;
 mod planner;
 mod predicate;
 pub(in crate::series::index) mod serialization;
@@ -73,6 +74,8 @@ pub struct Postings {
     /// removes them here as it marks them, and hidden ids join it only when their import completes.
     /// Read paths may therefore use it without masking.
     pub(crate) all_postings: PostingsBitmap,
+    /// Where new series ids go. See [`placement`].
+    pub(super) placement: placement::Placement,
 }
 
 impl Default for Postings {
@@ -83,6 +86,7 @@ impl Default for Postings {
             stale_ids: StaleSet::default(),
             hidden_ids: HiddenSet::default(),
             all_postings: PostingsBitmap::default(),
+            placement: placement::Placement::default(),
         }
     }
 }
@@ -95,6 +99,7 @@ impl Postings {
         self.stale_ids.clear();
         self.hidden_ids.clear();
         self.all_postings.clear();
+        self.placement = placement::Placement::default();
     }
 
     /// `swap` the inner value with some other value
@@ -105,5 +110,6 @@ impl Postings {
         std::mem::swap(&mut self.stale_ids, &mut other.stale_ids);
         std::mem::swap(&mut self.hidden_ids, &mut other.hidden_ids);
         std::mem::swap(&mut self.all_postings, &mut other.all_postings);
+        std::mem::swap(&mut self.placement, &mut other.placement);
     }
 }

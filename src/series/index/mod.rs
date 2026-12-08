@@ -264,13 +264,23 @@ pub(in crate::series::index) fn index_loaded_series(
     }
     // Retire the old id while `series` still carries it (and the labels it was indexed with).
     postings.remove_timeseries_for_key(series, key);
-    series.id = loop {
-        let id = next_timeseries_id();
-        if !postings.has_id(id) {
-            break id;
-        }
-    };
+    series.id = mint_series_id(postings, &series.labels);
     postings.index_timeseries(series, key);
+}
+
+/// A fresh id for a series with `labels` entering `postings`: next to the series it shares
+/// its group label with when id placement is on (see [`postings::placement`]), else the next
+/// id of the process. Never one a series of this db already carries.
+pub(in crate::series::index) fn mint_series_id(
+    postings: &mut Postings,
+    labels: &crate::labels::MetricName,
+) -> SeriesRef {
+    let forced_label = crate::config::index_locality_label();
+    let config = postings::placement::PlacementConfig {
+        enabled: crate::config::is_index_id_placement_enabled(),
+        forced_label: forced_label.as_deref(),
+    };
+    postings.place_id(labels, &config, &mut ids::reserve_ids)
 }
 
 /// Index a series under the id it already carries, unless `key` is already indexed under that

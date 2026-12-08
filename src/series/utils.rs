@@ -10,7 +10,7 @@ use crate::labels::{InternedLabel, Label, MetricName};
 use crate::parser::metric_name::parse_metric_name;
 use crate::series::chunks::ChunkEncoding;
 use crate::series::compaction::note_cross_slot_destination;
-use crate::series::index::{TimeSeriesIndex, get_db_index, next_timeseries_id};
+use crate::series::index::{TimeSeriesIndex, get_db_index};
 use crate::series::series_data_type::VK_TIME_SERIES_TYPE;
 use crate::series::{
     CompactionRule, SeriesGuard, SeriesGuardMut, SeriesLink, TimeSeries, TimeSeriesOptions,
@@ -162,10 +162,8 @@ pub fn create_series(
     options: TimeSeriesOptions,
     ctx: &Context,
 ) -> ValkeyResult<TimeSeries> {
-    let mut ts = TimeSeries::with_options(options)?;
-    if ts.id == 0 {
-        ts.id = next_timeseries_id();
-    }
+    // No id yet: the index mints one as it indexes the series, next to its group's.
+    let mut ts = TimeSeries::with_options_unminted(options)?;
     ts.key = key.as_slice().into();
 
     let db = get_current_db(ctx);
@@ -183,7 +181,7 @@ pub fn create_series(
         return Err(ValkeyError::Str(error_consts::DUPLICATE_SERIES));
     }
 
-    index.index_timeseries(&ts, key.iter().as_slice());
+    index.index_new_timeseries(&mut ts, key.iter().as_slice());
     Ok(ts)
 }
 

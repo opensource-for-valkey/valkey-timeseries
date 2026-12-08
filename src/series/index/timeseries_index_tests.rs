@@ -739,6 +739,52 @@ mod tests {
         assert_eq!(count_of(&focus, "b"), 1);
     }
 
+    /// Fills `index` with pods of 16 series until its first census has run.
+    fn fill_until_first_census(index: &TimeSeriesIndex) {
+        for i in 0..1024 {
+            let mut ts = create_series_from_metric_name(&format!(
+                r#"metric_{}{{pod="held-{}"}}"#,
+                i % 16,
+                i / 16
+            ));
+            index.index_new_timeseries(&mut ts, format!("held:{i}").as_bytes());
+        }
+    }
+
+    /// The spread of ids two pods of 16 get when their series arrive interleaved through `mint`.
+    fn interleaved_pod_spreads(mut mint: impl FnMut(&mut TimeSeries, &[u8])) -> [u64; 2] {
+        let mut ids: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
+        for i in 0..32 {
+            let pod = i % 2;
+            let mut ts =
+                create_series_from_metric_name(&format!(r#"metric_{}{{pod="new-{pod}"}}"#, i / 2));
+            mint(&mut ts, format!("new:{i}").as_bytes());
+            ids[pod].push(ts.id);
+        }
+        ids.map(|ids| ids.iter().max().unwrap() - ids.iter().min().unwrap())
+    }
+
+    #[test]
+    fn test_index_loaded_series_places_an_import_next_to_its_group() {
+        let index = TimeSeriesIndex::new();
+        fill_until_first_census(&index);
+        let spreads = interleaved_pod_spreads(|ts, key| {
+            let mut postings = index.get_postings_mut();
+            index_loaded_series(&mut postings, ts, key);
+        });
+        // Each pod's 16 series fill one extent of 16, whatever else was minted in between.
+        assert_eq!(spreads, [15, 15]);
+    }
+
+    #[test]
+    fn test_index_new_timeseries_places_a_new_series_next_to_its_group() {
+        let index = TimeSeriesIndex::new();
+        fill_until_first_census(&index);
+        let spreads = interleaved_pod_spreads(|ts, key| index.index_new_timeseries(ts, key));
+        assert_eq!(spreads, [15, 15]);
+        assert_eq!(index.count(), 1024 + 32);
+    }
+
     #[test]
     fn test_index_loaded_series_remaps_an_id_owned_by_another_key() {
         // `RESTORE b <DUMP a>` with `a` live: the copy arrives with `a`'s id.

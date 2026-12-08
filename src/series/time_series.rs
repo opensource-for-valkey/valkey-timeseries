@@ -118,6 +118,17 @@ impl TimeSeries {
     }
 
     pub fn with_options(options: TimeSeriesOptions) -> TsdbResult<Self> {
+        let mut res = Self::with_options_unminted(options)?;
+        res.id = next_timeseries_id();
+        Ok(res)
+    }
+
+    /// [`TimeSeries::with_options`] without an id (`0`), for a caller that has the index mint
+    /// one as it indexes the series ([`TimeSeriesIndex::index_new_timeseries`]): an id taken
+    /// here as well would leave a hole between the ids the index places.
+    ///
+    /// [`TimeSeriesIndex::index_new_timeseries`]: crate::series::index::TimeSeriesIndex::index_new_timeseries
+    pub(crate) fn with_options_unminted(options: TimeSeriesOptions) -> TsdbResult<Self> {
         let mut res = Self::new();
         if let Some(chunk_size) = options.chunk_size {
             validate_chunk_size(chunk_size)?;
@@ -146,7 +157,6 @@ impl TimeSeries {
             MetricName::default()
         };
         res.src_series = options.src;
-        res.id = next_timeseries_id();
 
         Ok(res)
     }

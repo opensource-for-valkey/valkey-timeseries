@@ -14,7 +14,7 @@ use crate::series::{
 use std::borrow::Cow;
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU16, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 use valkey_module::configuration::{
     ConfigurationContext, ConfigurationFlags, get_bool_default_config_value,
@@ -468,6 +468,50 @@ pub static INDEX_PERSIST: AtomicBool = AtomicBool::new(true);
 
 pub fn is_index_persist_enabled() -> bool {
     INDEX_PERSIST.load(Ordering::Relaxed)
+}
+
+/// Whether a new series id is placed next to the series it shares a group label with
+/// (`ts-index-id-placement`, default on). Off: ids are handed out in arrival order.
+/// See `series::index::postings::placement`.
+pub static INDEX_ID_PLACEMENT: AtomicBool = AtomicBool::new(true);
+
+pub fn is_index_id_placement_enabled() -> bool {
+    INDEX_ID_PLACEMENT.load(Ordering::Relaxed)
+}
+
+static INDEX_LOCALITY_LABEL_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
+    LazyLock::new(|| default_string_cell("ts-index-locality-label"));
+
+/// `ts-index-locality-label`: the label id placement groups by, in place of the one a census
+/// of the index picks. `None` (the default, an empty value) leaves the choice to the census.
+static INDEX_LOCALITY_LABEL: RwLock<Option<Arc<str>>> = RwLock::new(None);
+
+pub fn index_locality_label() -> Option<Arc<str>> {
+    INDEX_LOCALITY_LABEL
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+fn update_index_locality_label(v: &str) -> ValkeyResult<()> {
+    let label = (!v.is_empty()).then(|| Arc::from(v));
+    *INDEX_LOCALITY_LABEL
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = label;
+    Ok(())
+}
+
+fn read_index_id_placement() -> ConfigValue {
+    ConfigValue::Boolean(is_index_id_placement_enabled())
+}
+
+fn read_index_locality_label() -> ConfigValue {
+    ConfigValue::String(Cow::Owned(
+        index_locality_label()
+            .as_deref()
+            .unwrap_or_default()
+            .to_string(),
+    ))
 }
 
 /// The most samples one `TS.OUTLIERS` request may analyze (`ts-outliers-max-samples`): the
@@ -1063,6 +1107,33 @@ pub static CONFIGS: &[ConfigDesc] = &[
         },
     },
     ConfigDesc {
+        name: "ts-index-id-placement",
+        read: read_index_id_placement,
+        kind: ConfigType::Boolean,
+        default: ConfigValue::Boolean(true),
+        min: None,
+        max: None,
+        flags: ConfigurationFlags::DEFAULT,
+        description: "Place a new series id next to the series sharing its group label, so posting lists stay packed whatever order series arrive in",
+        storage: ConfigStorage::Bool {
+            cell: || &INDEX_ID_PLACEMENT,
+        },
+    },
+    ConfigDesc {
+        name: "ts-index-locality-label",
+        read: read_index_locality_label,
+        kind: ConfigType::String,
+        default: ConfigValue::str(""),
+        min: None,
+        max: None,
+        flags: ConfigurationFlags::DEFAULT,
+        description: "Label that id placement groups series by; empty lets a census of the index choose",
+        storage: ConfigStorage::Str {
+            cell: || &INDEX_LOCALITY_LABEL_STRING,
+            apply: update_index_locality_label,
+        },
+    },
+    ConfigDesc {
         name: "debug-mode",
         read: read_debug_mode,
         kind: ConfigType::Boolean,
@@ -1276,6 +1347,8 @@ mod tests {
         ("ts-cluster-map-expiration-ms", "750"),
         ("ts-outliers-max-samples", "1000000"),
         ("ts-index-persist", "yes"),
+        ("ts-index-id-placement", "yes"),
+        ("ts-index-locality-label", ""),
         ("debug-mode", "no"),
     ];
 
