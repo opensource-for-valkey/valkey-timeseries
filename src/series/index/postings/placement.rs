@@ -18,8 +18,8 @@
 //! in [`super::serialization`]), so a group goes on filling its extent after a restart or a
 //! full sync. Dropping it cost every group that grew afterwards a first extent of its own per
 //! restart: a container, and the extent's ids, for as little as one series. A load that
-//! rebuilds the index from the keyspace has no body to read it from and starts without it,
-//! as an empty db does.
+//! builds the index key by key has no body to read it from, and rebuilds it from the index
+//! instead when the load ends ([`Postings::rebuild_placement`]).
 
 use super::serialization::{DecodeResult, check_declared_count, read_count};
 use super::{IndexKey, Postings};
@@ -29,7 +29,9 @@ use crate::common::encoding::{
 };
 use crate::labels::MetricName;
 use crate::series::SeriesRef;
+use crate::series::index::key_buffer::KeyBuffer;
 use ahash::AHashMap;
+use std::ops::Bound;
 
 /// A label qualifies as group label when its values hold this many series on average...
 const MIN_MEAN_GROUP: u64 = 8;
@@ -420,7 +422,105 @@ impl Placement {
     }
 }
 
+/// What [`Postings::rebuild_placement`] made of an index.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::series::index) struct RebuiltPlacement {
+    /// The label the rebuilt extents are keyed by. `None`: no label qualified, and new series
+    /// take ids in arrival order until a later census finds one.
+    pub label: Option<Box<str>>,
+    /// Groups given an extent.
+    pub groups: usize,
+    /// Of those, the groups whose extent has ids left to hand out.
+    pub groups_with_room: usize,
+    /// Ids those extents can hand out.
+    pub free_ids: u64,
+}
+
 impl Postings {
+    /// Rebuilds the placement state from the index alone, for an index a load built key by
+    /// key. Such a load keeps every series' id but has no saved placement to read, and without
+    /// one each group that grows after the load would open a new extent.
+    ///
+    /// A census over the whole index picks the group label (or `forced` names it). Each of
+    /// its values gets an extent that starts right after the group's highest id and runs over
+    /// the ids nobody uses, up to the next id in use, a stale id, or the group's size rounded
+    /// up to a power of two, whichever comes first. The size is the one the extent records,
+    /// so the group's next extent doubles from it. Two groups cannot claim the same id: each
+    /// run is the unused stretch right after its own group's highest id, and no two groups
+    /// share a highest id. Which group a stretch goes to only matters for locality; every id
+    /// in it is unused.
+    ///
+    /// The group whose highest id is the highest in use gets no run: the ids above it belong
+    /// to the id generator, which may already have issued them in this process.
+    ///
+    /// **Call it only when a load ends, before anything else runs**: the runs are the ids
+    /// unused *then*. Later, a series deleted after the load would leave its id in a run, while
+    /// a paused batched read could still hold it. Shared extent state is not rebuilt: series
+    /// without the group label open a new shared extent.
+    pub(in crate::series::index) fn rebuild_placement(
+        &mut self,
+        forced: Option<&str>,
+    ) -> RebuiltPlacement {
+        self.placement = Placement::default();
+        self.take_census(forced);
+        let label: Box<str> = match (forced, self.placement.choice.as_ref()) {
+            (Some(forced), _) => forced.into(),
+            (None, Some(choice)) => choice.label.clone(),
+            (None, None) => return RebuiltPlacement::default(),
+        };
+
+        let mut extents = AHashMap::new();
+        let mut rebuilt = RebuiltPlacement::default();
+        let prefix = KeyBuffer::for_prefix(&label);
+        for (key, bitmap) in self.label_index.prefix(prefix.as_bytes()) {
+            let (Some((_, group)), Some(highest)) = (key.split(), bitmap.maximum()) else {
+                continue;
+            };
+            if group.is_empty() {
+                continue;
+            }
+            let size = bitmap
+                .cardinality()
+                .next_power_of_two()
+                .clamp(MIN_EXTENT as u64, MAX_EXTENT as u64) as u32;
+            let next = highest.saturating_add(1);
+            let end = self.free_run_end(next, size);
+            if end > next {
+                rebuilt.groups_with_room += 1;
+                rebuilt.free_ids += end - next;
+            }
+            extents.insert(group.into(), Extent { next, end, size });
+        }
+
+        rebuilt.groups = extents.len();
+        rebuilt.label = Some(label.clone());
+        self.placement.extents = extents;
+        self.placement.extents_label = Some(label);
+        rebuilt
+    }
+
+    /// The end of the run of unused ids that starts at `start`, at most `size` long: see
+    /// [`Postings::rebuild_placement`].
+    fn free_run_end(&self, start: SeriesRef, size: u32) -> SeriesRef {
+        let next_in_use = self
+            .id_to_key
+            .range((Bound::Included(start), Bound::Unbounded))
+            .next()
+            .map(|(id, _)| *id);
+        let Some(next_in_use) = next_in_use else {
+            return start;
+        };
+        let end = next_in_use.min(start.saturating_add(size as SeriesRef));
+        // A stale id is out of the directory but still has label bits, which a series given
+        // the id would inherit.
+        if self.stale_ids.is_empty() {
+            return end;
+        }
+        (start..end)
+            .find(|id| self.stale_ids.contains(*id))
+            .unwrap_or(end)
+    }
+
     /// The ids a load passes to the id generator so that it resumes above this index
     /// (`ids::observe_loaded_id`): the highest id in use, and the highest an extent has
     /// reserved. The second keeps the generator from handing a new extent the ids a kept one
@@ -1209,6 +1309,235 @@ mod tests {
                 bytes.len()
             );
         }
+    }
+
+    // ---- rebuilt after a per-key load
+
+    /// What a load that indexes key by key makes of `postings`: every series under the id it
+    /// carries, and no placement state.
+    fn reloaded_per_key(postings: &Postings) -> Postings {
+        let mut labels_by_id: AHashMap<SeriesRef, Vec<(String, String)>> = AHashMap::new();
+        for (key, bitmap) in postings.label_index.iter() {
+            if let Some((name, value)) = key.split() {
+                for id in bitmap.iter() {
+                    labels_by_id
+                        .entry(id)
+                        .or_default()
+                        .push((name.to_string(), value.to_string()));
+                }
+            }
+        }
+        let mut loaded = Postings::default();
+        for (id, key) in postings.id_to_key.iter() {
+            let pairs: Vec<(&str, &str)> = labels_by_id[id]
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            loaded.index_timeseries(&make_series(*id, &pairs), key);
+        }
+        loaded
+    }
+
+    fn extent_of(postings: &Postings, group: &str) -> Extent {
+        postings.placement.extents[group]
+    }
+
+    /// The number of runs of consecutive ids `group`'s posting list holds.
+    fn runs_of(postings: &Postings, label: &str, group: &str) -> usize {
+        let bitmap = postings
+            .label_index
+            .get(&IndexKey::for_label_value(label, group))
+            .expect("the group has a posting list");
+        let ids: Vec<SeriesRef> = bitmap.iter().collect();
+        1 + ids.windows(2).filter(|pair| pair[1] != pair[0] + 1).count()
+    }
+
+    #[test]
+    fn a_rebuild_after_a_per_key_load_lets_each_group_go_on_filling_its_extent() {
+        let mut postings = Postings::default();
+        let mut reserve = counter();
+        import_fleet(
+            &mut postings,
+            &AUTO,
+            &mut reserve,
+            0,
+            16,
+            0..CENSUS_MIN_MINTS as usize,
+        );
+        assert_eq!(postings.placement.choice(), choice("pod", 16).as_ref());
+        // Half of an extent of 16, then another pod's extent above it.
+        let half: Vec<SeriesRef> = (0..8)
+            .map(|_| import(&mut postings, &AUTO, &mut reserve, &[("pod", "late")]))
+            .collect();
+        import(&mut postings, &AUTO, &mut reserve, &[("pod", "above")]);
+
+        let mut loaded = reloaded_per_key(&postings);
+        assert_eq!(loaded.placement, Placement::default());
+        let rebuilt = loaded.rebuild_placement(None);
+        assert_eq!(rebuilt.label.as_deref(), Some("pod"));
+        assert_eq!(rebuilt.groups, CENSUS_MIN_MINTS as usize / 16 + 2);
+
+        // The other 8 arrive after the restart, with another pod's series in between.
+        let rest: Vec<SeriesRef> = (0..8)
+            .map(|_| {
+                import(&mut loaded, &AUTO, &mut reserve, &[("pod", "other")]);
+                import(&mut loaded, &AUTO, &mut reserve, &[("pod", "late")])
+            })
+            .collect();
+        let all: Vec<SeriesRef> = half.iter().chain(&rest).copied().collect();
+        assert_eq!(
+            all,
+            (half[0]..half[0] + 16).collect::<Vec<_>>(),
+            "one extent of 16, filled across the load"
+        );
+    }
+
+    #[test]
+    fn a_rebuilt_run_stops_at_the_next_id_in_use_and_at_the_groups_size() {
+        let mut postings = Postings::default();
+        let groups: &[(&str, &[SeriesRef])] = &[
+            ("a", &[100, 101, 102, 103]),
+            ("b", &[200]),
+            ("c", &[300, 301]),
+            ("d", &[303]),
+        ];
+        for (pod, ids) in groups {
+            for &id in *ids {
+                postings.index_timeseries(
+                    &make_series(id, &[("pod", pod)]),
+                    format!("{id}").as_bytes(),
+                );
+            }
+        }
+
+        let rebuilt = postings.rebuild_placement(Some("pod"));
+        let extent = |next, end, size| Extent { next, end, size };
+        // a: 4 series, so a size of 8 bounds its run before b's id does.
+        assert_eq!(extent_of(&postings, "a"), extent(104, 112, 8));
+        assert_eq!(extent_of(&postings, "b"), extent(201, 209, 8));
+        // c: 302 is free, 303 is d's.
+        assert_eq!(extent_of(&postings, "c"), extent(302, 303, 8));
+        // d holds the highest id: what lies above it is the generator's.
+        assert_eq!(extent_of(&postings, "d"), extent(304, 304, 8));
+        assert_eq!(
+            rebuilt,
+            RebuiltPlacement {
+                label: Some("pod".into()),
+                groups: 4,
+                groups_with_room: 3,
+                free_ids: 8 + 8 + 1,
+            }
+        );
+    }
+
+    #[test]
+    fn a_rebuilt_run_stops_at_a_stale_id() {
+        let mut postings = Postings::default();
+        for (id, pod) in [(100, "a"), (101, "a"), (106, "z"), (200, "b")] {
+            postings.index_timeseries(
+                &make_series(id, &[("pod", pod)]),
+                format!("{id}").as_bytes(),
+            );
+        }
+        // Out of the directory, but its label bits are still there until a drain.
+        postings.mark_ids_as_stale(&[106]);
+
+        postings.rebuild_placement(Some("pod"));
+        let a = extent_of(&postings, "a");
+        assert_eq!((a.next, a.end), (102, 106));
+    }
+
+    #[test]
+    fn a_rebuild_with_no_group_label_leaves_ids_in_arrival_order() {
+        let mut postings = Postings::default();
+        let mut reserve = counter();
+        // One series per pod: no label groups anything.
+        for i in 0..100 {
+            import(
+                &mut postings,
+                &OFF,
+                &mut reserve,
+                &[("pod", &format!("p{i}"))],
+            );
+        }
+        let rebuilt = postings.rebuild_placement(None);
+        assert_eq!(rebuilt, RebuiltPlacement::default());
+        assert_eq!(postings.placement.extent_count(), 0);
+        assert_eq!(postings.placement.series_at_census, 100, "the census ran");
+
+        let first = import(&mut postings, &AUTO, &mut reserve, &[("pod", "p0")]);
+        let second = import(&mut postings, &AUTO, &mut reserve, &[("pod", "p1")]);
+        assert_eq!(second, first + 1);
+    }
+
+    #[test]
+    fn a_rebuild_starts_from_nothing_the_old_placement_held() {
+        let mut postings = Postings::default();
+        let mut reserve = counter();
+        let forced = PlacementConfig {
+            enabled: true,
+            forced_label: Some("zone"),
+        };
+        import(
+            &mut postings,
+            &forced,
+            &mut reserve,
+            &[("zone", "z1"), ("pod", "p")],
+        );
+        postings.placement.mints_since_census = 77;
+
+        // Rebuilt by another label: no extent keyed by the old one survives.
+        let rebuilt = postings.rebuild_placement(Some("pod"));
+        assert_eq!(rebuilt.label.as_deref(), Some("pod"));
+        assert_eq!(postings.placement.extents_label.as_deref(), Some("pod"));
+        assert!(postings.placement.extents.contains_key("p"));
+        assert!(!postings.placement.extents.contains_key("z1"));
+        assert_eq!(postings.placement.mints_since_census, 0);
+    }
+
+    /// Every pod gains a series after each of several restarts that index key by key.
+    #[test]
+    fn growing_pods_keep_their_extents_across_restarts_that_index_key_by_key() {
+        const PODS: usize = 64;
+        const RESTARTS: usize = 4;
+        let grow = |rebuild: bool| {
+            let mut postings = Postings::default();
+            let mut reserve = counter();
+            import_fleet(&mut postings, &AUTO, &mut reserve, 0, 16, 0..PODS * 16);
+            for restart in 0..RESTARTS {
+                postings = reloaded_per_key(&postings);
+                if rebuild {
+                    postings.rebuild_placement(None);
+                }
+                // A different order each time.
+                for i in scattered(PODS).map(|i| (i + restart * 7) % PODS) {
+                    let metric = format!("metric_{}", 16 + restart);
+                    let pod = format!("pod-{i}");
+                    import(
+                        &mut postings,
+                        &AUTO,
+                        &mut reserve,
+                        &[(METRIC_NAME_LABEL, &metric), ("pod", &pod)],
+                    );
+                }
+            }
+            (0..PODS)
+                .map(|i| runs_of(&postings, "pod", &format!("pod-{i}")))
+                .collect::<Vec<_>>()
+        };
+
+        let rebuilt = grow(true);
+        // The 16 created together, then one extent of 32 for everything after. Only the pod
+        // whose extent holds the highest id gets no run and opens another.
+        let over_two = rebuilt.iter().filter(|&&runs| runs > 2).count();
+        assert!(over_two <= 1, "runs per pod with rebuilds: {rebuilt:?}");
+
+        // Without, every restart scatters each pod's new series: too few mints for a census.
+        let unplaced = grow(false);
+        assert!(
+            unplaced.iter().all(|&runs| runs >= RESTARTS),
+            "runs per pod without rebuilds: {unplaced:?}"
+        );
     }
 
     /// The prototype's gate: a node that holds a fleet takes a hash-order import of new pods.

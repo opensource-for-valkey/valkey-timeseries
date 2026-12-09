@@ -24,7 +24,9 @@ use crate::common::metrics::rdb::{LOAD_FAILURE, LOAD_SUCCESS, save_counters};
 use crate::common::metrics::task::TaskRun;
 use crate::common::sync::{read_lock, write_lock};
 use crate::common::threads::LockGil;
-use crate::config::is_index_persist_enabled;
+use crate::config::{
+    index_locality_label, is_index_id_placement_enabled, is_index_persist_enabled,
+};
 use crate::series::series_data_type::VK_TIME_SERIES_TYPE;
 use crate::series::{SeriesRef, TimeSeries};
 use std::os::raw::c_int;
@@ -338,7 +340,54 @@ pub(crate) fn on_loading_started() {
 /// [`reconcile_preloaded_indexes`]).
 pub(crate) fn on_loading_ended(keys_expired: u64) {
     LOADING_ACTIVE.store(false, Ordering::SeqCst);
+    // Before anything else touches the index: see `rebuild_placement_after_load`.
+    let loaded: Vec<i32> = LOADED_SERIES_STATS.pin().keys().copied().collect();
+    let preloaded: Vec<i32> = PRELOADED_DBS.pin().iter().copied().collect();
+    rebuild_placement_after_load(&loaded, &preloaded);
     reconcile_preloaded_indexes(keys_expired > 0);
+}
+
+/// Rebuilds the id placement of every db in `loaded` (the dbs this load brought series into)
+/// that is not in `preloaded` (the dbs whose index came from the aux body, placement included):
+/// those were indexed key by key, under the ids their series carry, with no placement to go on.
+/// See [`Postings::rebuild_placement`].
+///
+/// Runs on the main thread as the load ends, before a client command or a maintenance task
+/// can delete a series: the rebuilt extents hand out only ids that were unused at this point.
+/// The cost is one census walk over the db's label index.
+fn rebuild_placement_after_load(loaded: &[i32], preloaded: &[i32]) {
+    if !is_index_id_placement_enabled() {
+        return;
+    }
+    let forced = index_locality_label();
+    let map = TIMESERIES_INDEX.pin();
+    for db in loaded.iter().filter(|db| !preloaded.contains(db)) {
+        let Some(index) = map.get(db) else {
+            continue;
+        };
+        let started = std::time::Instant::now();
+        let mut postings = write_lock(&index.inner);
+        if postings.id_to_key.is_empty() {
+            continue;
+        }
+        let rebuilt = postings.rebuild_placement(forced.as_deref());
+        // Raise-only, and a no-op unless an extent reaches past every id in use.
+        postings.highest_ids().for_each(observe_loaded_id);
+        let series = postings.id_to_key.len();
+        drop(postings);
+        match rebuilt.label {
+            Some(label) => log_notice(format!(
+                "Rebuilt id placement for db {db} ({series} series) by label '{label}': {} groups, {} with {} unused ids to fill, in {} ms",
+                rebuilt.groups,
+                rebuilt.groups_with_room,
+                rebuilt.free_ids,
+                started.elapsed().as_millis()
+            )),
+            None => log_notice(format!(
+                "No label to place ids by in db {db} ({series} series); new series take ids in arrival order until one qualifies"
+            )),
+        }
+    }
 }
 
 /// Loading `Failed`: close the load window and drop preloaded state (see
@@ -1126,6 +1175,57 @@ mod tests {
         on_loading_started();
         assert!(take_loaded_stats().is_empty());
         LOADING_ACTIVE.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn placement_is_rebuilt_only_for_dbs_loaded_key_by_key() {
+        use crate::labels::{Label, MetricName};
+        // Db numbers chosen to not collide with other tests sharing TIMESERIES_INDEX.
+        const PER_KEY: i32 = 93;
+        const PRELOADED: i32 = 94;
+        const UNTOUCHED: i32 = 95;
+        let base: SeriesRef = (0x4242 << 40) + 1;
+        for db in [PER_KEY, PRELOADED, UNTOUCHED] {
+            let index = get_db_index(db);
+            let mut postings = write_lock(&index.inner);
+            // 64 pods of 16, each pod's ids in a block of 32: room for 16 more per pod.
+            for pod in 0..64u64 {
+                for member in 0..16u64 {
+                    let mut series = TimeSeries::new();
+                    series.id = base + pod * 32 + member;
+                    series.labels = MetricName::new(&[
+                        Label::new("__name__", &format!("m{member}")),
+                        Label::new("pod", &format!("pod-{pod}")),
+                    ]);
+                    let key = format!("db{db}:{pod}:{member}");
+                    postings.index_timeseries(&series, key.as_bytes());
+                }
+            }
+        }
+
+        rebuild_placement_after_load(&[PER_KEY, PRELOADED], &[PRELOADED]);
+
+        let read = |db| {
+            let index = get_db_index(db);
+            let postings = read_lock(&index.inner);
+            (
+                postings
+                    .placement
+                    .choice()
+                    .map(|choice| choice.label.to_string()),
+                postings.placement.extent_count(),
+            )
+        };
+        assert_eq!(read(PER_KEY), (Some("pod".to_string()), 64));
+        assert_eq!(
+            read(PRELOADED),
+            (None, 0),
+            "its placement came with its body"
+        );
+        assert_eq!(read(UNTOUCHED), (None, 0), "this load brought it nothing");
+        for db in [PER_KEY, PRELOADED, UNTOUCHED] {
+            crate::series::index::clear_timeseries_index(db);
+        }
     }
 
     /// The property the digest exists for: a key that loads under a different name than the
