@@ -1015,6 +1015,27 @@ mod tests {
     }
 
     #[test]
+    fn test_index_series_keep_id_resumes_the_generator_above_the_kept_id() {
+        let index = TimeSeriesIndex::new();
+        let mut series = create_series_from_metric_name(r#"latency{region="us-east-1"}"#);
+        // An id a load brought, well above anything this process has issued. Other tests
+        // mint from the same generator meanwhile, but nowhere near a million ids.
+        let loaded = crate::series::index::next_timeseries_id() + 1_000_000;
+        series.id = loaded;
+
+        {
+            let mut postings = index.get_postings_mut();
+            index_series_keep_id(&mut postings, &mut series, b"a");
+        }
+
+        assert_eq!(series.id, loaded);
+        assert!(
+            crate::series::index::next_timeseries_id() > loaded,
+            "the next id follows the loaded one"
+        );
+    }
+
+    #[test]
     fn test_index_series_keep_id_gives_an_unassigned_id_a_fresh_one() {
         // A corrupt RDB can carry id 0, which means "unassigned" and must never be indexed.
         let index = TimeSeriesIndex::new();

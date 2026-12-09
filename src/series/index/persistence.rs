@@ -11,6 +11,7 @@
 //! `try_read`; if any is contended we write nothing at all (`aux_save2` omits the aux field
 //! entirely) and the loader falls back to the rebuild path.
 
+use super::ids::observe_loaded_id;
 use super::postings::Postings;
 use super::postings::serialization;
 use super::{TIMESERIES_INDEX, ensure_series_indexed_by_key, get_db_index};
@@ -295,6 +296,10 @@ pub(crate) fn load_index_from_rdb(rdb: *mut RedisModuleIO) -> c_int {
             let preloaded = PRELOADED_DBS.pin();
             for (db, postings) in sections {
                 let series_count = postings.id_to_key.len();
+                // The ids minted from here on follow the ones this load brought, and stay
+                // clear of the ids its extents have reserved. Raise-only, so a load that
+                // fails later costs nothing.
+                postings.highest_ids().for_each(observe_loaded_id);
                 let index = get_db_index(db);
                 *write_lock(&index.inner) = postings;
                 preloaded.insert(db);
@@ -742,6 +747,7 @@ mod tests {
         assert_eq!(a.id_to_key, b.id_to_key);
         assert_eq!(a.all_postings, b.all_postings);
         assert_eq!(a.stale_ids, b.stale_ids);
+        assert_eq!(a.placement, b.placement);
         assert_eq!(a.label_index.len(), b.label_index.len());
         for ((ka, va), (kb, vb)) in a.label_index.iter().zip(b.label_index.iter()) {
             assert_eq!(ka, kb);

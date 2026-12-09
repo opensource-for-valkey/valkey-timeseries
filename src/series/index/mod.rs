@@ -308,6 +308,8 @@ pub(in crate::series::index) fn index_series_keep_id(
                 series.key = key.into();
             }
             postings.index_timeseries(series, key);
+            // The ids minted from here on follow the ones this load kept.
+            ids::observe_loaded_id(series.id);
         }
     }
 }

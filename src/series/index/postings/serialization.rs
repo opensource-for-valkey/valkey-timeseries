@@ -22,9 +22,12 @@
 //!    *value* cardinality is what grows (hosts, instances); the set of label *names* is small
 //!    and schema-bound, so a name with k values costs one copy of the name instead of k.
 //! 4. **Id directory**, ascending, as varint id deltas paired with key names.
+//! 5. **Placement state**: the group label and each group's extent, so a group goes on filling
+//!    its extent after the load. Layout and limits: [`Placement::encode`].
 //!
 //! Stale ids are not part of the format; see [`serialize`].
 
+use super::placement::Placement;
 use super::{HiddenSet, IndexKey, Postings, PostingsBitmap, PostingsIndex, StaleSet};
 use crate::common::encoding::{
     try_read_byte_slice, try_read_u8, try_read_uvarint, write_byte_slice, write_u8, write_uvarint,
@@ -156,7 +159,7 @@ const MIN_ID_ENTRY_BYTES: usize = 2;
 /// Rejects a declared element count that the bytes still in `buf` could not possibly hold, before
 /// the loop that reads them turns each promised element into an allocation. `min_bytes` is the
 /// smallest encoding one element can have.
-fn check_declared_count(
+pub(super) fn check_declared_count(
     what: &str,
     count: usize,
     buf: &[u8],
@@ -315,6 +318,8 @@ pub(in crate::series::index) fn serialize(
         prev_id = *id;
         write_byte_slice(buf, key.as_ref());
     }
+
+    postings.placement.encode(buf);
     Ok(())
 }
 
@@ -455,6 +460,8 @@ pub(in crate::series::index) fn deserialize(
         ));
     }
 
+    let placement = Placement::decode(buf)?;
+
     Ok(Postings {
         label_index,
         id_to_key,
@@ -462,8 +469,7 @@ pub(in crate::series::index) fn deserialize(
         stale_ids: StaleSet::default(),
         hidden_ids: HiddenSet::default(),
         all_postings,
-        // Extents are not persisted: a group's next series opens a new one.
-        placement: Default::default(),
+        placement,
     })
 }
 
@@ -529,6 +535,7 @@ mod tests {
             prev = *id;
             write_byte_slice(&mut buf, key);
         }
+        Placement::default().encode(&mut buf);
         buf
     }
 

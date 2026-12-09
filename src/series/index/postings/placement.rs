@@ -14,10 +14,19 @@
 //! the index has doubled since the last one. Until the first census there is no group label and
 //! ids come one at a time, as they did before.
 //!
-//! Extent state is not persisted: after a load, a group's next series opens a new extent.
+//! Placement state is saved with the index ([`Placement::encode`], the last field of the body
+//! in [`super::serialization`]), so a group goes on filling its extent after a restart or a
+//! full sync. Dropping it cost every group that grew afterwards a first extent of its own per
+//! restart: a container, and the extent's ids, for as little as one series. A load that
+//! rebuilds the index from the keyspace has no body to read it from and starts without it,
+//! as an empty db does.
 
+use super::serialization::{DecodeResult, check_declared_count, read_count};
 use super::{IndexKey, Postings};
 use crate::common::constants::METRIC_NAME_LABEL;
+use crate::common::encoding::{
+    try_read_byte_slice, try_read_u8, try_read_uvarint, write_byte_slice, write_u8, write_uvarint,
+};
 use crate::labels::MetricName;
 use crate::series::SeriesRef;
 use ahash::AHashMap;
@@ -148,8 +157,11 @@ impl Census {
     }
 }
 
+/// Cheapest encoded group extent: a one-byte zero-length group value and three one-byte varints.
+const MIN_EXTENT_BYTES: usize = 4;
+
 /// A run of ids reserved for one group: `next..end` are still free.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Extent {
     next: SeriesRef,
     end: SeriesRef,
@@ -157,6 +169,41 @@ struct Extent {
 }
 
 impl Extent {
+    /// Start as a delta from `prev` (the extent written before this one), free ids left, size.
+    fn encode(&self, buf: &mut Vec<u8>, prev: SeriesRef) {
+        write_uvarint(buf, self.next - prev);
+        write_uvarint(buf, self.end - self.next);
+        write_uvarint(buf, self.size as u64);
+    }
+
+    /// Mirrors [`Extent::encode`]. An extent holds no more free ids than its size, and none is
+    /// larger than a chunk: a payload cannot make an extent claim more ids than a real one.
+    fn decode(buf: &mut &[u8], prev: SeriesRef) -> DecodeResult<Self> {
+        let mut read = || try_read_uvarint(buf).map_err(|e| e.to_string());
+        let (delta, free, size) = (read()?, read()?, read()?);
+        if size > MAX_EXTENT as u64 || free > size {
+            return Err(format!(
+                "placement extent of size {size} with {free} free ids"
+            ));
+        }
+        let next = prev
+            .checked_add(delta)
+            .ok_or_else(|| "placement extent start overflow".to_string())?;
+        let end = next
+            .checked_add(free)
+            .ok_or_else(|| "placement extent end overflow".to_string())?;
+        Ok(Extent {
+            next,
+            end,
+            size: size as u32,
+        })
+    }
+
+    /// The last id this extent has reserved, if it has reserved any.
+    fn last_reserved(&self) -> Option<SeriesRef> {
+        (self.size > 0).then(|| self.end - 1)
+    }
+
     /// The next free id, from a new run of `size` ids when this one is used up.
     fn take(&mut self, size: u32, reserve: &mut dyn FnMut(u32) -> SeriesRef) -> SeriesRef {
         if self.next == self.end {
@@ -178,8 +225,31 @@ pub(in crate::series::index) struct PlacementConfig<'a> {
     pub forced_label: Option<&'a str>,
 }
 
+fn write_optional_str(buf: &mut Vec<u8>, value: Option<&str>) {
+    write_u8(buf, value.is_some() as u8);
+    if let Some(value) = value {
+        write_byte_slice(buf, value.as_bytes());
+    }
+}
+
+fn read_str(buf: &mut &[u8], what: &str) -> DecodeResult<Box<str>> {
+    let bytes = try_read_byte_slice(buf).map_err(|e| e.to_string())?;
+    // Label names and values are `str`s in the index, so the writer never emits anything else.
+    std::str::from_utf8(bytes)
+        .map(Into::into)
+        .map_err(|_| format!("{what} is not valid UTF-8"))
+}
+
+fn read_optional_str(buf: &mut &[u8], what: &str) -> DecodeResult<Option<Box<str>>> {
+    match try_read_u8(buf).map_err(|e| e.to_string())? {
+        0 => Ok(None),
+        1 => read_str(buf, what).map(Some),
+        flag => Err(format!("{what}: invalid presence flag {flag}")),
+    }
+}
+
 /// A db's placement state. Lives in [`Postings`], under its lock.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::series::index) struct Placement {
     choice: Option<LocalityChoice>,
     /// The label `extents` is keyed by the values of.
@@ -226,8 +296,117 @@ impl Placement {
         extent.take(size, reserve)
     }
 
+    /// Mints after a census before the next one is due.
+    fn census_interval(&self) -> u64 {
+        CENSUS_MIN_MINTS.max(self.series_at_census)
+    }
+
     fn census_due(&self) -> bool {
-        self.mints_since_census >= CENSUS_MIN_MINTS.max(self.series_at_census)
+        self.mints_since_census >= self.census_interval()
+    }
+
+    /// Appends the placement state to `buf`: the last field of an index body (see
+    /// [`super::serialization`]).
+    ///
+    /// Layout: the census's choice (label, first extent), the label the extents are keyed
+    /// by, the shared extent, the two census counters, then the group extents in id order,
+    /// each as its group value and an [`Extent`] whose start is a delta from the one before.
+    pub(in crate::series::index) fn encode(&self, buf: &mut Vec<u8>) {
+        write_optional_str(
+            buf,
+            self.choice.as_ref().map(|choice| choice.label.as_ref()),
+        );
+        if let Some(choice) = &self.choice {
+            write_uvarint(buf, choice.first_extent as u64);
+        }
+        write_optional_str(buf, self.extents_label.as_deref());
+        self.shared.encode(buf, 0);
+        write_uvarint(buf, self.mints_since_census);
+        write_uvarint(buf, self.series_at_census);
+
+        // In id order, so a start is a few bytes from the last one, not a whole 64-bit id.
+        // The group breaks a tie, so the same state always encodes to the same bytes.
+        let mut extents: Vec<(&str, &Extent)> = self
+            .extents
+            .iter()
+            .map(|(group, extent)| (group.as_ref(), extent))
+            .collect();
+        extents.sort_unstable_by_key(|&(group, extent)| (extent.next, group));
+        write_uvarint(buf, extents.len() as u64);
+        let mut prev = 0;
+        for (group, extent) in extents {
+            write_byte_slice(buf, group.as_bytes());
+            extent.encode(buf, prev);
+            prev = extent.next;
+        }
+    }
+
+    /// Reads what [`Placement::encode`] wrote, advancing `buf` past it. Assumes hostile
+    /// input, as the rest of the body's decoder does.
+    ///
+    /// The free ids of an extent are not checked against the ids the index holds: minting
+    /// skips an id that is in use ([`Postings::place_id`]), which a corrupt extent and a
+    /// series loaded under an id inside a real one both need.
+    pub(in crate::series::index) fn decode(buf: &mut &[u8]) -> DecodeResult<Self> {
+        let choice = match read_optional_str(buf, "placement group label")? {
+            Some(label) => {
+                let first_extent = try_read_uvarint(buf).map_err(|e| e.to_string())?;
+                if !(MIN_EXTENT as u64..=MAX_EXTENT as u64).contains(&first_extent) {
+                    return Err(format!("placement first extent of {first_extent} ids"));
+                }
+                Some(LocalityChoice {
+                    label,
+                    first_extent: first_extent as u32,
+                })
+            }
+            None => None,
+        };
+        let extents_label = read_optional_str(buf, "placement extents label")?;
+        let shared = Extent::decode(buf, 0)?;
+        let mints_since_census = try_read_uvarint(buf).map_err(|e| e.to_string())?;
+        let series_at_census = try_read_uvarint(buf).map_err(|e| e.to_string())?;
+
+        let count = read_count(buf, "placement extents")?;
+        check_declared_count("placement extents", count, buf, MIN_EXTENT_BYTES)?;
+        if count > 0 && extents_label.is_none() {
+            return Err("placement extents without the label they are keyed by".to_string());
+        }
+        // Clamped: the count comes from the payload.
+        let mut extents = AHashMap::with_capacity(count.min(1024));
+        let mut prev = 0;
+        for _ in 0..count {
+            let group = read_str(buf, "placement group value")?;
+            let extent = Extent::decode(buf, prev)?;
+            // The map never holds an extent that has reserved nothing.
+            if extent.size == 0 {
+                return Err(format!("placement extent of group {group} has no size"));
+            }
+            prev = extent.next;
+            if extents.insert(group, extent).is_some() {
+                return Err("duplicate placement extent".to_string());
+            }
+        }
+
+        let mut placement = Placement {
+            choice,
+            extents_label,
+            extents,
+            shared,
+            mints_since_census,
+            series_at_census,
+        };
+        // Past "due" the count means nothing more, and it is incremented at every mint.
+        placement.mints_since_census = mints_since_census.min(placement.census_interval());
+        Ok(placement)
+    }
+
+    /// The highest id an extent has reserved, minted or not.
+    fn highest_reserved(&self) -> Option<SeriesRef> {
+        self.extents
+            .values()
+            .chain(std::iter::once(&self.shared))
+            .filter_map(Extent::last_reserved)
+            .max()
     }
 
     #[cfg(test)]
@@ -242,6 +421,15 @@ impl Placement {
 }
 
 impl Postings {
+    /// The ids a load passes to the id generator so that it resumes above this index
+    /// (`ids::observe_loaded_id`): the highest id in use, and the highest an extent has
+    /// reserved. The second keeps the generator from handing a new extent the ids a kept one
+    /// has yet to mint.
+    pub(in crate::series::index) fn highest_ids(&self) -> impl Iterator<Item = SeriesRef> {
+        let in_use = self.id_to_key.keys().next_back().copied();
+        in_use.into_iter().chain(self.placement.highest_reserved())
+    }
+
     /// The id for a new series with `labels`, not in use by any series of this db.
     pub(in crate::series::index) fn place_id(
         &mut self,
@@ -668,6 +856,359 @@ mod tests {
         let mut reserve = counter();
         let id = postings.place_id(&labels(&[("pod", "b")]), &OFF, &mut reserve);
         assert_eq!(id, (7 << 40) + 2);
+    }
+
+    // ---- across a load
+
+    use super::super::serialization::{deserialize_standalone, serialize};
+    use crate::series::index::ids::IdGenerator;
+
+    /// What a save and a load make of `postings`.
+    fn reloaded(postings: &Postings) -> Postings {
+        let mut body = Vec::new();
+        serialize(&mut body, postings).unwrap();
+        let mut rest = body.as_slice();
+        let loaded = deserialize_standalone(&mut rest).unwrap();
+        assert!(rest.is_empty(), "the body is read to its end");
+        loaded
+    }
+
+    fn encoded(placement: &Placement) -> Vec<u8> {
+        let mut buf = Vec::new();
+        placement.encode(&mut buf);
+        buf
+    }
+
+    fn decode_err(mut buf: &[u8]) -> String {
+        Placement::decode(&mut buf).expect_err("must be rejected")
+    }
+
+    /// A placement with a choice, three group extents (one of them full) and a shared one.
+    fn busy_placement() -> Placement {
+        let mut placement = placement_by("pod", 8);
+        let mut reserve = counter();
+        for pod in ["a", "b", "c", "a", "b"] {
+            placement.next_id(&labels(&[("pod", pod)]), None, &mut reserve);
+        }
+        for _ in 0..7 {
+            placement.next_id(&labels(&[("pod", "c")]), None, &mut reserve);
+        }
+        placement.next_id(&labels(&[("job", "loose")]), None, &mut reserve);
+        placement.mints_since_census = 13;
+        placement.series_at_census = 4096;
+        placement
+    }
+
+    #[test]
+    fn placement_state_round_trips() {
+        let placement = busy_placement();
+        assert_eq!(placement.extent_count(), 3);
+        let bytes = encoded(&placement);
+        let mut rest = bytes.as_slice();
+        assert_eq!(Placement::decode(&mut rest).unwrap(), placement);
+        assert!(rest.is_empty());
+
+        let empty = encoded(&Placement::default());
+        assert_eq!(
+            Placement::decode(&mut empty.as_slice()).unwrap(),
+            Placement::default()
+        );
+    }
+
+    #[test]
+    fn the_same_state_always_encodes_to_the_same_bytes() {
+        // Built twice, so the two extent maps hash their groups in different orders.
+        assert_eq!(encoded(&busy_placement()), encoded(&busy_placement()));
+    }
+
+    #[test]
+    fn extent_starts_are_written_as_small_deltas() {
+        let placement = busy_placement();
+        // Three group values of one byte, their length bytes, and three one-byte fields each:
+        // a start costs one byte after the first, not the nine of an id in a high epoch.
+        let per_extent = 1 + 1 + 3;
+        let first_start = 8; // (7 << 40) + 1 as a varint
+        assert!(encoded(&placement).len() < 32 + 3 * per_extent + first_start);
+    }
+
+    #[test]
+    fn a_group_goes_on_filling_its_extent_after_a_load() {
+        let mut postings = Postings::default();
+        let mut reserve = counter();
+        // Pods of 16 until the first census, then a pod that is half full at the save.
+        import_fleet(
+            &mut postings,
+            &AUTO,
+            &mut reserve,
+            0,
+            16,
+            0..CENSUS_MIN_MINTS as usize,
+        );
+        assert_eq!(postings.placement.choice(), choice("pod", 16).as_ref());
+        let half: Vec<SeriesRef> = (0..8)
+            .map(|m| {
+                let metric = format!("metric_{m}");
+                import(
+                    &mut postings,
+                    &AUTO,
+                    &mut reserve,
+                    &[(METRIC_NAME_LABEL, &metric), ("pod", "late")],
+                )
+            })
+            .collect();
+
+        let mut loaded = reloaded(&postings);
+        assert_eq!(loaded.placement, postings.placement);
+        // The other 8 arrive after the restart, with other pods' series in between.
+        let rest: Vec<SeriesRef> = (8..16)
+            .map(|m| {
+                import(&mut loaded, &AUTO, &mut reserve, &[("pod", "other")]);
+                let metric = format!("metric_{m}");
+                import(
+                    &mut loaded,
+                    &AUTO,
+                    &mut reserve,
+                    &[(METRIC_NAME_LABEL, &metric), ("pod", "late")],
+                )
+            })
+            .collect();
+        let all: Vec<SeriesRef> = half.iter().chain(&rest).copied().collect();
+        assert_eq!(
+            all,
+            (half[0]..half[0] + 16).collect::<Vec<_>>(),
+            "one extent of 16, filled across the load"
+        );
+    }
+
+    #[test]
+    fn the_generator_resumes_above_every_kept_extent() {
+        let mut postings = Postings::default();
+        let mut reserve = counter();
+        let forced = PlacementConfig {
+            enabled: true,
+            forced_label: Some("pod"),
+        };
+        // One series each: every extent of 8 keeps 7 ids it has yet to mint.
+        let a = import(&mut postings, &forced, &mut reserve, &[("pod", "a")]);
+        let b = import(&mut postings, &forced, &mut reserve, &[("pod", "b")]);
+        assert_eq!(b, a + MIN_EXTENT as u64);
+        assert_eq!(
+            postings.highest_ids().collect::<Vec<_>>(),
+            [b, b + MIN_EXTENT as u64 - 1],
+            "the highest id in use, and the last one reserved"
+        );
+
+        // A restart: the loaded index seeds a generator that nothing else has.
+        let mut loaded = reloaded(&postings);
+        let generator = IdGenerator::new();
+        loaded.highest_ids().for_each(|id| generator.observe(id));
+        let mut reserve = |count: u32| generator.reserve(count);
+
+        let c = import(&mut loaded, &forced, &mut reserve, &[("pod", "c")]);
+        assert_eq!(
+            c,
+            b + MIN_EXTENT as u64,
+            "right after b's extent, not inside it"
+        );
+        // And a and b still own the ids they had reserved.
+        assert_eq!(
+            import(&mut loaded, &forced, &mut reserve, &[("pod", "b")]),
+            b + 1
+        );
+        assert_eq!(
+            import(&mut loaded, &forced, &mut reserve, &[("pod", "a")]),
+            a + 1
+        );
+    }
+
+    #[test]
+    fn an_index_without_extents_seeds_from_its_highest_id() {
+        let mut postings = Postings::default();
+        assert_eq!(
+            postings.highest_ids().count(),
+            0,
+            "an empty index seeds nothing"
+        );
+        let mut reserve = counter();
+        let ids: Vec<SeriesRef> = (0..3)
+            .map(|_| import(&mut postings, &OFF, &mut reserve, &[("pod", "a")]))
+            .collect();
+        assert_eq!(postings.highest_ids().collect::<Vec<_>>(), [ids[2]]);
+    }
+
+    #[test]
+    fn a_kept_extent_skips_an_id_a_loaded_series_took() {
+        let mut postings = Postings::default();
+        let mut reserve = counter();
+        let forced = PlacementConfig {
+            enabled: true,
+            forced_label: Some("pod"),
+        };
+        let a = import(&mut postings, &forced, &mut reserve, &[("pod", "a")]);
+        let mut loaded = reloaded(&postings);
+        // A series the load brought under an id inside a's extent.
+        let squatter = make_series(a + 1, &[("pod", "z")]);
+        loaded.index_timeseries(&squatter, b"squatter");
+        assert_eq!(
+            import(&mut loaded, &forced, &mut reserve, &[("pod", "a")]),
+            a + 2
+        );
+    }
+
+    #[test]
+    fn decode_caps_the_mint_count_at_the_next_census() {
+        let mut placement = busy_placement();
+        placement.mints_since_census = u64::MAX;
+        let decoded = Placement::decode(&mut encoded(&placement).as_slice()).unwrap();
+        assert_eq!(decoded.mints_since_census, 4096, "due, and no further");
+        assert!(decoded.census_due());
+    }
+
+    /// A placement section written field by field, for the shapes `encode` never produces.
+    struct RawPlacement {
+        choice: Option<(Vec<u8>, u64)>,
+        extents_label: Option<Vec<u8>>,
+        shared: (u64, u64, u64),
+        declared_extents: u64,
+        /// Group value, then start delta, free ids, size.
+        extents: Vec<(Vec<u8>, u64, u64, u64)>,
+    }
+
+    impl RawPlacement {
+        fn valid() -> Self {
+            RawPlacement {
+                choice: Some((b"pod".to_vec(), 16)),
+                extents_label: Some(b"pod".to_vec()),
+                shared: (0, 0, 0),
+                declared_extents: 1,
+                extents: vec![(b"a".to_vec(), 100, 4, 16)],
+            }
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            let mut buf = Vec::new();
+            write_u8(&mut buf, self.choice.is_some() as u8);
+            if let Some((label, first_extent)) = &self.choice {
+                write_byte_slice(&mut buf, label);
+                write_uvarint(&mut buf, *first_extent);
+            }
+            write_u8(&mut buf, self.extents_label.is_some() as u8);
+            if let Some(label) = &self.extents_label {
+                write_byte_slice(&mut buf, label);
+            }
+            for field in [self.shared.0, self.shared.1, self.shared.2, 0, 0] {
+                write_uvarint(&mut buf, field);
+            }
+            write_uvarint(&mut buf, self.declared_extents);
+            for (group, delta, free, size) in &self.extents {
+                write_byte_slice(&mut buf, group);
+                for field in [*delta, *free, *size] {
+                    write_uvarint(&mut buf, field);
+                }
+            }
+            buf
+        }
+    }
+
+    #[test]
+    fn a_hand_written_valid_section_decodes() {
+        let placement = Placement::decode(&mut RawPlacement::valid().bytes().as_slice()).unwrap();
+        assert_eq!(placement.choice(), choice("pod", 16).as_ref());
+        assert_eq!(
+            placement.extents.get("a"),
+            Some(&Extent {
+                next: 100,
+                end: 104,
+                size: 16
+            })
+        );
+    }
+
+    #[test]
+    fn decode_rejects_an_extent_that_claims_more_than_a_real_one_can() {
+        let mut raw = RawPlacement::valid();
+        raw.extents[0] = (b"a".to_vec(), 100, 17, 16);
+        assert!(decode_err(&raw.bytes()).contains("17 free ids"));
+
+        let mut raw = RawPlacement::valid();
+        let oversized = MAX_EXTENT as u64 + 1;
+        raw.extents[0] = (b"a".to_vec(), 100, 1, oversized);
+        assert!(decode_err(&raw.bytes()).contains("placement extent of size"));
+
+        let mut raw = RawPlacement::valid();
+        raw.shared = (5, 2000, 1024);
+        assert!(decode_err(&raw.bytes()).contains("2000 free ids"));
+
+        let mut raw = RawPlacement::valid();
+        raw.extents[0] = (b"a".to_vec(), 100, 0, 0);
+        assert!(decode_err(&raw.bytes()).contains("has no size"));
+    }
+
+    #[test]
+    fn decode_rejects_an_extent_past_the_end_of_the_id_space() {
+        let mut raw = RawPlacement::valid();
+        raw.extents[0] = (b"a".to_vec(), u64::MAX - 1, 8, 16);
+        assert!(decode_err(&raw.bytes()).contains("end overflow"));
+
+        let mut raw = RawPlacement::valid();
+        raw.declared_extents = 2;
+        raw.extents.push((b"b".to_vec(), u64::MAX, 1, 16));
+        assert!(decode_err(&raw.bytes()).contains("start overflow"));
+    }
+
+    #[test]
+    fn decode_rejects_a_first_extent_out_of_range() {
+        for first_extent in [0, MIN_EXTENT as u64 - 1, MAX_EXTENT as u64 + 1, u64::MAX] {
+            let mut raw = RawPlacement::valid();
+            raw.choice = Some((b"pod".to_vec(), first_extent));
+            assert!(decode_err(&raw.bytes()).contains("first extent"));
+        }
+    }
+
+    #[test]
+    fn decode_rejects_extents_it_cannot_key() {
+        let mut raw = RawPlacement::valid();
+        raw.extents_label = None;
+        assert!(decode_err(&raw.bytes()).contains("without the label"));
+
+        let mut raw = RawPlacement::valid();
+        raw.declared_extents = 2;
+        raw.extents.push((b"a".to_vec(), 16, 4, 16));
+        assert!(decode_err(&raw.bytes()).contains("duplicate"));
+
+        let mut raw = RawPlacement::valid();
+        raw.extents[0].0 = vec![0xff, 0xfe];
+        assert!(decode_err(&raw.bytes()).contains("not valid UTF-8"));
+
+        let mut raw = RawPlacement::valid();
+        raw.choice = Some((vec![0xff], 16));
+        assert!(decode_err(&raw.bytes()).contains("not valid UTF-8"));
+    }
+
+    #[test]
+    fn decode_rejects_a_count_the_bytes_cannot_hold() {
+        let mut raw = RawPlacement::valid();
+        raw.declared_extents = 1 << 40;
+        assert!(decode_err(&raw.bytes()).contains("declared count"));
+    }
+
+    #[test]
+    fn decode_rejects_an_invalid_presence_flag() {
+        let mut bytes = RawPlacement::valid().bytes();
+        bytes[0] = 2;
+        assert!(decode_err(&bytes).contains("presence flag"));
+    }
+
+    #[test]
+    fn decode_rejects_every_truncation() {
+        let bytes = encoded(&busy_placement());
+        for len in 0..bytes.len() {
+            assert!(
+                Placement::decode(&mut &bytes[..len]).is_err(),
+                "a section cut to {len} of {} bytes must not decode",
+                bytes.len()
+            );
+        }
     }
 
     /// The prototype's gate: a node that holds a fleet takes a hash-order import of new pods.
