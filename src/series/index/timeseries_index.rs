@@ -22,7 +22,7 @@ use crate::series::index::{EMPTY_INDEX, IndexKey};
 use crate::series::{SeriesRef, TimeSeries};
 use std::ops::{Bound, Deref, DerefMut};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use valkey_module::{AclPermissions, Context, ValkeyError, ValkeyResult, ValkeyString};
 
 /// A read-only guard for accessing Postings data.
@@ -742,6 +742,66 @@ impl TimeSeriesIndex {
             }
             std::thread::yield_now();
         }
+    }
+}
+
+impl TimeSeriesIndex {
+    /// Whether id placement waits for a census too large to run on the create path. Never
+    /// blocks: a contended lock reads as "no", and the next poll asks again.
+    pub fn placement_census_requested(&self) -> bool {
+        self.inner
+            .try_read()
+            .is_ok_and(|postings| postings.census_requested())
+    }
+
+    /// Runs the census id placement asked for, if it still waits for one, in write-lock holds
+    /// of about `hold_budget` each, yielding between them: the walk, then the sweep of dead
+    /// groups' extents. Returns whether a census was installed.
+    ///
+    /// Gives up once `should_stop` says so or the index's contents are swapped or flushed; a
+    /// census of what the index held before would describe another database. A walk given up
+    /// leaves the request in place for a later run; a sweep given up leaves dead extents, which
+    /// the next census drops.
+    pub fn run_requested_census(
+        &self,
+        hold_budget: Duration,
+        should_stop: impl Fn() -> bool,
+    ) -> bool {
+        let generation = self.generation();
+        let forced = crate::config::index_locality_label();
+        let mut run = {
+            let mut postings = write_lock(&self.inner);
+            if !postings.census_requested() {
+                return false;
+            }
+            postings.begin_census(forced.as_deref())
+        };
+        // The lock for one hold, or `None` once the run should give up.
+        let hold = || {
+            std::thread::yield_now();
+            if should_stop() || self.generation() != generation {
+                return None;
+            }
+            let postings = write_lock(&self.inner);
+            (self.generation() == generation).then_some(postings)
+        };
+        let mut sweep = loop {
+            let Some(mut postings) = hold() else {
+                return false;
+            };
+            if postings.census_step(&mut run, Some(Instant::now() + hold_budget)) {
+                match postings.finish_census(run) {
+                    Some(sweep) => break sweep,
+                    None => return false,
+                }
+            }
+        };
+        while let Some(mut postings) = hold() {
+            if postings.sweep_extents(&mut sweep, Some(Instant::now() + hold_budget)) {
+                break;
+            }
+        }
+        true
     }
 }
 

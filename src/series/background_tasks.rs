@@ -5,7 +5,7 @@ use crate::series::index::TIMESERIES_INDEX;
 use crate::series::index::persistence::is_loading_active;
 use crate::series::tasks::{
     measure_index_memory, optimize_indices_for_db, process_series_trim,
-    remove_stale_series_ids_incremental,
+    remove_stale_series_ids_incremental, run_requested_placement_censuses,
 };
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +22,9 @@ const DB_CLEANUP_INTERVAL: Duration = Duration::from_secs(300);
 /// running when the next is due skips it (single flight), so on a very large index they can be
 /// older.
 const INDEX_MEMORY_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the cron looks for a db whose id placement waits for a census: how long creates
+/// may go on placing ids by the last census once the next is due.
+const PLACEMENT_CENSUS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// A periodic task and its monotonic deadline, in milliseconds since [`TASK_EPOCH`]. Starts due.
 ///
@@ -103,7 +106,7 @@ impl SchedulePause {
 static TASK_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 static LOAD_PAUSE: SchedulePause = SchedulePause::new();
 
-static SCHEDULE: [ScheduledTask; 5] = [
+static SCHEDULE: [ScheduledTask; 6] = [
     ScheduledTask::new(process_series_trim, RETENTION_CLEANUP_INTERVAL),
     ScheduledTask::new(
         remove_stale_series_ids_incremental,
@@ -112,6 +115,7 @@ static SCHEDULE: [ScheduledTask; 5] = [
     ScheduledTask::new(optimize_indices_for_db, INDEX_OPTIMIZE_INTERVAL),
     ScheduledTask::new(trim_unused_dbs, DB_CLEANUP_INTERVAL),
     ScheduledTask::new(measure_index_memory, INDEX_MEMORY_INTERVAL),
+    ScheduledTask::new(run_requested_placement_censuses, PLACEMENT_CENSUS_INTERVAL),
 ];
 
 fn monotonic_ms() -> u64 {

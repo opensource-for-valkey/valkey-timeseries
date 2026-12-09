@@ -46,7 +46,7 @@ pub struct IndexMemory {
     pub postings_bytes: usize,
     /// The `SeriesRef -> key` forward map.
     pub id_to_key_bytes: usize,
-    /// `all_postings` and the stale-id tombstone set.
+    /// `all_postings`, the stale and hidden id sets, and id placement's extents.
     pub bookkeeping_bytes: usize,
 }
 
@@ -230,11 +230,13 @@ impl Postings {
                     }
                     WalkCursor::Bookkeeping
                 }
-                // Proportional to the id range / 65536, not to the series count: one step.
+                // Proportional to the id range / 65536, not to the series count, and placement's
+                // size is kept as it changes: one step.
                 WalkCursor::Bookkeeping => {
                     memory.bookkeeping_bytes = bitmap_heap_size(&self.all_postings)
                         + self.stale_ids.heap_size()
-                        + self.hidden_ids.heap_size();
+                        + self.hidden_ids.heap_size()
+                        + self.placement.heap_size();
                     WalkCursor::Done
                 }
                 WalkCursor::Done => return WalkCursor::Done,

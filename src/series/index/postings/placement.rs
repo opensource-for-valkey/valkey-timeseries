@@ -10,9 +10,17 @@
 //! new series takes the next id of its group's extent. A full extent is followed by one twice
 //! its size. Series without the group label share an extent of their own.
 //!
-//! The group label is chosen by a **census** of the label index ([`Census`]), run inline when
-//! the index has doubled since the last one. Until the first census there is no group label and
-//! ids come one at a time, as they did before.
+//! The group label is chosen by a **census** of the label index ([`Census`]), due once the index
+//! has doubled since the last one. Until the first census there is no group label and ids come
+//! one at a time, as they did before.
+//!
+//! A census walks every term, so it is kept off the create path once the index is large: a
+//! create that finds one due runs it inline only while the label index holds at most
+//! [`INLINE_CENSUS_MAX_TERMS`] terms. Past that it only flags the db, and a background task
+//! walks the index in short write-lock holds ([`Postings::census_step`]), while creates go on
+//! placing ids by the last census. A census also drops the extents of groups that no longer
+//! have a series; the walk stamps the live ones as it passes them, and a sweep of the extent
+//! map, in short holds too ([`Postings::sweep_extents`]), drops the rest.
 //!
 //! Placement state is saved with the index ([`Placement::encode`], the last field of the body
 //! in [`super::serialization`]), so a group goes on filling its extent after a restart or a
@@ -30,8 +38,10 @@ use crate::common::encoding::{
 use crate::labels::MetricName;
 use crate::series::SeriesRef;
 use crate::series::index::key_buffer::KeyBuffer;
-use ahash::AHashMap;
+use indexmap::IndexMap;
 use std::ops::Bound;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
 
 /// A label qualifies as group label when its values hold this many series on average...
 const MIN_MEAN_GROUP: u64 = 8;
@@ -45,6 +55,12 @@ pub(in crate::series::index) const MAX_EXTENT: u32 = 1 << 16;
 const SHARED_EXTENT: u32 = 1024;
 /// Mints before a db's first census. Below this a census sees too little to choose from.
 pub(in crate::series::index) const CENSUS_MIN_MINTS: u64 = 1024;
+/// Largest label index a create walks for a due census itself, about 0.3 ms at ~140 ns a term.
+/// Past it the census runs in the background ([`Postings::census_step`]). Small enough that
+/// the first censuses of a filling db, which decide its group label early, still run at once.
+pub(in crate::series::index) const INLINE_CENSUS_MAX_TERMS: usize = 2048;
+/// How many terms a census step, or extents a sweep step, reads between checks of its deadline.
+const CENSUS_DEADLINE_CHECK_EVERY: usize = 32;
 /// Bucket `b` counts terms of up to `2^b` series; larger terms share the last.
 const SIZE_BUCKETS: usize = 17;
 
@@ -149,6 +165,11 @@ impl Census {
         }
     }
 
+    /// The series count the census was taken against.
+    fn total_series(&self) -> u64 {
+        self.total_series
+    }
+
     pub(in crate::series::index) fn finish(mut self) -> Option<LocalityChoice> {
         self.close_label();
         let (label, tally) = self.best?;
@@ -163,14 +184,35 @@ impl Census {
 const MIN_EXTENT_BYTES: usize = 4;
 
 /// A run of ids reserved for one group: `next..end` are still free.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Extent {
     next: SeriesRef,
     end: SeriesRef,
     size: u32,
+    /// The census epoch that last saw the group alive: the walk stamps it, and so does every
+    /// mint. A census keeps only the extents stamped with its own epoch. Not persisted.
+    seen: u32,
 }
 
+/// Bookkeeping aside: `seen` says nothing about which ids an extent holds.
+impl PartialEq for Extent {
+    fn eq(&self, other: &Self) -> bool {
+        (self.next, self.end, self.size) == (other.next, other.end, other.size)
+    }
+}
+
+impl Eq for Extent {}
+
 impl Extent {
+    const fn new(next: SeriesRef, end: SeriesRef, size: u32) -> Self {
+        Extent {
+            next,
+            end,
+            size,
+            seen: 0,
+        }
+    }
+
     /// Start as a delta from `prev` (the extent written before this one), free ids left, size.
     fn encode(&self, buf: &mut Vec<u8>, prev: SeriesRef) {
         write_uvarint(buf, self.next - prev);
@@ -194,11 +236,12 @@ impl Extent {
         let end = next
             .checked_add(free)
             .ok_or_else(|| "placement extent end overflow".to_string())?;
-        Ok(Extent {
-            next,
-            end,
-            size: size as u32,
-        })
+        // Id 0 means "unassigned" and is never issued, so an extent that has reserved ids
+        // starts above it. Only the shared extent before its first mint is all zero.
+        if size > 0 && next == 0 {
+            return Err(format!("placement extent of size {size} starts at id 0"));
+        }
+        Ok(Extent::new(next, end, size as u32))
     }
 
     /// The last id this extent has reserved, if it has reserved any.
@@ -250,17 +293,51 @@ fn read_optional_str(buf: &mut &[u8], what: &str) -> DecodeResult<Option<Box<str
     }
 }
 
+/// Source of census epochs: global, so an epoch never repeats in a process, even across the
+/// placement resets of a flush or a load-end rebuild. `0` means "never stamped".
+static NEXT_CENSUS_EPOCH: AtomicU32 = AtomicU32::new(1);
+
+/// Group value to extent. Positional, so a sweep can resume where it stopped
+/// ([`Postings::sweep_extents`]).
+type ExtentMap = IndexMap<Box<str>, Extent, ahash::RandomState>;
+
+/// Bytes the keys of `extents` hold on the heap.
+fn key_bytes(extents: &ExtentMap) -> usize {
+    extents.keys().map(|group| group.len()).sum()
+}
+
 /// A db's placement state. Lives in [`Postings`], under its lock.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub(in crate::series::index) struct Placement {
     choice: Option<LocalityChoice>,
     /// The label `extents` is keyed by the values of.
     extents_label: Option<Box<str>>,
-    extents: AHashMap<Box<str>, Extent>,
+    extents: ExtentMap,
+    /// [`key_bytes`] of `extents`, kept as they change so memory reports need not walk them.
+    extent_key_bytes: usize,
     shared: Extent,
     mints_since_census: u64,
     series_at_census: u64,
+    /// The epoch of the census begun last: see [`Extent::seen`]. Not persisted.
+    census_epoch: u32,
+    /// A census is due and the index is too large to walk on the create path: the background
+    /// task runs it ([`Postings::census_step`]). Not persisted.
+    census_requested: bool,
 }
+
+/// The state that decides ids; census bookkeeping aside.
+impl PartialEq for Placement {
+    fn eq(&self, other: &Self) -> bool {
+        self.choice == other.choice
+            && self.extents_label == other.extents_label
+            && self.extents == other.extents
+            && self.shared == other.shared
+            && self.mints_since_census == other.mints_since_census
+            && self.series_at_census == other.series_at_census
+    }
+}
+
+impl Eq for Placement {}
 
 impl Placement {
     /// The id for a new series with `labels`. `reserve(n)` returns the first of `n` fresh ids.
@@ -282,20 +359,29 @@ impl Placement {
         if self.extents_label.as_deref() != Some(label) {
             // Extents are keyed by the old label's values, which mean nothing under this one.
             self.extents.clear();
+            self.extent_key_bytes = 0;
             self.extents_label = Some(label.into());
         }
         let Some(group) = labels.get_value(label) else {
             return self.shared.take(SHARED_EXTENT, reserve);
         };
-        if !self.extents.contains_key(group) {
-            self.extents.insert(group.into(), Extent::default());
+        // One lookup for a group that has an extent, the common case.
+        if let Some(extent) = self.extents.get_mut(group) {
+            extent.seen = self.census_epoch;
+            let size = match extent.size {
+                0 => first_extent,
+                size => size.saturating_mul(2).min(MAX_EXTENT),
+            };
+            return extent.take(size, reserve);
         }
-        let extent = self.extents.get_mut(group).expect("just inserted");
-        let size = match extent.size {
-            0 => first_extent,
-            size => size.saturating_mul(2).min(MAX_EXTENT),
+        let mut extent = Extent {
+            seen: self.census_epoch,
+            ..Extent::default()
         };
-        extent.take(size, reserve)
+        let id = extent.take(first_extent, reserve);
+        self.extent_key_bytes += group.len();
+        self.extents.insert(group.into(), extent);
+        id
     }
 
     /// Mints after a census before the next one is due.
@@ -374,7 +460,7 @@ impl Placement {
             return Err("placement extents without the label they are keyed by".to_string());
         }
         // Clamped: the count comes from the payload.
-        let mut extents = AHashMap::with_capacity(count.min(1024));
+        let mut extents = ExtentMap::with_capacity_and_hasher(count.min(1024), Default::default());
         let mut prev = 0;
         for _ in 0..count {
             let group = read_str(buf, "placement group value")?;
@@ -392,14 +478,35 @@ impl Placement {
         let mut placement = Placement {
             choice,
             extents_label,
+            extent_key_bytes: key_bytes(&extents),
             extents,
             shared,
             mints_since_census,
             series_at_census,
+            // Extents start unstamped: the next census stamps the live ones as it walks.
+            ..Placement::default()
         };
         // Past "due" the count means nothing more, and it is incremented at every mint.
         placement.mints_since_census = mints_since_census.min(placement.census_interval());
         Ok(placement)
+    }
+
+    /// Bytes this state holds on the heap, for the index memory report. The extent map's slots
+    /// are estimated from its capacity: an entry (hash, key, extent) plus an index-table slot.
+    pub(in crate::series::index) fn heap_size(&self) -> usize {
+        const SLOT: usize =
+            size_of::<u64>() + size_of::<Box<str>>() + size_of::<Extent>() + size_of::<usize>() + 1;
+        let labels = [
+            self.choice.as_ref().map(|choice| &choice.label),
+            self.extents_label.as_ref(),
+        ];
+        self.extents.capacity() * SLOT
+            + self.extent_key_bytes
+            + labels
+                .into_iter()
+                .flatten()
+                .map(|label| label.len())
+                .sum::<usize>()
     }
 
     /// The highest id an extent has reserved, minted or not.
@@ -469,7 +576,7 @@ impl Postings {
             (None, None) => return RebuiltPlacement::default(),
         };
 
-        let mut extents = AHashMap::new();
+        let mut extents = ExtentMap::default();
         let mut rebuilt = RebuiltPlacement::default();
         let prefix = KeyBuffer::for_prefix(&label);
         for (key, bitmap) in self.label_index.prefix(prefix.as_bytes()) {
@@ -489,11 +596,18 @@ impl Postings {
                 rebuilt.groups_with_room += 1;
                 rebuilt.free_ids += end - next;
             }
-            extents.insert(group.into(), Extent { next, end, size });
+            extents.insert(
+                group.into(),
+                Extent {
+                    seen: self.placement.census_epoch,
+                    ..Extent::new(next, end, size)
+                },
+            );
         }
 
         rebuilt.groups = extents.len();
         rebuilt.label = Some(label.clone());
+        self.placement.extent_key_bytes = key_bytes(&extents);
         self.placement.extents = extents;
         self.placement.extents_label = Some(label);
         rebuilt
@@ -540,7 +654,13 @@ impl Postings {
         if config.enabled {
             self.placement.mints_since_census += 1;
             if self.placement.census_due() {
-                self.take_census(config.forced_label);
+                if self.label_index.len() <= INLINE_CENSUS_MAX_TERMS {
+                    self.take_census(config.forced_label);
+                } else {
+                    // Too large to walk here: the background task takes it, and until it
+                    // finishes ids go by the last census.
+                    self.placement.census_requested = true;
+                }
             }
         }
         loop {
@@ -557,28 +677,146 @@ impl Postings {
     }
 
     /// Chooses the group label from the label index as it stands, and drops the extents of
-    /// groups that no longer have a series.
+    /// groups that no longer have a series. The whole walk and sweep in one go: see
+    /// [`Postings::census_step`] for the one a large index gets.
     fn take_census(&mut self, forced: Option<&str>) {
-        let total_series = self.id_to_key.len() as u64;
-        let mut census = Census::new(total_series, forced);
-        for (key, bitmap) in self.label_index.iter() {
-            if let Some((label, _)) = key.split() {
-                census.observe(label, bitmap.cardinality());
-            }
-        }
-        let placement = &mut self.placement;
-        placement.choice = census.finish();
-        placement.mints_since_census = 0;
-        placement.series_at_census = total_series;
-        if let Some(label) = placement.extents_label.as_deref() {
-            let label_index = &self.label_index;
-            placement.extents.retain(|group, _| {
-                label_index
-                    .get(&IndexKey::for_label_value(label, group))
-                    .is_some_and(|bitmap| !bitmap.is_empty())
-            });
+        let mut run = self.begin_census(forced);
+        let walked = self.census_step(&mut run, None);
+        debug_assert!(walked, "a step without a deadline walks to the end");
+        if let Some(mut sweep) = self.finish_census(run) {
+            let swept = self.sweep_extents(&mut sweep, None);
+            debug_assert!(swept, "a sweep without a deadline sweeps to the end");
         }
     }
+
+    /// Whether a census waits for the background task.
+    pub(in crate::series::index) fn census_requested(&self) -> bool {
+        self.placement.census_requested
+    }
+
+    /// Starts a census against the index as it stands. Walk it with [`Postings::census_step`],
+    /// install it with [`Postings::finish_census`], then sweep with [`Postings::sweep_extents`].
+    pub(in crate::series::index) fn begin_census(&mut self, forced: Option<&str>) -> CensusRun {
+        let epoch = NEXT_CENSUS_EPOCH.fetch_add(1, Ordering::Relaxed);
+        self.placement.census_epoch = epoch;
+        CensusRun {
+            census: Census::new(self.id_to_key.len() as u64, forced),
+            cursor: None,
+            epoch,
+        }
+    }
+
+    /// Feeds `run` the terms from where it stopped until `deadline` (`None`: to the end),
+    /// stamping the extent of each group it finds alive. Returns whether the walk is done.
+    ///
+    /// The index may change between steps; the census counts what each step sees, which is
+    /// close enough for choosing a label. At least one term is read, so a walk always advances.
+    pub(in crate::series::index) fn census_step(
+        &mut self,
+        run: &mut CensusRun,
+        deadline: Option<Instant>,
+    ) -> bool {
+        let range = match run.cursor.take() {
+            Some(key) => (Bound::Included(key), Bound::Unbounded),
+            None => (Bound::Unbounded, Bound::Unbounded),
+        };
+        let placement = &mut self.placement;
+        let stamp_label = placement.extents_label.as_deref();
+        for (read, (key, bitmap)) in self.label_index.range::<IndexKey, _>(range).enumerate() {
+            if read > 0
+                && read % CENSUS_DEADLINE_CHECK_EVERY == 0
+                && deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                run.cursor = Some(key.clone());
+                return false;
+            }
+            let Some((label, value)) = key.split() else {
+                continue;
+            };
+            let cardinality = bitmap.cardinality();
+            run.census.observe(label, cardinality);
+            if cardinality > 0
+                && stamp_label == Some(label)
+                && let Some(extent) = placement.extents.get_mut(value)
+            {
+                extent.seen = run.epoch;
+            }
+        }
+        true
+    }
+
+    /// Installs the choice of label of a census `run` has finished walking, and returns the
+    /// sweep that drops the extents of groups it did not find alive. A run that a later
+    /// census, a rebuild or a flush has overtaken is dropped: `None`.
+    pub(in crate::series::index) fn finish_census(
+        &mut self,
+        run: CensusRun,
+    ) -> Option<ExtentSweep> {
+        let placement = &mut self.placement;
+        if placement.census_epoch != run.epoch {
+            return None;
+        }
+        placement.series_at_census = run.census.total_series();
+        placement.choice = run.census.finish();
+        placement.mints_since_census = 0;
+        placement.census_requested = false;
+        Some(ExtentSweep {
+            position: placement.extents.len(),
+            epoch: run.epoch,
+        })
+    }
+
+    /// Drops, until `deadline` (`None`: to the end), the extents the census of `sweep` neither
+    /// found alive nor saw mint since it began. Returns whether the sweep is done.
+    ///
+    /// The map is swept from the back, so the `swap_remove` that drops an extent moves into
+    /// its slot one already swept, or one added since the sweep began, which is stamped. A
+    /// sweep a later census or a rebuild has overtaken stops: its stamps are no longer the
+    /// current ones. A sweep left unfinished leaves dead extents, which cost memory only.
+    pub(in crate::series::index) fn sweep_extents(
+        &mut self,
+        sweep: &mut ExtentSweep,
+        deadline: Option<Instant>,
+    ) -> bool {
+        let placement = &mut self.placement;
+        if placement.census_epoch != sweep.epoch {
+            return true;
+        }
+        // A change of group label clears the map between steps.
+        sweep.position = sweep.position.min(placement.extents.len());
+        let mut read = 0;
+        while sweep.position > 0 {
+            if read > 0
+                && read % CENSUS_DEADLINE_CHECK_EVERY == 0
+                && deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return false;
+            }
+            read += 1;
+            sweep.position -= 1;
+            if placement.extents[sweep.position].seen != sweep.epoch
+                && let Some((group, _)) = placement.extents.swap_remove_index(sweep.position)
+            {
+                placement.extent_key_bytes -= group.len();
+            }
+        }
+        true
+    }
+}
+
+/// The sweep that ends a census: see [`Postings::sweep_extents`].
+pub(in crate::series::index) struct ExtentSweep {
+    /// Extents at and past this position are swept.
+    position: usize,
+    epoch: u32,
+}
+
+/// A census walked in steps: see [`Postings::census_step`].
+pub(in crate::series::index) struct CensusRun {
+    census: Census,
+    /// The key the next step starts at; `None` before the first.
+    cursor: Option<IndexKey>,
+    epoch: u32,
 }
 
 #[cfg(test)]
@@ -586,6 +824,7 @@ mod tests {
     use super::super::test_support::make_series;
     use super::*;
     use crate::series::index::memory::bitmap_heap_size;
+    use ahash::AHashMap;
 
     const AUTO: PlacementConfig<'static> = PlacementConfig {
         enabled: true,
@@ -1214,14 +1453,21 @@ mod tests {
     fn a_hand_written_valid_section_decodes() {
         let placement = Placement::decode(&mut RawPlacement::valid().bytes().as_slice()).unwrap();
         assert_eq!(placement.choice(), choice("pod", 16).as_ref());
-        assert_eq!(
-            placement.extents.get("a"),
-            Some(&Extent {
-                next: 100,
-                end: 104,
-                size: 16
-            })
-        );
+        assert_eq!(placement.extents.get("a"), Some(&Extent::new(100, 104, 16)));
+        assert_eq!(placement.extent_key_bytes, 1);
+    }
+
+    #[test]
+    fn decode_rejects_an_extent_that_would_issue_id_zero() {
+        // Free ids from 0: the next mint would be the "unassigned" id.
+        let mut raw = RawPlacement::valid();
+        raw.extents[0] = (b"a".to_vec(), 0, 4, 16);
+        assert!(decode_err(&raw.bytes()).contains("starts at id 0"));
+
+        // A used-up extent ending at 0, whose last reserved id would be 0 - 1.
+        let mut raw = RawPlacement::valid();
+        raw.shared = (0, 0, 16);
+        assert!(decode_err(&raw.bytes()).contains("starts at id 0"));
     }
 
     #[test]
@@ -1411,7 +1657,7 @@ mod tests {
         }
 
         let rebuilt = postings.rebuild_placement(Some("pod"));
-        let extent = |next, end, size| Extent { next, end, size };
+        let extent = Extent::new;
         // a: 4 series, so a size of 8 bounds its run before b's id does.
         assert_eq!(extent_of(&postings, "a"), extent(104, 112, 8));
         assert_eq!(extent_of(&postings, "b"), extent(201, 209, 8));
@@ -1538,6 +1784,273 @@ mod tests {
             unplaced.iter().all(|&runs| runs >= RESTARTS),
             "runs per pod without rebuilds: {unplaced:?}"
         );
+    }
+
+    // ---- a census off the create path
+
+    /// A deadline already passed: each step reads the fewest terms a step can.
+    fn passed() -> Option<Instant> {
+        Some(Instant::now())
+    }
+
+    /// Installs a walked `run` and sweeps in the shortest steps there are. Returns the steps
+    /// the sweep took, `0` if the run was overtaken.
+    fn finish_in_steps(postings: &mut Postings, run: CensusRun) -> usize {
+        let Some(mut sweep) = postings.finish_census(run) else {
+            return 0;
+        };
+        let mut steps = 1;
+        while !postings.sweep_extents(&mut sweep, passed()) {
+            steps += 1;
+        }
+        steps
+    }
+
+    fn groups(postings: &Postings) -> Vec<&str> {
+        let mut groups: Vec<&str> = postings
+            .placement
+            .extents
+            .keys()
+            .map(|group| group.as_ref())
+            .collect();
+        groups.sort_unstable();
+        groups
+    }
+
+    fn assert_key_bytes_kept(postings: &Postings) {
+        let placement = &postings.placement;
+        assert_eq!(placement.extent_key_bytes, key_bytes(&placement.extents));
+    }
+
+    /// `pods` pods of one series each under a forced `pod` label, with every even pod then
+    /// deleted. Returns the ids of the odd pods' series.
+    fn half_dead_pods(postings: &mut Postings, pods: usize) -> Vec<SeriesRef> {
+        let mut reserve = counter();
+        let mut alive = Vec::new();
+        for i in 0..pods {
+            let pod = format!("pod-{i:04}");
+            let id = import(postings, &FORCED_POD, &mut reserve, &[("pod", &pod)]);
+            if i % 2 == 0 {
+                assert!(postings.remove_timeseries(&make_series(id, &[("pod", &pod)])));
+            } else {
+                alive.push(id);
+            }
+        }
+        alive
+    }
+
+    const FORCED_POD: PlacementConfig<'static> = PlacementConfig {
+        enabled: true,
+        forced_label: Some("pod"),
+    };
+
+    /// `n` series in pods of `per_pod`, each with a label of its own, so the index holds more
+    /// than `n` terms.
+    fn import_wide(
+        postings: &mut Postings,
+        config: &PlacementConfig,
+        reserve: &mut dyn FnMut(u32) -> SeriesRef,
+        first: usize,
+        n: usize,
+        per_pod: usize,
+    ) {
+        for i in first..first + n {
+            let pod = format!("pod-{}", i / per_pod);
+            let uid = format!("u{i}");
+            import(postings, config, reserve, &[("pod", &pod), ("uid", &uid)]);
+        }
+    }
+
+    #[test]
+    fn a_census_too_large_to_walk_inline_waits_for_the_background() {
+        let mut postings = Postings::default();
+        let mut reserve = counter();
+        // The first census, at 1024 series, walks about 1100 terms: inline.
+        import_wide(&mut postings, &AUTO, &mut reserve, 0, 1024, 16);
+        assert_eq!(postings.placement.choice(), choice("pod", 16).as_ref());
+        assert!(!postings.census_requested());
+
+        // By the next, due at 2048, pods hold 64 and the index has outgrown an inline walk.
+        import_wide(&mut postings, &AUTO, &mut reserve, 1024 * 4, 1024, 64);
+        assert!(postings.label_index.len() > INLINE_CENSUS_MAX_TERMS);
+        assert!(postings.census_requested());
+        assert_eq!(
+            postings.placement.choice(),
+            choice("pod", 16).as_ref(),
+            "ids go by the last census meanwhile"
+        );
+
+        let mut run = postings.begin_census(None);
+        let mut steps = 1;
+        while !postings.census_step(&mut run, passed()) {
+            steps += 1;
+        }
+        finish_in_steps(&mut postings, run);
+        assert!(steps > 1, "walked in {steps} steps");
+        assert!(!postings.census_requested());
+        // 64 pods of 16 and 16 of 64: the median group still holds 16.
+        assert_eq!(postings.placement.choice(), choice("pod", 16).as_ref());
+        assert_eq!(postings.placement.series_at_census, 2048);
+        assert_eq!(postings.placement.mints_since_census, 0);
+    }
+
+    #[test]
+    fn a_census_walked_in_steps_matches_one_walked_at_once() {
+        let mut at_once = Postings::default();
+        let mut reserve = counter();
+        import_fleet(&mut at_once, &AUTO, &mut reserve, 0, 16, scattered(3000));
+        let mut stepped = at_once.clone();
+
+        at_once.take_census(None);
+        let mut run = stepped.begin_census(None);
+        let mut steps = 1;
+        while !stepped.census_step(&mut run, passed()) {
+            steps += 1;
+        }
+        finish_in_steps(&mut stepped, run);
+
+        assert!(steps > 1);
+        assert_eq!(stepped.placement, at_once.placement);
+        assert_eq!(
+            stepped.placement.extent_count(),
+            3000_usize.div_ceil(16),
+            "every pod is alive"
+        );
+    }
+
+    #[test]
+    fn a_stepped_census_keeps_groups_that_mint_during_it_and_drops_dead_ones() {
+        let mut postings = Postings::default();
+        let mut reserve = counter();
+        let forced = PlacementConfig {
+            enabled: true,
+            forced_label: Some("pod"),
+        };
+        let doomed = import(&mut postings, &forced, &mut reserve, &[("pod", "doomed")]);
+        import(&mut postings, &forced, &mut reserve, &[("pod", "kept")]);
+        // Terms that sort after `pod=`, so the walk passes the pods within its first step.
+        for i in 0..200 {
+            let filler = format!("f{i:03}");
+            import(&mut postings, &forced, &mut reserve, &[("zone", &filler)]);
+        }
+        assert!(postings.remove_timeseries(&make_series(doomed, &[("pod", "doomed")])));
+
+        let mut run = postings.begin_census(Some("pod"));
+        assert!(
+            !postings.census_step(&mut run, passed()),
+            "stopped among the filler"
+        );
+        // A group whose term the walk has already passed.
+        import(&mut postings, &forced, &mut reserve, &[("pod", "arrived")]);
+        while !postings.census_step(&mut run, passed()) {}
+        finish_in_steps(&mut postings, run);
+
+        assert_eq!(groups(&postings), ["arrived", "kept"]);
+        assert_key_bytes_kept(&postings);
+    }
+
+    #[test]
+    fn a_sweep_in_steps_drops_every_dead_extent_and_no_live_one() {
+        let mut postings = Postings::default();
+        half_dead_pods(&mut postings, 400);
+        assert_eq!(postings.placement.extent_count(), 400);
+
+        let mut run = postings.begin_census(Some("pod"));
+        while !postings.census_step(&mut run, None) {}
+        let steps = finish_in_steps(&mut postings, run);
+
+        assert!(steps > 1, "swept in {steps} steps");
+        let expected: Vec<String> = (1..400).step_by(2).map(|i| format!("pod-{i:04}")).collect();
+        assert_eq!(groups(&postings), expected);
+        assert_key_bytes_kept(&postings);
+    }
+
+    #[test]
+    fn a_sweep_keeps_extents_that_mint_while_it_runs() {
+        let mut postings = Postings::default();
+        let mut reserve = counter();
+        half_dead_pods(&mut postings, 400);
+        let mut run = postings.begin_census(Some("pod"));
+        while !postings.census_step(&mut run, None) {}
+        let mut sweep = postings.finish_census(run).unwrap();
+        assert!(!postings.sweep_extents(&mut sweep, passed()));
+
+        // A dead group the sweep has yet to reach (the first inserted, so swept last) comes
+        // back, and a new group arrives behind the sweep.
+        import(
+            &mut postings,
+            &FORCED_POD,
+            &mut reserve,
+            &[("pod", "pod-0000")],
+        );
+        import(&mut postings, &FORCED_POD, &mut reserve, &[("pod", "new")]);
+        while !postings.sweep_extents(&mut sweep, passed()) {}
+
+        let groups = groups(&postings);
+        assert!(groups.contains(&"pod-0000") && groups.contains(&"new"));
+        assert!(!groups.contains(&"pod-0002"));
+        assert_eq!(groups.len(), 200 + 2);
+        assert_key_bytes_kept(&postings);
+    }
+
+    #[test]
+    fn a_sweep_overtaken_or_emptied_stops() {
+        let mut postings = Postings::default();
+        let mut reserve = counter();
+        half_dead_pods(&mut postings, 400);
+        let mut run = postings.begin_census(Some("pod"));
+        while !postings.census_step(&mut run, None) {}
+        let mut sweep = postings.finish_census(run).unwrap();
+        assert!(!postings.sweep_extents(&mut sweep, passed()));
+
+        // A later census begins: its stamps are not this sweep's, so it drops nothing more.
+        let left = postings.placement.extent_count();
+        let _later = postings.begin_census(Some("pod"));
+        assert!(postings.sweep_extents(&mut sweep, None));
+        assert_eq!(postings.placement.extent_count(), left);
+
+        // A change of group label empties the map under a sweep that is still running.
+        let mut run = postings.begin_census(Some("pod"));
+        while !postings.census_step(&mut run, None) {}
+        let mut sweep = postings.finish_census(run).unwrap();
+        let zone = PlacementConfig {
+            enabled: true,
+            forced_label: Some("zone"),
+        };
+        import(&mut postings, &zone, &mut reserve, &[("zone", "a")]);
+        assert!(postings.sweep_extents(&mut sweep, passed()));
+        assert_eq!(groups(&postings), ["a"]);
+        assert_key_bytes_kept(&postings);
+    }
+
+    #[test]
+    fn heap_size_counts_the_extents_and_their_keys() {
+        let mut postings = Postings::default();
+        let empty = postings.placement.heap_size();
+        half_dead_pods(&mut postings, 400);
+        let filled = postings.placement.heap_size();
+        assert!(
+            filled
+                >= empty + 400 * (size_of::<Box<str>>() + size_of::<Extent>() + "pod-0000".len()),
+            "{filled} bytes"
+        );
+    }
+
+    #[test]
+    fn a_census_overtaken_by_a_later_one_is_dropped() {
+        let mut postings = Postings::default();
+        let mut reserve = counter();
+        import_fleet(&mut postings, &OFF, &mut reserve, 0, 16, 0..1024);
+        postings.placement.census_requested = true;
+
+        let mut stale_run = postings.begin_census(None);
+        // A rebuild (or an inline census) begins after it and finishes first.
+        postings.rebuild_placement(Some("namespace"));
+        let rebuilt = postings.placement.clone();
+        while !postings.census_step(&mut stale_run, None) {}
+        assert!(postings.finish_census(stale_run).is_none());
+
+        assert_eq!(postings.placement, rebuilt, "the older run changed nothing");
     }
 
     /// The prototype's gate: a node that holds a fleet takes a hash-order import of new pods.

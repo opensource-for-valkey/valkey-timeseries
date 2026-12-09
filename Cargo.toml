@@ -20,6 +20,9 @@ datasketches = { version = "0.7.1", default-features = false, features = ["cpc"]
 enum_dispatch = "0.3.13"
 get-size2 = { version = "0.11.1", features = ["derive"] }
 hashify = { version = "0.3" }
+# Id placement extents (`series::index::postings::placement`): positional access lets a census
+# drop dead groups in short lock holds, which a hash map cannot resume.
+indexmap = "2"
 itertools = "0.15.0"
 # `mmap` for the RDB save counters, which the BGSAVE fork child must share with the server
 # (`common::metrics::rdb`).

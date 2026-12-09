@@ -1014,6 +1014,50 @@ mod tests {
         );
     }
 
+    /// Creates series in pods of 16, each with a label of its own, until a census is due on an
+    /// index too large to walk on the create path.
+    fn fill_until_a_census_is_requested(index: &TimeSeriesIndex) {
+        for i in 0..4096 {
+            let mut ts =
+                create_series_from_metric_name(&format!(r#"m{{pod="p{}",uid="u{i}"}}"#, i / 16));
+            index.index_new_timeseries(&mut ts, format!("wide:{i}").as_bytes());
+            if index.placement_census_requested() {
+                return;
+            }
+        }
+        panic!("no census was requested");
+    }
+
+    #[test]
+    fn test_run_requested_census_takes_the_census_and_clears_the_request() {
+        let index = TimeSeriesIndex::new();
+        assert!(!index.run_requested_census(Duration::from_micros(1), || false));
+        fill_until_a_census_is_requested(&index);
+
+        assert!(index.run_requested_census(Duration::from_micros(1), || false));
+        assert!(!index.placement_census_requested());
+        assert_eq!(
+            index
+                .get_postings()
+                .placement
+                .choice()
+                .map(|choice| choice.label.to_string()),
+            Some("pod".to_string())
+        );
+        assert!(
+            !index.run_requested_census(Duration::from_micros(1), || false),
+            "nothing left to run"
+        );
+    }
+
+    #[test]
+    fn test_run_requested_census_leaves_the_request_when_stopped() {
+        let index = TimeSeriesIndex::new();
+        fill_until_a_census_is_requested(&index);
+        assert!(!index.run_requested_census(Duration::from_micros(1), || true));
+        assert!(index.placement_census_requested(), "a later run takes it");
+    }
+
     #[test]
     fn test_index_series_keep_id_resumes_the_generator_above_the_kept_id() {
         let index = TimeSeriesIndex::new();

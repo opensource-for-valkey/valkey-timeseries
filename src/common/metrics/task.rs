@@ -98,12 +98,15 @@ pub static TOMBSTONE_SWEEP: TaskMetrics = TaskMetrics::new("tombstone_sweep", "t
 pub static OPTIMIZE_INDEX: TaskMetrics = TaskMetrics::new("optimize_index", "ts-optimize-index");
 pub static MEASURE_INDEX_MEMORY: TaskMetrics =
     TaskMetrics::new("measure_index_memory", "ts-index-memory");
+pub static PLACEMENT_CENSUS: TaskMetrics =
+    TaskMetrics::new("placement_census", "ts-placement-census");
 
 static TASKS: &[&TaskMetrics] = &[
     &RETENTION_TRIM,
     &TOMBSTONE_SWEEP,
     &OPTIMIZE_INDEX,
     &MEASURE_INDEX_MEMORY,
+    &PLACEMENT_CENSUS,
 ];
 
 pub static RETENTION_TRIM_SERIES_PROCESSED: AtomicU64 = AtomicU64::new(0);

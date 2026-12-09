@@ -265,6 +265,8 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
             'ts-cluster-map-expiration-ms',
             'ts-outliers-max-samples',
             'ts-index-persist',
+            'ts-index-id-placement',
+            'ts-index-locality-label',
             'debug-mode',
         ]
 
@@ -1069,7 +1071,8 @@ class TestDebugMetrics(ValkeyTimeSeriesTestCaseDebugMode):
                     'exec_fanout_queued', 'exec_fanout_rejected_total', 'exec_fanout_reply_queued',
                     'exec_fanout_reply_rejected_total', 'exec_fanout_reply_running', 'exec_fanout_running',
                     'exec_mrange_queued', 'exec_mrange_rejected_total', 'exec_mrange_running']
-    TASKS = ['retention_trim', 'tombstone_sweep', 'optimize_index', 'measure_index_memory']
+    TASKS = ['retention_trim', 'tombstone_sweep', 'optimize_index', 'measure_index_memory',
+             'placement_census']
     ASM_TASKS = ['optimize']
     TASK_FIELDS = ('started_total', 'completed_total', 'skipped_inflight_total',
                    'spawn_failures_total', 'running', 'duration_seconds',

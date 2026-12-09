@@ -61,7 +61,7 @@ last measurement counts no bytes until it is measured again, and so does one cre
 | `ts_index_terms_bytes` | gauge | bytes | The term dictionary's keys, without the radix tree's node overhead |
 | `ts_index_postings_bytes` | gauge | bytes | The posting bitmaps, estimated from each bitmap's shape |
 | `ts_index_id_to_key_bytes` | gauge | bytes | The series id to key map, without the tree's node overhead |
-| `ts_index_bookkeeping_bytes` | gauge | bytes | The all-series bitmap and the stale and hidden id sets |
+| `ts_index_bookkeeping_bytes` | gauge | bytes | The all-series bitmap, the stale and hidden id sets, and the id-placement extents |
 | `ts_index_roaring_bytes` | gauge | bytes | CRoaring's whole heap, counted by its allocator: exact, process-wide, and including bitmaps queries hold while they run. Not one of the parts |
 | `ts_index_terms` | gauge | terms | `label=value` pairs in the dictionary, summed over databases |
 | `ts_index_series` | gauge | series | Series in the index, summed over databases, including series a slot import has not published yet |

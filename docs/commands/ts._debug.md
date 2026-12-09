@@ -471,6 +471,7 @@ Maintenance work on this node. Select it with `TS._DEBUG METRICS task` or
 | `tombstone_sweep` | Periodic stale-ID (tombstone) cleanup (20 s) |
 | `optimize_index` | Periodic postings optimization (60 s) |
 | `measure_index_memory` | Periodic measurement of every database's label index for `INFO ts_index` (30 s) |
+| `placement_census` | The id placement census of a database whose label index is too large to walk on the create path, once one is due (polled every 1 s) |
 
 Periodic intervals (and the 300 s empty-database cleanup) are elapsed time, independent of `hz` and
 `dynamic-hz`: the server cron frequency only bounds how late a run starts, by at most one cron

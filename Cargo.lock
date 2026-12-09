@@ -2825,6 +2825,7 @@ dependencies = [
  "enum_dispatch",
  "get-size2",
  "hashify",
+ "indexmap",
  "itertools 0.15.0",
  "krcf",
  "libc",
