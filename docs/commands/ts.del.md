@@ -14,9 +14,7 @@ TS.DEL key fromTimestamp toTimestamp
 - `fromTimestamp` — Start of the range, inclusive, in milliseconds since the Unix epoch.
 - `toTimestamp` — End of the range, inclusive, in milliseconds since the Unix epoch.
 
-The timestamp range may use the usual range forms such as `-` and `+`, and deletes the samples
-[`TS.RANGE`](ts.range.md#required-arguments) returns for the same bounds: after `-`, a relative
-`toTimestamp` such as `+30m` counts from timestamp 0, not from the first sample.
+The timestamp range may use the usual range forms such as `-` and `+`.
 Setting `fromTimestamp` equal to `toTimestamp` deletes only the sample at
 that timestamp, if one exists.
 

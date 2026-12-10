@@ -777,22 +777,6 @@ impl TimeSeries {
             })
     }
 
-    /// At most how many samples a read of `[start, end]` decodes before reaching `start`:
-    /// compressed chunks decode from their beginning, so the chunk the range starts in, when
-    /// it starts earlier. An uncompressed chunk seeks instead, so this is an upper bound.
-    pub(crate) fn leading_decode_bound(&self, start: Timestamp, end: Timestamp) -> usize {
-        let start = start.max(self.get_min_timestamp());
-        if start > end || !self.overlaps(start, end) {
-            return 0;
-        }
-        match self.get_chunk_index_bounds(start, end) {
-            Some((first, _)) if self.chunks[first].first_timestamp() < start => {
-                self.chunks[first].len()
-            }
-            _ => 0,
-        }
-    }
-
     /// How many samples [`Self::get_range`] returns for this range, stopping at `stop_at`.
     ///
     /// Only a chunk the range partly covers is decoded, so this reads at most the two chunks at
@@ -999,95 +983,6 @@ impl TimeSeries {
             series_extent: (!self.is_empty())
                 .then(|| (self.first_timestamp, self.last_timestamp())),
             series_total_samples: self.total_samples,
-            floor: self.get_min_timestamp(),
-            whole: false,
-        }
-    }
-
-    /// The chunks holding a visible sample at any of `timestamps`, by index, ascending and
-    /// each once. Reads chunk bounds only.
-    fn chunks_holding(&self, timestamps: &[Timestamp]) -> Vec<usize> {
-        if self.is_empty() {
-            return Vec::new();
-        }
-        let floor = self.get_min_timestamp();
-        let mut indexes: Vec<usize> = timestamps
-            .iter()
-            .filter(|&&ts| ts >= floor)
-            .filter_map(|&ts| {
-                let index = self
-                    .chunks
-                    .partition_point(|chunk| chunk.last_timestamp() < ts);
-                let chunk = self.chunks.get(index)?;
-                (!chunk.is_empty() && chunk.first_timestamp() <= ts).then_some(index)
-            })
-            .collect();
-        indexes.sort_unstable();
-        indexes.dedup();
-        indexes
-    }
-
-    /// How many samples looking up `timestamps` decodes, at most: every sample of each chunk
-    /// holding one of them, since a compressed chunk decodes from its start.
-    pub(crate) fn named_decode_bound(&self, timestamps: &[Timestamp]) -> usize {
-        self.chunks_holding(timestamps)
-            .into_iter()
-            .map(|index| self.chunks[index].len())
-            .sum()
-    }
-
-    /// A copy of the chunks holding a visible sample at any of `timestamps`, in or out of
-    /// `[start, end]`, for looking them up off the main thread
-    /// ([`RangeSnapshot::named_samples`]).
-    pub(crate) fn snapshot_named_chunks(
-        &self,
-        start: Timestamp,
-        end: Timestamp,
-        timestamps: &[Timestamp],
-    ) -> RangeSnapshot {
-        let floor = self.get_min_timestamp();
-        RangeSnapshot {
-            start: start.max(floor),
-            end,
-            chunks: self
-                .chunks_holding(timestamps)
-                .into_iter()
-                .map(|index| self.chunks[index].clone())
-                .collect(),
-            series_extent: (!self.is_empty())
-                .then(|| (self.first_timestamp, self.last_timestamp())),
-            series_total_samples: self.total_samples,
-            floor,
-            whole: false,
-        }
-    }
-
-    /// [`Self::snapshot_range`] that also copies every visible chunk outside the window, for
-    /// a reader that looks past it ([`RangeSnapshot::whole_series_samples`]). Reads of the
-    /// window seek to it, so the extra chunks cost them nothing.
-    pub(crate) fn snapshot_range_with_history(
-        &self,
-        start: Timestamp,
-        end: Timestamp,
-    ) -> RangeSnapshot {
-        let floor = self.get_min_timestamp();
-        let chunks = if self.is_empty() {
-            Vec::new()
-        } else {
-            match self.get_chunk_index_bounds(floor, self.last_timestamp()) {
-                Some((first, last)) => self.chunks[first..=last].to_vec(),
-                None => Vec::new(),
-            }
-        };
-        RangeSnapshot {
-            start: start.max(floor),
-            end,
-            chunks,
-            series_extent: (!self.is_empty())
-                .then(|| (self.first_timestamp, self.last_timestamp())),
-            series_total_samples: self.total_samples,
-            floor,
-            whole: true,
         }
     }
 
@@ -1738,30 +1633,9 @@ pub struct RangeSnapshot {
     series_extent: Option<(Timestamp, Timestamp)>,
     /// Samples the series stored when it was copied.
     series_total_samples: usize,
-    /// The series' retention floor when it was copied: nothing older is visible.
-    floor: Timestamp,
-    /// Whether every visible chunk was copied, not just the window's.
-    whole: bool,
 }
 
 impl RangeSnapshot {
-    /// The copied samples at any of `timestamps` that were visible, in or out of the window,
-    /// ascending: what looking them up in the series finds, when the copy holds every chunk
-    /// they fall in ([`TimeSeries::snapshot_named_chunks`]).
-    pub(crate) fn named_samples(&self, timestamps: &[Timestamp]) -> Vec<Sample> {
-        let mut timestamps = timestamps.to_vec();
-        timestamps.sort_unstable();
-        timestamps.dedup();
-        let mut samples = Vec::new();
-        for chunk in &self.chunks {
-            samples.extend(chunk.iter().filter(|sample| {
-                sample.timestamp >= self.floor
-                    && timestamps.binary_search(&sample.timestamp).is_ok()
-            }));
-        }
-        samples
-    }
-
     /// Samples in the copied chunks — an upper bound on the range's samples,
     /// since the edge chunks may reach past it.
     pub fn estimated_samples(&self) -> usize {
@@ -1773,16 +1647,6 @@ impl RangeSnapshot {
     /// aggregation pipeline built over it compiles to the same loop.
     pub fn sample_iter(&self, is_reverse: bool) -> SeriesSampleIterator<'_> {
         SeriesSampleIterator::over_chunks(&self.chunks, self.start, self.end, is_reverse)
-    }
-
-    /// The samples in `[start, end]`, ascending, decoded in one go as
-    /// [`TimeSeries::get_range`] decodes them, and failing as it does on a chunk that cannot
-    /// be read.
-    pub(crate) fn read_range(&self) -> TsdbResult<Vec<Sample>> {
-        if self.start > self.end {
-            return Ok(Vec::new());
-        }
-        get_range_parallel(&self.chunks, self.start, self.end)
     }
 
     /// [`Self::sample_iter`], ascending, reading nothing older than `floor`.
@@ -1799,25 +1663,6 @@ impl RangeSnapshot {
             floor.saturating_sub(1).min(self.end),
             true,
         )
-    }
-
-    /// The visible samples in `[from, to]`, in or out of the window, descending when
-    /// `is_reverse`. `None` unless every visible chunk was copied
-    /// ([`TimeSeries::snapshot_range_with_history`]).
-    pub(crate) fn whole_series_samples(
-        &self,
-        from: Timestamp,
-        to: Timestamp,
-        is_reverse: bool,
-    ) -> Option<SeriesSampleIterator<'_>> {
-        self.whole.then(|| {
-            SeriesSampleIterator::over_chunks(&self.chunks, from.max(self.floor), to, is_reverse)
-        })
-    }
-
-    /// Whether every visible chunk was copied, not just the window's.
-    pub(crate) fn holds_whole_series(&self) -> bool {
-        self.whole
     }
 
     /// The window's lower bound, clamped to the retention floor.

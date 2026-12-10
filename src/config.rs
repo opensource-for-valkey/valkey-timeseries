@@ -470,9 +470,8 @@ pub fn is_index_persist_enabled() -> bool {
     INDEX_PERSIST.load(Ordering::Relaxed)
 }
 
-/// The most samples one `TS.OUTLIERS` request may analyze (`ts-outliers-max-samples`): the
-/// series after its range options, buckets rather than raw samples when it aggregates. Read
-/// once, when the request arrives, so a request already admitted is unaffected by lowering it.
+/// The most samples one `TS.OUTLIERS` request may read (`ts-outliers-max-samples`). Checked
+/// once, before the range is read, so a request already admitted is unaffected by lowering it.
 pub static OUTLIERS_MAX_SAMPLES: AtomicI64 = AtomicI64::new(OUTLIERS_MAX_SAMPLES_DEFAULT);
 
 pub fn outliers_max_samples() -> usize {
@@ -1043,7 +1042,7 @@ pub static CONFIGS: &[ConfigDesc] = &[
         min: Some(ConfigValue::Integer(OUTLIERS_MAX_SAMPLES_MIN)),
         max: Some(ConfigValue::Integer(OUTLIERS_MAX_SAMPLES_MAX)),
         flags: ConfigurationFlags::DEFAULT,
-        description: "Most samples one TS.OUTLIERS request may analyze, after its range options",
+        description: "Most samples one TS.OUTLIERS request may read, estimated before decoding",
         storage: ConfigStorage::I64 {
             cell: || &OUTLIERS_MAX_SAMPLES,
             validate: None,
