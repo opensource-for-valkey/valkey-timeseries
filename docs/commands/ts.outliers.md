@@ -591,7 +591,7 @@ Detect pattern-based anomalies using a sliding window:
 * **Sample limit:**
     * The config `ts-outliers-max-samples` (default 1,000,000, minimum 1,000, changeable at runtime with
       `CONFIG SET ts.ts-outliers-max-samples <n>`) limits the samples one request may read. A larger request is
-      refused before the range is read, with
+      refused before detection reads the range, though counting it may decode the chunks at its ends (see below), with
       `TSDB: outlier detection: range holds more than the limit of M samples`. The limit also applies inside `MULTI`,
       a Lua script or a module call.
     * The limit is exact, so a narrow range inside a large chunk counts only the samples it covers. When the lengths
