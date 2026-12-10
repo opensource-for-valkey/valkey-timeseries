@@ -180,6 +180,18 @@ class TestOutliersMethods(ValkeyTimeSeriesTestCaseBase):
         [in_multi_err] = tx.execute(raise_on_error=False)
         assert str(in_multi_err) == str(on_lane_err.value)
 
+    @pytest.mark.parametrize('start, end', [('+', '+'), (0, '-'), ('+', '+30m')])
+    def test_a_window_ts_range_finds_empty_has_no_endpoint_sample(self, start, end):
+        """`+` as a start and `-` as an end are TS.RANGE's bounds, the largest timestamp and 0,
+        not the series' last and first samples: these windows hold nothing."""
+        key = 'test:outliers:symbolic-bounds'
+        self.client.execute_command('TS.ADD', key, 100, 1.0)
+        self.client.execute_command('TS.ADD', key, 200, 2.0)
+
+        assert self.client.execute_command('TS.RANGE', key, start, end) == []
+        with pytest.raises(ResponseError, match='(?i)insufficient data'):
+            self.client.execute_command('TS.OUTLIERS', key, start, end, 'METHOD', 'zscore')
+
     def test_sample_cap_refuses_before_decoding(self):
         """A range over the cap is refused."""
         key = 'test:outliers:cap'

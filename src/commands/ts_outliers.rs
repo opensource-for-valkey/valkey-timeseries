@@ -149,9 +149,10 @@ fn process_request(
     // part on the main thread: the RCF budget, the sample cap and, for the lane, its queue place.
     let read = {
         let series = get_timeseries(ctx, &key, Some(AclPermissions::ACCESS))?;
-        // TS.RANGE's window: a relative end after `-` counts from 0, so `- +30ms` is [0, 30],
-        // not 30 ms past the series' first sample. Resolved once, for routing and the read.
-        let (start, end) = date_range.get_series_range(&series, None, false);
+        // TS.RANGE's window, resolved once for routing and the read: `-` is 0 and `+` the
+        // largest timestamp, so `- +30ms` is [0, 30] and `+ +` is empty, never the series'
+        // first or last sample. The readers clamp the start to the retention floor themselves.
+        let (start, end) = date_range.get_timestamps(None);
         validate_rcf_budget(&options)?;
 
         let limit = outliers_max_samples();
