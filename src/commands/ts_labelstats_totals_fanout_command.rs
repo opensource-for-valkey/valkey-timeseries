@@ -107,6 +107,8 @@ fn decode_pair_sketch(bytes: &[u8]) -> Result<CpcSketch, String> {
     CpcSketch::deserialize(bytes).map_err(|e| e.to_string())
 }
 
+crate::fanout::fanout_operation!(LABEL_TOTALS_FANOUT, LabelTotalsFanoutCommand);
+
 impl FanoutClientCommand for LabelTotalsFanoutCommand {
     type Request = LabelTotalsRequest;
     type Response = LabelTotalsResponse;

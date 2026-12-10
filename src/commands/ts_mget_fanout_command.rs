@@ -25,6 +25,8 @@ impl MGetFanoutCommand {
     }
 }
 
+crate::fanout::fanout_operation!(MGET_FANOUT, MGetFanoutCommand);
+
 impl FanoutClientCommand for MGetFanoutCommand {
     type Request = MultiGetRequest;
     type Response = MultiGetResponse;

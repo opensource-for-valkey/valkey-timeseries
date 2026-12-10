@@ -172,6 +172,8 @@ impl StringPoolStatsFanoutCommand {
     }
 }
 
+crate::fanout::fanout_operation!(STRING_POOL_STATS_FANOUT, StringPoolStatsFanoutCommand);
+
 impl FanoutClientCommand for StringPoolStatsFanoutCommand {
     type Request = StringPoolStatsRequest;
     type Response = StringPoolStatsResponse;

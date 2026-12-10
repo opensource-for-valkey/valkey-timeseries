@@ -40,7 +40,10 @@ pub(crate) use cluster_map::NUM_SLOTS;
 pub use cluster_map::{ClusterMap, ClusterNodesSource, FanoutTarget, NodeInfo};
 #[cfg(test)]
 pub(crate) use cluster_map::{NodeRole, SocketAddress};
-pub use registry::register_fanout_operation;
+pub(crate) use registry::{
+    FANOUT_OPERATIONS, RegisteredOperation, fanout_operation, registered_operation,
+    validate_fanout_operations,
+};
 
 pub(crate) fn init_fanout(ctx: &Context) {
     if !is_clustered(ctx) {

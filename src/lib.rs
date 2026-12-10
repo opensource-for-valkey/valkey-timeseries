@@ -5,11 +5,10 @@ extern crate get_size2;
 extern crate serial_test;
 extern crate valkey_module_macros;
 
-use crate::commands::register_fanout_operations;
 use crate::common::module_options::{HANDLE_IO_ERRORS, declare_module_options};
 use crate::common::threads::init_thread_pool;
 use crate::config::register_config;
-use crate::fanout::{init_fanout, is_clustered};
+use crate::fanout::{init_fanout, is_clustered, validate_fanout_operations};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::ThreadId;
 use valkey_module::{Context, Status, ValkeyString, Version, valkey_module};
@@ -182,7 +181,7 @@ fn initialize(ctx: &Context, args: &[ValkeyString]) -> Status {
 
     if is_clustered(ctx) {
         init_fanout(ctx);
-        if let Err(e) = register_fanout_operations() {
+        if let Err(e) = validate_fanout_operations() {
             let msg = format!("Failed to register fanout operations: {e}");
             ctx.log_warning(&msg);
             return Status::Err;

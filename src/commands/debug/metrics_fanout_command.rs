@@ -261,6 +261,8 @@ impl MetricsFanoutCommand {
     }
 }
 
+crate::fanout::fanout_operation!(METRICS_FANOUT, MetricsFanoutCommand);
+
 impl FanoutClientCommand for MetricsFanoutCommand {
     type Request = DebugMetricsRequest;
     type Response = DebugMetricsResponse;

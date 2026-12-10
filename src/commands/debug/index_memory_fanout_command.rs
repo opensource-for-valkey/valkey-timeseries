@@ -100,6 +100,8 @@ impl IndexMemoryFanoutCommand {
     }
 }
 
+crate::fanout::fanout_operation!(INDEX_MEMORY_FANOUT, IndexMemoryFanoutCommand);
+
 impl FanoutClientCommand for IndexMemoryFanoutCommand {
     type Request = IndexMemoryRequest;
     type Response = IndexMemoryResponse;

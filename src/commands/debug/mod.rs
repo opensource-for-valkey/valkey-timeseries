@@ -2,8 +2,8 @@
 //!
 //! [`ts_debug`] holds the entry point and dispatcher; each larger subcommand has its own module.
 //! `METRICS`, `STRINGPOOLSTATS` and `INDEXMEMORY` report this node unless given `CLUSTER`, which
-//! fans them out across the cluster; their fanout commands live here too and are registered with
-//! the rest in `commands::register_fanout_operations`.
+//! fans them out across the cluster; their fanout commands live here too, each declared with
+//! `fanout_operation!` like the rest.
 
 mod configs;
 mod index_memory;
@@ -19,9 +19,6 @@ use crate::config::is_debug_mode_enabled;
 use crate::error_consts;
 use valkey_module::{ValkeyError, ValkeyResult};
 
-pub(super) use index_memory_fanout_command::IndexMemoryFanoutCommand;
-pub(super) use metrics_fanout_command::MetricsFanoutCommand;
-pub(super) use string_pool_stats_fanout_command::StringPoolStatsFanoutCommand;
 pub use ts_debug::ts_debug_cmd;
 
 /// Gates debug commands and fanout responders on this node's debug-mode setting.
