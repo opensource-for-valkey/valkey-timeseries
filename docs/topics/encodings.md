@@ -956,13 +956,21 @@ Three things follow:
   much: ALP on `drift_q2` pays 1.6–1.9 µs per sample at every budget up to 16 KiB. Across all 36
   scenarios at 4 KiB, ALP's median is 557 ns on quantized, counter and discrete
   data against 265 ns on raw floats.
-- **A whole-chunk encode does not pay any of this.** Encoding a chunk at once costs
-  ALP ~8 ns/sample and PCO ~56 - but that is what a restore or a chunk rewrite pays,
-  not what a batched write pays. `TS.ADDBULK` and `TS.MADD` appending samples newer
-  than the series holds fill the tail chunk one sample at a time, through the same
-  buffer and the same flush thresholds as `TS.ADD`, so they pay the append cost
-  above. Only a batch landing inside existing data goes through a separate merge
-  path, which decodes the block once for the batch; these runs exercise neither.
+- **Batched appends do not pay this per sample.** Encoding a whole chunk at once
+  costs ALP ~8 ns/sample and PCO ~56, and that is the rate a batch gets: `TS.ADDBULK`
+  and `TS.MADD` appending more samples than the append buffer holds (64 for PCO; 43
+  for ALP at 4 KiB, 512 at 64 KiB) fold the run into the tail chunk in a few
+  whole-block encodes instead of one rebuild per buffer-full. Filling a chunk that
+  way is 5–60× faster than single adds on the float shapes here and hundreds of
+  times faster on constant and counter data (`cargo bench --bench chunk_fill --
+  block_chunk_fill`). A batch still re-encodes the tail chunk about once, so its
+  cost follows what that chunk holds: 1,000-sample `TS.ADDBULK` commands on a
+  one-decimal gauge at a one-second cadence ran at p99 1.3 ms (PCO, 4 KiB), 6.4 ms
+  (PCO, 64 KiB), 1.1 ms (ALP, 4 KiB) and 3.4 ms (ALP, 64 KiB) as the client saw
+  them, 4–15× below the same commands going through the per-sample path. A batch
+  the buffer can hold waits in it and pays the `TS.ADD` cost above. A batch landing
+  inside existing data goes through a separate merge path, which these runs do not
+  exercise.
 
 What `TS.ADD` pays per sample for its tail chunk is therefore Gorilla ~15 ns,
 Chimp ~23, ALP ~520 and PCO ~1,400 at the default 4 KiB (all-scenario medians).

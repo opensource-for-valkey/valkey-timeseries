@@ -15,7 +15,7 @@ use super::BlockChunk;
 use crate::common::logging::log_warning;
 use crate::common::rdb::RdbSerializable;
 use crate::common::{SAMPLE_SIZE, Sample, Timestamp};
-use crate::error::TsdbResult;
+use crate::error::{TsdbError, TsdbResult};
 use crate::iterators::SampleIter;
 use crate::series::chunks::block::types::{DoubleCodec, TimestampCodec};
 use crate::series::chunks::chunk::{Chunk, ChunkOps, MIN_SAMPLES_FOR_BPS_ESTIMATE};
@@ -94,6 +94,10 @@ where
 
     fn is_full(&self) -> bool {
         self.data_size() >= self.max_size
+    }
+
+    fn append_until_full(&mut self, samples: &[Sample]) -> (usize, Option<TsdbError>) {
+        self.fill(samples)
     }
 
     fn bytes_per_sample(&self) -> usize {
