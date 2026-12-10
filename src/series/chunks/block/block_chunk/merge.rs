@@ -80,9 +80,17 @@ where
             )?
         };
 
-        self.buffer = pending;
+        // The batch is staged in `pending`, so the buffer it replaces is still whole. It
+        // goes back if the flush the batch triggers fails: a merge that returns an error
+        // must not leave any of the batch readable (see `insert_buffered`).
+        let previous = std::mem::replace(&mut self.buffer, pending);
         self.shadowed_count += shadowed;
-        self.flush_if_needed()
+        if let Err(error) = self.flush_if_due() {
+            self.buffer = previous;
+            self.shadowed_count -= shadowed;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Applies a batch that has to resolve against the block's values, folding it back in.
@@ -191,9 +199,9 @@ where
             // block sample hidden underneath it - is what the policy resolves against,
             // and it already counts as shadowing whatever is under it. A tombstone
             // reads as absent, and `insert_sample` revives the slot outright.
-            Ok(_) => insert_sample(pending, sample, policy).map(|()| false),
+            Ok(_) => insert_sample(pending, sample, policy).map(|_| false),
             Err(_) => {
-                insert_sample(pending, sample, DuplicatePolicy::KeepLast).map(|()| covers_block)
+                insert_sample(pending, sample, DuplicatePolicy::KeepLast).map(|_| covers_block)
             }
         };
 
@@ -355,15 +363,19 @@ mod tests {
         }
         chunk.flush().unwrap();
 
-        // Encoding walked the column; the question is what the merge costs from here.
+        // Encoding walked the column; the question is what the merge costs from here. The
+        // batch stays inside the buffer's share of the byte budget, so no flush is due:
+        // one that was would decode the column to fold the batch in, which is the flush's
+        // cost and not the merge's.
         decoded.store(0, Ordering::Relaxed);
         let batch = (0..PAGED_SERIES as i64)
-            .step_by(4)
+            .step_by(8)
             .map(|index| Sample::new(index * 10, -(index as f64)))
             .collect::<Vec<_>>();
         let results = chunk
             .merge_samples_inner(&batch, Some(DuplicatePolicy::KeepLast))
             .unwrap();
+        assert_eq!(chunk.buffered_len(), batch.len());
 
         assert!(results.iter().all(SampleAddResult::is_ok));
         assert_eq!(
@@ -373,7 +385,7 @@ mod tests {
         );
         assert_eq!(chunk.len(), PAGED_SERIES);
         assert_eq!(chunk.iter().unwrap().count(), PAGED_SERIES);
-        assert_eq!(chunk.samples().unwrap()[4], Sample::new(40, -4.0));
+        assert_eq!(chunk.samples().unwrap()[8], Sample::new(80, -8.0));
     }
 
     #[test]

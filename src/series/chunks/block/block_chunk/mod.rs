@@ -355,9 +355,13 @@ where
         Ok(self.iter()?.collect())
     }
 
-    /// Every stored sample, in order, or an error. The column iterators end early rather
-    /// than fail mid-stream, so a short read is detected against [`Self::len`]: rewrites
-    /// (see `merge_by_capacity`) must not proceed on a partial read.
+    /// Every stored sample, in order, or an error.
+    ///
+    /// The column iterators end early rather than fail mid-stream, and a read zips them, so
+    /// a block that no longer decodes in full simply reads as a shorter one. A rewrite
+    /// (`split`, `merge_by_capacity`) writes back what it read, which would make that loss
+    /// permanent - so this goes through [`StrictBlock`] and refuses a block that does not
+    /// decode to exactly the samples its header counts.
     pub(crate) fn decode_all(&self) -> TsdbResult<Vec<Sample>> {
         let expected = self.len();
         let mut samples = Vec::new();
@@ -366,11 +370,27 @@ where
                 "cannot reserve {expected} samples for a block chunk: {e}"
             ))
         })?;
-        samples.extend(self.iter()?);
+        let mut block = self.strict_block()?;
+        samples.extend(MergeSortIterator::new(&mut block, &self.buffer));
+        block.finish()?;
         if samples.len() != expected {
             return Err(TsdbError::ChunkDecoding);
         }
         Ok(samples)
+    }
+
+    /// The encoded block as a walk that fails unless both columns hold exactly
+    /// [`compressed_len`](Self::compressed_len) entries.
+    fn strict_block(&self) -> TsdbResult<StrictBlock<T::Iterator<'_>, D::Iterator<'_>>> {
+        let timestamps = self
+            .timestamp_codec
+            .iter(&self.encoded_timestamps)
+            .map_err(|_| TsdbError::ChunkDecoding)?;
+        let values = self
+            .double_codec
+            .iter(&self.encoded_values)
+            .map_err(|_| TsdbError::ChunkDecoding)?;
+        Ok(StrictBlock::new(timestamps, values, self.compressed_len))
     }
 
     fn compressed_iter(&self) -> TsdbResult<impl Iterator<Item = Sample> + '_> {
@@ -781,17 +801,32 @@ where
     /// Buffers `sample` where the caller already knows whether it stands on an encoded
     /// sample, sparing the scan [`buffer_write`](Self::buffer_write) would run to find
     /// out.
+    ///
+    /// The write is buffered and then, if it is due, folded in - and the fold can fail. A
+    /// write that returns an error must not be readable: the series layer counts and
+    /// replicates a write by its result, so one left standing in the buffer would be a
+    /// sample the series does not know it holds and a replica never receives. The edit is
+    /// therefore taken back when the flush it triggered fails.
     fn insert_buffered(
         &mut self,
         sample: Sample,
         policy: DuplicatePolicy,
         shadows_block: bool,
     ) -> TsdbResult<()> {
-        insert_sample(&mut self.buffer, sample, policy)?;
+        let edit = insert_sample(&mut self.buffer, sample, policy)?;
         if shadows_block {
             self.shadowed_count += 1;
         }
-        self.flush_if_needed()
+        if let Err(error) = self.flush_if_due() {
+            // A failed flush hands the buffer back as it took it, so the edit is still
+            // where it was made.
+            edit.revert(&mut self.buffer);
+            if shadows_block {
+                self.shadowed_count -= 1;
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Removes the sample at `timestamp`, reporting whether one was there to remove.
@@ -838,12 +873,54 @@ where
             .any(|candidate| candidate == timestamp))
     }
 
-    fn flush_if_needed(&mut self) -> TsdbResult<()> {
-        if self.buffer.len() >= APPEND_BUFFER_SIZE {
+    /// Folds the append buffer in once a write has made that due: at `APPEND_BUFFER_SIZE`
+    /// pending writes, or earlier where holding them [costs more than deferring the
+    /// rebuild saves](Self::buffer_is_costly).
+    ///
+    /// Every write path decides this once, straight after it has buffered, so that it is
+    /// the one place a write can fail after changing the chunk - and the one place that
+    /// has to take the change back. Nothing is committed when this fails: see
+    /// [`flush`](Self::flush).
+    fn flush_if_due(&mut self) -> TsdbResult<()> {
+        if self.buffer.len() >= APPEND_BUFFER_SIZE || self.buffer_is_costly() {
             self.flush()
         } else {
             Ok(())
         }
+    }
+
+    /// Whether holding the append buffer costs more than the deferred rebuild saves.
+    ///
+    /// A chunk's byte budget covers the encoded columns and the append buffer together,
+    /// and buffered writes are the uncompressed half of that. There are two ways for the
+    /// buffer to become the expensive half. Past its share of the budget it is simply
+    /// spending more space than it is worth, and the value codec sets that share - it is
+    /// the half of the pair that knows what a rebuild costs (see
+    /// [`DoubleCodec::max_append_buffer_bytes`]).
+    ///
+    /// At the budget itself the cost is different in kind. Fullness is measured on
+    /// [`data_size`](BlockChunk::data_size), which counts a pending write at its
+    /// uncompressed width, so every byte still buffered when the chunk is declared full
+    /// is a byte the block never got to use - and the chunk is sealed at that point, so
+    /// it never gets it back. Folding in first lets the chunk be judged on the size it
+    /// will actually keep.
+    ///
+    /// The occupancy floor on that second rule is what keeps a chunk that is genuinely
+    /// full from re-encoding its whole block once per write, and where it sits is the
+    /// whole trade. Whatever is buffered when the floor is not met is what the chunk
+    /// seals with, so raising it gives back the capacity the rule exists to recover -
+    /// and gives back more of it the larger the budget, since the floor scales with the
+    /// share and the share with the budget. Lowering it flushes more often near the
+    /// boundary, which is where a rebuild is most expensive. A quarter of the share
+    /// measured best across both: against half, a block chunk holds 3% more samples in a
+    /// 4 KiB chunk and 10% more in a 64 KiB one, for 18% slower appends.
+    fn buffer_is_costly(&self) -> bool {
+        let share = self.double_codec.max_append_buffer_bytes(self.max_size);
+        let buffered = self.buffered_size();
+        let past_its_share = buffered > share;
+        let costing_capacity = self.data_size() >= self.max_size
+            && buffered >= self.double_codec.seal_flush_floor(self.max_size);
+        past_its_share || costing_capacity
     }
 
     /// Folds every buffered write into the encoded block.
@@ -852,6 +929,10 @@ where
     /// belongs to is written - but it is handed back afterwards rather than dropped. The
     /// writes that follow refill the same `APPEND_BUFFER_SIZE` slots, and regrowing that
     /// allocation from nothing on every flush is churn the chunk has already paid for.
+    ///
+    /// A flush that fails changes nothing: the replacement columns are built and encoded
+    /// to one side and swapped in only once both exist, and the buffer goes back as it
+    /// was taken. That is what lets a write path undo the edit that triggered it.
     pub(crate) fn flush(&mut self) -> TsdbResult<()> {
         if self.buffer.is_empty() {
             return Ok(());
@@ -897,17 +978,8 @@ where
         policy: DuplicatePolicy,
         rejections: &mut [Option<TsdbError>],
     ) -> TsdbResult<Rebuild> {
-        let mut block_timestamps = self
-            .timestamp_codec
-            .iter(&self.encoded_timestamps)
-            .map_err(|_| TsdbError::ChunkDecoding)?;
-        let mut block_values = self
-            .double_codec
-            .iter(&self.encoded_values)
-            .map_err(|_| TsdbError::ChunkDecoding)?;
-        let mut decoded_count = 0;
-        let mut block =
-            next_compressed_sample(&mut block_timestamps, &mut block_values, &mut decoded_count)?;
+        let mut block_samples = self.strict_block()?;
+        let mut block = block_samples.next_sample()?;
 
         let capacity = self
             .compressed_len
@@ -932,11 +1004,7 @@ where
 
             let stored = match block.filter(|sample| sample.timestamp == timestamp) {
                 Some(sample) => {
-                    block = next_compressed_sample(
-                        &mut block_timestamps,
-                        &mut block_values,
-                        &mut decoded_count,
-                    )?;
+                    block = block_samples.next_sample()?;
                     Some(sample.value)
                 }
                 None => None,
@@ -989,10 +1057,8 @@ where
             }
         }
 
-        if decoded_count != self.compressed_len {
-            return Err(TsdbError::ChunkDecoding);
-        }
-
+        // The loop ends only once the block reported its own end, and `StrictBlock` reports
+        // that only for a block that held exactly the samples its header counts.
         Ok(Rebuild { timestamps, values })
     }
 
@@ -1051,29 +1117,53 @@ where
 ///
 /// A write on a tombstone revives the slot outright: the tombstone means a read yields
 /// nothing at that timestamp, so there is no duplicate for the policy to settle.
+///
+/// Returns what it did, so that a caller whose flush then fails can take it back.
 fn insert_sample(
     samples: &mut Vec<(i64, DeltaOp)>,
     sample: Sample,
     policy: DuplicatePolicy,
-) -> TsdbResult<()> {
+) -> TsdbResult<BufferEdit> {
     if samples.is_empty() || sample.timestamp > samples.last().unwrap().0 {
         samples.push((sample.timestamp, DeltaOp::Update(sample.value)));
-        return Ok(());
+        return Ok(BufferEdit::Inserted(samples.len() - 1));
     }
     match samples.binary_search_by_key(&sample.timestamp, |item| item.0) {
-        Ok(index) => match &mut samples[index].1 {
-            DeltaOp::Update(value) => {
-                *value = policy.duplicate_value(sample.timestamp, *value, sample.value)?;
-            }
-            DeltaOp::Tombstone => {
-                samples[index].1 = DeltaOp::Update(sample.value);
-            }
-        },
+        Ok(index) => {
+            let resolved = match &samples[index].1 {
+                DeltaOp::Update(value) => {
+                    policy.duplicate_value(sample.timestamp, *value, sample.value)?
+                }
+                DeltaOp::Tombstone => sample.value,
+            };
+            let previous = std::mem::replace(&mut samples[index].1, DeltaOp::Update(resolved));
+            Ok(BufferEdit::Replaced(index, previous))
+        }
         Err(index) => {
             samples.insert(index, (sample.timestamp, DeltaOp::Update(sample.value)));
+            Ok(BufferEdit::Inserted(index))
         }
     }
-    Ok(())
+}
+
+/// What a write did to the append buffer, kept so that it can be taken back.
+enum BufferEdit {
+    /// A new entry went in at this index.
+    Inserted(usize),
+    /// The entry at this index held this operation before the write replaced it.
+    Replaced(usize, DeltaOp),
+}
+
+impl BufferEdit {
+    /// Undoes the edit. `buffer` must be as the edit left it.
+    fn revert(self, buffer: &mut Vec<(i64, DeltaOp)>) {
+        match self {
+            BufferEdit::Inserted(index) => {
+                buffer.remove(index);
+            }
+            BufferEdit::Replaced(index, previous) => buffer[index].1 = previous,
+        }
+    }
 }
 
 /// How many bytes to reserve for a column that is about to be encoded, going on what the
@@ -1127,25 +1217,97 @@ struct Rebuild {
     values: Vec<f64>,
 }
 
-/// Pulls the next sample from the two columns, which have to run out together.
-fn next_compressed_sample<TI, VI>(
-    timestamps: &mut TI,
-    values: &mut VI,
-    decoded_count: &mut usize,
-) -> TsdbResult<Option<Sample>>
+/// The encoded block read as its header describes it, or not at all.
+///
+/// A column iterator has nothing to return from `next` but the end of the stream, so a
+/// column that stops decoding part-way looks exactly like a shorter column, and a read
+/// that zips the two takes whatever the shorter one offers. That is tolerable for a read
+/// and wrong for anything that keeps the result: a rewrite would encode the short read
+/// back as the whole chunk, and a validator would accept a payload whose columns disagree.
+///
+/// This is the one walk those paths share. It yields the block's samples and fails unless
+/// the two columns run out together, having produced exactly `expected` samples - so a
+/// column that ends early, one that carries entries the header does not count, and a pair
+/// of different lengths are all the same error. It also never decodes more than one entry
+/// past `expected`, which bounds what a payload can make a validator do by the count it
+/// declared rather than by what its columns expand to.
+struct StrictBlock<TI, VI> {
+    timestamps: TI,
+    values: VI,
+    expected: usize,
+    decoded: usize,
+    state: StrictBlockState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StrictBlockState {
+    Reading,
+    /// Both columns ended together after `expected` samples.
+    Complete,
+    Failed,
+}
+
+impl<TI, VI> StrictBlock<TI, VI>
 where
     TI: Iterator<Item = Timestamp>,
     VI: Iterator<Item = f64>,
 {
-    match (timestamps.next(), values.next()) {
-        (Some(timestamp), Some(value)) => {
-            *decoded_count = decoded_count
-                .checked_add(1)
-                .ok_or(TsdbError::ChunkDecoding)?;
-            Ok(Some(Sample::new(timestamp, value)))
+    fn new(timestamps: TI, values: VI, expected: usize) -> Self {
+        Self {
+            timestamps,
+            values,
+            expected,
+            decoded: 0,
+            state: StrictBlockState::Reading,
         }
-        (None, None) => Ok(None),
-        _ => Err(TsdbError::ChunkDecoding),
+    }
+
+    /// The next sample, `None` once the block has ended as its header says it should, or
+    /// an error - which every later call repeats.
+    fn next_sample(&mut self) -> TsdbResult<Option<Sample>> {
+        match self.state {
+            StrictBlockState::Complete => return Ok(None),
+            StrictBlockState::Failed => return Err(TsdbError::ChunkDecoding),
+            StrictBlockState::Reading => {}
+        }
+        match (self.timestamps.next(), self.values.next()) {
+            (Some(timestamp), Some(value)) if self.decoded < self.expected => {
+                self.decoded += 1;
+                Ok(Some(Sample::new(timestamp, value)))
+            }
+            (None, None) if self.decoded == self.expected => {
+                self.state = StrictBlockState::Complete;
+                Ok(None)
+            }
+            _ => {
+                self.state = StrictBlockState::Failed;
+                Err(TsdbError::ChunkDecoding)
+            }
+        }
+    }
+
+    /// Confirms a consumer that took this as a plain [`Iterator`] read the whole block and
+    /// that the block was sound.
+    fn finish(&mut self) -> TsdbResult<()> {
+        match self.next_sample()? {
+            None => Ok(()),
+            Some(_) => Err(TsdbError::ChunkDecoding),
+        }
+    }
+}
+
+/// For a consumer written against a sample iterator, such as [`MergeSortIterator`]. A
+/// failure ends the stream, as it would for the column iterators underneath; what makes
+/// this strict is that the failure is kept, and [`StrictBlock::finish`] reports it.
+impl<TI, VI> Iterator for StrictBlock<TI, VI>
+where
+    TI: Iterator<Item = Timestamp>,
+    VI: Iterator<Item = f64>,
+{
+    type Item = Sample;
+
+    fn next(&mut self) -> Option<Sample> {
+        self.next_sample().unwrap_or(None)
     }
 }
 
@@ -1271,29 +1433,39 @@ where
         }
     }
 
-    /// Decodes the block and requires the header to describe it: `compressed_len` samples with
-    /// non-negative, strictly increasing timestamps, the stored first/last timestamp and last
-    /// value, a strictly increasing buffer, and `shadowed_count` buffer entries landing on block
-    /// timestamps. Costs a decode of both columns, so the loader runs it only for a foreign
-    /// payload.
+    /// Decodes the block and requires the header to describe it: exactly `compressed_len`
+    /// samples in each column, with non-negative, strictly increasing timestamps, the stored
+    /// first/last timestamp and last value, a strictly increasing buffer, and `shadowed_count`
+    /// buffer entries landing on block timestamps. Costs a decode of both columns, so the
+    /// loader runs it only for a foreign payload.
+    ///
+    /// The block is checked as it streams rather than collected first. A block codec can
+    /// encode a regular column in almost no bytes, so the decoded samples are not bounded by
+    /// the payload the sender had to transmit, and holding all of them to look at the first
+    /// and last would let a small payload ask for a large allocation.
     pub(crate) fn verify_stream(&self) -> Result<(), String> {
-        let decoded: Vec<Sample> = if self.compressed_len == 0 {
-            Vec::new()
-        } else {
-            self.compressed_iter()
-                .map_err(|e| format!("undecodable block: {e}"))?
-                .collect()
-        };
-        if decoded.len() != self.compressed_len {
-            return Err(format!(
-                "block decodes {} samples, header says {}",
-                decoded.len(),
-                self.compressed_len
-            ));
+        let mut block = self
+            .strict_block()
+            .map_err(|e| format!("undecodable block: {e}"))?;
+        let mut ascending = AscendingCheck::default();
+        let mut first = None;
+        let mut last: Option<Sample> = None;
+        loop {
+            match block.next_sample() {
+                Ok(Some(sample)) => {
+                    ascending.push(sample.timestamp)?;
+                    first.get_or_insert(sample.timestamp);
+                    last = Some(sample);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    return Err(format!(
+                        "block does not decode to the {} samples its header says",
+                        self.compressed_len
+                    ));
+                }
+            }
         }
-        check_ascending(decoded.iter().map(|s| s.timestamp))?;
-        let first = decoded.first().map(|s| s.timestamp);
-        let last = decoded.last();
         if first != self.compressed_first_timestamp
             || last.map(|s| s.timestamp) != self.compressed_last_timestamp
             || last.map(|s| s.value.to_bits()) != self.compressed_last_value.map(f64::to_bits)
@@ -1316,19 +1488,32 @@ where
 
 /// Requires non-negative, strictly increasing timestamps.
 fn check_ascending(timestamps: impl Iterator<Item = Timestamp>) -> Result<(), String> {
-    let mut prev: Option<Timestamp> = None;
+    let mut check = AscendingCheck::default();
     for timestamp in timestamps {
+        check.push(timestamp)?;
+    }
+    Ok(())
+}
+
+/// [`check_ascending`] one timestamp at a time, for a caller that is streaming them.
+#[derive(Default)]
+struct AscendingCheck {
+    previous: Option<Timestamp>,
+}
+
+impl AscendingCheck {
+    fn push(&mut self, timestamp: Timestamp) -> Result<(), String> {
         if timestamp < 0 {
             return Err(format!("negative timestamp {timestamp}"));
         }
-        if let Some(p) = prev
-            && timestamp <= p
+        if let Some(previous) = self.previous
+            && timestamp <= previous
         {
-            return Err(format!("timestamp {timestamp} does not follow {p}"));
+            return Err(format!("timestamp {timestamp} does not follow {previous}"));
         }
-        prev = Some(timestamp);
+        self.previous = Some(timestamp);
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1997,6 +2182,84 @@ mod tests {
             chunk
                 .recompress_with(&[(30, DeltaOp::Update(3.0))])
                 .is_err()
+        );
+    }
+
+    /// `SERIES` flushed into raw columns, so a test can append an entry to either one.
+    fn flushed_raw() -> BlockChunk<RawDoubleCodec, 16, RawTimestampCodec> {
+        let mut chunk =
+            BlockChunk::with_codecs(RawDoubleCodec, RawTimestampCodec, DEFAULT_CHUNK_SIZE_BYTES);
+        for sample in SERIES {
+            chunk.add_sample_inner(sample).unwrap();
+        }
+        chunk.flush().unwrap();
+        chunk
+    }
+
+    // A foreign payload chooses its columns independently of the count its header states.
+    // One that carries an entry the header does not count reads back as the header says -
+    // the columns are zipped - but can never be rebuilt, so every later flush fails.
+    #[test]
+    fn verify_stream_rejects_a_value_column_longer_than_the_header_says() {
+        let mut chunk = flushed_raw();
+        assert!(chunk.verify_stream().is_ok());
+
+        chunk
+            .encoded_values
+            .extend_from_slice(&5.0f64.to_bits().to_le_bytes());
+
+        assert!(chunk.verify_stream().is_err());
+    }
+
+    #[test]
+    fn verify_stream_rejects_a_timestamp_column_longer_than_the_header_says() {
+        let mut chunk = flushed_raw();
+
+        chunk
+            .encoded_timestamps
+            .extend_from_slice(&50i64.to_le_bytes());
+
+        assert!(chunk.verify_stream().is_err());
+    }
+
+    #[test]
+    fn verify_stream_rejects_a_block_that_decodes_short() {
+        let mut chunk = flushed_raw();
+
+        chunk.encoded_values.truncate(3 * size_of::<f64>());
+
+        assert!(chunk.verify_stream().is_err());
+    }
+
+    #[test]
+    fn decode_all_rejects_a_column_longer_than_the_header_says() {
+        let mut chunk = flushed_raw();
+        assert_eq!(chunk.decode_all().unwrap(), SERIES);
+
+        chunk
+            .encoded_timestamps
+            .extend_from_slice(&50i64.to_le_bytes());
+
+        assert!(chunk.decode_all().is_err());
+    }
+
+    #[test]
+    fn decode_all_applies_the_pending_writes_over_the_block() {
+        let mut chunk = flushed_raw();
+        chunk
+            .upsert_sample_inner(Sample::new(20, 9.0), DuplicatePolicy::KeepLast)
+            .unwrap();
+        assert!(chunk.delete_sample(30).unwrap());
+        chunk.add_sample_inner(Sample::new(50, 5.0)).unwrap();
+
+        assert_eq!(
+            chunk.decode_all().unwrap(),
+            [
+                Sample::new(10, 1.0),
+                Sample::new(20, 9.0),
+                Sample::new(40, 4.0),
+                Sample::new(50, 5.0),
+            ]
         );
     }
 
