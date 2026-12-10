@@ -31,7 +31,7 @@ TS.DECRBY key value
 | `TIMESTAMP timestamp` | Timestamp in milliseconds, or `*` for the current server time. | Current server time |
 | `RETENTION duration` | Retention period in milliseconds. Duration expressions such as `1d` are also accepted. | Module configuration |
 | `DUPLICATE_POLICY policy` | Policy used when creating the series: `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`, or `SUM`. | `BLOCK` |
-| `ENCODING <CHIMP\|GORILLA\|UNCOMPRESSED\|COMPRESSED>` | Storage encoding for a newly created series. `COMPRESSED` is an alias for `CHIMP`. | Module configuration (`CHIMP`) |
+| `ENCODING <CHIMP\|GORILLA\|PCO\|ALP\|UNCOMPRESSED\|COMPRESSED>` | Storage encoding for a newly created series. `COMPRESSED` is an alias for `CHIMP`; see [`TS.CREATE`](ts.create.md). | Module configuration (`CHIMP`) |
 | `CHUNK_SIZE chunkSize` | Chunk size in bytes for a newly created series. | `4096` |
 | `METRIC metric` | Prometheus-style metric name for a newly created series. |—|
 | `LABELS labelName labelValue ...` | Label name-value pairs for a newly created series. Names must not contain `=`; names and values must not contain a NUL byte. Must be the last option: every argument after it is a label name or value. |—|

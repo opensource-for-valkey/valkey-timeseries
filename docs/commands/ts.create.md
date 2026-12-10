@@ -5,7 +5,7 @@ create a timeseries.
 ```
 TS.CREATE key
   [RETENTION retentionPeriod]
-  [ENCODING <CHIMP|GORILLA|UNCOMPRESSED|COMPRESSED>]
+  [ENCODING <CHIMP|GORILLA|PCO|ALP|UNCOMPRESSED|COMPRESSED>]
   [CHUNK_SIZE chunkSize]
   [DUPLICATE_POLICY policy]
   [IGNORE ignoreMaxTimediff ignoreMaxValDiff]
@@ -13,10 +13,14 @@ TS.CREATE key
   [METRIC metricName | LABELS [label value ...]]
 ```
 #### Options
-- **ENCODING**: The encoding to use for the timeseries: `CHIMP`, `GORILLA`, `UNCOMPRESSED`, or
-  `COMPRESSED` (an alias for `CHIMP`). The bare keywords `COMPRESSED` / `UNCOMPRESSED` without
-  `ENCODING` are also accepted. Default is the `ts-encoding` configuration, `CHIMP` unless configured
-  otherwise.
+- **ENCODING**: The encoding to use for the timeseries: `CHIMP`, `GORILLA`, `PCO`, `ALP`,
+  `UNCOMPRESSED`, or `COMPRESSED` (an alias for `CHIMP`). Names are case-insensitive. The bare keywords
+  `COMPRESSED` / `UNCOMPRESSED` without `ENCODING` are also accepted. Default is the `ts-encoding`
+  configuration, `CHIMP` unless configured otherwise. `PCO` and `ALP` are block encodings: they compress
+  and read well but cost far more per single-sample append, so see
+  [chunk encodings](../topics/encodings.md) before choosing one. The encoding is fixed at creation;
+  [`TS.ALTER`](ts.alter.md) does not change it. `CHIMP`, `GORILLA`, `PCO` and `ALP` are extensions
+  that RedisTimeSeries rejects.
 - **DUPLICATE_POLICY**: The policy to use for duplicate samples: `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`,
   or `SUM`. Default is the `ts-duplicate-policy` configuration, `BLOCK` unless configured otherwise.
 - **IGNORE**: Ignore a sample whose timestamp is at most `ignoreMaxTimediff` after the latest sample's

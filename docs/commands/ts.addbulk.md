@@ -75,6 +75,8 @@ Storage encoding:
 - `UNCOMPRESSED` - Raw storage
 - `COMPRESSED` - An alias for `CHIMP`
 
+Also accepts `CHIMP`, `GORILLA`, `PCO` and `ALP`; see [`TS.CREATE`](ts.create.md).
+
 </summary>
 
 <summary><code>CHUNK_SIZE chunkSize</code>

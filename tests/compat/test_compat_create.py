@@ -80,7 +80,7 @@ class TestEncoding:
         diff("TS.CREATE", "c:enc:case", "ENCODING", encoding)
         diff("TS.INFO", "c:enc:case")
 
-    @pytest.mark.parametrize("encoding", ["", "COMPRESSED2", "PCO", "ALP"])
+    @pytest.mark.parametrize("encoding", ["", "COMPRESSED2"])
     def test_unknown_encoding_rejected(self, diff, encoding):
         with pytest.raises(ResponseError):
             diff("TS.CREATE", "c:enc:bad", "ENCODING", encoding)
@@ -329,9 +329,9 @@ class TestParserDivergences:
     same delta class. See tests/compat/README.md.
     """
 
-    @pytest.mark.parametrize("encoding", ["gorilla", "chimp"])
+    @pytest.mark.parametrize("encoding", ["gorilla", "chimp", "pco", "alp"])
     def test_extra_encodings_are_a_superset(self, diff, encoding):
-        """DIV-0040: gorilla/chimp are additional chunk encodings we expose."""
+        """DIV-0040: gorilla/chimp/pco/alp are additional chunk encodings we expose."""
         assert _errors(diff.reference, "TS.CREATE", "c:div:enc", "ENCODING", encoding)
         assert diff.subject.execute_command(
             "TS.CREATE", "c:div:enc", "ENCODING", encoding
