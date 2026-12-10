@@ -32,6 +32,8 @@ impl QueryLabelsFanoutCommand {
     }
 }
 
+crate::fanout::fanout_operation!(QUERY_LABELS_FANOUT, QueryLabelsFanoutCommand);
+
 impl FanoutClientCommand for QueryLabelsFanoutCommand {
     type Request = QueryLabelsRequest;
     type Response = StringListResponse;

@@ -120,6 +120,8 @@ impl Deserialized for MRangeShare {
     }
 }
 
+crate::fanout::fanout_operation!(MRANGE_FANOUT, MRangeFanoutCommand);
+
 impl FanoutClientCommand for MRangeFanoutCommand {
     type Request = MultiRangeRequest;
     type Response = MRangeShare;

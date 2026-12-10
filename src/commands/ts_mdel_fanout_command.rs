@@ -37,6 +37,8 @@ impl MDelFanoutCommand {
     }
 }
 
+crate::fanout::fanout_operation!(MDEL_FANOUT, MDelFanoutCommand);
+
 impl FanoutClientCommand for MDelFanoutCommand {
     type Request = MDelRequest;
     type Response = CountResponse;

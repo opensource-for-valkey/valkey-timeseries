@@ -27,6 +27,8 @@ impl QueryIndexFanoutCommand {
     }
 }
 
+crate::fanout::fanout_operation!(QUERY_INDEX_FANOUT, QueryIndexFanoutCommand);
+
 impl FanoutClientCommand for QueryIndexFanoutCommand {
     type Request = MetaQueryRequest;
     type Response = KeyListResponse;

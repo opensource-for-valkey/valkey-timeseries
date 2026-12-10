@@ -28,6 +28,8 @@ impl CardFanoutCommand {
     }
 }
 
+crate::fanout::fanout_operation!(CARD_FANOUT, CardFanoutCommand);
+
 impl FanoutClientCommand for CardFanoutCommand {
     type Request = MetaQueryRequest;
     type Response = CountResponse;

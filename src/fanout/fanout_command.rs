@@ -1,5 +1,6 @@
 use super::cluster_rpc::{abandon_inflight_request, invoke_rpc};
 use super::fanout_error::{ErrorKind, FanoutError};
+use super::registry::get_fanout_request_handler;
 use crate::common::acl::caller_user_name;
 use crate::common::context::get_current_db;
 use crate::common::logging::{log_debug, log_warning};
@@ -135,6 +136,12 @@ pub fn exec_command<OP: FanoutCommand, F>(
 where
     F: FnOnce(OP, FanoutCommandResult) + Send + 'static,
 {
+    // A command sent without `fanout_operation!` is refused by every peer, this node included.
+    debug_assert!(
+        get_fanout_request_handler(OP::name()).is_some(),
+        "fan-out operation '{}' has no fanout_operation! declaration",
+        OP::name()
+    );
     // First: a caller whose name cannot be carried to the shards fails before any work.
     let fanout_user = caller_user_name(ctx)?;
     let op = command;

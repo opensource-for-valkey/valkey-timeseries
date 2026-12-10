@@ -43,6 +43,8 @@ impl LabelSearchFanoutCommand {
     }
 }
 
+crate::fanout::fanout_operation!(LABEL_SEARCH_FANOUT, LabelSearchFanoutCommand);
+
 impl FanoutClientCommand for LabelSearchFanoutCommand {
     type Request = LabelSearchRequest;
     type Response = LabelSearchResponse;

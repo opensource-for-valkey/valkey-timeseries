@@ -50,6 +50,8 @@ impl Default for LabelStatsFanoutCommand {
     }
 }
 
+crate::fanout::fanout_operation!(LABEL_STATS_FANOUT, LabelStatsFanoutCommand);
+
 impl FanoutClientCommand for LabelStatsFanoutCommand {
     type Request = StatsRequest;
     type Response = StatsResponse;

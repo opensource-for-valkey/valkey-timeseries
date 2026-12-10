@@ -88,45 +88,10 @@ pub use debug::ts_debug_cmd;
 pub use ts_mget::*;
 pub(crate) use ts_mrange::mrange_lane_stats;
 pub use ts_restore::*;
-use valkey_module::ValkeyResult;
-
-use crate::fanout::register_fanout_operation;
-use debug::{IndexMemoryFanoutCommand, MetricsFanoutCommand, StringPoolStatsFanoutCommand};
-use ts_card_fanout_command::CardFanoutCommand;
-use ts_label_search_fanout_command::LabelSearchFanoutCommand;
-use ts_labelstats_fanout_command::LabelStatsFanoutCommand;
-use ts_labelstats_totals_fanout_command::LabelTotalsFanoutCommand;
-use ts_mdel_fanout_command::MDelFanoutCommand;
-use ts_mget_fanout_command::MGetFanoutCommand;
-use ts_mrange_fanout_command::MRangeFanoutCommand;
-use ts_queryindex_fanout_command::QueryIndexFanoutCommand;
-use ts_querylabels_fanout_command::QueryLabelsFanoutCommand;
-
-pub(crate) fn register_fanout_operations() -> ValkeyResult<()> {
-    register_fanout_operation::<LabelStatsFanoutCommand>()?;
-    register_fanout_operation::<LabelTotalsFanoutCommand>()?;
-    register_fanout_operation::<CardFanoutCommand>()?;
-    register_fanout_operation::<LabelSearchFanoutCommand>()?;
-    register_fanout_operation::<MDelFanoutCommand>()?;
-    register_fanout_operation::<MGetFanoutCommand>()?;
-    register_fanout_operation::<MRangeFanoutCommand>()?;
-    register_fanout_operation::<QueryIndexFanoutCommand>()?;
-    register_fanout_operation::<QueryLabelsFanoutCommand>()?;
-    register_fanout_operation::<StringPoolStatsFanoutCommand>()?;
-    register_fanout_operation::<IndexMemoryFanoutCommand>()?;
-    register_fanout_operation::<MetricsFanoutCommand>()?;
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
-    use crate::commands::{COMMAND_ACL_CATEGORIES, register_fanout_operations};
-
-    #[test]
-    fn test_register_fanout_operations() {
-        let result = register_fanout_operations();
-        assert!(result.is_ok());
-    }
+    use crate::commands::COMMAND_ACL_CATEGORIES;
 
     /// Every `#[command]` handler must carry an `acl_categories!` declaration and vice versa.
     /// `CommandInfo` exposes no accessors, so the two registries are pinned by count plus

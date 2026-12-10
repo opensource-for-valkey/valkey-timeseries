@@ -2,7 +2,7 @@ use super::fanout_command::FanoutCommand;
 use super::fanout_context::FanoutContext;
 use super::serialization::{Deserialized, Serializable, Serialized};
 use crate::fanout::{FanoutError, FanoutResult};
-use ahash::RandomState;
+use ahash::AHashMap;
 use std::sync::LazyLock;
 use valkey_module::{ValkeyError, ValkeyResult};
 
@@ -16,105 +16,132 @@ pub(super) type RequestHandlerCallback = fn(&FanoutContext, &[u8], &mut Vec<u8>)
 
 /// A registered operation, as a receiving node runs it.
 #[derive(Clone, Copy)]
-pub(super) struct RegisteredOperation {
+pub(crate) struct RegisteredOperation {
     /// [`FanoutCommand::name`], the key it is registered under.
-    pub name: &'static str,
-    pub run: RequestHandlerCallback,
+    pub(super) name: &'static str,
+    pub(super) run: RequestHandlerCallback,
     /// [`FanoutCommand::cancellable`]: whether a request past its time budget may be
     /// dropped unrun, or stopped between read batches.
-    pub cancellable: bool,
+    pub(super) cancellable: bool,
 }
 
-/// A registry for fanout operations that allows type-erased storage and retrieval
-/// of [`FanoutCommand`] implementations.
-pub struct FanoutOperationRegistry {
-    operations: papaya::HashMap<&'static str, RegisteredOperation, RandomState>,
-}
+/// Every operation a node answers, each declared next to its command with
+/// [`fanout_operation!`]. An entry is a constructor rather than the [`RegisteredOperation`]
+/// itself: [`FanoutCommand::name`] and [`FanoutCommand::cancellable`] are trait methods, which
+/// a `static` initializer cannot call.
+#[linkme::distributed_slice]
+pub(crate) static FANOUT_OPERATIONS: [fn() -> RegisteredOperation] = [..];
 
-impl FanoutOperationRegistry {
-    /// Create a new empty registry.
-    pub fn new() -> Self {
-        Self {
-            operations: papaya::HashMap::with_hasher(RandomState::new()),
-        }
-    }
-
-    /// Register a fanout operation by name.
-    ///
-    /// # Type Parameters
-    /// - `OP`: The operation type implementing FanoutOperation
-    pub fn register<OP>(&self) -> ValkeyResult<()>
-    where
-        OP: FanoutCommand,
-        OP::Request: Serializable,
-        OP::Response: Serializable,
-    {
-        let name = OP::name();
-
-        fn request_handler<OP>(
-            ctx: &FanoutContext,
-            req_buf: &[u8],
-            dest: &mut Vec<u8>,
-        ) -> FanoutResult
-        where
-            OP: FanoutCommand,
-            OP::Request: Serializable,
-            OP::Response: Serializable,
-        {
-            match OP::Request::deserialize(req_buf) {
-                Ok(request) => {
-                    let response = OP::get_local_response(ctx, request)?;
-                    response.serialize(dest);
-                }
-                Err(e) => {
-                    let msg = format!("Failed to deserialize {} fanout request: {e}", OP::name());
-                    return Err(FanoutError::serialization(&msg));
-                }
-            }
-            Ok(())
-        }
-
-        let map = self.operations.pin();
-        if map.contains_key(name) {
-            return Err(ValkeyError::String(format!(
-                "Operation '{name}' is already registered"
-            )));
-        }
-
-        map.insert(
-            name,
-            RegisteredOperation {
-                name,
-                run: request_handler::<OP>,
-                cancellable: OP::cancellable(),
-            },
-        );
-
-        Ok(())
-    }
-
-    #[inline]
-    fn get_operation_by_name(&self, name: &str) -> Option<RegisteredOperation> {
-        self.operations.pin().get(name).copied()
-    }
-}
-
-static FANOUT_REGISTRY: LazyLock<FanoutOperationRegistry> =
-    LazyLock::new(FanoutOperationRegistry::new);
-
-/// Register a fanout operation.
+/// Declares a [`FanoutCommand`] as an operation this node answers; see [`FANOUT_OPERATIONS`].
+/// Place it next to the command's `impl`:
 ///
-/// # Type Parameters
-/// - `OP`: The operation type implementing FanoutOperation
-pub fn register_fanout_operation<OP>() -> ValkeyResult<()>
+/// ```ignore
+/// fanout_operation!(MGET_FANOUT, MGetFanoutCommand);
+/// ```
+///
+/// The first argument names the generated `static`. A command without a declaration is sent
+/// but never answered: its peers reject it as having no handler, which `exec_command`
+/// asserts against in debug builds.
+macro_rules! fanout_operation {
+    ($ident:ident, $ty:ty) => {
+        #[linkme::distributed_slice(crate::fanout::FANOUT_OPERATIONS)]
+        static $ident: fn() -> crate::fanout::RegisteredOperation =
+            crate::fanout::registered_operation::<$ty>;
+    };
+}
+pub(crate) use fanout_operation;
+
+/// The [`FANOUT_OPERATIONS`] entry of `OP`; see [`fanout_operation!`].
+pub(crate) fn registered_operation<OP>() -> RegisteredOperation
 where
     OP: FanoutCommand,
     OP::Request: Serializable,
     OP::Response: Serializable,
 {
-    FANOUT_REGISTRY.register::<OP>()
+    RegisteredOperation {
+        name: OP::name(),
+        run: request_handler::<OP>,
+        cancellable: OP::cancellable(),
+    }
+}
+
+fn request_handler<OP>(ctx: &FanoutContext, req_buf: &[u8], dest: &mut Vec<u8>) -> FanoutResult
+where
+    OP: FanoutCommand,
+    OP::Request: Serializable,
+    OP::Response: Serializable,
+{
+    match OP::Request::deserialize(req_buf) {
+        Ok(request) => {
+            let response = OP::get_local_response(ctx, request)?;
+            response.serialize(dest);
+        }
+        Err(e) => {
+            let msg = format!("Failed to deserialize {} fanout request: {e}", OP::name());
+            return Err(FanoutError::serialization(&msg));
+        }
+    }
+    Ok(())
+}
+
+type Registry = AHashMap<&'static str, RegisteredOperation>;
+
+/// [`FANOUT_OPERATIONS`] by name, built on first use and never changed after: the error
+/// names an operation declared twice.
+static FANOUT_REGISTRY: LazyLock<Result<Registry, String>> =
+    LazyLock::new(|| build_registry(&FANOUT_OPERATIONS));
+
+fn build_registry(operations: &[fn() -> RegisteredOperation]) -> Result<Registry, String> {
+    let mut registry = Registry::with_capacity(operations.len());
+    for make in operations {
+        let op = make();
+        if registry.insert(op.name, op).is_some() {
+            return Err(format!("Operation '{}' is already registered", op.name));
+        }
+    }
+    Ok(registry)
+}
+
+/// Builds the registry, failing if an operation is declared twice. Called at module load,
+/// so that a duplicate fails the load rather than the first request.
+pub(crate) fn validate_fanout_operations() -> ValkeyResult<()> {
+    match &*FANOUT_REGISTRY {
+        Ok(_) => Ok(()),
+        Err(msg) => Err(ValkeyError::String(msg.clone())),
+    }
 }
 
 pub(super) fn get_fanout_request_handler(name: &str) -> Option<RegisteredOperation> {
-    FANOUT_REGISTRY.get_operation_by_name(name)
+    FANOUT_REGISTRY.as_ref().ok()?.get(name).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op(name: &'static str) -> RegisteredOperation {
+        RegisteredOperation {
+            name,
+            run: |_, _, _| Ok(()),
+            cancellable: true,
+        }
+    }
+
+    #[test]
+    fn declared_operations_register() {
+        validate_fanout_operations().unwrap();
+        for make in FANOUT_OPERATIONS {
+            let name = make().name;
+            assert!(get_fanout_request_handler(name).is_some(), "{name}");
+        }
+        assert!(get_fanout_request_handler("no such operation").is_none());
+    }
+
+    #[test]
+    fn an_operation_declared_twice_is_refused() {
+        let Err(err) = build_registry(&[|| op("a"), || op("b"), || op("a")]) else {
+            panic!("a duplicate name was accepted");
+        };
+        assert!(err.contains("'a'"), "{err}");
+    }
 }
