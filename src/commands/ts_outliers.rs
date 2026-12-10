@@ -13,9 +13,10 @@ use crate::commands::{
 use crate::common::context::is_blocking_denied;
 use crate::common::hash::{IntMap, IntSet};
 use crate::common::replies::{ReplyContext, reply_with_counted_array, reply_with_sample};
+use crate::common::threads::Reservation;
 use crate::common::{Sample, Timestamp};
 use crate::config::outliers_max_samples;
-use crate::series::{TimeSeries, TimestampRange, get_timeseries};
+use crate::series::{RangeSnapshot, TimeSeries, TimestampRange, get_timeseries};
 use valkey_module::{
     AclPermissions, Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
 };
@@ -146,7 +147,7 @@ fn process_request(
 ) -> ValkeyResult {
     // Everything that can refuse without the samples runs before the read, which is the expensive
     // part on the main thread: the RCF budget, the sample cap and, for the lane, its queue place.
-    let (samples, lane_slot) = {
+    let read = {
         let series = get_timeseries(ctx, &key, Some(AclPermissions::ACCESS))?;
         let (start, end) = date_range.get_series_range(&series, None, false);
         validate_rcf_budget(&options)?;
@@ -189,38 +190,52 @@ fn process_request(
             None
         };
 
-        // A chunk the read cannot load fails the command: an empty answer would read as a
-        // window with no data.
-        let samples = series.get_range(start, end).map_err(|e| {
-            ValkeyError::String(format!(
-                "TSDB: outlier detection: cannot read the range: {e}"
-            ))
-        })?;
-        (samples, lane_slot)
+        match lane_slot {
+            // A lane-bound read copies its chunks under the lock and decodes them on the lane:
+            // the copy costs the main thread a memcpy of the compressed bytes, the decode
+            // several times that.
+            Some(slot) => Read::OnLane(slot, series.snapshot_range(start, end)),
+            None => Read::Inline(series.get_range(start, end).map_err(cannot_read)?),
+        }
     };
 
-    // Detection leaves NaN and infinities out, so the shingle must fit the finite samples.
-    validate_rcf_shingle_size(&options, finite_sample_count(&samples))?;
-
-    let Some(lane_slot) = lane_slot else {
-        let values: Vec<f64> = samples.iter().map(|s| s.value).collect();
-        let reply_ctx = ReplyContext::new(ctx.ctx);
-        return match detect_anomalies(&values, &options) {
-            Err(err) => Err(ValkeyError::String(format!(
-                "TSDB: outlier detection failed: {err}"
-            ))),
-            Ok(result) => send_reply(
-                &reply_ctx,
-                result,
-                samples,
-                anomaly_direction,
-                output_format,
-                &options,
-            ),
-        };
+    let (lane_slot, snapshot) = match read {
+        Read::OnLane(slot, snapshot) => (slot, snapshot),
+        Read::Inline(samples) => {
+            // Detection leaves NaN and infinities out, so the shingle must fit the finite samples.
+            validate_rcf_shingle_size(&options, finite_sample_count(&samples))?;
+            let values: Vec<f64> = samples.iter().map(|s| s.value).collect();
+            let reply_ctx = ReplyContext::new(ctx.ctx);
+            return match detect_anomalies(&values, &options) {
+                Err(err) => Err(ValkeyError::String(format!(
+                    "TSDB: outlier detection failed: {err}"
+                ))),
+                Ok(result) => send_reply(
+                    &reply_ctx,
+                    result,
+                    samples,
+                    anomaly_direction,
+                    output_format,
+                    &options,
+                ),
+            };
+        }
     };
 
     run_reserved_on_analysis_lane(ctx, lane_slot, move |thread_ctx| {
+        let samples = match snapshot
+            .read_range()
+            .map_err(cannot_read)
+            .and_then(|samples| {
+                validate_rcf_shingle_size(&options, finite_sample_count(&samples))?;
+                Ok(samples)
+            }) {
+            Ok(samples) => samples,
+            Err(err) => {
+                thread_ctx.reply(Err(err));
+                return;
+            }
+        };
         let values: Vec<f64> = samples.iter().map(|s| s.value).collect();
         match detect_anomalies(&values, &options) {
             Err(err) => {
@@ -241,6 +256,21 @@ fn process_request(
             }
         }
     })
+}
+
+/// The analyzed samples, read on the main thread, or the chunks they are decoded from on the
+/// lane the slot reserves a place on.
+enum Read {
+    Inline(Vec<Sample>),
+    OnLane(Reservation, RangeSnapshot),
+}
+
+/// A chunk the read cannot load fails the command: an empty answer would read as a window
+/// with no data.
+fn cannot_read(err: impl std::fmt::Display) -> ValkeyError {
+    ValkeyError::String(format!(
+        "TSDB: outlier detection: cannot read the range: {err}"
+    ))
 }
 
 /// Whether a range the lane has no room for is cheap enough to run inline. Bounded, because a

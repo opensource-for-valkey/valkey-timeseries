@@ -1649,6 +1649,16 @@ impl RangeSnapshot {
         SeriesSampleIterator::over_chunks(&self.chunks, self.start, self.end, is_reverse)
     }
 
+    /// The samples in `[start, end]`, ascending, decoded in one go as
+    /// [`TimeSeries::get_range`] decodes them, and failing as it does on a chunk that cannot
+    /// be read.
+    pub(crate) fn read_range(&self) -> TsdbResult<Vec<Sample>> {
+        if self.start > self.end {
+            return Ok(Vec::new());
+        }
+        get_range_parallel(&self.chunks, self.start, self.end)
+    }
+
     /// [`Self::sample_iter`], ascending, reading nothing older than `floor`.
     pub(crate) fn sample_iter_from(&self, floor: Option<Timestamp>) -> SeriesSampleIterator<'_> {
         let start = self.start.max(floor.unwrap_or(Timestamp::MIN));

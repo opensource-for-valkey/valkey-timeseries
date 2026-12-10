@@ -65,6 +65,21 @@ def create_dense_chunk_series(client, key):
     assert fields.get(b'chunkCount', fields.get('chunkCount')) == 1
 
 
+def same_samples(range_reply, full_samples):
+    """Whether TS.OUTLIERS FULL analyzed exactly the samples TS.RANGE returned."""
+    if len(range_reply) != len(full_samples):
+        return False
+    for (ts, value), sample in zip(range_reply, full_samples):
+        expected = float(value)
+        if int(ts) != sample.timestamp:
+            return False
+        if math.isnan(expected) != math.isnan(sample.value):
+            return False
+        if not math.isnan(expected) and expected != sample.value:
+            return False
+    return True
+
+
 def convert_anomaly_entries(result: List[Any]) -> list[AnomalyEntry]:
     """Convert raw TS.OUTLIERS result to a list of AnomalyEntry."""
     entries = []
@@ -1182,6 +1197,29 @@ class TestOutliersLaneFailureStillReplies(ValkeyTimeSeriesTestCaseDebugMode):
         client.execute_command('TS._DEBUG', 'PANIC_NEXT_ANALYSIS_JOB')
         with pytest.raises(ResponseError, match='internal error'):
             client.execute_command('TS.OUTLIERS', key, 1000, 1000 + 99 * 1000, 'METHOD', 'zscore')
+
+    def test_the_lane_decodes_what_ts_range_returns(self):
+        """A lane-bound detection copies its chunks under the lock and decodes them on the lane:
+        it analyzes exactly the samples TS.RANGE returns, across chunk boundaries."""
+        client = self._client()
+        key = 'test:outliers:placement:copied'
+        client.execute_command('TS.CREATE', key, 'CHUNK_SIZE', 256)
+        create_background_sized_series(client, key)
+        info = client.execute_command('TS.INFO', key)
+        fields = dict(zip(info[::2], info[1::2]))
+        assert fields.get(b'chunkCount', fields.get('chunkCount')) > 1
+
+        last = 1000 + (BACKGROUND_SAMPLE_COUNT - 1) * 1000
+        for start, end in [('-', '+'), (1500, last - 500)]:
+            command = ['TS.OUTLIERS', key, start, end, 'METHOD', 'zscore']
+            expected = client.execute_command('TS.RANGE', key, start, end)
+            full = TSOutliersFullResult.parse(client.execute_command(*command, 'OUTPUT', 'FULL'))
+            assert same_samples(expected, full.samples), (start, end)
+
+            # It ran on the lane: the same command consumes an armed panic.
+            client.execute_command('TS._DEBUG', 'PANIC_NEXT_ANALYSIS_JOB')
+            with pytest.raises(ResponseError, match='internal error'):
+                client.execute_command(*command)
 
     def test_placement_follows_estimated_cost(self):
         client = self._client()
