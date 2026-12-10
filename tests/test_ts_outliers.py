@@ -151,6 +151,35 @@ class TestOutliersMethods(ValkeyTimeSeriesTestCaseBase):
         [in_multi] = tx.execute()
         assert in_multi == expected
 
+    def test_a_relative_end_after_minus_is_the_ts_range_window(self):
+        """`- +N` is TS.RANGE's window, [0, N], on the lane and inline inside MULTI. It is not
+        N past the series' first sample."""
+        key = 'test:outliers:relative-end'
+        for i in range(20):
+            self.client.execute_command('TS.ADD', key, 10000 + i * 10, math.sin(i))
+        # A forest large enough to send even a few samples to the lane.
+        lane = ['METHOD', 'rcf', 'NUM_TREES', 256, 'SAMPLE_SIZE', 4096, 'OUTPUT', 'FULL']
+
+        expected = self.client.execute_command('TS.RANGE', key, '-', '+10095ms')
+        assert len(expected) == 10
+        command = ['TS.OUTLIERS', key, '-', '+10095ms', *lane]
+        on_lane = TSOutliersFullResult.parse(self.client.execute_command(*command))
+        assert same_samples(expected, on_lane.samples)
+        tx = self.client.pipeline(transaction=True)
+        tx.execute_command(*command)
+        [in_multi] = tx.execute()
+        assert same_samples(expected, TSOutliersFullResult.parse(in_multi).samples)
+
+        # A window TS.RANGE finds empty is empty everywhere, whatever detection makes of it.
+        assert self.client.execute_command('TS.RANGE', key, '-', '+30ms') == []
+        command = ['TS.OUTLIERS', key, '-', '+30ms', *lane]
+        with pytest.raises(ResponseError) as on_lane_err:
+            self.client.execute_command(*command)
+        tx = self.client.pipeline(transaction=True)
+        tx.execute_command(*command)
+        [in_multi_err] = tx.execute(raise_on_error=False)
+        assert str(in_multi_err) == str(on_lane_err.value)
+
     def test_sample_cap_refuses_before_decoding(self):
         """A range over the cap is refused."""
         key = 'test:outliers:cap'

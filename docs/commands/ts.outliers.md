@@ -36,6 +36,9 @@ Use `-` to denote the earliest timestamp in the series.
 End timestamp for the range query (inclusive).
 
 Use `+` to denote the latest timestamp in the series.
+Accepts the same forms as [`TS.RANGE`](ts.range.md#required-arguments), including an offset from `fromTimestamp`
+such as `+30m`. As there, after `-` the offset counts from timestamp 0, not from the first sample: `- +1h` is the
+first hour of 1970.
 </details>
 
 ## Optional arguments
