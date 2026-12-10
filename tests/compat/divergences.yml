@@ -943,10 +943,12 @@
   kind: behavior
   documentation_only: true
   description: >
-    ENCODING accepts `gorilla` and `chimp` in addition to `compressed` and
-    `uncompressed`; RTS rejects both with "unknown ENCODING parameter". `chimp` is
-    what `compressed` selects here, so the extra names expose the underlying
-    compressor rather than adding a new storage mode. Applies to every command
+    ENCODING accepts `gorilla`, `chimp`, `pco` and `alp` in addition to
+    `compressed` and `uncompressed`; RTS rejects all four with "unknown ENCODING
+    parameter". `chimp` is what `compressed` selects here, so `gorilla` and `chimp`
+    expose the underlying compressor rather than adding a new storage mode; `pco`
+    and `alp` (added 2026-12-10) are block encodings with no RTS counterpart, and
+    are only ever selected by name. Applies to every command
     that takes creation options (TS.CREATE, TS.ADD, TS.INCRBY/TS.DECRBY), and to
     TS.ALTER, where both engines validate ENCODING and then ignore it.
   rationale: >

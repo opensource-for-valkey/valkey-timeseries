@@ -31,7 +31,7 @@ TS.DECRBY key value
 | `TIMESTAMP timestamp` | Timestamp in milliseconds, or `*` for the current time. If omitted, an existing latest sample is updated at its timestamp; on a new series, the current time is used. | Existing latest timestamp or current time |
 | `RETENTION duration` | Retention period in milliseconds. Duration expressions such as `1d` are also accepted. | Module configuration |
 | `DUPLICATE_POLICY policy` | Policy used when creating the series: `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`, or `SUM`. | `BLOCK` |
-| `ENCODING <COMPRESSED\|UNCOMPRESSED>` | Storage encoding for a newly created series. | `COMPRESSED` |
+| `ENCODING <COMPRESSED\|UNCOMPRESSED>` | Storage encoding for a newly created series. Also accepts `CHIMP`, `GORILLA`, `PCO` and `ALP`; see [`TS.CREATE`](ts.create.md). | `COMPRESSED` |
 | `CHUNK_SIZE chunkSize` | Chunk size in bytes for a newly created series. | `4096` |
 | `METRIC metric` | Prometheus-style metric name for a newly created series. |—|
 | `LABELS labelName labelValue ...` | Label name-value pairs for a newly created series. Names must not contain `=`; names and values must not contain a NUL byte. |—|

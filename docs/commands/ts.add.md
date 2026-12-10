@@ -31,7 +31,7 @@ TS.ADD key timestamp value
 | `RETENTION duration`                        | Data retention duration in milliseconds (or with time unit: `s`, `ms`, `m`, `h`, `d`)                                         | No limit                |
 | `DUPLICATE_POLICY policy`                   | Policy for handling duplicate timestamps: `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`, `SUM`                                       | `BLOCK`                 |
 | `ON_DUPLICATE policy_ovr`                   | Override duplicate policy for this sample                                                                                     | Uses `DUPLICATE_POLICY` |
-| `ENCODING <COMPRESSED\|UNCOMPRESSED>`       | Chunk encoding format                                                                                                         | `COMPRESSED`            |
+| `ENCODING <COMPRESSED\|UNCOMPRESSED>`       | Chunk encoding for a newly created series. Also accepts `CHIMP`, `GORILLA`, `PCO` and `ALP`; see [`TS.CREATE`](ts.create.md). | `COMPRESSED`            |
 | `CHUNK_SIZE chunkSize`                      | Size of memory chunks (bytes, must be multiple of 8, range `[4096..134217728]`, supports units: `kb`, `Ki`, `mb`, `Mi`, etc.) | `4096`                  |
 | `METRIC metric`                             | Metric name (alternative to `LABELS` for simple metric identification)                                                        | —                       |
 | `LABELS labelName labelValue ...`           | Labels for a newly created series (even number of arguments; names must not contain `=`, and names and values must not contain a NUL byte); ignored if the series exists        | —                       |
@@ -116,7 +116,7 @@ TS.ADD measurement * 3.14159265359 DECIMAL_DIGITS 2
 - `TSDB: invalid timestamp` — Timestamp cannot be parsed.
 - `TSDB: invalid value` — Value is not a valid number, NaN, or infinite.
 - `TSDB: invalid duration` — Retention duration cannot be parsed.
-- `TSDB: invalid encoding` — Encoding must be `COMPRESSED` or `UNCOMPRESSED`.
+- `TSDB: unknown ENCODING parameter` — Encoding is not a name [`TS.CREATE`](ts.create.md) accepts.
 - `TSDB: CHUNK_SIZE value must be...` — Invalid chunk size (not in range or not a multiple of 8).
 - `TSDB: invalid duplicate policy` — Unknown duplicate policy.
 - `TSDB: error running compaction...` — Internal error during automatic compaction.
