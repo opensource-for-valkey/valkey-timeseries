@@ -6,11 +6,10 @@
 //! the chunk's two tiers, so this module is where the vocabulary of the series layer meets
 //! the vocabulary of the block.
 //!
-//! The one thing it does own is when a write pays to be folded in. A chunk's byte budget
-//! covers the encoded columns and the append buffer together, and buffered writes are the
-//! uncompressed half of that; past the share the value codec asks for
-//! ([`DoubleCodec::max_append_buffer_bytes`]) the buffer is costing more space than the
-//! deferral is saving, so a write through these entry points flushes it.
+//! That includes when a write pays to be folded in: a write path buffers, decides whether
+//! a flush is due, and takes the write back if that flush fails, all in one place
+//! (`BlockChunk::flush_if_due`). A second flush here, after the write had returned, would
+//! be a second way for a write to fail with nothing left to undo it.
 
 use super::BlockChunk;
 use crate::common::logging::log_warning;
@@ -23,48 +22,6 @@ use crate::series::chunks::chunk::{Chunk, ChunkOps, MIN_SAMPLES_FOR_BPS_ESTIMATE
 use crate::series::{DuplicatePolicy, SampleAddResult};
 use valkey_module::digest::Digest;
 use valkey_module::{RedisModuleIO, ValkeyResult};
-
-impl<D, const APPEND_BUFFER_SIZE: usize, T> BlockChunk<D, APPEND_BUFFER_SIZE, T>
-where
-    D: DoubleCodec,
-    T: TimestampCodec,
-{
-    /// Folds the append buffer in once holding it costs more than the deferred rebuild
-    /// saves.
-    ///
-    /// There are two ways for it to get there. Past its share of the budget the buffer is
-    /// simply spending more space than it is worth, and the value codec sets that share -
-    /// it is the half of the pair that knows what a rebuild costs (see
-    /// [`DoubleCodec::max_append_buffer_bytes`]).
-    ///
-    /// At the budget itself the cost is different in kind. Fullness is measured on
-    /// [`data_size`](BlockChunk::data_size), which counts a pending write at its
-    /// uncompressed width, so every byte still buffered when the chunk is declared full
-    /// is a byte the block never got to use - and the chunk is sealed at that point, so
-    /// it never gets it back. Folding in first lets the chunk be judged on the size it
-    /// will actually keep.
-    ///
-    /// The occupancy floor on that second rule is what keeps a chunk that is genuinely
-    /// full from re-encoding its whole block once per write, and where it sits is the
-    /// whole trade. Whatever is buffered when the floor is not met is what the chunk
-    /// seals with, so raising it gives back the capacity the rule exists to recover -
-    /// and gives back more of it the larger the budget, since the floor scales with the
-    /// share and the share with the budget. Lowering it flushes more often near the
-    /// boundary, which is where a rebuild is most expensive. A quarter of the share
-    /// measured best across both: against half, a block chunk holds 3% more samples in a
-    /// 4 KiB chunk and 10% more in a 64 KiB one, for 18% slower appends.
-    fn flush_if_buffer_is_costly(&mut self) -> TsdbResult<()> {
-        let share = self.double_codec.max_append_buffer_bytes(self.max_size);
-        let buffered = self.buffered_size();
-        let past_its_share = buffered > share;
-        let costing_capacity = self.data_size() >= self.max_size
-            && buffered >= self.double_codec.seal_flush_floor(self.max_size);
-        if past_its_share || costing_capacity {
-            self.flush()?;
-        }
-        Ok(())
-    }
-}
 
 impl<D, const APPEND_BUFFER_SIZE: usize, T> ChunkOps for BlockChunk<D, APPEND_BUFFER_SIZE, T>
 where
@@ -108,8 +65,7 @@ where
     }
 
     fn add_sample(&mut self, sample: &Sample) -> TsdbResult<()> {
-        self.add_sample_inner(*sample)?;
-        self.flush_if_buffer_is_costly()
+        self.add_sample_inner(*sample)
     }
 
     fn get_range(&self, start: Timestamp, end: Timestamp) -> TsdbResult<Vec<Sample>> {
@@ -119,7 +75,6 @@ where
     fn upsert_sample(&mut self, sample: Sample, dp_policy: DuplicatePolicy) -> TsdbResult<bool> {
         let before = self.len();
         self.upsert_sample_inner(sample, dp_policy)?;
-        self.flush_if_buffer_is_costly()?;
         Ok(self.len() > before)
     }
 
@@ -128,9 +83,7 @@ where
         samples: &[Sample],
         dp_policy: Option<DuplicatePolicy>,
     ) -> TsdbResult<Vec<SampleAddResult>> {
-        let results = self.merge_samples_inner(samples, dp_policy)?;
-        self.flush_if_buffer_is_costly()?;
-        Ok(results)
+        self.merge_samples_inner(samples, dp_policy)
     }
 
     fn optimize(&mut self) -> TsdbResult<()> {
@@ -184,7 +137,9 @@ where
     T: TimestampCodec + Default,
 {
     fn split(&mut self) -> TsdbResult<Self> {
-        let samples = self.samples()?;
+        // Strictly: both halves are written back from this read, so a short one would
+        // drop every sample past it for good.
+        let samples = self.decode_all()?;
         let (left, right) = samples.split_at(samples.len() / 2);
 
         let mut result = Self::with_max_size(self.max_size);
@@ -433,6 +388,116 @@ mod chunk_tests {
         assert_eq!(chunk.iter().unwrap().collect::<Vec<_>>(), samples(3));
     }
 
+    /// A chunk whose value codec refuses [`UNENCODABLE`], so a test can make a flush fail.
+    type FailingChunk = BlockChunk<FailingDoubleCodec, 4>;
+    const UNENCODABLE: f64 = -999.0;
+
+    // A write is buffered first and folded in afterwards, and the fold can fail. The series
+    // layer counts, replicates and reports a write by its result, so a write that returns an
+    // error has to leave the chunk reading exactly as it did before.
+    #[test]
+    fn an_append_whose_flush_fails_is_not_stored() {
+        let mut chunk = FailingChunk::new();
+        for sample in samples(3) {
+            chunk.add_sample(&sample).unwrap();
+        }
+
+        // The fourth write fills the buffer, and the flush that triggers cannot encode it.
+        assert!(chunk.add_sample(&Sample::new(40, UNENCODABLE)).is_err());
+
+        assert_eq!(chunk.len(), 3);
+        assert_eq!(chunk.iter().unwrap().collect::<Vec<_>>(), samples(3));
+
+        // Nothing unencodable was left behind, so the chunk still takes the write and folds.
+        chunk.add_sample(&Sample::new(40, 3.0)).unwrap();
+        assert_eq!(chunk.buffered_len(), 0);
+        assert_eq!(chunk.iter().unwrap().collect::<Vec<_>>(), samples(4));
+    }
+
+    #[test]
+    fn an_append_whose_byte_budget_flush_fails_is_not_stored() {
+        // Two pending writes are past this budget's share, long before the count threshold.
+        let pending = size_of::<(Timestamp, DeltaOp)>();
+        let mut chunk = BlockChunk::<FailingDoubleCodec, 64>::with_max_size(pending * 6);
+        chunk.add_sample(&Sample::new(10, 1.0)).unwrap();
+
+        assert!(chunk.add_sample(&Sample::new(20, UNENCODABLE)).is_err());
+
+        assert_eq!(chunk.len(), 1);
+        assert_eq!(
+            chunk.iter().unwrap().collect::<Vec<_>>(),
+            [Sample::new(10, 1.0)]
+        );
+    }
+
+    #[test]
+    fn an_upsert_whose_flush_fails_leaves_the_block_sample_it_stood_on() {
+        let mut chunk = FailingChunk::new();
+        for sample in samples(7) {
+            chunk.add_sample(&sample).unwrap();
+        }
+        assert_eq!((chunk.compressed_len, chunk.buffered_len()), (4, 3));
+
+        // 20 is encoded, so the write is buffered standing over it - the fourth entry.
+        assert!(
+            chunk
+                .upsert_sample(Sample::new(20, UNENCODABLE), DuplicatePolicy::KeepLast)
+                .is_err()
+        );
+
+        assert_eq!(chunk.len(), 7);
+        assert_eq!(chunk.iter().unwrap().collect::<Vec<_>>(), samples(7));
+    }
+
+    #[test]
+    fn an_upsert_whose_flush_fails_restores_the_pending_value_it_replaced() {
+        // A loaded chunk can hold more pending writes than this build's threshold - here one
+        // written with a larger buffer - so a write that only replaces an entry can be the
+        // one that triggers a flush.
+        let stored = [
+            Sample::new(10, 1.0),
+            Sample::new(20, UNENCODABLE),
+            Sample::new(30, 3.0),
+            Sample::new(40, 4.0),
+        ];
+        let mut source = BlockChunk::<FailingDoubleCodec, 64>::new();
+        for sample in stored {
+            source.add_sample(&sample).unwrap();
+        }
+        let mut encoded = Vec::new();
+        source.serialize(&mut encoded);
+        let mut chunk = FailingChunk::deserialize(&encoded).unwrap();
+        assert_eq!(chunk.buffered_len(), 4);
+
+        assert!(
+            chunk
+                .upsert_sample(Sample::new(30, 9.0), DuplicatePolicy::KeepLast)
+                .is_err()
+        );
+
+        assert_eq!(chunk.iter().unwrap().collect::<Vec<_>>(), stored);
+    }
+
+    #[test]
+    fn a_batch_whose_flush_fails_is_not_stored() {
+        let mut chunk = FailingChunk::new();
+        for sample in samples(6) {
+            chunk.add_sample(&sample).unwrap();
+        }
+        assert_eq!((chunk.compressed_len, chunk.buffered_len()), (4, 2));
+
+        // One write standing over an encoded sample and one append: four pending entries.
+        let batch = [Sample::new(20, UNENCODABLE), Sample::new(70, 6.0)];
+        assert!(
+            chunk
+                .merge_samples(&batch, Some(DuplicatePolicy::KeepLast))
+                .is_err()
+        );
+
+        assert_eq!(chunk.len(), 6);
+        assert_eq!(chunk.iter().unwrap().collect::<Vec<_>>(), samples(6));
+    }
+
     #[test]
     fn split_moves_the_upper_half_into_a_new_chunk() {
         let mut chunk = filled(7);
@@ -441,6 +506,24 @@ mod chunk_tests {
         assert_eq!(chunk.iter().unwrap().collect::<Vec<_>>(), samples(7)[..3]);
         assert_eq!(right.iter().unwrap().collect::<Vec<_>>(), samples(7)[3..]);
         assert_eq!(chunk.max_size(), right.max_size());
+    }
+
+    // The column iterators end early rather than fail mid-stream, so a block that no longer
+    // decodes in full reads as a shorter one. Splitting writes back what it read, which
+    // would make the loss permanent while reporting a successful split.
+    #[test]
+    fn split_refuses_a_block_that_decodes_short() {
+        let mut chunk = filled(8);
+        assert_eq!((chunk.compressed_len, chunk.buffered_len()), (8, 0));
+        let values = chunk.encoded_values.len() - size_of::<f64>();
+        chunk.encoded_values.truncate(values);
+        let timestamps = chunk.encoded_timestamps.clone();
+
+        assert!(chunk.split().is_err());
+
+        assert_eq!(chunk.compressed_len, 8, "a refused split rewrites nothing");
+        assert_eq!(chunk.encoded_timestamps, timestamps);
+        assert_eq!(chunk.encoded_values.len(), values);
     }
 
     #[test]
