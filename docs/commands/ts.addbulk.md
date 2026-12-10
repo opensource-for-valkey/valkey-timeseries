@@ -73,6 +73,8 @@ Storage encoding:
 - `COMPRESSED` - Chimp compression (default)
 - `UNCOMPRESSED` - Raw storage
 
+Also accepts `CHIMP`, `GORILLA`, `PCO` and `ALP`; see [`TS.CREATE`](ts.create.md).
+
 </summary>
 
 <summary><code>CHUNK_SIZE chunkSize</code>

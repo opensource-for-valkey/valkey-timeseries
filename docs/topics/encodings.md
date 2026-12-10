@@ -741,9 +741,11 @@ unless the data-type table above points elsewhere.
 | Chunk size | `ts-chunk-size` | `4096` (4 KiB) | 64 B – 1 MiB, multiple of 8 |
 | Duplicate policy | `ts-duplicate-policy` | `BLOCK` | `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`, `SUM` |
 
-Per-series override: `TS.CREATE` and `TS.ALTER` accept `ENCODING` and
-`CHUNK_SIZE` arguments to override the global defaults for individual
-time-series keys.
+Per-series override: `TS.CREATE` accepts `ENCODING` and `CHUNK_SIZE` arguments
+to override the global defaults for an individual time-series key. `TS.ALTER`
+can change `CHUNK_SIZE`, which applies to chunks created afterwards; it accepts
+and validates `ENCODING` but ignores it, so a series keeps the encoding it was
+created with.
 
 ---
 
@@ -954,9 +956,13 @@ Three things follow:
   much: ALP on `drift_q2` pays 1.6–1.9 µs per sample at every budget up to 16 KiB. Across all 36
   scenarios at 4 KiB, ALP's median is 557 ns on quantized, counter and discrete
   data against 265 ns on raw floats.
-- **Bulk loads do not pay any of this.** Encoding a whole chunk at once costs ALP
-  ~8 ns/sample and PCO ~56. Batched writes go through a separate merge path
-  (`TS.ADDBULK`, `TS.MADD`) that these runs do not exercise.
+- **A whole-chunk encode does not pay any of this.** Encoding a chunk at once costs
+  ALP ~8 ns/sample and PCO ~56 - but that is what a restore or a chunk rewrite pays,
+  not what a batched write pays. `TS.ADDBULK` and `TS.MADD` appending samples newer
+  than the series holds fill the tail chunk one sample at a time, through the same
+  buffer and the same flush thresholds as `TS.ADD`, so they pay the append cost
+  above. Only a batch landing inside existing data goes through a separate merge
+  path, which decodes the block once for the batch; these runs exercise neither.
 
 What `TS.ADD` pays per sample for its tail chunk is therefore Gorilla ~15 ns,
 Chimp ~23, ALP ~520 and PCO ~1,400 at the default 4 KiB (all-scenario medians).

@@ -801,7 +801,7 @@ TS._DEBUG LIST_CONFIGS [VERBOSE]
 | Parameter                      | Type     | Default         | Description                                                                             |
 |--------------------------------|----------|-----------------|-----------------------------------------------------------------------------------------|
 | `ts-chunk-size-bytes`          | integer  | 4096            | Maximum memory per time series chunk, in bytes                                          |
-| `ts-encoding`                  | enum     | `COMPRESSED`    | Default chunk encoding: `CHIMP`, `GORILLA` or `UNCOMPRESSED`                            |
+| `ts-encoding`                  | enum     | `COMPRESSED`    | Default chunk encoding: `CHIMP`, `GORILLA`, `PCO`, `ALP` or `UNCOMPRESSED`              |
 | `ts-duplicate-policy`          | enum     | `BLOCK`         | Policy for handling duplicate timestamps: `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`, `SUM` |
 | `ts-retention-policy`          | duration | `0` (no expiry) | Default retention period (milliseconds)                                                 |
 | `ts-compaction-policy`         | string   | `None`          | Default compaction rules applied to all new time series. Filtered aggregations (`all`, `any`, `countif`, `sumif`, `share`, `none`) need an inline condition, e.g. `countif>5:1M:1h` |

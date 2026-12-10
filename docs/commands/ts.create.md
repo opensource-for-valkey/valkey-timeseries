@@ -5,7 +5,7 @@ create a timeseries.
 ```
 TS.CREATE key
   [RETENTION retentionPeriod]
-  [ENCODING <COMPRESSED|UNCOMPRESSED>]
+  [ENCODING <COMPRESSED|UNCOMPRESSED|CHIMP|GORILLA|PCO|ALP>]
   [CHUNK_SIZE chunkSize]
   [DUPLICATE_POLICY policy]
   [DEDUPE_INTERVAL duplicateTimediff]
@@ -13,9 +13,14 @@ TS.CREATE key
   [[LABELS [label value ...] | METRIC metricName]
 ```
 #### Options
-- **ENCODING**: The encoding to use for the timeseries: `CHIMP`, `GORILLA`, `UNCOMPRESSED`, or
-  `COMPRESSED` (an alias for the configured default compressed encoding). Default is `COMPRESSED`,
-  which resolves to `CHIMP` unless `ts-encoding` says otherwise.
+- **ENCODING**: The encoding to use for the timeseries: `CHIMP`, `GORILLA`, `PCO`, `ALP`,
+  `UNCOMPRESSED`, or `COMPRESSED` (an alias for the default compressed encoding, `CHIMP`). A series
+  created without `ENCODING` takes the `ts-encoding` default, which is `CHIMP` unless configured
+  otherwise. Names are case-insensitive. `PCO` and `ALP` are block encodings: they compress and read
+  well but cost far more per single-sample append, so see
+  [chunk encodings](../topics/encodings.md) before choosing one. The encoding is fixed at creation;
+  [`TS.ALTER`](ts.alter.md) does not change it. `CHIMP`, `GORILLA`, `PCO` and `ALP` are extensions
+  that RedisTimeSeries rejects.
 - **DUPLICATE_POLICY**: The policy to use for duplicate samples. Default is `BLOCK`.
 - **SIGNIFICANT_DIGITS** / **DECIMAL_DIGITS**: Round sample values to 1-16 significant digits, or to 0-16
   decimal places (`0` rounds to whole numbers). The two are mutually exclusive. `DECIMAL_DIGITS none` means
