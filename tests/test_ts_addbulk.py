@@ -299,3 +299,49 @@ class TestTimeSeriesIngest(ValkeyTimeSeriesTestCaseBase):
             "TS.ADDBULK", "bulk:ondup", '{"values":[3],"timestamps":[1000]}', "ON_DUPLICATE", "SUM",
         ) == [1, 1]
         assert float(self.client.execute_command("TS.GET", "bulk:ondup")[1]) == 8.0
+
+    @pytest.mark.parametrize("shape", ["regular", "noisy"])
+    @pytest.mark.parametrize("encoding", ["PCO", "ALP"])
+    def test_block_encodings_store_every_bulk_sample(self, encoding, shape):
+        """PCO and ALP take a batch in a few whole-block encodes instead of sample by sample.
+        Every sample has to come back, across the chunk boundaries that path chooses, on top
+        of writes still pending from single adds, and again after RESTORE and a reload."""
+        import random
+
+        client = self.client
+        key = f"bulk:block:{encoding}:{shape}"
+        client.execute_command("TS.CREATE", key, "ENCODING", encoding, "CHUNK_SIZE", 1024)
+
+        rng = random.Random(20261210)
+        level = 20.0
+        expected = []
+        for i in range(12_010):
+            if shape == "regular":
+                level = round(level + rng.choice((-0.1, 0.0, 0.1)), 1)
+                value = level
+            else:
+                value = rng.uniform(-1e6, 1e6)
+            expected.append((1_700_000_000_000 + i * 1000, value))
+
+        # A few single adds first, so the first batch lands on a buffer that is not empty.
+        for ts, value in expected[:10]:
+            client.execute_command("TS.ADD", key, ts, repr(value))
+        for start in range(10, len(expected), 1000):
+            batch = expected[start:start + 1000]
+            payload = json.dumps({"timestamps": [ts for ts, _ in batch],
+                                  "values": [value for _, value in batch]})
+            assert client.execute_command("TS.ADDBULK", key, payload) == [len(batch), len(batch)]
+
+        def stored(name):
+            return [(ts, float(value))
+                    for ts, value in client.execute_command("TS.RANGE", name, "-", "+")]
+
+        assert stored(key) == expected
+        info = self.ts_info(key)
+        assert info["totalSamples"] == len(expected)
+        assert info["chunkCount"] > 1, info["chunkCount"]
+
+        assert client.restore(f"{key}:copy", 0, client.dump(key)) == b"OK"
+        assert stored(f"{key}:copy") == expected
+        client.execute_command("DEBUG", "RELOAD")
+        assert stored(key) == expected

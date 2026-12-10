@@ -4,9 +4,10 @@
 //! stores its samples in two tiers: the encoded columns, and an append buffer of writes not
 //! folded into them yet. This module is that structure and everything that reads or edits
 //! it directly; the surrounding modules are the jobs built on top of it - [`merge`] for
-//! batched writes, [`serialization`] for persistence, and [`contracts`] for the interface
-//! the series layer sees.
+//! batched writes, [`fill`] for runs of appends, [`serialization`] for persistence, and
+//! [`traits`] for the interface the series layer sees.
 
+mod fill;
 mod merge;
 mod serialization;
 mod traits;
@@ -1066,6 +1067,18 @@ where
     /// them in for the ones the chunk holds.
     fn encode_rebuild(&mut self, rebuild: Rebuild) -> TsdbResult<()> {
         let Rebuild { timestamps, values } = rebuild;
+        let (encoded_timestamps, encoded_values) = self.encode_columns(&timestamps, &values)?;
+        self.commit_encoded(encoded_timestamps, encoded_values, &timestamps, &values);
+        Ok(())
+    }
+
+    /// Encodes a pair of columns to one side, leaving the chunk as it is. The caller
+    /// decides whether the result replaces what the chunk holds.
+    fn encode_columns(
+        &self,
+        timestamps: &[Timestamp],
+        values: &[f64],
+    ) -> TsdbResult<(Vec<u8>, Vec<u8>)> {
         let mut encoded_timestamps = Vec::with_capacity(encoded_size_estimate(
             self.encoded_timestamps.len(),
             self.compressed_len,
@@ -1073,7 +1086,7 @@ where
         ));
         let timestamp_metadata = self
             .timestamp_codec
-            .compress(&timestamps, &mut encoded_timestamps)
+            .compress(timestamps, &mut encoded_timestamps)
             .map_err(|_| TsdbError::ChunkEncoding)?;
         let mut encoded_values = Vec::with_capacity(encoded_size_estimate(
             self.encoded_values.len(),
@@ -1082,16 +1095,14 @@ where
         ));
         let value_metadata = self
             .double_codec
-            .compress(&values, &mut encoded_values)
+            .compress(values, &mut encoded_values)
             .map_err(|_| TsdbError::ChunkEncoding)?;
         if timestamp_metadata.total_count != timestamps.len()
             || value_metadata.total_count != values.len()
         {
             return Err(TsdbError::ChunkEncoding);
         }
-
-        self.commit_encoded(encoded_timestamps, encoded_values, &timestamps, &values);
-        Ok(())
+        Ok((encoded_timestamps, encoded_values))
     }
 
     fn commit_encoded(
