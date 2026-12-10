@@ -136,7 +136,8 @@ pub fn exec_command<OP: FanoutCommand, F>(
 where
     F: FnOnce(OP, FanoutCommandResult) + Send + 'static,
 {
-    // A command sent without `fanout_operation!` is refused by every peer, this node included.
+    // A command sent without `fanout_operation!` is refused by every remote peer, though the
+    // local share, which calls `get_local_response` directly, still runs.
     debug_assert!(
         get_fanout_request_handler(OP::name()).is_some(),
         "fan-out operation '{}' has no fanout_operation! declaration",

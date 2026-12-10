@@ -39,9 +39,10 @@ pub(crate) static FANOUT_OPERATIONS: [fn() -> RegisteredOperation] = [..];
 /// fanout_operation!(MGET_FANOUT, MGetFanoutCommand);
 /// ```
 ///
-/// The first argument names the generated `static`. A command without a declaration is sent
-/// but never answered: its peers reject it as having no handler, which `exec_command`
-/// asserts against in debug builds.
+/// The first argument names the generated `static`. A command without a declaration is still
+/// sent, and its remote peers reject it as having no handler. The local share does not look
+/// the operation up, so it still runs: a local-only fan-out can succeed where a cluster-wide
+/// one fails. `exec_command` asserts the declaration in debug builds.
 macro_rules! fanout_operation {
     ($ident:ident, $ty:ty) => {
         #[linkme::distributed_slice(crate::fanout::FANOUT_OPERATIONS)]
@@ -127,11 +128,31 @@ mod tests {
         }
     }
 
+    /// Every operation the module sends, by wire name: a peer answers only the names it has
+    /// registered. Kept apart from the declarations, so that one left out or dropped fails here
+    /// rather than on a peer; a renamed one also fails, as it would against an older peer.
+    const EXPECTED_OPERATIONS: [&str; 12] = [
+        "cmd:card",
+        "cmd:debug_metrics",
+        "cmd:index_memory",
+        "cmd:index_query",
+        "cmd:label_search",
+        "cmd:label_stats",
+        "cmd:label_totals",
+        "cmd:mdel",
+        "cmd:mget",
+        "cmd:mrange",
+        "cmd:query_labels",
+        "cmd:string_pool_stats",
+    ];
+
     #[test]
     fn declared_operations_register() {
         validate_fanout_operations().unwrap();
-        for make in FANOUT_OPERATIONS {
-            let name = make().name;
+        let mut declared: Vec<&str> = FANOUT_OPERATIONS.iter().map(|make| make().name).collect();
+        declared.sort_unstable();
+        assert_eq!(declared, EXPECTED_OPERATIONS);
+        for name in EXPECTED_OPERATIONS {
             assert!(get_fanout_request_handler(name).is_some(), "{name}");
         }
         assert!(get_fanout_request_handler("no such operation").is_none());
