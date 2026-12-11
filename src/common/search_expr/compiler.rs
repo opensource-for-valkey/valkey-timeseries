@@ -31,16 +31,52 @@ pub type TermFilterError = Box<dyn std::error::Error + Send + Sync>;
 /// compiled left to right.
 ///
 /// The score is the highest mean of the positive term scores on any accepting path. Negated
-/// terms do not add to a path's score.
-pub fn compile<F, E>(expr: &Expr, mut new_term_filter: F) -> Result<CompiledFilter, SearchExprError>
+/// terms do not add to a path's score. A rejected value scores 0, except when `expr` is one
+/// positive term: `compile` then returns the term filter, so a rejected value keeps the score
+/// of the term filter.
+pub fn compile<F, E>(
+    expr: &Expr,
+    mut new_term_filter: F,
+) -> Result<Box<dyn StringFilter>, SearchExprError>
 where
     F: FnMut(&str, bool) -> Result<Box<dyn StringFilter>, E>,
     E: Into<TermFilterError>,
 {
     validate(expr)?;
-    let root = compile_node(expr, false, false, &mut new_term_filter)?;
+    // The mean of one positive term is its own score, so the term filter needs no evaluator.
+    if let Expr::Term(term) = expr {
+        return compile_term_filter(term, false, &mut new_term_filter);
+    }
+    Ok(Box::new(compile_evaluator(expr, &mut new_term_filter)?))
+}
+
+/// [`compile`] for an expression that [`validate`] accepts, always through the evaluator.
+pub(super) fn compile_evaluator<F, E>(
+    expr: &Expr,
+    new_term_filter: &mut F,
+) -> Result<CompiledFilter, SearchExprError>
+where
+    F: FnMut(&str, bool) -> Result<Box<dyn StringFilter>, E>,
+    E: Into<TermFilterError>,
+{
+    let root = compile_node(expr, false, false, new_term_filter)?;
     Ok(CompiledFilter {
         root: root.into_scalar(),
+    })
+}
+
+fn compile_term_filter<F, E>(
+    term: &str,
+    negated: bool,
+    new_term_filter: &mut F,
+) -> Result<Box<dyn StringFilter>, SearchExprError>
+where
+    F: FnMut(&str, bool) -> Result<Box<dyn StringFilter>, E>,
+    E: Into<TermFilterError>,
+{
+    new_term_filter(term, negated).map_err(|source| SearchExprError::TermFilter {
+        term: term.to_owned(),
+        source: source.into(),
     })
 }
 
@@ -440,11 +476,7 @@ where
 {
     match expr {
         Expr::Term(term) => {
-            let filter =
-                new_term_filter(term, negated).map_err(|source| SearchExprError::TermFilter {
-                    term: term.clone(),
-                    source: source.into(),
-                })?;
+            let filter = compile_term_filter(term, negated, new_term_filter)?;
             let count = usize::from(!negated);
             Ok(CompiledNode {
                 eval: NodeEval::Scalar(Scalar::Term { filter, negated }),

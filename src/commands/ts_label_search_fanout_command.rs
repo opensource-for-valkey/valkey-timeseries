@@ -6,7 +6,7 @@ use crate::commands::fanout_codec::{
     LabelSearchAlgorithm, LabelSearchResult as FanoutLabelSearchResult, LabelSearchType,
 };
 use crate::commands::label_search_utils::{
-    FUZZY_THRESHOLD_RANGE, LabelNameSearchArgs, MAX_FUZZY_THRESHOLD, label_search_targets,
+    LabelNameSearchArgs, MAX_THRESHOLD, THRESHOLD_RANGE, label_search_targets,
     process_label_search_request, reply_with_label_search_result,
 };
 use crate::common::replies::ReplyContext;
@@ -57,10 +57,10 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
         ctx: &FanoutContext,
         req: LabelSearchRequest,
     ) -> ValkeyResult<LabelSearchResponse> {
-        let fuzzy_threshold = u8::try_from(req.fuzz_threshold)
+        let threshold = u8::try_from(req.threshold)
             .ok()
-            .filter(|&threshold| threshold <= MAX_FUZZY_THRESHOLD)
-            .ok_or(ValkeyError::Str(FUZZY_THRESHOLD_RANGE))?;
+            .filter(|&threshold| threshold <= MAX_THRESHOLD)
+            .ok_or(ValkeyError::Str(THRESHOLD_RANGE))?;
 
         let search_type = LabelSearchType::try_from(req.request_type)
             .map_err(|_| ValkeyError::Str("TSDB: invalid label search request type"))?;
@@ -123,9 +123,8 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
         let parsed = LabelNameSearchArgs {
             search_type,
             label,
-            search_terms: req.search_terms,
-            search_expr: req.search_expr,
-            fuzzy_threshold,
+            search: req.search,
+            threshold,
             algorithm,
             ignore_case: req.ignore_case,
             // include_score was removed as a user option; shards always return plain values.
@@ -193,9 +192,8 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
         LabelSearchRequest {
             request_type: self.args.search_type.into(),
             label,
-            search_terms: self.args.search_terms.clone(),
-            search_expr: self.args.search_expr.clone(),
-            fuzz_threshold: u32::from(self.args.fuzzy_threshold),
+            search: self.args.search.clone(),
+            threshold: u32::from(self.args.threshold),
             algorithm,
             ignore_case: self.args.ignore_case,
             range: self.args.series_filter.date_range.map(Into::into),

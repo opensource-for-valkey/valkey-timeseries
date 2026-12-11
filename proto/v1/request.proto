@@ -79,22 +79,21 @@ enum LabelResultsSortOrder {
 message LabelSearchRequest {
   LabelSearchType request_type = 1;
   string label = 2;
-  repeated string search_terms = 3;
-  // A boolean search expression; empty for none. Exclusive with search_terms.
-  string search_expr = 4;
-  // FUZZY_THRESHOLD as a whole percentage in [0, 100].
-  uint32 fuzz_threshold = 5;
-  LabelSearchAlgorithm algorithm = 6;
-  bool ignore_case = 7;
-  bool include_metadata = 8;
-  MetaDateRangeFilter range = 9;
-  repeated SeriesSelector filters = 10;
-  LabelResultsSortOrder sort_order = 11;
-  uint32 limit = 12;
+  // The search expression; empty for none.
+  string search = 3;
+  // THRESHOLD as a whole percentage in [0, 100].
+  uint32 threshold = 4;
+  LabelSearchAlgorithm algorithm = 5;
+  bool ignore_case = 6;
+  bool include_metadata = 7;
+  MetaDateRangeFilter range = 8;
+  repeated SeriesSelector filters = 9;
+  LabelResultsSortOrder sort_order = 10;
+  uint32 limit = 11;
   // A cursor page's resume point: only results after it in sort_order are returned.
   // resume_score is its score, under LABEL_RESULTS_SORT_ORDER_SCORE_DESC only.
-  optional string resume_after = 13;
-  optional double resume_score = 14;
+  optional string resume_after = 12;
+  optional double resume_score = 13;
 }
 
 message StatsRequest {

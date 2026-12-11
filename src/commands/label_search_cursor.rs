@@ -22,8 +22,7 @@
 use super::fanout_codec::LabelSearchType;
 use super::label_search_utils::{
     LabelNameSearchArgs, check_search_limit, finish_label_search_args, is_search_token,
-    parse_filter_selector, parse_fuzzy_threshold, parse_search_algorithm, push_search_term,
-    set_search_expr,
+    parse_filter_selector, parse_search_algorithm, parse_threshold, set_search,
 };
 use crate::commands::command_parser::validate_selector_list;
 use crate::common::strings::filter::SearchAlgorithm;
@@ -36,6 +35,9 @@ use valkey_module::{ValkeyError, ValkeyResult, ValkeyString};
 /// The longest cursor issued or accepted, in bytes of its base64url text.
 pub(crate) const MAX_CURSOR_LEN: usize = 16 * 1024;
 
+/// A server refuses a cursor of any other version. It also refuses unknown fields, so a renamed
+/// or removed field fails an old cursor without a bump. A new field whose default changes the
+/// search, or a field whose meaning changes, must bump it.
 const CURSOR_VERSION: u32 = 1;
 
 const CURSOR_KEYWORD: &str = "CURSOR";
@@ -86,12 +88,10 @@ struct CursorPayload {
     cmd: CursorCommand,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    search: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    search_expr: String,
+    search: String,
     #[serde(default, skip_serializing_if = "is_zero")]
-    fuzzy_threshold: u8,
+    threshold: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     algorithm: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -163,8 +163,7 @@ impl LabelNameSearchArgs {
         let strings = |v: &[String]| v.iter().map(String::len).sum::<usize>();
         after.len()
             + self.label.as_ref().map_or(0, String::len)
-            + strings(&self.search_terms)
-            + self.search_expr.len()
+            + self.search.len()
             + strings(&self.filter_texts)
             + strings(&self.tags)
             + self.local_node.as_ref().map_or(0, String::len)
@@ -209,9 +208,8 @@ impl LabelNameSearchArgs {
             v: CURSOR_VERSION,
             cmd: CursorCommand::of(self.search_type)?,
             label: self.label.clone(),
-            search: self.search_terms.clone(),
-            search_expr: self.search_expr.clone(),
-            fuzzy_threshold: self.fuzzy_threshold,
+            search: self.search.clone(),
+            threshold: self.threshold,
             algorithm,
             ignore_case: self.ignore_case,
             include_metadata: self.include_metadata,
@@ -307,11 +305,8 @@ fn args_from_payload(
         (_, None) => {}
     }
 
-    for term in payload.search {
-        push_search_term(&mut parsed, term)?;
-    }
-    set_search_expr(&mut parsed, payload.search_expr)?;
-    parsed.fuzzy_threshold = parse_fuzzy_threshold(&payload.fuzzy_threshold.to_string())?;
+    set_search(&mut parsed, payload.search)?;
+    parsed.threshold = parse_threshold(&payload.threshold.to_string())?;
     let algo_specified = match &payload.algorithm {
         Some(name) => {
             parsed.algorithm = parse_search_algorithm(name)?;
@@ -528,8 +523,8 @@ mod tests {
     fn a_cursor_restores_every_option() {
         let selector = "up{env=\"prod\"}";
         let args = LabelNameSearchArgs {
-            search_terms: vec!["api".into(), "web server".into()],
-            fuzzy_threshold: 70,
+            search: r#"api OR "web server""#.into(),
+            threshold: 70,
             algorithm: SearchAlgorithm::JaroWinkler,
             ignore_case: true,
             include_metadata: true,
@@ -548,8 +543,8 @@ mod tests {
         };
         let decoded = round_trip(&args, ("prod-api", 0.5));
         assert_eq!(decoded.label.as_deref(), Some("job"));
-        assert_eq!(decoded.search_terms, args.search_terms);
-        assert_eq!(decoded.fuzzy_threshold, 70);
+        assert_eq!(decoded.search, args.search);
+        assert_eq!(decoded.threshold, 70);
         assert_eq!(decoded.algorithm, SearchAlgorithm::JaroWinkler);
         assert!(decoded.ignore_case && decoded.include_metadata);
         assert_eq!(decoded.sort_order, SearchResultOrdering::ValueDesc);
@@ -572,7 +567,7 @@ mod tests {
     fn a_cursor_keeps_the_substring_algorithms() {
         for algorithm in [SearchAlgorithm::Substring, SearchAlgorithm::SubstringLeft] {
             let args = LabelNameSearchArgs {
-                search_terms: vec!["_g".into()],
+                search: "_g".into(),
                 algorithm,
                 ..values_args()
             };
@@ -584,7 +579,7 @@ mod tests {
     #[test]
     fn a_score_cursor_keeps_every_bit_of_the_score() {
         let args = LabelNameSearchArgs {
-            search_expr: "cpu OR mem".into(),
+            search: "cpu OR mem".into(),
             sort_order: SearchResultOrdering::ScoreDesc,
             algorithm: SearchAlgorithm::Subsequence,
             ..values_args()
@@ -603,7 +598,7 @@ mod tests {
             let resume = decoded.resume_after.unwrap();
             assert_eq!(resume.score.to_bits(), score.to_bits(), "{score}");
             assert_eq!(decoded.sort_order, SearchResultOrdering::ScoreDesc);
-            assert_eq!(decoded.search_expr, "cpu OR mem");
+            assert_eq!(decoded.search, "cpu OR mem");
         }
         // A score outside [0, 1] could not be resumed, so no cursor is issued.
         assert!(
@@ -638,10 +633,13 @@ mod tests {
             // Limits a request could not set.
             r#"{"v":1,"cmd":"label_names","limit":0,"after":"a"}"#,
             r#"{"v":1,"cmd":"label_names","limit":1001,"after":"a"}"#,
-            r#"{"v":1,"cmd":"label_names","fuzzy_threshold":101,"after":"a"}"#,
-            r#"{"v":1,"cmd":"label_names","algorithm":"noop","search":["a"],"after":"a"}"#,
-            r#"{"v":1,"cmd":"label_names","search":["a"],"search_expr":"b","after":"a"}"#,
-            r#"{"v":1,"cmd":"label_names","search_expr":"NOT a","after":"a"}"#,
+            r#"{"v":1,"cmd":"label_names","threshold":101,"after":"a"}"#,
+            r#"{"v":1,"cmd":"label_names","algorithm":"noop","search":"a","after":"a"}"#,
+            r#"{"v":1,"cmd":"label_names","search":"NOT a","after":"a"}"#,
+            // The fields of cursors from before the search options were renamed.
+            r#"{"v":1,"cmd":"label_names","search":["a"],"after":"a"}"#,
+            r#"{"v":1,"cmd":"label_names","search_expr":"a","after":"a"}"#,
+            r#"{"v":1,"cmd":"label_names","fuzzy_threshold":5,"after":"a"}"#,
             r#"{"v":1,"cmd":"label_names","filter":["{"],"after":"a"}"#,
             r#"{"v":1,"cmd":"label_names","range":{"start":0,"end":1},"after":"a"}"#,
             r#"{"v":1,"cmd":"label_names","hashtag":["{a}"],"local":true,"after":"a"}"#,
@@ -659,14 +657,17 @@ mod tests {
         for json in refused {
             assert!(decode_json(json, names).is_err(), "{json}");
         }
-        let too_many: Vec<String> = (0..=super::super::label_search_utils::MAX_SEARCH_TERMS)
-            .map(|i| format!("\"t{i}\""))
+        let too_many: Vec<String> = (0..=crate::common::search_expr::MAX_EXPRESSION_TERMS)
+            .map(|i| format!("t{i}"))
             .collect();
         let json = format!(
-            r#"{{"v":1,"cmd":"label_names","search":[{}],"after":"a"}}"#,
-            too_many.join(",")
+            r#"{{"v":1,"cmd":"label_names","search":"{}","after":"a"}}"#,
+            too_many.join(" OR ")
         );
         assert!(decode_json(&json, names).is_err(), "too many terms");
+        let json = r#"{"v":1,"cmd":"label_names","search":"a OR b","threshold":5,"after":"a"}"#;
+        let decoded = decode_json(json, names).unwrap();
+        assert_eq!((decoded.search.as_str(), decoded.threshold), ("a OR b", 5));
         // TS.LABELVALUES needs its label.
         assert!(
             decode_json(
@@ -709,9 +710,9 @@ mod tests {
 
     #[test]
     fn no_cursor_past_the_size_limit() {
-        // A SEARCH_EXPR of control characters: JSON writes each as six bytes.
+        // A SEARCH of control characters: JSON writes each as six bytes.
         let args = LabelNameSearchArgs {
-            search_terms: vec!["\u{1}".repeat(3000)],
+            search: "\u{1}".repeat(3000),
             algorithm: SearchAlgorithm::Subsequence,
             ..values_args()
         };
