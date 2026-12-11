@@ -16,7 +16,7 @@ test target is fine; its source is off-limits. Details: [tests/compat/README.md]
 
 ## Common commands
 
-Prerequisites: a Rust toolchain (edition 2024, MSRV 1.96) and nothing else — `protoc` is **not**
+Prerequisites: a Rust toolchain (edition 2024, MSRV 1.100.1) and nothing else — `protoc` is **not**
 required (`build.rs` uses the pure-Rust [`protox`](https://docs.rs/protox) compiler, including for
 regeneration via `VALKEY_TS_PROTO_REGEN=1`). If a `.proto` edit needs `buf lint` locally, install
 [`buf`](https://buf.build); that's a separate, CI-only check from codegen drift.

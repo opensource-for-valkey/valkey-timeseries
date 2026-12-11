@@ -6,7 +6,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_TOOLCHAIN: 1.96.0
+  RUST_TOOLCHAIN: 1.100.1
   VALKEY_REPO_URL: https://github.com/valkey-io/valkey.git
   TEST_FRAMEWORK_REPO: https://github.com/valkey-io/valkey-test-framework
   # Pinned so a change upstream cannot change what a run tests. Keep in step with the

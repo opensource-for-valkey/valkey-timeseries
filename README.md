@@ -114,7 +114,7 @@ cd valkey-timeseries
 cargo build --release
 valkey-server --loadmodule ./target/release/libvalkey_timeseries.so
 ```
-**Note**: This library requires a minimum rust version of `1.96`.
+**Note**: This library requires a minimum rust version of `1.100.1`.
 
 #### Running Unit tests
 

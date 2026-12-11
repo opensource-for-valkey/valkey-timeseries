@@ -220,7 +220,7 @@ container. bindgen needs libclang, so the bare image fails without it:
 
 ```sh
 docker run --rm -v "$PWD":/work -v ~/.cargo/registry:/usr/local/cargo/registry \
-  -w /work -e CARGO_TARGET_DIR=/work/target/linux rust:1.96-bookworm \
+  -w /work -e CARGO_TARGET_DIR=/work/target/linux rust:1.100-bookworm \
   bash -c 'apt-get update && apt-get install -y clang libclang-dev && cargo build --release'
 
 MODULE_PATH="$PWD/target/linux/release/libvalkey_timeseries.so" \
