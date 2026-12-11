@@ -2,25 +2,15 @@
 
 Detect outliers in a time series.
 
-The series analyzed is exactly what [`TS.RANGE`](ts.range.md) returns for the same key, range and
-[range options](#range-options), oldest first: the raw samples by default, or buckets when `AGGREGATION` is given.
-
 ## Syntax
 
 ```
 TS.OUTLIERS key fromTimestamp toTimestamp
-  [LATEST]
-  [FILTER_BY_TS ts...]
-  [FILTER_BY_VALUE min max]
-  [COUNT count]
-  [[ALIGN align] AGGREGATION aggregator bucketDuration [BUCKETTIMESTAMP bt] [EMPTY]]
   [METHOD method [method-options]]
   [OUTPUT <FULL | SIMPLE | CLEANED>]
   [DIRECTION <POSITIVE | NEGATIVE | BOTH>]
   [SEASONALITY period1 [period2 [period3 [period4]]]]
 ```
-
-The options may be given in any order.
 
 [Examples](#examples)
 
@@ -37,8 +27,7 @@ Key name for the time series.
 
 Start timestamp for the range query (inclusive).
 
-Use `-` to denote the earliest timestamp in the series. Accepts the same forms as
-[`TS.RANGE`](ts.range.md#required-arguments), including an offset from the current time such as `-2h`.
+Use `-` to denote the earliest timestamp in the series.
 </details>
 
 <details open>
@@ -46,32 +35,11 @@ Use `-` to denote the earliest timestamp in the series. Accepts the same forms a
 
 End timestamp for the range query (inclusive).
 
-Use `+` to denote the latest timestamp in the series. Accepts the same forms as
-[`TS.RANGE`](ts.range.md#required-arguments), including an offset from `fromTimestamp` such as `+30m`.
-As there, after `-` the offset counts from timestamp 0, not from the first sample: `- +1h` is the first hour of 1970.
+Use `+` to denote the latest timestamp in the series.
+Accepts the same forms as [`TS.RANGE`](ts.range.md#required-arguments), including an offset from `fromTimestamp`
+such as `+30m`. As there, after `-` the offset counts from timestamp 0, not from the first sample: `- +1h` is the
+first hour of 1970.
 </details>
-
-## Range options
-
-`LATEST`, `FILTER_BY_TS`, `FILTER_BY_VALUE`, `COUNT`, `ALIGN`, `AGGREGATION`, `BUCKETTIMESTAMP` and `EMPTY` take the
-same arguments and mean the same as in [`TS.RANGE`](ts.range.md#optional-arguments): detection runs over the reply
-`TS.RANGE` would give. What that means here:
-
-* `AGGREGATION` takes a **single** aggregator. A list such as `avg,max` is refused with
-  `TSDB: TS.OUTLIERS takes a single aggregator`. Each bucket is one sample of the analyzed series: its `timestamp` is
-  the one `BUCKETTIMESTAMP` selects and its `value` is the bucket's value.
-* Bucketing puts an irregular series on a regular grid, which is what `SEASONALITY` periods assume: with
-  `AGGREGATION avg 3600000`, `SEASONALITY 24` is a daily period whatever the sampling.
-* With `EMPTY`, buckets without samples are part of the series, valued as the
-  [`TS.RANGE` aggregator tables](ts.range.md#supported-aggregators) give. `count`, `sum`, `countif` and `sumif`
-  report them as `0`, so a gap in the data is analyzed as a dip, usually what an alerting query wants. Aggregators
-  that report `NaN` for an empty bucket (`avg`, `min`, `max`, ...) leave those buckets out of the analysis, like any
-  other non-finite value: they appear in `FULL` output with a `nan` score.
-* `COUNT` keeps the **first** `count` samples or buckets, as in `TS.RANGE`. To analyze the latest stretch of a
-  series, bound the range by time instead: `-6h +` is the last six hours.
-* `LATEST` on a compaction appends its still-open bucket, which is partial. On a `sum` or `count` compaction it is
-  smaller than a closed bucket and can be flagged for that reason alone.
-* Detection always runs oldest first; there is no reverse form.
 
 ## Optional arguments
 
@@ -112,19 +80,16 @@ SEASONALITY [AUTO | period1 ...]
   with unknown or complex seasonal patterns.
 * For a single period: Uses STL (Seasonal-Trend decomposition using LOESS)
 * For multiple periods: Uses MSTL (Multiple Seasonal-Trend decomposition using LOESS)
-* Periods count samples of the analyzed series: buckets when `AGGREGATION` is given.
-* Periods must be unique integers ≥ 2 and ≤ half the number of finite samples analyzed.
+* Periods must be unique integers ≥ 2 and ≤ half the number of finite samples in the range.
 * Requires at least `2 × max(period)` data points
-* Non-finite samples are removed before decomposition, so a gap shifts every later sample's phase. Fill gaps upstream
-  if phase matters, or bucket with `AGGREGATION ... EMPTY` and an aggregator that reports `0` for an empty bucket
-  (`count`, `sum`).
+* Non-finite samples are removed before decomposition, so a gap shifts every later sample's phase; fill gaps upstream
+  if phase matters.
 
 **Caveat:** on a series that is flat apart from a spike, the decomposition leaves numeric noise in the residuals, so the
 robust methods (those built on the median, the MAD or quartiles) can flag many samples. Prefer running such a series
 without `SEASONALITY`.
 
-**Example:** `SEASONALITY 24 168` adjusts for daily (24 hours) and weekly (168 hours) patterns in hourly data, or in
-any data bucketed with `AGGREGATION avg 3600000`.
+**Example:** `SEASONALITY 24 168` adjusts for daily (24 hours) and weekly (168 hours) patterns in hourly data.
 </details>
 
 <details open>
@@ -370,18 +335,12 @@ reverse of the `samples` tuples in the `FULL` format.
 * `samples` - Array of sample tuples: `[[timestamp, value, score, signal], ...]`. The score comes before the signal
   here, the reverse of the `SIMPLE` format's `[timestamp, value, signal, score]`.
     * `timestamp` - Sample timestamp (integer)
-    * `value` - Original sample value, or the bucket's value when aggregated (double)
+    * `value` - Original sample value (double)
     * `score` - Calculated anomaly score (0.0-1.0). `score > 0.5` for the samples the method flagged, `score <= 0.5` for
       the rest. See [Anomaly scores](#anomaly-scores).
     * `signal` - Deviation direction (`-1`, `0`, `1`)
 * `parameters` - A map of the parameters used for the detection method.
 * `seasonality` - (optional) A map describing the seasonality parameters used.
-* `aggregation` - (only with `AGGREGATION`) A map describing how the series was bucketed:
-    * `aggregator` - The aggregator's name (string). An inline condition such as `countif>5` is not repeated here.
-    * `bucket_duration` - Bucket size in milliseconds (integer)
-    * `bucket_timestamp` - `start`, `mid` or `end`: which timestamp reports each bucket (string)
-    * `empty` - Whether empty buckets are reported (boolean)
-    * `align` - The timestamp buckets are aligned to, with `ALIGN start` or `end` resolved (integer)
 * `method_info` - Algorithm-specific metadata (map, if available):
     * For the fence-based methods (ZSCORE, MODIFIED-ZSCORE, MAD, DOUBLE-MAD, IQR): `lower_fence`, `upper_fence`, and
       `center_line` where the method defines one
@@ -391,7 +350,7 @@ reverse of the `samples` tuples in the `FULL` format.
 
 #### CLEANED format
 
-**Array reply:** Cleaned samples (or buckets) only, as `[[timestamp, value], ...]`
+**Array reply:** Cleaned samples only, as `[[timestamp, value], ...]`
 
 ## Anomaly scores
 
@@ -426,8 +385,7 @@ actually tested. Scores are comparable across methods only when computed over th
 
 ## Complexity
 
-N is the number of samples analyzed: the samples in the range, or the buckets when `AGGREGATION` is given. Reading the
-range adds O(M), where M is the number of samples stored in it, as for `TS.RANGE`.
+N is the number of samples in the range.
 
 * Fence-based methods: O(N log N)
 * ESD: O(N log N + MAX_OUTLIERS × log N): it sorts the range once and removes each outlier from an end. When values
@@ -596,42 +554,6 @@ Detect pattern-based anomalies using a sliding window:
 
 </details>
 
-<details open>
-<summary><b>Detect over hourly buckets of an irregular series</b></summary>
-
-Average a week of irregular readings into hourly buckets, then adjust for the daily cycle. Each reported timestamp
-is a bucket's start, and each value the bucket's average:
-
-```valkey-cli
-127.0.0.1:6379> TS.OUTLIERS cpu:usage -7d + AGGREGATION avg 3600000 SEASONALITY 24 METHOD MODIFIED-ZSCORE
-1) 1) (integer) 1641236400000
-   2) "93.4"
-   3) (integer) 1
-   4) "0.91"
-```
-
-</details>
-
-<details open>
-<summary><b>Find gaps in a feed</b></summary>
-
-Count samples in five-second buckets, with `EMPTY` so that a bucket without samples reports `0`. A feed that normally
-delivers five samples a bucket shows its outage as negative outliers:
-
-```valkey-cli
-127.0.0.1:6379> TS.OUTLIERS feed:ticks - + AGGREGATION count 5000 EMPTY METHOD IQR DIRECTION NEGATIVE
-1) 1) (integer) 1000100000
-   2) "0"
-   3) (integer) -1
-   4) "1"
-2) 1) (integer) 1000105000
-   2) "0"
-   3) (integer) -1
-   4) "1"
-```
-
-</details>
-
 ## Notes
 
 * **Minimum data requirements:**
@@ -640,7 +562,7 @@ delivers five samples a bucket shows its outage as negative outliers:
     * For `SMOOTHED-ZSCORE`: requires at least `LAG + 1` finite samples
 * **Seasonality constraints:**
     * Maximum 4 periods allowed
-    * Periods must be unique integers ≥ 2 and ≤ half the number of finite samples analyzed
+    * Periods must be unique integers ≥ 2 and ≤ half the number of finite samples
     * Automatically sorted in ascending order
 * **Score normalization:**
     * All anomaly scores normalized to [0.0, 1.0] range
@@ -649,55 +571,33 @@ delivers five samples a bucket shows its outage as negative outliers:
     * With `SEASONALITY`, scores describe the seasonally adjusted residual, not the original value
 * **NaN and infinite values:**
     * Left out of the analysis: they are neither scored nor flagged, and do not affect how the other samples are
-      scored. In `FULL` output they appear with a `nan` score and a `0` signal. This includes the empty buckets
-      `EMPTY` reports as `NaN`.
+      scored. In `FULL` output they appear with a `nan` score and a `0` signal.
 * **Timestamp preservation:**
-    * Output timestamps are the ones `TS.RANGE` reports: the samples' own, or each bucket's as `BUCKETTIMESTAMP`
-      selects
+    * Output timestamps match original series timestamps
 * **Expensive detections run in the background:**
-    * Where a detection runs depends on its estimated cost, which the samples read, the samples analyzed, the method,
-      its options and `SEASONALITY` all raise. The lightest methods with no seasonality stay on the main thread up to about 5,000
+    * Where a detection runs depends on its estimated cost, which the sample count, the method, its options and
+      `SEASONALITY` all raise. The lightest methods with no seasonality stay on the main thread up to about 5,000
       samples. With default options `esd` leaves it from about 500 samples and `rcf` from about 7, or from the fewest
       samples detection accepts when `NUM_TREES` and `SAMPLE_SIZE` are large, since building the forest is part of
       the cost; two-period seasonality leaves it from about 150. Past that point the detection runs on the analysis lane, a small pool of
       worker threads (`ts-num-threads`, clamped to 2–8), so the server keeps serving other clients meanwhile.
-    * Reading counts on its own: a range of about 150,000 stored samples leaves the main thread however few buckets
-      `AGGREGATION` turns it into. A compressed chunk decodes from its start, so `COUNT` is charged for the samples
-      before the range in the chunk it starts in, and `FILTER_BY_TS` for every sample of each chunk holding a listed
-      timestamp. `EMPTY`'s search past the range for data its fill may reach counts too, when it decodes more than
-      about 32,000 samples (see below).
-    * A detection sent to the lane copies the compressed chunks of its range and decodes, filters and buckets them on
-      the lane. The main thread pays for the copy and, with `LATEST`, for reading the compaction's open bucket. With
-      `EMPTY` it also looks past the range for the data the fill may reach; that usually stops at the first sample it
-      reads, but a `FILTER_BY_VALUE` that little outside the range passes can keep it reading, so after about 32,000
-      decoded samples it copies every chunk of the series instead and the lane finishes the search. With
-      `FILTER_BY_TS`, the main thread copies the chunks holding a listed timestamp, found from their bounds alone, and
-      the lane looks the samples up, buckets and fills them.
-    * The copy is not capped: `ts-outliers-max-samples` limits the analyzed series, not the stored samples read, so
-      a long range in coarse buckets is accepted. Its cost grows with the compressed size of what is copied, the
-      range or, past the fill budget, the whole series: compressed data takes about 1–3 bytes per sample, so
-      100 million samples cost roughly 5–20 ms on the main thread and 100–300 MB of memory until the lane is done
-      with them. `TS.RANGE` with the same options decodes all of it on the main thread instead.
     * The lane queues up to 256 detections. When it is full the command is refused at once with
       `TSDB: outlier detection: too many queued jobs (limit 256)`; retry later.
-    * The stored sample count here comes from chunk lengths, so a narrow range inside a large chunk can use the lane. When
+    * The sample count here comes from chunk lengths, so a narrow range inside a large chunk can use the lane. When
       the lane is full such a range runs on the main thread if it is cheap enough, found by decoding up to about
       131,000 samples at no more than the ends of the range; a range that needs more than that is refused.
     * Inside `MULTI`, a Lua script or a module call the client cannot be blocked, so the detection runs inline on
       the main thread instead, whatever its cost.
 * **Sample limit:**
     * The config `ts-outliers-max-samples` (default 1,000,000, minimum 1,000, changeable at runtime with
-      `CONFIG SET ts.ts-outliers-max-samples <n>`) limits the samples one request may analyze: the series after its
-      range options, so buckets rather than the samples read for them when `AGGREGATION` is given. A longer series is
-      refused with `TSDB: outlier detection: range holds more than the limit of M samples`. The limit also applies
-      inside `MULTI`, a Lua script or a module call.
-    * The limit is exact. Without `AGGREGATION`, `FILTER_BY_VALUE` or `FILTER_BY_TS`, a request is refused before the
-      range is read, and a narrow range inside a large chunk counts only the samples it covers: when the lengths of
-      the chunks in the range cannot settle it, up to the two chunks at the ends of the range are decoded. With any of
-      them, the read stops and refuses as soon as the analyzed series passes the limit.
-    * The limit is read once, when the request arrives. Lowering it does not cancel a detection already admitted.
+      `CONFIG SET ts.ts-outliers-max-samples <n>`) limits the samples one request may read. A larger request is
+      refused before detection reads the range, though counting it may decode the chunks at its ends (see below), with
+      `TSDB: outlier detection: range holds more than the limit of M samples`. The limit also applies inside `MULTI`,
+      a Lua script or a module call.
+    * The limit is exact, so a narrow range inside a large chunk counts only the samples it covers. When the lengths
+      of the chunks in the range cannot settle it, up to the two chunks at the ends of the range are decoded.
+    * The limit is checked once, on submission. Lowering it does not cancel a detection already admitted.
 * **Performance tips:**
-    * Bucket a long or dense range with `AGGREGATION`: detection then runs over the buckets, not every sample
     * Use `DIRECTION` to filter results when only interested in one type of anomaly
     * Single seasonality periods are faster than multiple
     * RCF is more computationally expensive but better for complex patterns

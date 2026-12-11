@@ -839,61 +839,28 @@ impl RepeatedOptions {
     }
 }
 
-/// The tokens that start a TS.RANGE option, and so end a `FILTER_BY_TS` list.
-///
-/// `EMPTY` is deliberately absent: it only follows an AGGREGATION clause, and inside a
-/// `FILTER_BY_TS` list it is reported as a bad timestamp, as RedisTimeSeries does.
-pub(crate) const RANGE_OPTION_TOKENS: [CommandArgToken; 7] = [
-    CommandArgToken::Align,
-    CommandArgToken::Aggregation,
-    CommandArgToken::Count,
-    CommandArgToken::BucketTimestamp,
-    CommandArgToken::FilterByTs,
-    CommandArgToken::FilterByValue,
-    CommandArgToken::Latest,
-];
+pub fn parse_range_options(args: &mut CommandArgIterator) -> ValkeyResult<RangeOptions> {
+    const RANGE_OPTION_ARGS: [CommandArgToken; 7] = [
+        CommandArgToken::Align,
+        CommandArgToken::Aggregation,
+        CommandArgToken::Count,
+        CommandArgToken::BucketTimestamp,
+        CommandArgToken::FilterByTs,
+        CommandArgToken::FilterByValue,
+        CommandArgToken::Latest,
+    ];
 
-/// The options of TS.RANGE, parsed one token at a time so a command can embed them among its
-/// own: the host reads a token, offers it to [`Self::parse_token`], and handles it itself only
-/// when that declines.
-pub(crate) struct RangeOptionParser {
-    options: RangeOptions,
-    repeated: RepeatedOptions,
-    /// Where a `FILTER_BY_TS` list ends: every range option and every option of the host.
-    filter_stops: &'static [CommandArgToken],
-}
+    let date_range = parse_timestamp_range(args)?;
 
-impl RangeOptionParser {
-    /// `filter_stops` must hold all of [`RANGE_OPTION_TOKENS`], plus the host's own tokens.
-    pub(crate) fn new(
-        date_range: TimestampRange,
-        filter_stops: &'static [CommandArgToken],
-    ) -> Self {
-        debug_assert!(
-            RANGE_OPTION_TOKENS
-                .iter()
-                .all(|token| filter_stops.contains(token)),
-            "FILTER_BY_TS must stop at every range option"
-        );
-        Self {
-            options: RangeOptions {
-                date_range,
-                ..Default::default()
-            },
-            repeated: RepeatedOptions::new(),
-            filter_stops,
-        }
-    }
+    let mut options = RangeOptions {
+        date_range,
+        ..Default::default()
+    };
 
-    /// Consumes `token`'s operands if it starts a range option, and reports whether it did.
-    /// `token` itself has already been taken from `args`; a declined token consumes nothing.
-    pub(crate) fn parse_token(
-        &mut self,
-        token: CommandArgToken,
-        args: &mut CommandArgIterator,
-    ) -> ValkeyResult<bool> {
-        let repeated = &mut self.repeated;
-        let options = &mut self.options;
+    let mut repeated = RepeatedOptions::new();
+
+    while let Some(arg) = args.next() {
+        let token = parse_command_arg_token(arg.as_slice()).unwrap_or_default();
         match token {
             CommandArgToken::Align => {
                 let value = parse_align_for_aggregation(args)?;
@@ -925,7 +892,7 @@ impl RangeOptionParser {
                 }
             }
             CommandArgToken::FilterByTs => {
-                let value = parse_timestamp_filter(args, self.filter_stops)?;
+                let value = parse_timestamp_filter(args, &RANGE_OPTION_ARGS)?;
                 if repeated.accept(token) {
                     options.timestamp_filter = Some(value);
                 }
@@ -934,39 +901,20 @@ impl RangeOptionParser {
                 // Idempotent: a repeat sets the same flag, so no resolution needed.
                 options.latest = true;
             }
-            _ => return Ok(false),
-        }
-        Ok(true)
-    }
-
-    /// The options, once every argument has been read.
-    pub(crate) fn finish(self) -> ValkeyResult<RangeOptions> {
-        validate_align_against_bounds(&self.options.date_range, self.options.aggregation.as_ref())?;
-        Ok(self.options)
-    }
-}
-
-/// The error TS.RANGE gives for an argument that is not one of its options.
-pub(crate) fn invalid_range_argument(token: CommandArgToken) -> ValkeyError {
-    if token == CommandArgToken::Invalid {
-        ValkeyError::Str(error_consts::INVALID_ARGUMENT)
-    } else {
-        ValkeyError::String(format!("TSDB: invalid argument '{token}'"))
-    }
-}
-
-pub fn parse_range_options(args: &mut CommandArgIterator) -> ValkeyResult<RangeOptions> {
-    let date_range = parse_timestamp_range(args)?;
-    let mut parser = RangeOptionParser::new(date_range, &RANGE_OPTION_TOKENS);
-
-    while let Some(arg) = args.next() {
-        let token = parse_command_arg_token(arg.as_slice()).unwrap_or_default();
-        if !parser.parse_token(token, args)? {
-            return Err(invalid_range_argument(token));
+            _ => {
+                return if token == CommandArgToken::Invalid {
+                    Err(ValkeyError::Str(error_consts::INVALID_ARGUMENT))
+                } else {
+                    let msg = format!("TSDB: invalid argument '{token}'");
+                    Err(ValkeyError::String(msg))
+                };
+            }
         }
     }
 
-    parser.finish()
+    validate_align_against_bounds(&options.date_range, options.aggregation.as_ref())?;
+
+    Ok(options)
 }
 
 /// Parse the `numkeys key [key ...]` prefix of TS.NRANGE.
@@ -1904,17 +1852,6 @@ mod tests {
         };
         assert!(reversed.accept(agg));
         assert!(!(reversed.accept(align) & reversed.accept(agg)));
-    }
-
-    /// A host command that declines a token reports it exactly as TS.RANGE always has.
-    #[test]
-    fn test_invalid_range_argument_messages() {
-        assert_eq!(
-            invalid_range_argument(CommandArgToken::Invalid).to_string(),
-            ValkeyError::Str(error_consts::INVALID_ARGUMENT).to_string()
-        );
-        let named = invalid_range_argument(CommandArgToken::Empty).to_string();
-        assert!(named.starts_with("TSDB: invalid argument '"), "{named}");
     }
 
     #[test]

@@ -2395,6 +2395,26 @@ mod tests {
         }
     }
 
+    /// TS.OUTLIERS decodes a lane-bound read from a copy: it must return what the live read
+    /// would.
+    #[test]
+    fn test_snapshot_read_range_matches_live_get_range() {
+        let series = multi_chunk_series(0.0);
+        for (start, end) in [
+            (0, 2990),
+            (155, 2405),
+            (1000, 1000),
+            (3000, 4000),
+            (500, 100),
+        ] {
+            assert_eq!(
+                series.snapshot_range(start, end).read_range().unwrap(),
+                series.get_range(start, end).unwrap(),
+                "[{start}, {end}]"
+            );
+        }
+    }
+
     #[test]
     fn test_snapshot_decode_matches_live_path() {
         let (s1, s2) = (multi_chunk_series(0.0), multi_chunk_series(100.0));

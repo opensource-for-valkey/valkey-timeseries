@@ -13,29 +13,15 @@ use crate::analysis::seasonality::{MAX_SEASONALITY_PERIODS, Seasonality};
 /// A request estimated above this runs on the analysis lane rather than the main thread.
 pub(crate) const INLINE_COST_BUDGET_MICROS: u64 = 1_000;
 
-/// Microseconds to decode one stored sample: the compressed chunks decode at 5–9 ns a sample.
-const READ_MICROS_PER_SAMPLE: f64 = 1.0 / 150.0;
-
-/// Microseconds per sample of a request that reads, analyzes and answers the same samples,
-/// decoding included.
-const LINEAR_MICROS_PER_SAMPLE: f64 = 1.0 / 5.0;
-
-/// The estimated cost of reading `stored` samples and running `options` over the `analyzed`
-/// ones they make: a linear base for each, plus what the method and the seasonal decomposition
-/// add. The two counts differ once the read filters or buckets the stored samples; when they
-/// are equal the base is the same `n / 5` it always was.
+/// The estimated cost of running `options` over `samples` samples: a linear base, plus what
+/// the method and the seasonal decomposition add to it.
 ///
 /// Calculated in `f64` so the largest options on the largest range saturate instead of
 /// overflowing.
-pub(crate) fn estimated_cost_micros(
-    stored: usize,
-    analyzed: usize,
-    options: &AnomalyOptions,
-) -> u64 {
-    let n = analyzed as f64;
-    let read = stored as f64 * READ_MICROS_PER_SAMPLE;
-    let base = n * (LINEAR_MICROS_PER_SAMPLE - READ_MICROS_PER_SAMPLE);
-    let cost = read + base + method_cost(analyzed, options) + seasonality_cost(n, options);
+pub(crate) fn estimated_cost_micros(samples: usize, options: &AnomalyOptions) -> u64 {
+    let n = samples as f64;
+    let base = n / 5.0;
+    let cost = base + method_cost(samples, options) + seasonality_cost(n, options);
     cost as u64
 }
 
@@ -91,35 +77,6 @@ mod tests {
         RCFOptions,
     };
     use crate::analysis::seasonality::Seasonality;
-
-    /// A request that analyzes exactly the samples it reads, as every request did before
-    /// the range options.
-    fn estimated_cost_micros(samples: usize, options: &AnomalyOptions) -> u64 {
-        super::estimated_cost_micros(samples, samples, options)
-    }
-
-    /// Splitting the base into a read and an analysis share leaves a plain read where it was.
-    #[test]
-    fn the_base_is_unchanged_when_every_stored_sample_is_analyzed() {
-        let z = AnomalyOptions::default();
-        for n in [0, 1, 1_000, 5_000, 6_000, 1_000_000] {
-            let old = (n as f64 / 5.0) as u64;
-            let new = estimated_cost_micros(n, &z);
-            assert!(old.abs_diff(new) <= 1, "{n}: {old} vs {new}");
-        }
-    }
-
-    /// A long range in coarse buckets is a large read and a small detection: the read alone
-    /// can send it off the main thread.
-    #[test]
-    fn a_large_read_into_few_buckets_is_charged_for_the_read() {
-        let z = AnomalyOptions::default();
-        let bucketed = super::estimated_cost_micros(1_000_000, 1_000, &z);
-        assert!(bucketed > INLINE_COST_BUDGET_MICROS, "{bucketed}");
-        assert!(bucketed < estimated_cost_micros(1_000_000, &z));
-        // A short read into few buckets stays inline.
-        assert!(super::estimated_cost_micros(50_000, 100, &z) <= INLINE_COST_BUDGET_MICROS);
-    }
 
     fn esd_default() -> AnomalyOptions {
         AnomalyOptions {

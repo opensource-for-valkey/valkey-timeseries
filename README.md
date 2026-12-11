@@ -90,7 +90,7 @@ The following commands are supported
 - [`TS.MREVRANGE`](docs/commands/ts.mrevrange.md)
 - [`TS.NRANGE`](docs/commands/ts.nrange.md)
 - [`TS.NREVRANGE`](docs/commands/ts.nrevrange.md)
-- [`TS.OUTLIERS`](docs/commands/ts.outliers.md) (takes the `TS.RANGE` options; ESD sorts the range once)
+- [`TS.OUTLIERS`](docs/commands/ts.outliers.md) (ESD sorts the range once)
 - [`TS.QUERYINDEX`](docs/commands/ts.queryindex.md)
 - [`TS.QUERYLABELS`](docs/commands/ts.querylabels.md)
 - [`TS.RANGE`](docs/commands/ts.range.md)
