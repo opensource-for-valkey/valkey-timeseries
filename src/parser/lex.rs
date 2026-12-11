@@ -78,6 +78,8 @@ pub enum Token {
     /// Never produced as a token: these patterns match a string literal with no closing
     /// quote, and their callback turns the match into an "unterminated string literal" error.
     /// Logos attaches patterns to a variant, so the variant has to exist.
+    // Two patterns sharing one callback, not a repeated attribute.
+    #[allow(clippy::duplicated_attributes)]
     #[regex("\"(?s:[^\"\\\\]|\\\\.)*", unterminated_string_literal)]
     #[regex("'(?s:[^'\\\\]|\\\\.)*", unterminated_string_literal)]
     ErrorStringUnterminated,

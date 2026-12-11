@@ -392,11 +392,10 @@ mod tests {
         let result = detect_anomalies_zscore(&TS, Some(1.5)).unwrap();
 
         // Near-mean points should be low.
-        for i in 0..4 {
+        for (i, &score) in result.scores.iter().take(4).enumerate() {
             assert!(
-                result.scores[i] < 0.5,
-                "Expected low score near mean at index {i}, got {}",
-                result.scores[i]
+                score < 0.5,
+                "Expected low score near mean at index {i}, got {score}"
             );
         }
 

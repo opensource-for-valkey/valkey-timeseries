@@ -275,7 +275,7 @@ fn parse_args<'a>(
     // costs one permission check (or none when the user may reach every key).
     let access = KeyAccess::new(ctx, AclPermissions::UPDATE);
 
-    for (sample_index, chunk) in args.chunks_exact(3).enumerate() {
+    for (sample_index, chunk) in args.as_chunks::<3>().0.iter().enumerate() {
         let key = &chunk[0];
 
         let raw_timestamp_in = &chunk[1];

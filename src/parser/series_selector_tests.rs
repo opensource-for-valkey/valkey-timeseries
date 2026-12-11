@@ -28,7 +28,7 @@ mod tests {
         assert_eq!(
             matcher, &expected,
             "expected matcher: {}, found {}",
-            &expected, matcher
+            expected, matcher
         );
     }
 
@@ -37,7 +37,7 @@ mod tests {
         assert!(
             matchers.contains(&expected),
             "expected matcher: {}, not found in {:?}",
-            &expected,
+            expected,
             matchers
         );
     }
@@ -70,7 +70,7 @@ mod tests {
         assert_eq!(
             matcher, &expected,
             "expected matcher: {}, found {}",
-            &expected, matcher
+            expected, matcher
         );
     }
 

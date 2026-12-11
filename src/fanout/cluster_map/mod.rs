@@ -581,7 +581,7 @@ impl ClusterMap {
                 consistent = false;
                 continue;
             }
-            let range = RangeSetBlaze::from_iter([r.start_slot..=r.end_slot]);
+            let range = RangeSetBlaze::from(r.start_slot..=r.end_slot);
             contested |= &claimed & &range;
             claimed |= range;
             self.slot_to_shard_map

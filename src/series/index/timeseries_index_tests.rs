@@ -1071,7 +1071,7 @@ mod tests {
             importing.index_timeseries(&series(id, &[Label::new("job", "web")]), key.as_bytes());
         }
         let slot = crate::fanout::calculate_hash_slot(b"{imp}");
-        let slots = RangeSetBlaze::from_iter([slot..=slot]);
+        let slots = RangeSetBlaze::from(slot..=slot);
         assert_eq!(importing.hide_indexed_keys_in_slots(&slots), total);
         assert_eq!(importing.count(), 0);
         assert!(frees_off_the_main_thread(&[importing]));
