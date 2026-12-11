@@ -148,7 +148,7 @@ impl Hash for IndexKey {
     }
 }
 
-unsafe impl NoPrefixesBytes for IndexKey {}
+impl NoPrefixesBytes for IndexKey {}
 
 #[cfg(test)]
 mod tests {

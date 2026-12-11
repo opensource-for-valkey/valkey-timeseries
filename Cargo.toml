@@ -2,7 +2,7 @@
 name = "valkey-timeseries"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.96.0"
+rust-version = "1.100.1"
 readme = "README.md"
 repository = "https://github.com/ccollie/valkey-timeseries"
 homepage = "https://github.com/ccollie/valkey-timeseries"
@@ -12,13 +12,13 @@ description = "A Timeseries data type for Valkey"
 ahash = { version = "0.8", features = ["std"] }
 allocator-api2 = "0.4"
 arc-swap = "1.9"
-blart = "0.6"
+blart = "0.7"
 bon = { version = "3.10.3", optional = true }
 croaring = "2.9.0"
 # `TS.LABELSTATS TOTALS`: shards send a CPC sketch of their label-value pairs (`series::index`).
 datasketches = { version = "0.7.1", default-features = false, features = ["cpc"] }
 enum_dispatch = "0.3.13"
-get-size2 = { version = "0.11.1", features = ["derive"] }
+get-size2 = { version = "0.12", features = ["derive"] }
 hashify = { version = "0.3" }
 itertools = "0.15.0"
 # `mmap` for the RDB save counters, which the BGSAVE fork child must share with the server
@@ -48,13 +48,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 rand_distr = { version = "0.6", optional = true }
 smallvec = "1.16"
-speedate = "0.18"
+speedate = "0.19"
 thiserror = "2.0"
 valkey-module = "0.2.0"
 valkey-module-macros = "0.2.0"
 range-set-blaze = "0.8"
 # Client for tools/fleet_loader only; never linked into the module.
-redis = { version = "1.7", optional = true, default-features = false, features = ["cluster"] }
+redis = { version = "1.8.4", optional = true, default-features = false, features = ["cluster"] }
 rayon-core = "1.13"
 regex = "1"
 # The engine `regex` wraps, used directly for label matchers so the caches can weigh them.
@@ -65,7 +65,7 @@ statrs = { version = "0.19.1", default-features = false, features = ["std"] }
 welch-sde = "0.1.0"
 # XXH3-64 for `StableHasher`: hashes compared across nodes and builds (its output is specified).
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-regex-syntax = "0.8.11"
+regex-syntax = "0.8"
 crc16 = "0.4.0"
 # Only for the `benchmark_dataset` tool (fixture checksums); pulled in by `test-utils`.
 sha2 = { version = "0.10", optional = true }
