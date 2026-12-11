@@ -13,6 +13,7 @@
 //!
 //! Run via `tools/fleet_loader.sh`; `--help` lists the flags.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -573,9 +574,30 @@ fn commas(n: usize) -> String {
     out
 }
 
-/// `TS.CARD` over every series this tool writes; a cluster's TS.CARD needs a matcher.
-fn series_count(conn: &mut Conn) -> RedisResult<i64> {
-    let reply = conn.query(redis::cmd("TS.CARD").arg("FILTER").arg("__name__=~\".+\""))?;
+/// The `TS.CARD` filter for every series this tool writes: the fleet's metric names as one
+/// equality list, plus the `--label`s. The server takes only a filter with a positive equality
+/// matcher (`__name__=~".+"` is refused), and a cluster's TS.CARD needs one anyway.
+fn card_filter(cfg: &Config, fleet: &FleetMetrics) -> Vec<String> {
+    let names: BTreeSet<&str> = fleet
+        .series()
+        .iter()
+        .flat_map(|spec| &spec.labels)
+        .filter(|label| label.name == "__name__")
+        .map(|label| label.value.as_str())
+        .collect();
+    let names = names.into_iter().collect::<Vec<_>>().join(",");
+    let mut filter = vec![format!("__name__=({names})")];
+    filter.extend(
+        cfg.extra_labels
+            .iter()
+            .map(|(name, value)| format!("{name}={value}")),
+    );
+    filter
+}
+
+/// `TS.CARD` over every series this tool writes ([`card_filter`]).
+fn series_count(conn: &mut Conn, filter: &[String]) -> RedisResult<i64> {
+    let reply = conn.query(redis::cmd("TS.CARD").arg("FILTER").arg(filter))?;
     Ok(redis::from_redis_value(reply)?)
 }
 
@@ -583,6 +605,7 @@ fn main() {
     let cfg = parse_args();
     let started = Instant::now();
     let fleet = FleetMetrics::new(&cfg.topology, cfg.scrape).unwrap_or_else(|e| fail(e));
+    let card_filter = card_filter(&cfg, &fleet);
     eprintln!(
         "Fleet: {} topology, {} series × up to {} scrapes every {}s (≤ {} samples), seed {:#x}",
         cfg.preset.map_or("custom", FleetPreset::id),
@@ -616,7 +639,7 @@ fn main() {
             let (connected, target) = Server::connect(&cfg).unwrap_or_else(|e| fail(e));
             server = connected;
             let mut conn = server.conn().unwrap_or_else(|e| fail(e));
-            if let Err(e) = series_count(&mut conn) {
+            if let Err(e) = series_count(&mut conn, &card_filter) {
                 if e.to_string()
                     .to_ascii_lowercase()
                     .contains("unknown command")
@@ -682,7 +705,7 @@ fn main() {
     } else {
         eprintln!("  no error replies");
     }
-    if let Ok(n) = series_count(&mut admin) {
+    if let Ok(n) = series_count(&mut admin, &card_filter) {
         eprintln!("  TS.CARD now reports {} series", commas(n as usize));
     }
     eprintln!("  try:");
