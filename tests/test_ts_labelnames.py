@@ -840,7 +840,7 @@ class TestTsLabelNames(ValkeyTimeSeriesTestCaseBase):
         result = self._exec_fuzzy('SEARCH', 'met AND NOT (metric OR meta)', 'SORTBY', 'value')
         assert result.results == []
 
-    def test_labelnames_search_defaults_to_value_order(self):
+    def test_labelnames_search_expression_defaults_to_value_order(self):
         """Without SORTBY, a SEARCH expression orders by value."""
         self.setup_fuzzy_test_data(self.client)
 
