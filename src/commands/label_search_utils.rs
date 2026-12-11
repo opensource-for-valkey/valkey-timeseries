@@ -18,9 +18,7 @@ use crate::parser::series_selector::parse_series_selector;
 
 use crate::commands::label_search_cursor::{CURSOR_OTHER_NODE, cursor_argument, decode_cursor};
 use crate::common::search_expr::Expr;
-use crate::common::strings::filter::{
-    SearchAlgorithm, build_search_expr_filter, build_search_filter,
-};
+use crate::common::strings::filter::{SearchAlgorithm, build_search_filter};
 use crate::fanout::CURRENT_NODE_ID;
 use crate::labels::filters::SeriesSelector;
 use crate::series::index::ResumePoint;
@@ -37,14 +35,12 @@ use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, V
 pub(crate) struct LabelNameSearchArgs {
     pub(crate) search_type: LabelSearchType,
     pub(crate) label: Option<String>,
-    pub(crate) search_terms: Vec<String>,
-    /// A boolean search expression (`SEARCH_EXPR`), or empty for none: `SEARCH_EXPR ""` is
-    /// no search expression, as an empty `search_expr` is in Prometheus. Exclusive with
-    /// `search_terms`.
-    pub(crate) search_expr: String,
-    /// `FUZZY_THRESHOLD` as a whole percentage in `[0, 100]`, as Prometheus takes it. The term
+    /// The search expression (`SEARCH`), or empty for none: `SEARCH ""` is no search, as an
+    /// empty `search` is in Prometheus.
+    pub(crate) search: String,
+    /// `THRESHOLD` as a whole percentage in `[0, 100]`, as Prometheus takes it. The term
     /// filters normalize it to `[0.0, 1.0]`, the scale of the scores they return.
-    pub(crate) fuzzy_threshold: u8,
+    pub(crate) threshold: u8,
     pub(crate) algorithm: SearchAlgorithm,
     pub(crate) ignore_case: bool,
     pub(crate) include_metadata: bool,
@@ -70,9 +66,8 @@ impl Default for LabelNameSearchArgs {
         Self {
             search_type: LabelSearchType::Name,
             label: None,
-            search_terms: Vec::new(),
-            search_expr: String::new(),
-            fuzzy_threshold: 0,
+            search: String::new(),
+            threshold: 0,
             algorithm: SearchAlgorithm::Subsequence,
             ignore_case: false,
             include_metadata: false,
@@ -93,25 +88,13 @@ impl LabelNameSearchArgs {
 
         let limit = self.get_limit();
 
-        let filter = if !self.search_expr.is_empty() {
-            let expr = parse_search_expr(&self.search_expr)?;
-            Some(
-                build_search_expr_filter(
-                    &expr,
-                    self.fuzzy_threshold,
-                    self.algorithm,
-                    !self.ignore_case,
-                )
-                .map_err(search_expr_error)?,
-            )
-        } else if self.search_terms.is_empty() {
+        let filter = if self.search.is_empty() {
             None
         } else {
-            build_search_filter(
-                &self.search_terms,
-                self.fuzzy_threshold,
-                self.algorithm,
-                !self.ignore_case,
+            let expr = parse_search(&self.search)?;
+            Some(
+                build_search_filter(&expr, self.threshold, self.algorithm, !self.ignore_case)
+                    .map_err(search_expr_error)?,
             )
         };
 
@@ -134,66 +117,45 @@ impl LabelNameSearchArgs {
     }
 
     pub fn validate(&self) -> ValkeyResult<()> {
-        if !self.search_expr.is_empty() && !self.search_terms.is_empty() {
-            return Err(ValkeyError::Str(SEARCH_AND_SEARCH_EXPR_EXCLUSIVE));
-        }
-        // Checked again here, not only while parsing, so a fan-out request is bounded too.
-        if self.search_terms.len() > MAX_SEARCH_TERMS {
-            return Err(too_many_search_terms());
-        }
-        if self.fuzzy_threshold > MAX_FUZZY_THRESHOLD {
-            return Err(ValkeyError::Str(FUZZY_THRESHOLD_RANGE));
+        // Checked here, not only while parsing, so a fan-out request is bounded too.
+        if self.threshold > MAX_THRESHOLD {
+            return Err(ValkeyError::Str(THRESHOLD_RANGE));
         }
         Ok(())
     }
 
-    /// Whether the search has `SEARCH` terms or a `SEARCH_EXPR`.
+    /// Whether the request has a `SEARCH` expression.
     pub(crate) fn has_search(&self) -> bool {
-        !self.search_terms.is_empty() || !self.search_expr.is_empty()
+        !self.search.is_empty()
     }
 
-    /// How many terms each candidate may be scored against: the `SEARCH` terms, or the terms
-    /// of the `SEARCH_EXPR`.
+    /// How many terms each candidate may be scored against: the terms of the `SEARCH`
+    /// expression.
     fn search_term_count(&self) -> usize {
-        if self.search_expr.is_empty() {
-            self.search_terms.len()
+        if self.search.is_empty() {
+            0
         } else {
-            search_expr::parse(&self.search_expr).map_or(1, |expr| expr.term_count())
+            search_expr::parse(&self.search).map_or(1, |expr| expr.term_count())
         }
     }
 }
 
-const SEARCH_AND_SEARCH_EXPR_EXCLUSIVE: &str =
-    "TSDB: SEARCH and SEARCH_EXPR are mutually exclusive";
+/// The largest `THRESHOLD`: it is a whole percentage.
+pub(crate) const MAX_THRESHOLD: u8 = 100;
 
-/// The most `SEARCH` terms one request may carry, across repeated `SEARCH` keywords. Each term
-/// adds a filter that every candidate is scored against, so the count bounds per-value work.
-/// The same cap as a `SEARCH_EXPR`'s terms, and as Prometheus's `search[]` terms.
-pub(crate) const MAX_SEARCH_TERMS: usize = search_expr::MAX_EXPRESSION_TERMS;
-
-/// The largest `FUZZY_THRESHOLD`: it is a whole percentage.
-pub(crate) const MAX_FUZZY_THRESHOLD: u8 = 100;
-
-pub(crate) const FUZZY_THRESHOLD_RANGE: &str =
-    "TSDB: FUZZY_THRESHOLD must be a whole number in [0..100]";
-
-fn too_many_search_terms() -> ValkeyError {
-    ValkeyError::String(format!(
-        "TSDB: too many SEARCH terms (maximum {MAX_SEARCH_TERMS})"
-    ))
-}
+pub(crate) const THRESHOLD_RANGE: &str = "TSDB: THRESHOLD must be a whole number in [0..100]";
 
 fn search_expr_error(err: search_expr::SearchExprError) -> ValkeyError {
     ValkeyError::String(format!("TSDB: {err}"))
 }
 
-/// `FUZZY_THRESHOLD`'s value: a whole percentage.
-pub(super) fn parse_fuzzy_threshold(value: &str) -> ValkeyResult<u8> {
+/// `THRESHOLD`'s value: a whole percentage.
+pub(super) fn parse_threshold(value: &str) -> ValkeyResult<u8> {
     value
         .parse::<u8>()
         .ok()
-        .filter(|&threshold| threshold <= MAX_FUZZY_THRESHOLD)
-        .ok_or(ValkeyError::Str(FUZZY_THRESHOLD_RANGE))
+        .filter(|&threshold| threshold <= MAX_THRESHOLD)
+        .ok_or(ValkeyError::Str(THRESHOLD_RANGE))
 }
 
 /// `ALGORITHM`'s value. `NoOp` is the default for a request without a search, not a
@@ -221,35 +183,20 @@ pub(super) fn parse_filter_selector(text: &str) -> ValkeyResult<SeriesSelector> 
     parse_series_selector(text).map_err(|_| ValkeyError::Str(error_consts::MISSING_FILTER))
 }
 
-/// Adds a `SEARCH_EXPR` to `parsed`. An empty expression is no expression, as in Prometheus:
-/// the request searches as if `SEARCH_EXPR` were absent, and may carry `SEARCH` terms instead.
-pub(super) fn set_search_expr(parsed: &mut LabelNameSearchArgs, value: String) -> ValkeyResult<()> {
+/// Sets the `SEARCH` expression of `parsed`. An empty expression is no search, as in
+/// Prometheus: the request searches as if `SEARCH` were absent.
+pub(super) fn set_search(parsed: &mut LabelNameSearchArgs, value: String) -> ValkeyResult<()> {
     if value.is_empty() {
         return Ok(());
     }
-    if !parsed.search_terms.is_empty() {
-        return Err(ValkeyError::Str(SEARCH_AND_SEARCH_EXPR_EXCLUSIVE));
-    }
     // Refused here rather than on each shard, before a cluster search fans out.
-    parse_search_expr(&value)?;
-    parsed.search_expr = value;
+    parse_search(&value)?;
+    parsed.search = value;
     Ok(())
 }
 
-/// Adds one `SEARCH` term to `parsed`.
-pub(super) fn push_search_term(parsed: &mut LabelNameSearchArgs, term: String) -> ValkeyResult<()> {
-    if !parsed.search_expr.is_empty() {
-        return Err(ValkeyError::Str(SEARCH_AND_SEARCH_EXPR_EXCLUSIVE));
-    }
-    if parsed.search_terms.len() == MAX_SEARCH_TERMS {
-        return Err(too_many_search_terms());
-    }
-    parsed.search_terms.push(term);
-    Ok(())
-}
-
-/// Parses a `SEARCH_EXPR` and checks that it compiles.
-fn parse_search_expr(input: &str) -> ValkeyResult<Expr> {
+/// Parses a `SEARCH` expression and checks that it compiles.
+fn parse_search(input: &str) -> ValkeyResult<Expr> {
     let expr = search_expr::parse(input).map_err(search_expr_error)?;
     search_expr::validate(&expr).map_err(search_expr_error)?;
     Ok(expr)
@@ -258,8 +205,7 @@ fn parse_search_expr(input: &str) -> ValkeyResult<Expr> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LabelNameSearchToken {
     Search,
-    SearchExpr,
-    FuzzyThreshold,
+    Threshold,
     Algorithm,
     IgnoreCase,
     IncludeMetadata,
@@ -276,8 +222,7 @@ fn parse_label_name_search_token(value: &[u8]) -> Option<LabelNameSearchToken> {
         value,
         LabelNameSearchToken,
         "search" => LabelNameSearchToken::Search,
-        "search_expr" => LabelNameSearchToken::SearchExpr,
-        "fuzzy_threshold" => LabelNameSearchToken::FuzzyThreshold,
+        "threshold" => LabelNameSearchToken::Threshold,
         "algorithm" => LabelNameSearchToken::Algorithm,
         "ignore_case" => LabelNameSearchToken::IgnoreCase,
         "include_metadata" => LabelNameSearchToken::IncludeMetadata,
@@ -327,7 +272,7 @@ pub(super) fn parse_label_name_search_args(
     let mut parsed = LabelNameSearchArgs::default();
     let mut sorting_specified = false;
     let mut algo_specified = false;
-    let mut search_expr_given = false;
+    let mut search_given = false;
 
     if search_type == LabelSearchType::Value {
         // For label value search, we require the label name to be specified as the first argument
@@ -350,37 +295,20 @@ pub(super) fn parse_label_name_search_args(
         };
         match token {
             LabelNameSearchToken::Search => {
-                if !parsed.search_expr.is_empty() {
-                    return Err(ValkeyError::Str(SEARCH_AND_SEARCH_EXPR_EXCLUSIVE));
+                if search_given {
+                    return Err(ValkeyError::Str("TSDB: SEARCH may be given only once"));
                 }
-                // SEARCH needs a value, so its first argument is a term even when it spells a
-                // keyword: `SEARCH algorithm` searches for "algorithm". Later arguments are
-                // terms up to the next keyword.
-                let first = args
-                    .next_arg()
-                    .map_err(|_| ValkeyError::Str("TSDB: missing SEARCH value"))?;
-                push_search_term(&mut parsed, first.to_string_lossy())?;
-                while let Some(next) = args.peek() {
-                    if is_search_token(next.as_slice()) {
-                        break;
-                    }
-                    let next_arg = args.next_arg()?;
-                    push_search_term(&mut parsed, next_arg.to_string_lossy())?;
-                }
-            }
-            LabelNameSearchToken::SearchExpr => {
-                if search_expr_given {
-                    return Err(ValkeyError::Str("TSDB: SEARCH_EXPR may be given only once"));
-                }
-                search_expr_given = true;
+                search_given = true;
+                // SEARCH takes one argument, the expression, even when it spells a keyword:
+                // `SEARCH algorithm` searches for "algorithm".
                 let value = args
                     .next_arg()
-                    .map_err(|_| ValkeyError::Str("TSDB: missing SEARCH_EXPR value"))?
+                    .map_err(|_| ValkeyError::Str("TSDB: missing SEARCH value"))?
                     .to_string_lossy();
-                set_search_expr(&mut parsed, value)?;
+                set_search(&mut parsed, value)?;
             }
-            LabelNameSearchToken::FuzzyThreshold => {
-                parsed.fuzzy_threshold = parse_fuzzy_threshold(args.next_str()?)?;
+            LabelNameSearchToken::Threshold => {
+                parsed.threshold = parse_threshold(args.next_str()?)?;
             }
             LabelNameSearchToken::Algorithm => {
                 parsed.algorithm = parse_search_algorithm(args.next_str()?)?;
@@ -474,7 +402,7 @@ pub(super) fn finish_label_search_args(
             // A search without ALGORITHM matches by subsequence, as Prometheus's does.
             parsed.algorithm = SearchAlgorithm::Subsequence;
         } else {
-            // if no search terms, the algorithm doesn't matter since it won't be used, so we can default to NoOp
+            // Without a search the algorithm is unused, so it defaults to NoOp.
             parsed.algorithm = SearchAlgorithm::NoOp;
         }
     }
@@ -647,9 +575,9 @@ pub(super) fn run_label_search(
 const INLINE_LABEL_SEARCH_ENTRIES: usize = 8192;
 /// The budget for a value scan with `SEARCH`, which scores every entry it reads.
 const INLINE_LABEL_SEARCH_WITH_SEARCH_ENTRIES: usize = 256;
-/// The least a value scan with `SEARCH` may read inline, however many terms it has: terms
-/// are ORed, and each value is scored once against all of them, so cost grows with the
-/// term count far less than linearly.
+/// The least a value scan with `SEARCH` may read inline, however many terms its expression
+/// has: evaluation stops at the first rejection or perfect match, so cost grows with the term
+/// count far less than linearly.
 const INLINE_LABEL_SEARCH_WITH_SEARCH_MIN_ENTRIES: usize =
     INLINE_LABEL_SEARCH_WITH_SEARCH_ENTRIES / 4;
 
@@ -777,16 +705,18 @@ mod tests {
         clear_timeseries_index(DB);
     }
 
-    fn expr_args(expr: &str) -> LabelNameSearchArgs {
+    fn search_args(search: &str) -> LabelNameSearchArgs {
         LabelNameSearchArgs {
-            search_expr: expr.to_string(),
+            search: search.to_string(),
             ..Default::default()
         }
     }
 
     #[test]
-    fn search_expr_compiles_into_the_hints_filter() {
-        let hints = expr_args("cpu AND NOT idle").build_search_hints().unwrap();
+    fn search_compiles_into_the_hints_filter() {
+        let hints = search_args("cpu AND NOT idle")
+            .build_search_hints()
+            .unwrap();
         let filter = hints.filter.expect("a filter");
         assert!(filter.accept("node_cpu_seconds").0);
         assert!(!filter.accept("node_cpu_idle").0);
@@ -794,8 +724,8 @@ mod tests {
     }
 
     #[test]
-    fn search_expr_honours_ignore_case() {
-        let mut args = expr_args("CPU OR Memory");
+    fn search_honours_ignore_case() {
+        let mut args = search_args("CPU OR Memory");
         assert!(
             !args
                 .build_search_hints()
@@ -812,64 +742,56 @@ mod tests {
     }
 
     #[test]
-    fn search_expr_is_exclusive_with_search_terms() {
-        let mut args = expr_args("cpu");
-        args.search_terms = vec!["node".to_string()];
-        assert!(args.build_search_hints().is_err());
-    }
-
-    #[test]
     fn search_terms_are_capped() {
-        let terms = |n: usize| LabelNameSearchArgs {
-            search_terms: (0..n).map(|i| format!("t{i}")).collect(),
-            ..Default::default()
+        let terms = |n: usize| {
+            let input = (0..n)
+                .map(|i| format!("t{i}"))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            search_args(&input)
         };
-        assert!(terms(MAX_SEARCH_TERMS).build_search_hints().is_ok());
-        assert!(terms(MAX_SEARCH_TERMS + 1).build_search_hints().is_err());
+        let max = search_expr::MAX_EXPRESSION_TERMS;
+        assert!(terms(max).build_search_hints().is_ok());
+        assert!(terms(max + 1).build_search_hints().is_err());
     }
 
     #[test]
-    fn fuzzy_threshold_is_a_whole_percentage() {
-        let with_threshold = |fuzzy_threshold: u8| LabelNameSearchArgs {
-            search_terms: vec!["metric".into()],
-            fuzzy_threshold,
+    fn threshold_is_a_whole_percentage() {
+        let with_threshold = |threshold: u8| LabelNameSearchArgs {
+            search: "metric".into(),
+            threshold,
             ..Default::default()
         };
-        assert!(
-            with_threshold(MAX_FUZZY_THRESHOLD)
-                .build_search_hints()
-                .is_ok()
-        );
+        assert!(with_threshold(MAX_THRESHOLD).build_search_hints().is_ok());
         // A fan-out request is checked as well: shards do not trust the coordinator's parse.
         assert!(
-            with_threshold(MAX_FUZZY_THRESHOLD + 1)
+            with_threshold(MAX_THRESHOLD + 1)
                 .build_search_hints()
                 .is_err()
         );
     }
 
     #[test]
-    fn invalid_search_expr_is_refused() {
-        for input in ["NOT cpu", "cpu AND", "(cpu"] {
-            assert!(expr_args(input).build_search_hints().is_err(), "{input:?}");
+    fn invalid_search_is_refused() {
+        for input in ["NOT cpu", "cpu AND", "(cpu", "cpu idle"] {
+            assert!(
+                search_args(input).build_search_hints().is_err(),
+                "{input:?}"
+            );
         }
     }
 
     #[test]
-    fn empty_search_expr_is_no_search() {
-        let args = expr_args("");
+    fn empty_search_is_no_search() {
+        let args = search_args("");
         assert!(!args.has_search());
         assert!(args.build_search_hints().unwrap().filter.is_none());
     }
 
     #[test]
     fn search_term_count_counts_expression_terms() {
-        assert_eq!(expr_args("a AND (b OR NOT c)").search_term_count(), 3);
-        let terms = LabelNameSearchArgs {
-            search_terms: vec!["a".into(), "b".into()],
-            ..Default::default()
-        };
-        assert_eq!(terms.search_term_count(), 2);
+        assert_eq!(search_args("a AND (b OR NOT c)").search_term_count(), 3);
+        assert_eq!(search_args("a").search_term_count(), 1);
         assert_eq!(LabelNameSearchArgs::default().search_term_count(), 0);
     }
 

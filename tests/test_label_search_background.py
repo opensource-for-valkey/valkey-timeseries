@@ -178,7 +178,7 @@ class TestLabelSearchLaneUse(ValkeyTimeSeriesTestCaseDebugMode):
         try:
             populate(client, count=300)
             self.arm_analysis_job_panic(client)
-            result = client.execute_command('TS.LABELNAMES', 'SEARCH', 'serv', 'inst', 'name')
+            result = client.execute_command('TS.LABELNAMES', 'SEARCH', 'serv OR inst OR name')
             assert LabelSearchResponse.parse(result).results
             # Still armed: the search above ran inline. A value search with SEARCH over the
             # same 300 values exceeds its budget and takes the lane.

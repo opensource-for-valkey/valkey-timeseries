@@ -14,7 +14,9 @@
 // Ported from Prometheus `util/searchexpr/compiler_test.go`. Its nil, unknown-node and
 // pointer-node cases have no counterpart: `Expr` is a closed enum of owned nodes.
 
-use super::compiler::{CompiledFilter, MAX_COMPILED_EXPRESSION_DEPTH, Scalar, validate};
+use super::compiler::{
+    CompiledFilter, MAX_COMPILED_EXPRESSION_DEPTH, Scalar, compile_evaluator, validate,
+};
 use super::parser::parse;
 use super::{
     Expr, MAX_EXPRESSION_NESTING_DEPTH, MAX_EXPRESSION_TERMS, SearchExprError, TermFilterError,
@@ -89,10 +91,27 @@ fn score_table(scores: &[(&str, f64)]) -> HashMap<String, f64> {
 }
 
 #[track_caller]
-fn compile_contains(input: &str, scores: &[(&str, f64)]) -> CompiledFilter {
+fn compile_contains(input: &str, scores: &[(&str, f64)]) -> Box<dyn StringFilter> {
     let expr = parse(input).unwrap_or_else(|err| panic!("parse({input:?}): {err}"));
     compile(&expr, contains_factory(&score_table(scores)))
         .unwrap_or_else(|err| panic!("compile({input:?}): {err}"))
+}
+
+/// [`compile_contains`] through the evaluator, whose evaluation path a test can inspect.
+#[track_caller]
+fn compile_contains_evaluator(input: &str, scores: &[(&str, f64)]) -> CompiledFilter {
+    let expr = parse(input).unwrap_or_else(|err| panic!("parse({input:?}): {err}"));
+    compile_validated(&expr, &mut contains_factory(&score_table(scores)))
+}
+
+#[track_caller]
+fn compile_validated<F>(expr: &Expr, new_term_filter: &mut F) -> CompiledFilter
+where
+    F: FnMut(&str, bool) -> Result<Box<dyn StringFilter>, TermFilterError>,
+{
+    validate(expr).unwrap_or_else(|err| panic!("validate({expr:?}): {err}"));
+    compile_evaluator(expr, new_term_filter)
+        .unwrap_or_else(|err| panic!("compile_evaluator({expr:?}): {err}"))
 }
 
 /// Whether the root AND keeps score alternatives, so a case meant for one evaluation path
@@ -343,6 +362,33 @@ fn compile_scores_mean_of_positive_terms() {
 }
 
 #[test]
+fn compile_single_term_returns_term_filter() {
+    // The term filter rejects with a score of 0.8. The evaluator would score a rejected
+    // value 0; the term filter itself keeps its score.
+    for (expression, want_term) in [("foo", "foo"), (r#""foo bar""#, "foo bar")] {
+        let calls = Calls::default();
+        let expr = parse(expression).unwrap();
+        let filter = compile(&expr, counting_factory(&calls, |_| false, |_| 0.8)).unwrap();
+        assert_eq!(filter.accept("anything"), (false, 0.8), "{expression}");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            HashMap::from([(want_term.to_string(), 1)]),
+            "{expression}"
+        );
+    }
+
+    // A term below NOT NOT is positive, but it is not a bare term.
+    let calls = Calls::default();
+    let expr = parse("NOT NOT foo").unwrap();
+    let filter = compile(&expr, counting_factory(&calls, |_| false, |_| 0.8)).unwrap();
+    assert_eq!(filter.accept("anything"), (false, 0.0));
+    let filter = compile_contains("NOT NOT foo", &[("foo", 0.8)]);
+    let (accepted, score) = filter.accept("foo_bar");
+    assert!(accepted);
+    assert_close(score, 0.8, "NOT NOT foo");
+}
+
+#[test]
 fn compile_scores_at_term_limit() {
     // Ten independent OR choices have 1024 accepting paths but only eleven possible counts.
     // The evaluator must retain those counts within the limit.
@@ -433,7 +479,7 @@ fn compile_accept_is_safe_for_concurrent_use() {
         ("foo OR bar", false),
         ("(foo OR (bar AND bar)) AND NOT old", true),
     ] {
-        let filter = compile_contains(expression, &[("foo", 0.9), ("bar", 0.3)]);
+        let filter = compile_contains_evaluator(expression, &[("foo", 0.9), ("bar", 0.3)]);
         assert_alternatives(&filter, alternatives);
         std::thread::scope(|scope| {
             for _ in 0..16 {
@@ -483,7 +529,10 @@ fn compile_and_stops_at_first_rejection() {
     ] {
         let calls = Calls::default();
         let expr = parse(expression).unwrap();
-        let filter = compile(&expr, counting_factory(&calls, |t| t != "first", |_| 0.8)).unwrap();
+        let filter = compile_validated(
+            &expr,
+            &mut counting_factory(&calls, |t| t != "first", |_| 0.8),
+        );
         assert_alternatives(&filter, alternatives);
 
         assert_eq!(filter.accept("anything"), (false, 0.0), "{expression}");
@@ -980,7 +1029,7 @@ fn compile_or_keeps_the_larger_sum_when_means_tie() {
         ("f", f),
         ("g", 0.0),
     ];
-    let filter = compile_contains("((a AND b AND c) OR (d AND e AND f)) AND g", &scores);
+    let filter = compile_contains_evaluator("((a AND b AND c) OR (d AND e AND f)) AND g", &scores);
     assert_alternatives(&filter, false);
     let (accepted, score) = filter.accept("abcdefg");
     assert!(accepted);

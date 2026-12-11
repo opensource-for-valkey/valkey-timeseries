@@ -566,33 +566,31 @@ pub struct LabelSearchRequest {
     pub request_type: i32,
     #[prost(string, tag = "2")]
     pub label: ::prost::alloc::string::String,
-    #[prost(string, repeated, tag = "3")]
-    pub search_terms: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// A boolean search expression; empty for none. Exclusive with search_terms.
-    #[prost(string, tag = "4")]
-    pub search_expr: ::prost::alloc::string::String,
-    /// FUZZY_THRESHOLD as a whole percentage in \[0, 100\].
-    #[prost(uint32, tag = "5")]
-    pub fuzz_threshold: u32,
-    #[prost(enumeration = "LabelSearchAlgorithm", tag = "6")]
+    /// The search expression; empty for none.
+    #[prost(string, tag = "3")]
+    pub search: ::prost::alloc::string::String,
+    /// THRESHOLD as a whole percentage in \[0, 100\].
+    #[prost(uint32, tag = "4")]
+    pub threshold: u32,
+    #[prost(enumeration = "LabelSearchAlgorithm", tag = "5")]
     pub algorithm: i32,
-    #[prost(bool, tag = "7")]
+    #[prost(bool, tag = "6")]
     pub ignore_case: bool,
-    #[prost(bool, tag = "8")]
+    #[prost(bool, tag = "7")]
     pub include_metadata: bool,
-    #[prost(message, optional, tag = "9")]
+    #[prost(message, optional, tag = "8")]
     pub range: ::core::option::Option<MetaDateRangeFilter>,
-    #[prost(message, repeated, tag = "10")]
+    #[prost(message, repeated, tag = "9")]
     pub filters: ::prost::alloc::vec::Vec<SeriesSelector>,
-    #[prost(enumeration = "LabelResultsSortOrder", tag = "11")]
+    #[prost(enumeration = "LabelResultsSortOrder", tag = "10")]
     pub sort_order: i32,
-    #[prost(uint32, tag = "12")]
+    #[prost(uint32, tag = "11")]
     pub limit: u32,
     /// A cursor page's resume point: only results after it in sort_order are returned.
     /// resume_score is its score, under LABEL_RESULTS_SORT_ORDER_SCORE_DESC only.
-    #[prost(string, optional, tag = "13")]
+    #[prost(string, optional, tag = "12")]
     pub resume_after: ::core::option::Option<::prost::alloc::string::String>,
-    #[prost(double, optional, tag = "14")]
+    #[prost(double, optional, tag = "13")]
     pub resume_score: ::core::option::Option<f64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

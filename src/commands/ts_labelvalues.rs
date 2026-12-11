@@ -7,8 +7,8 @@ use valkey_module::{Context, ValkeyResult, ValkeyString};
 
 acl_categories!(TS_LABELVALUES, "ts.labelvalues", "read timeseries");
 /// TS.LABELVALUES label
-/// [SEARCH term [term...]]
-/// [FUZZY_THRESHOLD 0..100]
+/// [SEARCH expression]
+/// [THRESHOLD 0..100]
 /// [ALGORITHM subsequence|jarowinkler|substring|substring_left]
 /// [IGNORE_CASE]
 /// [INCLUDE_METADATA]

@@ -37,26 +37,20 @@ This eliminates the need to download unnecessary label data to the client just t
 
 ### 2. Fuzzy Matching and Typo Tolerance
 
-The `SEARCH` argument takes one or more search terms, and a value matches if it matches any of them. Matching is
-fuzzy by default: without `ALGORITHM`, terms match by `subsequence`, as in the Prometheus search API. Choose
-`jarowinkler` instead with `ALGORITHM` (`fuzz_alg` in the Prometheus API), or `substring` or `substring_left` for plain
-"contains" matching, and tune how strict a fuzzy match should be with `FUZZY_THRESHOLD`. Users frequently mistype metric names or only remember
-parts of a label (e.g., typing "mem" when searching for "memory_usage"). Fuzzy matching provides highly relevant
-autocomplete suggestions instantly.
-
-`SEARCH` reads terms up to the next keyword, such as `ALGORITHM` or `LIMIT`, but the first argument after it is always a
-term, so `SEARCH algorithm` searches for `algorithm`. To search for a keyword after another term, give it its own
-`SEARCH`: `SEARCH cpu SEARCH limit` searches for `cpu` or `limit`.
-
-A request may carry at most 32 `SEARCH` terms, counting every `SEARCH` keyword in it. To require or exclude terms
-rather than accept any of them, use a [boolean search expression](#3-boolean-search-expressions) instead.
+The `SEARCH` argument takes one search expression. The simplest expression is one term, such as `SEARCH mem`; 
+to match any of several terms, join them with `OR`, as in `SEARCH "mem OR swap"` (see [Boolean Search Expressions](#3-boolean-search-expressions)). 
+Matching is fuzzy by default: without `ALGORITHM`, terms match by `subsequence`, as in the Prometheus search API. Choose
+`jarowinkler` instead with `ALGORITHM` (`algorithm` in the Prometheus API), or `substring` or `substring_left` for plain
+"contains" matching, and tune how strict a fuzzy match should be with `THRESHOLD` (`threshold`). Users frequently mistype
+metric names or only remember parts of a label (e.g., typing "mem" when searching for "memory_usage"). Fuzzy matching provides 
+highly relevant autocomplete suggestions instantly.
 
 #### Supported Algorithms
 
 * **Subsequence (`subsequence`, the default)**: Matches results where the search term exists as a subsequence (the
   characters appear in the target string in the same relative order, but not necessarily contiguously). For example,
   searching `nde` would match `node`. This is useful for "fuzzy" shorthand typing. At the default threshold of `0` it
-  is permissive: `cpu` also matches `c_p_u_total`. Raise `FUZZY_THRESHOLD` to prefer contiguous matches.
+  is permissive: `cpu` also matches `c_p_u_total`. Raise `THRESHOLD` to prefer contiguous matches.
 * **Jaro-Winkler (`jarowinkler`)**: Specifically designed for short strings like names and labels. It measures the edit
   distance between strings, giving more weight to strings that match from the beginning. This is ideal for handling
   typos or character transpositions. At the default threshold of `0` it matches only values that contain the term.
@@ -66,9 +60,8 @@ rather than accept any of them, use a [boolean search expression](#3-boolean-sea
   and one that contains it further right less, relative to the value's length (see below), so with `SORTBY score`
   prefix matches come first. Without `SORTBY`, results are ordered by value, as for every algorithm.
 
-How a term matches depends on the algorithm and on `FUZZY_THRESHOLD`, a whole percentage from `0` to `100` (default
-`0`), as in the Prometheus search API. Scores are always between `0.0` and `1.0`, and a threshold of `N` requires a
-fuzzy score of at least `N / 100`: `80` requires `0.8`.
+How a term matches depends on the algorithm and on `THRESHOLD`, a whole percentage from `0` to `100` (default
+`0`). Scores are always between `0.0` and `1.0`, and a threshold of `N` requires a fuzzy score of at least `N / 100`: `80` requires `0.8`.
 
 * `jarowinkler`: a value that contains the term always matches, scoring by position: `1.0` when it starts with the
   term, falling linearly to `0.1` when it ends with it. The score is `1 − 0.9 × p / (n − m)`, where `p` is the offset
@@ -86,15 +79,15 @@ fuzzy score of at least `N / 100`: `80` requires `0.8`.
 
 The threshold only narrows the fuzzy matches. `100` is not an exact match: a value that contains the term
 (`jarowinkler`) or starts with it (`subsequence`) matches at any threshold. A threshold that is not a whole number in
-that range, such as `0.8` or `101`, fails with `TSDB: FUZZY_THRESHOLD must be a whole number in [0..100]`.
+that range, such as `0.8` or `101`, fails with `TSDB: THRESHOLD must be a whole number in [0..100]`.
 
 ### 3. Boolean Search Expressions
 
-`SEARCH_EXPR` takes one expression in place of `SEARCH` terms. It combines terms with `AND`, `OR`, `NOT` and
-parentheses, so a single request can require several terms and exclude others:
+A `SEARCH` expression combines terms with `AND`, `OR`, `NOT` and parentheses, so a single request can require
+several terms and exclude others:
 
 ```text
-TS.METRICNAMES SEARCH_EXPR "cpu AND NOT (idle OR steal)"
+TS.METRICNAMES SEARCH "cpu AND NOT (idle OR steal)"
 ```
 
 This returns metric names that match `cpu` but contain neither `idle` nor `steal`, such as `node_cpu_seconds_total`,
@@ -114,7 +107,7 @@ while leaving out `node_cpu_idle_seconds`. With the default `subsequence` algori
 
 #### Matching
 
-* Positive terms match the way `SEARCH` terms do, honouring `ALGORITHM`, `FUZZY_THRESHOLD` and `IGNORE_CASE`.
+* Positive terms honour `ALGORITHM`, `THRESHOLD` and `IGNORE_CASE`.
 * Negated terms match as plain substrings, honouring `IGNORE_CASE` only. A fuzzy `NOT` would also exclude values that
   merely resemble the term.
 * Every way an expression can accept a value must require at least one positive term. An expression that could accept
@@ -123,16 +116,16 @@ while leaving out `node_cpu_idle_seconds`. With the default `subsequence` algori
 #### Scoring
 
 A match scores the mean of the scores of the positive terms it matched. When an `OR` leaves more than one way to
-match, the value gets the best of those means. Negated terms do not contribute to the score.
+match, the value gets the best of those means. Negated terms do not contribute to the score. An expression of one
+term scores as that term does.
 
 #### Limits and errors
 
 * An expression is limited to 4096 bytes, 32 terms and 16 levels of nesting, where each `NOT` and each parenthesised
   group adds one level.
-* `SEARCH` and `SEARCH_EXPR` are mutually exclusive, and `SEARCH_EXPR` may be given only once.
-* An empty expression, `SEARCH_EXPR ""`, is treated as no expression at all, as in the Prometheus search API: the
-  request is not filtered by a search, or is filtered by its `SEARCH` terms if it has any. An expression of only
-  spaces is an error.
+* `SEARCH` may be given only once.
+* An empty expression, `SEARCH ""`, is treated as no search at all, as in the Prometheus search API. An expression of
+  only spaces is an error.
 * An invalid expression fails with an error that starts with `TSDB: search expression:` and gives the byte position of
   the problem, for example `TSDB: search expression: unterminated quoted term at position 4`.
 * In a cluster, the coordinator checks the expression before fanning out, so an invalid expression fails once instead
@@ -141,8 +134,8 @@ match, the value gets the best of those means. Negated terms do not contribute t
 ### 4. Relevance Sorting
 
 Results can be sorted alphabetically (`value`), by occurrence (`cardinality`), or by how well they matched the search
-terms (`score`). Without `SORTBY`, every request sorts by `value`, ascending, even one with `SEARCH` or
-`SEARCH_EXPR`, as in the Prometheus search API. Pass `SORTBY score` to put the best matches first.
+terms (`score`). Without `SORTBY`, every request sorts by `value`, ascending, even one with `SEARCH`, as
+in the Prometheus search API. Pass `SORTBY score` to put the best matches first.
 When building drill-down menus or autocomplete fields, the most relevant or most frequently used labels should appear at
 the top, so ask for `score` or `cardinality` explicitly.
 
@@ -194,8 +187,8 @@ All discovery commands share a similar syntax profile:
 
 ```text
 TS.<COMMAND> [label]
-  [SEARCH term [term ...] | SEARCH_EXPR expression]
-  [FUZZY_THRESHOLD threshold]
+  [SEARCH expression]
+  [THRESHOLD threshold]
   [ALGORITHM subsequence|jarowinkler|substring|substring_left]
   [IGNORE_CASE]
   [INCLUDE_METADATA]
@@ -227,7 +220,7 @@ expression requires names that contain `cpu` and excludes both, case-insensitive
 keeps `cpu` contiguous; the default `subsequence` would also accept names such as `compute_usage_total`:
 
 ```text
-TS.METRICNAMES SEARCH_EXPR "cpu AND NOT (idle OR steal)" ALGORITHM substring IGNORE_CASE LIMIT 20
+TS.METRICNAMES SEARCH "cpu AND NOT (idle OR steal)" ALGORITHM substring IGNORE_CASE LIMIT 20
 ```
 
 ### Drill-down by Environment

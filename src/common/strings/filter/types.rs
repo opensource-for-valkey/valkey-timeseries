@@ -23,7 +23,7 @@ impl StringFilter for NoOpSearchMatcher {
 }
 
 /// How a label search matches its terms: `ALGORITHM` of the label search commands. The first
-/// two are fuzzy and honour `FUZZY_THRESHOLD`; the substring algorithms are not and ignore it.
+/// two are fuzzy and honour `THRESHOLD`; the substring algorithms are not and ignore it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SearchAlgorithm {
     JaroWinkler,

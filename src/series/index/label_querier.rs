@@ -782,7 +782,7 @@ fn collect_top_k(
 /// Label-index entries a scan reads under one hold of the postings read lock.
 ///
 /// A name-scan entry is a key comparison and a bitmap cardinality; a value-scan entry may also
-/// be scored against `SEARCH` terms. Either way a hold this size is microseconds to tens of
+/// be scored against the `SEARCH` expression. Either way a hold this size is microseconds to tens of
 /// microseconds: short enough that an index writer waiting on the lock is not starved by a scan
 /// over a large index, long enough that re-taking the lock is noise.
 const LABEL_SCAN_ENTRIES_PER_HOLD: usize = 1024;
