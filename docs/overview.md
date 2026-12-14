@@ -293,3 +293,23 @@ Push-down is always on, with no config to turn it off: the coordinator never agg
 it, since how far a series fills depends on what it holds outside the query window, which only its shard can see. A
 shard answers with exactly the work it was asked for, and the coordinator rejects a share of the wrong shape rather
 than repairing it.
+
+TWA always runs on the shard that owns the series, because its calculation needs samples outside
+the query window.
+
+Time-weighted range aggregation (`AGGREGATION twa`) integrates straight lines
+between samples over each bucket's covered time. See
+[TS.RANGE](commands/ts.range.md#time-weighted-average) for its NaN and gap rules.
+Grouped reads calculate each source's TWA before reducing equal bucket
+timestamps. Grouped reverse queries calculate forwards and reverse the reduced
+rows; `REDUCE twa` is invalid because simultaneous values have no elapsed time.
+Scalar JOIN results use the same TWA calculation. Matching precedes clipping:
+neighbors are actual joined points, and ASOF can match a right-hand sample
+outside the requested window. TWA JOIN therefore reads both retained source
+timelines; ordinary JOIN reads the requested source ranges.
+
+TWA compaction rules keep the same resumable integral between writes. Closing a
+bucket supplies its first raw outside point; corrections rebuild the bucket
+with the same calculation and refresh dependent neighboring buckets. Cascades receive actual rewritten
+and removed destination buckets, preserving each rule's immediate-source math.
+See [TS.CREATERULE](commands/ts.createrule.md) for publication and LATEST rules.

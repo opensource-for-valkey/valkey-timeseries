@@ -16,7 +16,7 @@ drown the fuzz signal. Concretely the generator never emits:
 
   - `*` / relative timestamps on writes (server clocks differ — nondeterministic);
   - negative-only or bare-name label matchers (accepted-input supersets, §5.2);
-  - `twa` aggregation (DIV-0012, unsupported → subject errors);
+  - a `twa` compaction rule (DIV-0071: later writes rebuild it, pinned per engine instead);
   - direct writes to a compaction target;
   - `TS.RANGE` bounds with from > to (inverted-range superset, DIV-0013);
   - `TS.DEL` against a series with a retention window (DIV-0021, an owner-pending
@@ -519,8 +519,8 @@ def programs(draw) -> List[Command]:
     # already-expired samples is DIV-0021 (RTS trims lazily and still counts the sample;
     # we trim eagerly, so it is already gone), an owner-pending divergence pinned by
     # tests/compat/test_compat_del.py. Generating it here would trip the fuzzer on a
-    # known divergence forever and drown the signal — the same reason twa (DIV-0012) and
-    # the bare-name FILTER superset (DIV-0020) are excluded above.
+    # known divergence forever and drown the signal — the same reason `twa` rules (DIV-0071)
+    # and the bare-name FILTER superset (DIV-0020) are excluded.
     deletable: List[str] = []
     for key in keys:
         opts = draw(_create_options())
@@ -536,7 +536,9 @@ def programs(draw) -> List[Command]:
     variance_rollup = False
     if draw(st.booleans()):
         src = draw(st.sampled_from(keys))
-        rollup_agg = draw(st.sampled_from(aggregators))
+        # `twa` reads stay in the matrix. A `twa` rule rebuilds on later writes
+        # (DIV-0071), which is pinned per engine instead.
+        rollup_agg = draw(st.sampled_from([a for a in aggregators if a != "twa"]))
         variance_rollup = rollup_agg in VARIANCE_AGGREGATORS
         commands.append(("TS.CREATE", ROLLUP_KEY, "LABELS", "metric", "cpu", "host", "h1"))
         commands.append(("TS.CREATERULE", src, ROLLUP_KEY, "AGGREGATION",

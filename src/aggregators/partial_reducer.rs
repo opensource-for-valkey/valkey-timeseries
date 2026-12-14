@@ -121,7 +121,7 @@ impl PartialReducer {
             At::VarS => (PartialReducerKind::VarS, NanAcceptance::Reject),
             // The coordinator reduces these itself, or the parser rejected them; see
             // `AggregationType::reducer_support`, which a test pins against this match.
-            At::All | At::Any | At::None | At::Share => return None,
+            At::All | At::Any | At::None | At::Share | At::Twa => return None,
             At::First | At::Last | At::Rate | At::IRate | At::Increase => return None,
         };
         Some(Self {

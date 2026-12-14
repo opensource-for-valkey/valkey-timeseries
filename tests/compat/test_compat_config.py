@@ -360,13 +360,8 @@ class TestValueValidation:
         assert subject.set_outcome("ts-compaction-policy", value) == "ok"
         assert subject.set_outcome("ts-compaction-policy", "") == "ok"
 
-    @pytest.mark.xfail(
-        reason="TWA aggregator (RTS's 13th) is not implemented yet — findings doc #14",
-        strict=True,
-    )
     def test_compaction_policy_twa(self, clients):
-        """RTS accepts twa policies; flips to a hard failure once TWA lands so
-        this xfail must be removed together with the finding."""
+        """Both engines accept automatic TWA compaction policies."""
         subject, reference = clients
         assert reference.set_outcome("ts-compaction-policy", "twa:1h:1d") == "ok"
         assert subject.set_outcome("ts-compaction-policy", "twa:1h:1d") == "ok"

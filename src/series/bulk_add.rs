@@ -639,7 +639,15 @@ pub fn bulk_insert_samples(
     // appends apart from samples that may have replaced existing values.
     let prev_last = series.last_sample.map(|s| s.timestamp);
 
-    let results = merge_samples_into_series(series, samples, policy);
+    // In write order only when sorted, the order TS.ADDBULK writes, where a repeat is the
+    // previous sample's timestamp.
+    let in_write_order = series.needs_write_order(samples.iter().copied())
+        && samples.is_sorted_by_key(|s| s.timestamp);
+    let results = if in_write_order {
+        insert_in_write_order(ctx, series, samples, policy)
+    } else {
+        insert_merged(ctx, series, samples, prev_last, policy)
+    };
 
     series.split_chunks_if_needed().unwrap_or_else(|e| {
         ctx.log_warning(&format!(
@@ -648,15 +656,36 @@ pub fn bulk_insert_samples(
         ))
     });
 
+    // A blocked `TS.READ` waits for new samples, so it is signalled only when the series grew.
     #[cfg(not(test))]
-    notify_added(
-        ctx,
-        &series.key,
-        results.iter().any(SampleAddResult::is_ok),
-        series.total_samples > count_before,
-    );
+    if series.total_samples > count_before {
+        signal_timeseries_ready(ctx, &create_key_string(ctx, &series.key));
+    }
 
-    // Propagate the accepted samples to compaction destinations in one batch.
+    // Last, as in TS.ADD / TS.MADD: after the sample-count check above, which a trim could
+    // defeat by dropping more than the batch added, and after compaction, which must see the
+    // pre-trim series (see `TimeSeries::apply_retention`).
+    series.apply_retention();
+
+    results
+}
+
+/// Merges the batch, emits `ts.add`, and propagates the accepted samples to compaction
+/// destinations in one batch.
+fn insert_merged(
+    ctx: &Context,
+    series: &mut TimeSeries,
+    samples: &[Sample],
+    prev_last: Option<Timestamp>,
+    policy: Option<DuplicatePolicy>,
+) -> Vec<SampleAddResult> {
+    let results = merge_samples_into_series(series, samples, policy);
+
+    #[cfg(not(test))]
+    if results.iter().any(SampleAddResult::is_ok) {
+        notify_added(ctx, &series.key);
+    }
+
     if !series.rules.is_empty() {
         let mut added: Vec<Sample> = results
             .iter()
@@ -685,29 +714,56 @@ pub fn bulk_insert_samples(
         }
     }
 
-    // Last, as in TS.ADD / TS.MADD: after the sample-count check above, which a trim could
-    // defeat by dropping more than the batch added, and after compaction, which must see the
-    // pre-trim series (see `TimeSeries::apply_retention`).
-    series.apply_retention();
-
     results
 }
 
-/// Emits the write's events. `ts.add` fires whenever a sample was accepted, upserts of
-/// existing timestamps included, as for TS.ADD and TS.MADD. It is `ts.add` even when the
-/// target is a compaction destination: `ts.add:dest` marks rule output only (emitted by the
-/// compaction path), matching TS.ADD/TS.MADD on RTS. A blocked `TS.READ` waits for new
-/// samples, so it is signalled only when the series grew.
+/// [`insert_merged`] for a sorted batch that back-fills a series whose rules need each write
+/// applied in order ([`TimeSeries::needs_write_order`]): each sample is merged and
+/// propagated alone, as consecutive `TS.ADD`s would be. The replies and events are those of
+/// the merge: a repeat of the previous timestamp is refused as a duplicate, and `ts.add`
+/// precedes the rules' events.
+fn insert_in_write_order(
+    ctx: &Context,
+    series: &mut TimeSeries,
+    samples: &[Sample],
+    policy: Option<DuplicatePolicy>,
+) -> Vec<SampleAddResult> {
+    let mut results = Vec::with_capacity(samples.len());
+    #[cfg_attr(test, allow(unused_mut, unused_variables))]
+    let mut notified = false;
+    for (index, sample) in samples.iter().enumerate() {
+        if index > 0 && samples[index - 1].timestamp == sample.timestamp {
+            results.push(SampleAddResult::Duplicate);
+            continue;
+        }
+        let prev_last = series.last_sample.map(|s| s.timestamp);
+        let result = merge_samples_into_series(series, std::slice::from_ref(sample), policy)[0];
+        if let SampleAddResult::Ok(added) = result {
+            #[cfg(not(test))]
+            if !std::mem::replace(&mut notified, true) {
+                notify_added(ctx, &series.key);
+            }
+            if !series.rules.is_empty()
+                && let Err(e) =
+                    series.batch_compaction(ctx, &[added], prev_last, &[added.timestamp])
+            {
+                ctx.log_warning(&format!(
+                    "Failed to run compactions after bulk insert samples: {e:?}"
+                ))
+            }
+        }
+        results.push(result);
+    }
+    results
+}
+
+/// Emits `ts.add` for a write that accepted a sample, upserts of existing timestamps
+/// included, as for TS.ADD and TS.MADD. It is `ts.add` even when the target is a compaction
+/// destination: `ts.add:dest` marks rule output only (emitted by the compaction path), matching
+/// TS.ADD/TS.MADD on RTS.
 #[cfg(not(test))]
-fn notify_added(ctx: &Context, key: &[u8], accepted: bool, grew: bool) {
-    if !accepted {
-        return;
-    }
-    let key = create_key_string(ctx, key);
-    notify_keyspace_event(ctx, c"ts.add", &key);
-    if grew {
-        signal_timeseries_ready(ctx, &key);
-    }
+fn notify_added(ctx: &Context, key: &[u8]) {
+    notify_keyspace_event(ctx, c"ts.add", &create_key_string(ctx, key));
 }
 
 #[cfg(test)]

@@ -1,5 +1,21 @@
 # TS.JOIN
 
+Time-weighted aggregation (`AGGREGATION twa`) operates on the scalar joined
+timeline produced by `REDUCE operator`, or on the projected left values of
+SEMI/ANTI. It uses actual joined neighbors outside the requested time window;
+an unmatched source predecessor cannot bracket an INNER join result. ASOF
+matching also happens before clipping, so its right-hand match can lie outside
+the query range. Timestamp/value filters and source retention apply before
+matching. Here `-` and `+` are the first and last joined timestamps, not each
+series' own, and a relative end after `+` counts from the last joined one. So
+when the inputs end at different timestamps, `+ +` can bucket a joined row that
+other aggregators, which read each series up to its own last sample, do not return.
+
+This TWA path reads both retained source timelines to establish those neighbors,
+so its input cost can exceed that of an ordinary JOIN over a narrow range.
+`COUNT` limits the resulting buckets, including lazily generated EMPTY rows.
+See [TS.RANGE](ts.range.md#time-weighted-average) for interpolation and NaN rules.
+
 ```
 TS.JOIN leftKey rightKey fromTimestamp toTimestamp
     [INNER | FULL | LEFT | RIGHT | ANTI | SEMI | ASOF [PREVIOUS | NEXT | NEAREST] [tolerance] [ALLOW_EXACT_MATCH [true|false]]]

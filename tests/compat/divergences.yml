@@ -178,26 +178,6 @@
     tests/compat/test_compat_persistence.py
   since: 0.1.0
 
-- id: DIV-0012
-  command: TS.RANGE
-  kind: unsupported
-  description: >
-    The `twa` (time-weighted average) aggregator is not implemented. RTS 8.10
-    computes a time-weighted average over the bucket; we reject the aggregator
-    name with "TSDB: unknown aggregation type" on every command that takes an
-    AGGREGATION token (TS.RANGE/TS.REVRANGE/TS.MRANGE/TS.MREVRANGE and
-    TS.CREATERULE), and `twa` compaction policies are likewise unavailable.
-  rationale: >
-    owner decision 2026-07-16 (Phase 2 triage) — a feature gap rather than a
-    deliberate divergence, deferred to its own task because matching RTS's
-    bucket-edge interpolation semantics needs a design pass and its own
-    black-box probing. Rejecting cleanly is the safe interim behavior — a
-    client gets a detectable error instead of a differently-computed number.
-    Pinned by TestAggregation::test_unsupported_aggregator_is_rejected_not_wrong;
-    delete this entry and tests/compat/compat_helpers.py's
-    UNSUPPORTED_AGGREGATORS when twa lands.
-  since: 0.1.0
-
 # DIV-0013..DIV-0016 are Phase 2 read-path findings. All four are pinned by
 # per-engine assertions in tests/compat/test_compat_range.py rather than by
 # registry matching: an accepted-input superset is non-registrable by design
@@ -1230,7 +1210,8 @@
     trailing empty-bucket fill entirely; we report those buckets, as RTS's own
     TS.REVRANGE reply does. Non-negative grids agree exactly. Applies to
     TS.RANGE/REVRANGE and the TS.MRANGE and TS.NRANGE families, which share the
-    aggregation core.
+    aggregation core, and to `twa`, whose engine fills the same edge buckets with
+    their interpolated value (pinned by TestEmptyFillDivergence::test_twa_follows_the_same_fill).
   rationale: >
     Reproducing it would mean dropping in-range buckets that the reference itself
     returns for the same query in the other direction, and that it returns in the
@@ -1606,3 +1587,77 @@
     TestOutOfOrderWrites::test_reply_when_the_destination_ignores_the_closing_bucket.
   since: 0.1.0
 
+# Behavior-kind: owner sign-off is required in the introducing PR (§5.3).
+# Pinned per engine; no broad reply matcher can mask a calculation regression.
+- id: DIV-0071
+  command: TS.CREATERULE / TS.ADD / TS.DEL / TS.GET / TS.RANGE
+  kind: behavior
+  documentation_only: true
+  description: >
+    TWA compaction corrections and deletions reconstruct the affected bucket and
+    its dependent neighbors with the ordinary clipped-trapezoid calculation.
+    RedisTimeSeries 8.12 uses a distinct mutation cache: even a deletion removing
+    zero samples can turn a finite unfinished TWA into NaN or about 1.98e19;
+    historical corrections can leave neighboring closed buckets stale.
+    Emptying a source resets publication eligibility here, whereas the reference
+    can retain it and publish zero for a later NaN-only bucket. A neighbor that
+    starts below the retention floor keeps its value: the source no longer holds
+    all of it, and the edit did not touch it.
+  rationale: >
+    Owner sign-off pending (behavior kind, §5.3). One calculation for appends and
+    rebuilds makes a rebuild agree with a forward replay and keeps no-op edits inert.
+    This avoids importing an additional cache-dependent calculation mode.
+    Derived solely from public docs and pinned-binary command replies; no
+    reference source or tests were consulted. Pinned by per-engine assertions
+    in tests/compat/test_compat_twa_compaction.py and subject reconstruction,
+    neighbor, persistence and cascade tests in tests/test_ts_twa_compaction.py.
+  since: 0.1.0
+
+# Behavior-kind: owner sign-off is required in the introducing PR (§5.3).
+# Re-probed on redis:8.12 (2026-12-11); pinned by
+# tests/compat/test_compat_twa_properties.py::test_div0072_twa_near_the_float_limit.
+- id: DIV-0072
+  command: TS.RANGE / TS.REVRANGE / TS.CREATERULE
+  kind: behavior
+  documentation_only: true
+  description: >
+    `twa` over large finite values stays finite here. RedisTimeSeries 8.12 overflows
+    to inf when a value times the time it covers, or the sum or difference of two
+    neighboring values, passes the largest double: samples -1e308 at 0 and 1e308 at 1
+    give inf for bucket 0 (here 0), and 1e300 held for 1e9 ms gives inf (here 1e300).
+  rationale: >
+    Owner sign-off pending (behavior kind, §5.3). An average of finite values lies
+    between them; inf is an overflow artifact, not a behavior to reproduce, as for the
+    variance overflow. The scaled calculation runs only when the plain area overflows,
+    so it does not change a result that is finite on the reference.
+  since: 0.1.0
+
+# Behavior-kind: owner sign-off is required in the introducing PR (§5.3).
+# Re-probed on redis:8.12 (2026-12-11). documentation_only: the delta is a value or length
+# difference on TS.REVRANGE, which no regex could scope away from real bugs. Pinned by
+# tests/compat/test_compat_twa_properties.py::test_div0073_twa_revrange_is_range_reversed; the
+# TWA compat suites compare a twa TS.REVRANGE with the reference's TS.RANGE reversed
+# (tests/compat/twa_direction.py).
+- id: DIV-0073
+  command: TS.REVRANGE / TS.MREVRANGE / TS.NREVRANGE
+  kind: behavior
+  documentation_only: true
+  description: >
+    A reverse read with a `twa` column returns the forward read's rows newest first,
+    COUNT applied to them. RedisTimeSeries 8.12 walks buckets backwards: a raw NaN that
+    stops the line into a bucket going forward is stepped over going backward
+    (samples NaN at 0-2, 4 and 6-8, 0 at 3, 1 at 5, `AGGREGATION twa 2`: bucket 2 is 0
+    in TS.RANGE and 0.25 in TS.REVRANGE), and with EMPTY a reverse read whose aligned grid
+    crosses zero can drop rows the forward read reports. Grouped TS.MREVRANGE already
+    computes forwards on the reference too, and agrees here. The columns beside `twa` are
+    forward rows too: with EMPTY, a `last` column in a NaN-only bucket keeps its forward
+    value (samples NaN at 0 and 0 at 1, `AGGREGATION last,twa 1 EMPTY`: bucket 0's `last`
+    is NaN in both directions, and 0 in the reference's TS.REVRANGE).
+  rationale: >
+    Owner sign-off pending (behavior kind, §5.3). A bucket's time-weighted average is a
+    property of the data, not of the read direction; the reference's own grouped
+    MREVRANGE reports the forward value for the bucket its ungrouped MREVRANGE reports
+    differently. One value per bucket also removes last-digit differences between the
+    directions. Forward and grouped values are the reference's, except EMPTY edge rows on a
+    grid that crosses zero, which follow DIV-0054 in both directions.
+  since: 0.1.0

@@ -75,7 +75,7 @@ class TestCompactionAdd(ValkeyTimeSeriesTestCaseBase):
     # Every aggregator a rule accepts. The conditional ones take an inline condition.
     RULE_AGGREGATORS = [
         "avg", "sum", "min", "max", "range", "count", "countall", "countnan", "first", "last",
-        "std.p", "std.s", "var.p", "var.s", "rate", "irate", "increase",
+        "std.p", "std.s", "var.p", "var.s", "rate", "irate", "increase", "twa",
         "sum<100", "count<100", "all<100", "any<100", "none<100", "share<100",
     ]
 

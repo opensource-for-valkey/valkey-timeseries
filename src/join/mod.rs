@@ -65,6 +65,13 @@ pub struct JoinOptions {
 }
 
 impl JoinOptions {
+    /// See [`AggregationOptions::reads_neighbors`].
+    pub fn reads_neighbors(&self) -> bool {
+        self.aggregation
+            .as_ref()
+            .is_some_and(AggregationOptions::reads_neighbors)
+    }
+
     /// The option combinations a join accepts. The parser calls this once every argument is
     /// read; `process_join` calls it again before reading either series.
     pub fn validate(&self) -> ValkeyResult<()> {

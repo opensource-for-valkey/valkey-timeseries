@@ -52,7 +52,18 @@ impl<'a> CompactionContext<'a> {
 
     fn start_bucket(&mut self, bucket_start: Timestamp, sample: Sample) {
         self.rule.bucket_start = Some(bucket_start);
-        // Start a new bucket with the new sample
+        let end = self.rule.bucket_end(bucket_start);
+        if let Aggregator::Twa(twa) = &mut self.rule.aggregator {
+            let incoming = twa.state.last_real;
+            twa.begin(crate::aggregators::TwaOpening {
+                interval: crate::aggregators::BucketInterval {
+                    start: bucket_start,
+                    end: end.max(bucket_start),
+                },
+                incoming,
+            });
+            self.rule.has_samples = false;
+        }
         self.update(sample.timestamp, sample.value);
     }
 
@@ -337,22 +348,45 @@ fn handle_mixed_batch_compaction(
                 .last_sample
                 .is_none_or(|last| ctx.rule.calc_bucket_start(last.timestamp) == bucket_start),
         };
+        // A neighbor was already recalculated in this pass if it holds a back-fill or a
+        // refold of its own, at a floor at least as high: re-reading it at this older
+        // bucket's floor would count again a sample that floor dropped. Sequentially its
+        // last recalculation is the later one, so the higher floor wins.
+        let neighbor_floor =
+            |start: Timestamp| match buckets.binary_search_by_key(&start, |(bucket, _)| *bucket) {
+                Ok(idx) => min_ts.max(buckets[idx].1),
+                Err(_) => min_ts,
+            };
         if accepting {
             recalculate_current_bucket(ctx, bucket_start, bucket_last, min_ts)?;
         } else {
             recalculate_bucket(ctx, bucket_start, bucket_last, min_ts, null_ts_filter)?;
-            // The successor was already recalculated in this pass if it holds a back-fill or a
-            // refold of its own, at a floor at least as high: re-reading it at this older
-            // bucket's floor would count again a sample that floor dropped. Sequentially its
-            // last recalculation is the later one, so the higher floor wins.
-            let successor_floor = |start: Timestamp| match buckets
-                .binary_search_by_key(&start, |(bucket, _)| *bucket)
-            {
-                Ok(idx) => min_ts.max(buckets[idx].1),
-                Err(_) => min_ts,
-            };
-            refresh_successor(ctx, bucket_last, successor_floor)?;
+            refresh_successor(ctx, bucket_last, neighbor_floor)?;
         }
+        if !ctx.rule.aggregator.reads_neighbors() {
+            continue;
+        }
+        // A neighbor this pass recalculates through its own floor reads what a refresh would.
+        let refresh_floor =
+            |start: Timestamp| match buckets.binary_search_by_key(&start, |(bucket, _)| *bucket) {
+                Ok(idx) if buckets[idx].1 >= min_ts => None,
+                _ => Some(neighbor_floor(start)),
+            };
+        // The bucket's lowest and highest back-filled timestamps; `upserts` is sorted. Only a
+        // series without retention reads them.
+        let written = retention.is_zero().then(|| {
+            let first = upserts.partition_point(|(p, _)| p.timestamp < bucket_start);
+            let end = upserts.partition_point(|(p, _)| p.timestamp <= bucket_last);
+            (first < end).then(|| (upserts[first].0.timestamp, upserts[end - 1].0.timestamp))
+        });
+        refresh_twa_neighbors(
+            ctx,
+            bucket_start,
+            bucket_last,
+            min_ts,
+            written.flatten(),
+            refresh_floor,
+        )?;
     }
 
     Ok(())
@@ -401,6 +435,14 @@ fn handle_sample_compaction(ctx: &mut CompactionContext, sample: Sample) -> Tsdb
                 null_ts_filter,
             )?;
             refresh_successor(ctx, bucket_last, |_| min_ts)?;
+            refresh_twa_neighbors(
+                ctx,
+                sample_bucket_start,
+                bucket_last,
+                min_ts,
+                Some((ts, ts)),
+                |_| Some(min_ts),
+            )?;
         }
     }
 
@@ -417,7 +459,10 @@ fn finalize_current_bucket(
 ) -> TsdbResult<()> {
     if ctx.has_samples() {
         // Finalize the current bucket
-        let aggregated_value = AggregationHandler::finalize(&mut ctx.rule.aggregator);
+        let aggregated_value = match &mut ctx.rule.aggregator {
+            Aggregator::Twa(twa) => twa.close(Some(new_sample)),
+            ordinary => AggregationHandler::finalize(ordinary),
+        };
         let stored_before = ctx.written.len();
         add_dest_bucket(
             ctx,
@@ -429,7 +474,12 @@ fn finalize_current_bucket(
         // window) was not published, so it does not count as a close.
         ctx.closed_bucket |= ctx.written.len() > stored_before;
     }
-    ctx.rule.reset();
+    if !ctx.rule.aggregator.reads_neighbors() {
+        ctx.rule.reset();
+    } else {
+        ctx.rule.bucket_start = None;
+        ctx.rule.has_samples = false;
+    }
 
     // Start a new bucket with the new sample
     ctx.start_bucket(new_bucket_start, new_sample);
@@ -444,21 +494,8 @@ fn recalculate_current_bucket(
     bucket_last: Timestamp,
     min_ts: Timestamp,
 ) -> TsdbResult<()> {
-    // Reset the aggregator and recalculate from all samples in the bucket
-    let has_samples = calculate_range(
-        ctx.parent,
-        &mut ctx.rule.aggregator,
-        bucket_start,
-        bucket_last,
-        min_ts,
-        null_ts_filter,
-    );
-
-    ctx.rule.has_samples = has_samples;
-
-    // reset would have cleared the bucket_start, so we need to set it again
-    ctx.rule.bucket_start = Some(bucket_start);
-
+    ctx.rule
+        .reopen_bucket(ctx.parent, bucket_start, min_ts, bucket_last);
     Ok(())
 }
 
@@ -474,21 +511,24 @@ fn recalculate_bucket<F>(
 where
     F: Fn(Timestamp) -> bool,
 {
-    // A new aggregator for this bucket (`calculate_range` starts it over)
-    let mut bucket_aggregator = ctx.rule.aggregator.clone();
+    let value = if ctx.rule.aggregator.reads_neighbors() {
+        ctx.rule
+            .rebuild_bucket(ctx.parent, bucket_start, min_ts)
+            .value()
+    } else {
+        let mut bucket_aggregator = ctx.rule.aggregator.clone();
+        let has_samples = calculate_range(
+            ctx.parent,
+            &mut bucket_aggregator,
+            bucket_start,
+            bucket_last,
+            min_ts,
+            &filter,
+        );
+        has_samples.then(|| AggregationHandler::finalize(&mut bucket_aggregator))
+    };
 
-    // Aggregate all samples in this bucket
-    let has_samples = calculate_range(
-        ctx.parent,
-        &mut bucket_aggregator,
-        bucket_start,
-        bucket_last,
-        min_ts,
-        &filter,
-    );
-
-    if has_samples {
-        let aggregated_value = AggregationHandler::finalize(&mut bucket_aggregator);
+    if let Some(aggregated_value) = value {
         add_dest_bucket(
             ctx,
             bucket_start,
@@ -540,6 +580,10 @@ fn handle_compaction_range_removal(
     if let Some(retracted_from) = resync_open_bucket_after_removal(ctx)? {
         ctx.rewritten = Some((first_bucket_start.min(retracted_from), Timestamp::MAX));
     }
+    let min_ts = ctx.parent.get_min_timestamp();
+    refresh_twa_neighbors(ctx, first_bucket_start, span_end, min_ts, None, |_| {
+        Some(min_ts)
+    })?;
 
     Ok(())
 }
@@ -563,6 +607,22 @@ fn recompute_closed_buckets(
 
     let parent = ctx.parent;
     let min_ts = parent.get_min_timestamp();
+    if ctx.rule.aggregator.reads_neighbors() {
+        // A TWA bucket needs the samples on both sides of it, so rebuild each one.
+        let mut starts: SmallVec<[Timestamp; TEMP_VEC_LEN]> = SmallVec::new();
+        for sample in parent.stored_range_iter(from.max(min_ts), to) {
+            let start = ctx.rule.calc_bucket_start(sample.timestamp);
+            if starts.last() != Some(&start) {
+                starts.push(start);
+            }
+        }
+        for start in starts {
+            if let Some(value) = ctx.rule.rebuild_bucket(parent, start, min_ts).value() {
+                add_dest_bucket(ctx, start, value, BucketWrite::Recalculation)?;
+            }
+        }
+        return Ok(());
+    }
     let mut aggregator = ctx.rule.aggregator.clone();
     // Seeded once: the per-bucket resets below carry a counter's baseline through the span.
     begin_bucket(&mut aggregator, parent, from, min_ts);
@@ -637,24 +697,7 @@ fn resync_open_bucket_after_removal(
         ctx.dest.remove_range(open_start, Timestamp::MAX)?
     };
 
-    let mut aggregator = ctx.rule.aggregator.clone();
-    begin_bucket(
-        &mut aggregator,
-        ctx.parent,
-        open_start,
-        ctx.parent.get_min_timestamp(),
-    );
-
-    let mut has_samples = false;
-    for sample in ctx.parent.range_iter(open_start, open_last) {
-        if AggregationHandler::update(&mut aggregator, sample.timestamp, sample.value) {
-            has_samples = true;
-        }
-    }
-
-    ctx.rule.aggregator = aggregator;
-    ctx.rule.has_samples = has_samples;
-    ctx.rule.bucket_start = Some(open_start);
+    recalculate_current_bucket(ctx, open_start, open_last, ctx.parent.get_min_timestamp())?;
 
     Ok((removed > 0).then_some(open_start))
 }
@@ -679,6 +722,84 @@ pub(super) fn begin_bucket(
         AggregationHandler::update(aggregator, seed.timestamp, seed.value);
         AggregationHandler::reset(aggregator);
     }
+}
+
+/// A TWA bucket depends on the nearest samples outside it, so a change in
+/// `[start, end]` can change the closest bucket on either side. Only buckets the
+/// destination already holds, and the open bucket, are refreshed. A closed bucket that
+/// starts below its retention floor is kept: the source no longer holds all of it, and the
+/// write did not touch it.
+///
+/// `min_ts` is the retention floor to find the neighbors through; `floor` gives the one to
+/// recalculate a neighbor through, from its start, or `None` to leave it as it is.
+///
+/// `written` is the lowest and highest timestamp a write changed in `[start, end]`, in a series
+/// that keeps every sample. The bucket before reads only the first sample of `[start, end]`,
+/// and the bucket after only the newest real one, so a write between those leaves that side as
+/// it is. Under retention a refresh also applies the floor in force now, so both sides are
+/// refreshed.
+fn refresh_twa_neighbors(
+    ctx: &mut CompactionContext,
+    start: Timestamp,
+    end: Timestamp,
+    min_ts: Timestamp,
+    written: Option<(Timestamp, Timestamp)>,
+    floor: impl Fn(Timestamp) -> Option<Timestamp>,
+) -> TsdbResult<()> {
+    if !ctx.rule.aggregator.reads_neighbors() {
+        return Ok(());
+    }
+    let before = (start > min_ts)
+        .then(|| {
+            crate::series::SeriesSampleIterator::new(ctx.parent, min_ts, start - 1, true).next()
+        })
+        .flatten();
+    let after = end.checked_add(1).and_then(|next| {
+        ctx.parent
+            .stored_range_iter(next.max(min_ts), Timestamp::MAX)
+            .next()
+    });
+    let retains_all = ctx.parent.retention.is_zero();
+    let written = written.filter(|_| retains_all);
+    // Whether the write left the edge sample that side reads: a sample before `low`, or a
+    // real one after `high`.
+    let unread = |later: bool| {
+        written.is_some_and(|(low, high)| {
+            if later {
+                high < end
+                    && ctx
+                        .parent
+                        .stored_range_iter(high + 1, end)
+                        .any(|p| !p.value.is_nan())
+            } else {
+                low > start
+                    && ctx
+                        .parent
+                        .stored_range_iter(start.max(min_ts), low - 1)
+                        .next()
+                        .is_some()
+            }
+        })
+    };
+    for (point, later) in [(before, false), (after, true)] {
+        let Some(point) = point else {
+            continue;
+        };
+        let bucket = ctx.rule.calc_bucket_start(point.timestamp);
+        let Some(floor) = floor(bucket).filter(|_| !unread(later)) else {
+            continue;
+        };
+        let last = ctx.rule.bucket_last(bucket);
+        let partly_dropped = !retains_all && bucket < floor;
+        if ctx.rule.bucket_start == Some(bucket) {
+            recalculate_current_bucket(ctx, bucket, last, floor)?;
+        } else if !partly_dropped && ctx.dest.get_sample(bucket)?.is_some() {
+            recalculate_bucket(ctx, bucket, last, floor, null_ts_filter)?;
+            // A removal cascades only its rewritten span, so name this bucket too.
+            ctx.note_rewritten(bucket, last);
+        }
+    }
+    Ok(())
 }
 
 /// A counter bucket's value depends on the sample before it, so rewriting the bucket that ends at

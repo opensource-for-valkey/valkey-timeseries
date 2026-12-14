@@ -1,12 +1,13 @@
-use crate::aggregators::AggregateIterator;
+use crate::aggregators::{AggregateIterator, BucketAlignment};
 use crate::common::threads::{join, request_par_threads};
 use crate::common::time::current_time_millis;
 use crate::common::{Sample, Timestamp};
+use crate::iterators::{TwaQuery, TwaQueryIterator, TwaStream};
 use crate::join::join_reducer::ReducerFn;
 use crate::join::{JoinOptions, JoinValue, create_join_iter};
 use crate::series::chunks::utils::filter_timestamp_slice;
 use crate::series::types::ValueFilter;
-use crate::series::{RangeSnapshot, TimeSeries};
+use crate::series::{RangeSnapshot, TimeSeries, TimestampValue};
 use itertools::{Either, EitherOrBoth};
 use std::cell::Cell;
 use valkey_module::{ValkeyError, ValkeyResult};
@@ -122,11 +123,19 @@ impl<'a> JoinInputs<'a> {
                 || self.left.samples(filter, None).collect::<Vec<_>>(),
                 || self.right.samples(filter, None).collect::<Vec<_>>(),
             );
-            join_samples(left, right, options, self.now)
+            join_samples(
+                || (left.iter().copied(), right.iter().copied()),
+                options,
+                self.now,
+            )
         } else {
             join_samples(
-                self.left.samples(filter, None),
-                self.right.samples(filter, None),
+                || {
+                    (
+                        self.left.samples(filter, None),
+                        self.right.samples(filter, None),
+                    )
+                },
                 options,
                 self.now,
             )
@@ -142,8 +151,12 @@ impl<'a> JoinInputs<'a> {
         let filter = options.value_filter;
         let budget = Budget::new(budget);
         let result = join_samples_within(
-            self.left.samples(filter, Some(&budget)),
-            self.right.samples(filter, Some(&budget)),
+            || {
+                (
+                    self.left.samples(filter, Some(&budget)),
+                    self.right.samples(filter, Some(&budget)),
+                )
+            },
             options,
             self.now,
             Some(&budget),
@@ -185,10 +198,15 @@ impl Budget {
 
 impl<'a> JoinInput<'a> {
     fn read(series: &'a TimeSeries, options: &JoinOptions, now: Timestamp) -> ValkeyResult<Self> {
-        // Every source clamps the start to the retention floor itself.
-        let (start, end) = options
-            .date_range
-            .get_series_range(series, Some(now), false);
+        // TWA finds temporal neighbors on the derived join timeline, so both source timelines
+        // must retain their filtered samples outside the query window until after the join.
+        let (start, end) = if options.reads_neighbors() {
+            (series.get_min_timestamp(), series.last_timestamp())
+        } else {
+            options
+                .date_range
+                .get_series_range(series, Some(now), false)
+        };
         let Some(timestamps) = &options.timestamp_filter else {
             return Ok(JoinInput::Live { series, start, end });
         };
@@ -266,35 +284,39 @@ impl<'a> JoinInput<'a> {
     }
 }
 
-/// Joins two timestamp-sorted inputs. `options` must have been validated.
-pub(super) fn join_samples<L, R>(
-    left: impl IntoIterator<Item = Sample, IntoIter = L>,
-    right: impl IntoIterator<Item = Sample, IntoIter = R>,
+/// Joins two timestamp-sorted inputs, which `inputs` makes. `options` must have been
+/// validated. A `twa` aggregation reads the joined rows more than once, so it calls `inputs`
+/// once per pass; every other join calls it once.
+pub(super) fn join_samples<'a, L, R>(
+    inputs: impl Fn() -> (L, R) + 'a,
     options: &JoinOptions,
     now: Timestamp,
 ) -> JoinResultType
 where
-    L: Iterator<Item = Sample>,
-    R: Iterator<Item = Sample>,
+    L: Iterator<Item = Sample> + 'a,
+    R: Iterator<Item = Sample> + 'a,
 {
-    join_samples_within(left, right, options, now, None)
+    join_samples_within(inputs, options, now, None)
 }
 
 /// [`join_samples`], charging every aggregation bucket it returns to `budget`: an `EMPTY`
 /// aggregation can fill many more buckets than it reads samples. Rows are not charged; each
 /// one consumes an input sample, which the inputs charge already.
-fn join_samples_within<L, R>(
-    left: impl IntoIterator<Item = Sample, IntoIter = L>,
-    right: impl IntoIterator<Item = Sample, IntoIter = R>,
+fn join_samples_within<'a, L, R>(
+    inputs: impl Fn() -> (L, R) + 'a,
     options: &JoinOptions,
     now: Timestamp,
     budget: Option<&Budget>,
 ) -> JoinResultType
 where
-    L: Iterator<Item = Sample>,
-    R: Iterator<Item = Sample>,
+    L: Iterator<Item = Sample> + 'a,
+    R: Iterator<Item = Sample> + 'a,
 {
-    let rows = create_join_iter(left, right, options.join_type);
+    let join_type = options.join_type;
+    let rows = move || {
+        let (left, right) = inputs();
+        create_join_iter(left, right, join_type)
+    };
 
     // COUNT limits the rows (or, with AGGREGATION, the buckets) the join returns. It is applied
     // to the output only: truncating each input to COUNT samples beforehand dropped matches
@@ -307,19 +329,71 @@ where
     let projection: ReducerFn = match (options.reducer, &options.aggregation) {
         (Some(reducer), _) => reducer.get_handler(),
         (None, Some(_)) => |left, _right| left,
-        (None, None) => return JoinResultType::Values(rows.take(count).collect()),
+        (None, None) => return JoinResultType::Values(rows().take(count).collect()),
     };
-    let samples = rows.map(move |row| project(&row, projection));
+    let projected = move || rows().map(move |row| project(&row, projection));
 
     let Some(aggregation) = &options.aggregation else {
-        return JoinResultType::Samples(samples.take(count).collect());
+        return JoinResultType::Samples(projected().take(count).collect());
     };
+    if aggregation.reads_neighbors() {
+        let make = Box::new(move || Box::new(projected()) as Box<dyn Iterator<Item = Sample> + 'a>);
+        // `-` and `+` are the joined rows' own first and last timestamps (0 with no rows). The
+        // survey finds them for a `-` start and a `+` end; either one elsewhere costs a pass.
+        let (start, end) = (options.date_range.start, options.date_range.end);
+        let extent =
+            matches!(start, TimestampValue::Latest) || matches!(end, TimestampValue::Earliest);
+        let extent = extent.then(|| {
+            let mut rows = make();
+            let first = rows.next().map_or(0, |p| p.timestamp);
+            // Only a `+` start reads the last timestamp here; an open end is the survey's.
+            let last = if matches!(start, TimestampValue::Latest) {
+                rows.last().map_or(first, |p| p.timestamp)
+            } else {
+                first
+            };
+            (first, last)
+        });
+        let bound = |bound: TimestampValue| match (bound, extent) {
+            (TimestampValue::Earliest, Some((first, _))) => Some(first),
+            (TimestampValue::Latest, Some((_, last))) => Some(last),
+            (TimestampValue::Earliest | TimestampValue::Latest, None) => None,
+            (other, _) => Some(other.as_timestamp(Some(now))),
+        };
+        // A relative end counts from the resolved start: from 0 after `-` (`- +50ms` ends at
+        // 50, as in TS.RANGE), from the last joined timestamp after `+`.
+        let end = match end {
+            TimestampValue::Relative(delta) => {
+                let from = match start {
+                    TimestampValue::Latest => extent.map_or(0, |(_, last)| last),
+                    other => other.as_timestamp(Some(now)),
+                };
+                Some(from.saturating_add(delta))
+            }
+            other => bound(other),
+        };
+        // Without EMPTY, a `+` end stops the survey at the window's first row, unless
+        // `ALIGN end` needs the last one. A closed end needs its closing row, which only the
+        // survey reads.
+        let tail = end.is_some()
+            || aggregation.report_empty
+            || matches!(aggregation.alignment, BucketAlignment::End);
+        let (source, window) = TwaStream::survey(make, bound(start), end, tail);
+        let query = TwaQuery::new(aggregation, window, false);
+        return JoinResultType::Samples(
+            TwaQueryIterator::new(source, query)
+                .take(count)
+                .take_while(|_| budget.is_none_or(Budget::spend))
+                .map(|row| Sample::new(row.timestamp, row.values[0]))
+                .collect(),
+        );
+    }
     // `EMPTY` fills the gaps between the joined samples only: the join's input is a derived
     // stream with no data outside the window to extend a fill towards.
     let (start, end) = options.date_range.get_timestamps(Some(now));
     let aligned_timestamp = aggregation.alignment.get_aligned_timestamp(start, end);
     JoinResultType::Samples(
-        AggregateIterator::new(samples, aggregation, aligned_timestamp)
+        AggregateIterator::new(projected(), aggregation, aligned_timestamp)
             .take(count)
             .take_while(|_| budget.is_none_or(Budget::spend))
             .collect(),

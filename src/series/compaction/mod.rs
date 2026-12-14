@@ -8,14 +8,16 @@
 //! - `links`: `LATEST`, relinking after `RENAME`, and rule-cycle checks;
 //! - `compaction_policy`: `ts-compaction-policy`, the rules created for a new series.
 
-use crate::aggregators::{AggregationHandler, Aggregator, calc_bucket_start};
+use crate::aggregators::{
+    AggregationHandler, Aggregator, BucketInterval, TwaAggregator, TwaOpening, calc_bucket_start,
+};
 use crate::common::rdb::{
     RdbSerializable, rdb_load_bool, rdb_load_timestamp, rdb_save_bool, rdb_save_timestamp,
 };
 use crate::common::{Sample, Timestamp};
 use crate::error::TsdbResult;
 use crate::error_consts;
-use crate::series::{SeriesLink, TimeSeries};
+use crate::series::{SeriesLink, SeriesSampleIterator, TimeSeries};
 use get_size2::GetSize;
 use std::sync::atomic::AtomicU64;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, raw};
@@ -75,6 +77,106 @@ impl GetSize for CompactionRule {
 impl CompactionRule {
     pub(crate) fn calc_bucket_start(&self, ts: Timestamp) -> Timestamp {
         calc_bucket_start(ts, self.align_timestamp, self.bucket_duration)
+    }
+
+    /// The exclusive end of a bucket, saturated for the final representable bucket.
+    pub(crate) fn bucket_end(&self, bucket_start: Timestamp) -> Timestamp {
+        self.bucket_last(bucket_start).saturating_add(1)
+    }
+
+    /// Rebuild one closed bucket from `parent`, with the temporal neighbors required by TWA.
+    pub(super) fn rebuild_bucket(
+        &self,
+        parent: &TimeSeries,
+        bucket_start: Timestamp,
+        min_ts: Timestamp,
+    ) -> RebuiltCompactionBucket {
+        let last = self.bucket_last(bucket_start);
+        let (aggregator, has_samples) =
+            self.rebuild_bucket_through(parent, bucket_start, min_ts, last);
+        // A twa bucket closes with the first sample after it.
+        let end = self.bucket_end(bucket_start);
+        let closing = (self.aggregator.reads_neighbors() && end > bucket_start)
+            .then(|| {
+                parent
+                    .stored_range_iter(end.max(min_ts), Timestamp::MAX)
+                    .next()
+            })
+            .flatten();
+        RebuiltCompactionBucket {
+            aggregator,
+            has_samples,
+            closing,
+        }
+    }
+
+    /// Makes the bucket at `bucket_start` the open one, aggregated again from `parent` over its
+    /// samples at or before `scan_end`.
+    pub(super) fn reopen_bucket(
+        &mut self,
+        parent: &TimeSeries,
+        bucket_start: Timestamp,
+        min_ts: Timestamp,
+        scan_end: Timestamp,
+    ) {
+        let (aggregator, has_samples) =
+            self.rebuild_bucket_through(parent, bucket_start, min_ts, scan_end);
+        self.aggregator = aggregator;
+        self.has_samples = has_samples;
+        self.bucket_start = Some(bucket_start);
+    }
+
+    /// The bucket's aggregator over its samples at or before `scan_end`, and whether it accepted
+    /// any. A twa bucket starts with the real sample carried in from before it.
+    fn rebuild_bucket_through(
+        &self,
+        parent: &TimeSeries,
+        bucket_start: Timestamp,
+        min_ts: Timestamp,
+        scan_end: Timestamp,
+    ) -> (Aggregator, bool) {
+        let end = self.bucket_end(bucket_start);
+        // A twa state is begun again below, so it is not copied first.
+        let mut aggregator = match &self.aggregator {
+            Aggregator::Twa(_) => Aggregator::Twa(TwaAggregator::default()),
+            other => {
+                let mut aggregator = other.clone();
+                AggregationHandler::clear(&mut aggregator);
+                aggregator
+            }
+        };
+        if let Aggregator::Twa(twa) = &mut aggregator {
+            let mut before =
+                SeriesSampleIterator::new(parent, min_ts, bucket_start.saturating_sub(1), true)
+                    .take_while(|p| p.timestamp < bucket_start);
+            // The previous bucket's last real sample, else its last sample, which is NaN.
+            let incoming = before.next().map(|raw| {
+                let previous_start = self.calc_bucket_start(raw.timestamp);
+                if raw.value.is_nan() {
+                    before
+                        .take_while(|p| p.timestamp >= previous_start)
+                        .find(|p| !p.value.is_nan())
+                        .unwrap_or(raw)
+                } else {
+                    raw
+                }
+            });
+            twa.begin(TwaOpening {
+                interval: BucketInterval {
+                    start: bucket_start,
+                    end: end.max(bucket_start),
+                },
+                incoming,
+            });
+        } else {
+            engine::begin_bucket(&mut aggregator, parent, bucket_start, min_ts);
+        }
+        let mut has_samples = false;
+        for sample in parent.stored_range_iter(bucket_start.max(min_ts), scan_end) {
+            has_samples |=
+                AggregationHandler::update(&mut aggregator, sample.timestamp, sample.value);
+        }
+        (aggregator, has_samples)
     }
 
     /// Last timestamp (inclusive) of the bucket that starts at `bucket_start` (a
@@ -158,6 +260,25 @@ pub(crate) enum OpenBucketRepair {
     Rebuild,
 }
 
+/// One bucket aggregated again from the source.
+pub(super) struct RebuiltCompactionBucket {
+    pub(super) aggregator: Aggregator,
+    /// Whether the aggregator accepted any of the bucket's samples.
+    pub(super) has_samples: bool,
+    /// The first sample after the bucket, which closes a twa bucket.
+    pub(super) closing: Option<Sample>,
+}
+
+impl RebuiltCompactionBucket {
+    /// The bucket's value, or `None` when no sample was accepted.
+    pub(super) fn value(mut self) -> Option<f64> {
+        self.has_samples.then(|| match &mut self.aggregator {
+            Aggregator::Twa(twa) => twa.close(self.closing),
+            ordinary => AggregationHandler::finalize(ordinary),
+        })
+    }
+}
+
 impl RdbSerializable for CompactionRule {
     fn rdb_save(&self, rdb: *mut raw::RedisModuleIO) {
         self.dest.rdb_save(rdb);
@@ -215,19 +336,19 @@ pub(super) fn rebuild_open_bucket_as_of(
         return;
     };
     let (start, last) = rule.get_bucket_range(as_of);
-    engine::begin_bucket(
-        &mut rule.aggregator,
-        parent,
-        start,
-        parent.get_min_timestamp(),
-    );
-    rule.bucket_start = Some(start);
-    for sample in parent.range_iter(start, last) {
-        if sample.timestamp > as_of {
-            break;
-        }
-        rule.update(sample.timestamp, sample.value);
-    }
+    rule.reopen_bucket(parent, start, parent.get_min_timestamp(), as_of.min(last));
+}
+
+/// One bucket rebuilt from `parent`, as a correction does, for the `compaction` benchmark.
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn bench_rebuild_bucket(
+    rule: &CompactionRule,
+    parent: &TimeSeries,
+    bucket_start: Timestamp,
+) -> Option<f64> {
+    rule.rebuild_bucket(parent, bucket_start, parent.get_min_timestamp())
+        .value()
 }
 
 /// Rule applications that returned an error (`INFO ts_compaction` → `ts_compaction_failures_total`).
@@ -375,6 +496,21 @@ mod tests {
     use super::*;
     use crate::aggregators::AggregationType;
 
+    /// `twa` keeps its state boxed, as `rate` does, so it does not widen every rule.
+    #[test]
+    fn twa_state_does_not_widen_rules() {
+        let aggregator = size_of::<crate::aggregators::Aggregator>();
+        let rule = size_of::<CompactionRule>();
+        assert!(
+            aggregator <= 40,
+            "Aggregator grew to {aggregator} bytes: is a state unboxed?"
+        );
+        assert!(
+            rule <= 96,
+            "CompactionRule grew to {rule} bytes: is a state unboxed?"
+        );
+    }
+
     fn rule(agg: AggregationType, bucket: u64) -> CompactionRule {
         CompactionRule {
             dest: SeriesLink::from("dst"),
@@ -422,6 +558,18 @@ mod tests {
         fresh.update(0, 1000.0);
         rebuild_open_bucket_as_of(&series, &mut fresh, Some(500));
         assert_eq!(AggregationHandler::current(&fresh.aggregator), None);
+    }
+
+    /// A dirty TWA rule rebuilds with the real sample carried in from the previous bucket.
+    #[test]
+    fn rebuild_carries_the_previous_sample_into_a_twa_bucket() {
+        let series = series_with(&[(0, 0.0), (10, 10.0), (15, 20.0), (25, 0.0)]);
+        let mut rebuilt = rule(AggregationType::Twa, 10);
+        rebuild_open_bucket_as_of(&series, &mut rebuilt, Some(15));
+        assert_eq!(rebuilt.bucket_start, Some(10));
+        assert!(rebuilt.has_samples);
+        // Segment 10..15 rises from 10 to 20, and the sample at 25 is not read yet.
+        assert_eq!(AggregationHandler::current(&rebuilt.aggregator), Some(15.0));
     }
 
     #[test]

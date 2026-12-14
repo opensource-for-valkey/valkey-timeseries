@@ -3,7 +3,7 @@ use crate::aggregators::{
 };
 use crate::common::hash::TimestampSet;
 use crate::common::{MultiSample, Sample, Timestamp};
-use crate::iterators::TimestampFilterIterator;
+use crate::iterators::{TimestampFilterIterator, create_twa_series_iterator};
 use crate::series::request_types::{AggregationOptions, RangeOptions};
 use crate::series::{RangeSnapshot, SeriesSampleIterator, TimeSeries, ValueFilter};
 use itertools::Either;
@@ -343,6 +343,11 @@ pub(crate) fn create_range_iterator_for_reply<'a>(
     is_reverse: bool,
     reply_reverse: bool,
 ) -> Box<dyn Iterator<Item = Sample> + 'a> {
+    if options.reads_neighbors() {
+        let samples = create_twa_series_iterator(series, options, latest_sample, is_reverse)
+            .map(|row| Sample::new(row.timestamp, row.values[0]));
+        return apply_iter_limit!(samples, options.count);
+    }
     let tail_limit = options.count.filter(|_| is_reverse);
     let build = |read_floor| {
         range_pipeline(
@@ -375,6 +380,10 @@ pub(crate) fn create_range_tail_iterator<'a>(
     count: usize,
     reply_reverse: bool,
 ) -> Box<dyn Iterator<Item = Sample> + 'a> {
+    if options.reads_neighbors() {
+        let rows = twa_tail(series, options, latest_sample, count);
+        return Box::new(rows.map(|row| Sample::new(row.timestamp, row.values[0])));
+    }
     // Raw samples read newest-first without any buffering beyond a chunk, so the first `count`
     // that pass the filters are the answer.
     if options.aggregation.is_none() {
@@ -756,6 +765,10 @@ pub(crate) fn create_row_iterator_for_reply<'a>(
     is_reverse: bool,
     reply_reverse: bool,
 ) -> Box<dyn Iterator<Item = MultiSample> + 'a> {
+    if options.reads_neighbors() {
+        let rows = create_twa_series_iterator(series, options, latest_sample, is_reverse);
+        return apply_iter_limit!(rows, options.count);
+    }
     let tail_limit = options.count.filter(|_| is_reverse);
     let build = |read_floor| {
         row_pipeline(
@@ -777,6 +790,22 @@ pub(crate) fn create_row_iterator_for_reply<'a>(
     }
 }
 
+/// The newest `count` rows of a `twa` read, in time order. The reverse read gives the forward
+/// values (DIV-0073) and stops after `count` buckets.
+fn twa_tail<'a>(
+    series: &'a TimeSeries,
+    options: &RangeOptions,
+    latest_sample: Option<Sample>,
+    count: usize,
+) -> Box<dyn Iterator<Item = MultiSample> + 'a> {
+    let mut newest_first: Vec<MultiSample> =
+        create_twa_series_iterator(series, options, latest_sample, true)
+            .take(count)
+            .collect();
+    newest_first.reverse();
+    Box::new(newest_first.into_iter())
+}
+
 /// [`create_range_tail_iterator`] for multi-aggregation rows.
 pub(crate) fn create_row_tail_iterator<'a>(
     series: &'a TimeSeries,
@@ -785,6 +814,9 @@ pub(crate) fn create_row_tail_iterator<'a>(
     count: usize,
     reply_reverse: bool,
 ) -> Box<dyn Iterator<Item = MultiSample> + 'a> {
+    if options.reads_neighbors() {
+        return twa_tail(series, options, latest_sample, count);
+    }
     let build = |read_floor| -> Box<dyn Iterator<Item = MultiSample> + 'a> {
         let plan = ReadPlan {
             is_reverse: false,
@@ -1222,6 +1254,150 @@ mod tests {
             series.add(ts, value, None);
         }
         series
+    }
+
+    /// A counter column beside `twa` keeps the previous bucket's last sample as its baseline,
+    /// as it does on its own, across empty buckets and in either direction.
+    #[test]
+    fn test_counter_columns_beside_twa_match_the_counter_alone() {
+        let series = series_with(&[
+            (5, 1.0),
+            (12, 4.0),
+            (18, f64::NAN),
+            (25, 9.0),
+            (51, 10.0),
+            (58, 16.0),
+            (63, 20.0),
+        ]);
+        for counter in [
+            AggregationType::Increase,
+            AggregationType::Rate,
+            AggregationType::IRate,
+        ] {
+            for report_empty in [false, true] {
+                for reverse in [false, true] {
+                    let options = |aggregations| RangeOptions {
+                        date_range: TimestampRange::from_timestamps(0, 70).unwrap(),
+                        aggregation: Some(AggregationOptions {
+                            aggregations,
+                            bucket_duration: 10,
+                            report_empty,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    let alone: Vec<_> = create_row_iterator(
+                        &series,
+                        &options(smallvec::smallvec![counter.into()]),
+                        None,
+                        reverse,
+                    )
+                    .map(|row| (row.timestamp, row.values[0]))
+                    .collect();
+                    let beside_twa: Vec<_> = create_row_iterator(
+                        &series,
+                        &options(smallvec::smallvec![
+                            AggregationType::Twa.into(),
+                            counter.into()
+                        ]),
+                        None,
+                        reverse,
+                    )
+                    .map(|row| (row.timestamp, row.values[1]))
+                    .filter(|(ts, _)| alone.iter().any(|(t, _)| t == ts))
+                    .collect();
+                    assert_eq!(
+                        format!("{beside_twa:?}"),
+                        format!("{alone:?}"),
+                        "{counter:?} report_empty={report_empty} reverse={reverse}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// EMPTY's `last` beside `twa` holds what `last` alone holds: through a leading run of
+    /// gaps, the last reading before the run's first bucket, not one inside it before the
+    /// window. A reverse read lists the forward rows (DIV-0073).
+    #[test]
+    fn test_last_beside_twa_fills_gaps_as_last_alone() {
+        let series = series_with(&[
+            (3, 1.0),
+            (7, 5.0),
+            (12, f64::NAN),
+            (14, 2.0),
+            (19, 8.0),
+            (33, 4.0),
+            (36, f64::NAN),
+            (52, 6.0),
+            (58, 1.0),
+        ]);
+        let read = |aggregations, reverse| -> Vec<(Timestamp, f64)> {
+            let options = RangeOptions {
+                date_range: TimestampRange::from_timestamps(15, 55).unwrap(),
+                value_filter: Some(ValueFilter::new(0.0, 6.0).unwrap()),
+                aggregation: Some(AggregationOptions {
+                    aggregations,
+                    bucket_duration: 10,
+                    report_empty: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            create_row_iterator(&series, &options, None, reverse)
+                .map(|row| (row.timestamp, *row.values.last().unwrap()))
+                .collect()
+        };
+        // RedisTimeSeries 8.12 gives `last` and `twa,last` these rows.
+        let forward = vec![(10, 5.0), (20, 5.0), (30, 4.0), (40, 4.0), (50, 6.0)];
+        let last = AggregationType::Last;
+        assert_eq!(read(smallvec::smallvec![last.into()], false), forward);
+        let both = || smallvec::smallvec![AggregationType::Twa.into(), last.into()];
+        assert_eq!(read(both(), false), forward);
+        let backward: Vec<_> = forward.iter().rev().copied().collect();
+        assert_eq!(read(both(), true), backward);
+    }
+
+    /// With no leading run, `last` beside `twa` holds nothing at first: a NaN-only bucket stays
+    /// NaN, and a later gap takes the reading before the window, which later buckets keep.
+    #[test]
+    fn test_last_beside_twa_after_nan_only_buckets() {
+        let series = series_with(&[(1, 7.0), (10, f64::NAN), (30, f64::NAN), (40, 3.0)]);
+        let options = |aggregations| RangeOptions {
+            date_range: TimestampRange::from_timestamps(10, 49).unwrap(),
+            aggregation: Some(AggregationOptions {
+                aggregations,
+                bucket_duration: 10,
+                report_empty: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let last = AggregationType::Last;
+        let alone: Vec<_> = create_row_iterator(
+            &series,
+            &options(smallvec::smallvec![last.into()]),
+            None,
+            false,
+        )
+        .map(|row| (row.timestamp, format!("{:?}", row.values[0])))
+        .collect();
+        let beside: Vec<_> = create_row_iterator(
+            &series,
+            &options(smallvec::smallvec![
+                AggregationType::Twa.into(),
+                last.into()
+            ]),
+            None,
+            false,
+        )
+        .map(|row| (row.timestamp, format!("{:?}", row.values[1])))
+        .collect();
+        // RedisTimeSeries 8.12 gives both NaN, 7, 7, 3.
+        let expected = [(10, "NaN"), (20, "7.0"), (30, "7.0"), (40, "3.0")];
+        let expected: Vec<_> = expected.map(|(t, v)| (t, v.to_string())).into();
+        assert_eq!(alone, expected);
+        assert_eq!(beside, alone);
     }
 
     fn sum_empty_buckets(bucket_duration: u64) -> AggregationOptions {

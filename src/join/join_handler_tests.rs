@@ -21,7 +21,11 @@ mod tests {
         options: &JoinOptions,
     ) -> ValkeyResult<JoinResultType> {
         options.validate()?;
-        Ok(join_samples(left, right, options, 0))
+        Ok(join_samples(
+            || (left.iter().copied(), right.iter().copied()),
+            options,
+            0,
+        ))
     }
 
     fn create_basic_samples() -> (Vec<Sample>, Vec<Sample>) {
@@ -48,6 +52,124 @@ mod tests {
             timestamp_filter: None,
             value_filter: None,
         }
+    }
+
+    fn twa_options(start: i64, end: i64, width: u64) -> JoinOptions {
+        JoinOptions {
+            date_range: crate::series::TimestampRange::from_timestamps(start, end).unwrap(),
+            reducer: Some(JoinReducer::Sum),
+            aggregation: Some(AggregationOptions {
+                aggregations: smallvec::smallvec![AggregationType::Twa.into()],
+                bucket_duration: width,
+                report_empty: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn scalar_result(result: JoinResultType) -> Vec<Sample> {
+        match result {
+            JoinResultType::Samples(samples) => samples,
+            JoinResultType::Values(_) => panic!("expected a scalar timeline"),
+        }
+    }
+
+    #[test]
+    fn twa_join_uses_actual_joined_neighbors_outside_the_query() {
+        let left = series([(0, 1.0), (90, 9.0), (100, 10.0), (110, 11.0), (200, 20.0)]);
+        let right = series([(0, 2.0), (95, 19.0), (100, 20.0), (120, 24.0), (200, 40.0)]);
+        let result =
+            scalar_result(process_join(&left, &right, &twa_options(80, 150, 100)).unwrap());
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].timestamp, 0);
+        assert!((result[0].value - 27.3).abs() < 1e-12);
+        assert_eq!(result[1], Sample::new(100, 37.5));
+    }
+
+    #[test]
+    fn twa_asof_matches_right_samples_outside_the_query() {
+        let left = series([(100, 10.0)]);
+        let right = series([(90, 20.0)]);
+        let mut options = twa_options(100, 100, 10);
+        options.join_type = JoinType::AsOf(AsOfJoinOptions {
+            strategy: AsOfJoinStrategy::Backward,
+            tolerance: None,
+            allow_exact_match: true,
+        });
+        assert_eq!(
+            scalar_result(process_join(&left, &right, &options).unwrap()),
+            vec![Sample::new(100, 30.0)]
+        );
+    }
+
+    #[test]
+    fn twa_full_join_preserves_raw_nan_handoffs_on_the_derived_timeline() {
+        let left = series([(0, 0.0), (10, 10.0), (30, 30.0)]);
+        let right = series([(0, 1.0), (20, 20.0), (30, 31.0)]);
+        let mut options = twa_options(0, 30, 10);
+        options.join_type = JoinType::Full;
+        assert_eq!(
+            scalar_result(process_join(&left, &right, &options).unwrap()),
+            vec![
+                Sample::new(0, 1.0),
+                Sample::new(10, 31.0),
+                Sample::new(20, 51.0),
+                Sample::new(30, 61.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn twa_semi_and_anti_project_left_before_finding_neighbors() {
+        let left = series([
+            (0, 0.0),
+            (90, 90.0),
+            (100, 100.0),
+            (110, 110.0),
+            (200, 200.0),
+        ]);
+        for (kind, right) in [
+            (JoinType::Semi, series([(0, 1.0), (100, 1.0), (200, 1.0)])),
+            (JoinType::Anti, series([(100, 1.0)])),
+        ] {
+            let mut options = twa_options(80, 150, 100);
+            options.join_type = kind;
+            options.reducer = None;
+            assert_eq!(
+                scalar_result(process_join(&left, &right, &options).unwrap()),
+                vec![Sample::new(0, 90.0), Sample::new(100, 125.0)]
+            );
+        }
+    }
+
+    #[test]
+    fn twa_join_retention_and_timestamp_filters_apply_to_outside_neighbors() {
+        let mut left = series([(0, 1.0), (100, 10.0), (200, 20.0)]);
+        let right = series([(0, 2.0), (100, 20.0), (200, 40.0)]);
+        left.retention = Duration::from_millis(100);
+        let mut options = twa_options(80, 150, 100);
+        assert_eq!(
+            scalar_result(process_join(&left, &right, &options).unwrap()),
+            vec![Sample::new(100, 37.5)]
+        );
+        options.timestamp_filter = Some(vec![100]);
+        assert_eq!(
+            scalar_result(process_join(&left, &right, &options).unwrap()),
+            vec![Sample::new(100, 30.0)]
+        );
+    }
+
+    #[test]
+    fn twa_join_count_stops_billions_of_lazy_empty_buckets() {
+        let left = series([(0, 0.0), (1_000_000_000_000, 10.0)]);
+        let right = series([(0, 0.0), (1_000_000_000_000, 10.0)]);
+        let mut options = twa_options(0, 1_000_000_000_000, 1);
+        options.count = Some(1);
+        let result = scalar_result(process_join(&left, &right, &options).unwrap());
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].timestamp, 0);
+        assert!(result[0].value.is_finite());
     }
 
     fn get_left_sample(value: &JoinValue) -> Sample {

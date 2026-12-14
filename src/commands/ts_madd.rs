@@ -165,11 +165,38 @@ fn handle_update(
             continue;
         }
 
+        let in_write_order = samples.series.as_deref().is_some_and(|series| {
+            series.needs_write_order(
+                samples
+                    .samples
+                    .iter()
+                    .map(|&idx| &all_inputs[idx])
+                    .filter(|input| input.res.is_ok())
+                    .map(|input| Sample::new(input.timestamp, input.value)),
+            )
+        });
         let Some(series) = &mut samples.series else {
             continue;
         };
 
         counts_before.push((*key, series.total_samples));
+
+        // A `twa` back-fill under retention (see `TimeSeries::needs_write_order`): its
+        // cascades write only series outside the batch, so applying this series' items one at
+        // a time, before the other series merge, gives what single writes would.
+        if in_write_order {
+            for &idx in samples.samples.iter() {
+                let input = &all_inputs[idx];
+                if input.res.is_ok() {
+                    let mut one = PerSeriesSamples::new(series.deref_mut());
+                    one.add_sample(Sample::new(input.timestamp, input.value), idx);
+                    for (index, res) in multi_series_merge_samples(vec![one], Some(ctx)) {
+                        results[index] = res;
+                    }
+                }
+            }
+            continue;
+        }
 
         let mut s = PerSeriesSamples::new(series.deref_mut());
         for &idx in samples.samples.iter() {

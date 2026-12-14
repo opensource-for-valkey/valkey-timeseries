@@ -299,6 +299,13 @@ impl AggregationOptions {
         self.aggregations.len() > 1
     }
 
+    /// Whether any column [`AggregationType::reads_neighbors`].
+    pub fn reads_neighbors(&self) -> bool {
+        self.aggregations
+            .iter()
+            .any(|config| config.aggregation.reads_neighbors())
+    }
+
     pub fn create_aggregator(&self) -> Aggregator {
         self.primary().create_aggregator()
     }
@@ -354,6 +361,13 @@ pub struct RangeOptions {
 }
 
 impl RangeOptions {
+    /// See [`AggregationOptions::reads_neighbors`].
+    pub fn reads_neighbors(&self) -> bool {
+        self.aggregation
+            .as_ref()
+            .is_some_and(AggregationOptions::reads_neighbors)
+    }
+
     pub fn get_timestamp_range(&self) -> (Timestamp, Timestamp) {
         self.date_range.get_timestamps(None)
     }

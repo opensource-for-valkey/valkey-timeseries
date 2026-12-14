@@ -110,7 +110,11 @@ series' earliest sample or begin after its latest one.
 
 The same set [TS.RANGE](./ts.range.md#supported-aggregators) supports — simple, statistical,
 counter/rate, and filtered — including this module's extensions (`countall`, `countnan`, `increase`,
-`irate`, `rate`, `countif`, `sumif`, `share`, `all`, `any`, `none`). `twa` is not supported.
+`irate`, `rate`, `countif`, `sumif`, `share`, `all`, `any`, `none`).
+
+`twa` is supported alone or alongside other aggregators for each key. It uses that key's temporal
+neighbors, following the [TS.RANGE TWA rules](./ts.range.md#time-weighted-average), before combining
+values at matching bucket timestamps.
 
 ---
 

@@ -134,6 +134,11 @@ Entries that stop firing should be removed — a stale entry hides regressions.
 | `test_compat_queryindex.py` | Phase 2: `TS.QUERYINDEX` matrix (plan §6) |
 | `test_compat_querylabels.py` | Phase 2: `TS.QUERYLABELS` matrix (plan §6) |
 | `test_compat_compaction.py` | Phase 2: compaction deep-dive (plan §6) |
+| `test_compat_twa_nan.py` | `twa` next to NaN and absent samples at bucket edges, every query option |
+| `test_compat_twa_compaction.py` | `twa` compaction rules: appends, and edits per engine (DIV-0071) |
+| `test_compat_twa_reduce.py` | `twa` per series before `GROUPBY`/`REDUCE` |
+| `test_compat_twa_properties.py` | random TWA range, grouped and compaction reads against the reference, and DIV-0072/DIV-0073 pins |
+| `twa_direction.py` | compares a `twa` reverse read with the reference's forward read reversed (DIV-0073) |
 | `test_compat_config.py` | §7.1 configuration parity |
 | `test_compat_notifications.py` | §7.3 keyspace notifications |
 | `test_compat_persistence.py` | §7.4 persistence interop (defined-failure surface) |

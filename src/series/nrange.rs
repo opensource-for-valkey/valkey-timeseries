@@ -1,6 +1,7 @@
-use crate::common::{MultiSample, Sample};
+use crate::common::{MultiSample, Sample, Timestamp};
 use crate::iterators::{
-    PivotIter, create_range_iterator, create_row_iterator, get_range_latest_sample,
+    PivotIter, create_range_iterator, create_row_iterator, create_twa_series_iterator,
+    get_range_latest_sample,
 };
 use crate::series::TimeSeries;
 use crate::series::request_types::{NRangeOptions, RangeOptions};
@@ -72,9 +73,8 @@ pub(crate) fn process_nrange<'a>(
 /// The per-key slice of the request: the shared range parameters plus that key's own
 /// aggregation clause.
 ///
-/// COUNT is deliberately dropped. It limits the *pivoted* rows, so a per-key limit would
-/// truncate each stream before the join and lose timestamps that other keys still cover; it is
-/// re-applied to the merged rows in [`collect_pivot_rows`].
+/// COUNT limits the pivoted rows, so it is not applied per key, except to a reverse `twa`
+/// read, which [`create_key_iterator`] bounds before it puts the rows back in time order.
 fn per_key_range_options(options: &NRangeOptions, index: usize) -> RangeOptions {
     RangeOptions {
         date_range: options.range.date_range,
@@ -108,7 +108,16 @@ fn create_key_iterator<'a>(
         // One value per aggregator, in the order the key's list named them. This is the
         // multi-aggregation row pipeline even for a single aggregator, so the two cases stay
         // one code path.
-        create_row_iterator(meta.series, &range, meta.latest, false)
+        // A reverse `twa` read under COUNT stops after COUNT bucket timestamps. Without COUNT
+        // the pivot holds every row anyway, so a forward read keeps one copy of them.
+        let newest = options
+            .range
+            .count
+            .filter(|_| options.is_reverse && range.reads_neighbors());
+        match newest {
+            Some(count) => twa_newest_timestamps(meta.series, &range, meta.latest, count),
+            None => create_row_iterator(meta.series, &range, meta.latest, false),
+        }
     } else {
         let samples = create_range_iterator(meta.series, &range, meta.latest, false);
         Box::new(samples.map(|sample| MultiSample {
@@ -116,6 +125,24 @@ fn create_key_iterator<'a>(
             values: smallvec![sample.value],
         }))
     }
+}
+
+/// The `twa` rows of the newest `count` bucket timestamps, oldest first. Buckets clamped to the
+/// timestamp limit share a timestamp, and the pivot keeps the newest one's row for it, so only
+/// that row is kept and COUNT counts timestamps, not buckets.
+fn twa_newest_timestamps<'a>(
+    series: &'a TimeSeries,
+    range: &RangeOptions,
+    latest: Option<Sample>,
+    count: usize,
+) -> Box<dyn Iterator<Item = MultiSample> + 'a> {
+    let mut previous: Option<Timestamp> = None;
+    let mut rows: Vec<MultiSample> = create_twa_series_iterator(series, range, latest, true)
+        .filter(|row| previous.replace(row.timestamp) != Some(row.timestamp))
+        .take(count)
+        .collect();
+    rows.reverse();
+    Box::new(rows.into_iter())
 }
 
 /// Apply direction and COUNT to the joined rows.
@@ -205,6 +232,16 @@ mod tests {
 
     fn configs(types: &[AggregationType]) -> SmallVec<[AggregatorConfig; 2]> {
         types.iter().map(|ty| (*ty).into()).collect()
+    }
+
+    #[test]
+    fn reverse_twa_is_calculated_before_the_pivot_reorders_rows() {
+        let series = make_series(&[(19, 8.0), (20, f64::NAN), (29, 6.0)]);
+        let mut opts = options(5, 24);
+        opts.aggregations = vec![aggregation(10, configs(&[AggregationType::Twa]))];
+        opts.is_reverse = true;
+        let rows = process_nrange(&[meta(&series)], &opts);
+        assert_eq!(rows_of(&rows), vec![(10, vec![Some(8.0)])]);
     }
 
     /// `[(timestamp, values)]` with NaN rendered as `None`, so rows compare by value.
@@ -303,6 +340,39 @@ mod tests {
             timestamps(collect_pivot_rows(rows(4), true, None)),
             vec![3, 2, 1, 0]
         );
+    }
+
+    #[test]
+    fn reverse_twa_count_stops_lazy_empty_rows_before_pivoting() {
+        let source = make_series(&[(0, 1.0), (1_000_000_000_000, 2.0)]);
+        let mut opts = options(0, 1_000_000_000_000);
+        opts.is_reverse = true;
+        opts.range.count = Some(1);
+        let mut twa = aggregation(1, configs(&[AggregationType::Twa]));
+        twa.report_empty = true;
+        opts.aggregations = vec![twa];
+        let rows = process_nrange(&[meta(&source)], &opts);
+        assert_eq!(rows_of(&rows), vec![(1_000_000_000_000, vec![Some(2.0)])]);
+    }
+
+    #[test]
+    fn reverse_twa_count_counts_timestamps_the_pivot_merges() {
+        // With `ALIGN 7`, the two newest buckets both end past the timestamp limit and report it.
+        let top = i64::MAX;
+        let source = make_series(&[(top - 20, 1.0), (top - 10, 2.0), (top, 4.0)]);
+        let mut opts = options(0, top);
+        opts.is_reverse = true;
+        let mut twa = aggregation(10, configs(&[AggregationType::Twa]));
+        twa.alignment = crate::aggregators::BucketAlignment::Timestamp(7);
+        twa.timestamp_output = crate::aggregators::BucketTimestamp::End;
+        opts.aggregations = vec![twa];
+        let all = rows_of(&process_nrange(&[meta(&source)], &opts));
+        assert_eq!(
+            all.iter().map(|row| row.0).collect::<Vec<_>>(),
+            vec![top, top - 10]
+        );
+        opts.range.count = Some(2);
+        assert_eq!(rows_of(&process_nrange(&[meta(&source)], &opts)), all);
     }
 
     /// Aggregation mode with a different aggregator per key, both over the same bucket

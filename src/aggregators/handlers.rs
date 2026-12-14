@@ -2,7 +2,7 @@
 // https://github.com/cryptorelay/redis-aggregation/tree/master
 // License: Apache License 2.0
 
-use super::{AggregationType, AllAggregator, AnyAggregator, NoneAggregator};
+use super::{AggregationType, AllAggregator, AnyAggregator, NoneAggregator, TwaAggregator};
 use crate::aggregators::filtered::{CountIfAggregator, ShareAggregator, SumIfAggregator};
 use crate::aggregators::kahan::{KahanAvg, KahanSum};
 use crate::common::Sample;
@@ -1123,6 +1123,7 @@ pub enum Aggregator {
     SumIf(SumIfAggregator),
     VarP(VarPAggregator),
     VarS(VarSAggregator),
+    Twa(TwaAggregator),
 }
 
 impl Default for Aggregator {
@@ -1163,6 +1164,7 @@ impl TryFrom<AggregationType> for Aggregator {
             AggregationType::StdS => Aggregator::StdS(StdSAggregator::default()),
             AggregationType::VarP => Aggregator::VarP(VarPAggregator::default()),
             AggregationType::VarS => Aggregator::VarS(VarSAggregator::default()),
+            AggregationType::Twa => Aggregator::Twa(TwaAggregator::default()),
             AggregationType::Sum => Aggregator::Sum(SumAggregator::default()),
         })
     }
@@ -1197,6 +1199,7 @@ impl RdbSerializable for Aggregator {
             Aggregator::StdS(agg) => agg.rdb_save(rdb),
             Aggregator::VarP(agg) => agg.rdb_save(rdb),
             Aggregator::VarS(agg) => agg.rdb_save(rdb),
+            Aggregator::Twa(agg) => agg.rdb_save(rdb),
         }
     }
 
@@ -1235,6 +1238,7 @@ impl RdbSerializable for Aggregator {
             AggregationType::StdS => StdSAggregator::rdb_load(rdb).map(Aggregator::StdS),
             AggregationType::VarP => VarPAggregator::rdb_load(rdb).map(Aggregator::VarP),
             AggregationType::VarS => VarSAggregator::rdb_load(rdb).map(Aggregator::VarS),
+            AggregationType::Twa => TwaAggregator::rdb_load(rdb).map(Aggregator::Twa),
             AggregationType::Sum => SumAggregator::rdb_load(rdb).map(Aggregator::Sum),
             AggregationType::SumIf => SumIfAggregator::rdb_load(rdb).map(Aggregator::SumIf),
         }
@@ -1245,6 +1249,11 @@ impl Aggregator {
     /// See [`AggregationType::carries_baseline`].
     pub fn carries_baseline(&self) -> bool {
         self.aggregation_type().carries_baseline()
+    }
+
+    /// See [`AggregationType::reads_neighbors`].
+    pub fn reads_neighbors(&self) -> bool {
+        self.aggregation_type().reads_neighbors()
     }
 
     pub fn aggregation_type(&self) -> AggregationType {
@@ -1270,6 +1279,7 @@ impl Aggregator {
             Aggregator::StdS(_) => AggregationType::StdS,
             Aggregator::VarP(_) => AggregationType::VarP,
             Aggregator::VarS(_) => AggregationType::VarS,
+            Aggregator::Twa(_) => AggregationType::Twa,
             Aggregator::Sum(_) => AggregationType::Sum,
             Aggregator::SumIf(_) => AggregationType::SumIf,
         }

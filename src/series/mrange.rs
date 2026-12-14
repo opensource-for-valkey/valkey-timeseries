@@ -452,7 +452,7 @@ fn process_mrange(
         // coordinator re-applies EXCLUDEEMPTY regardless, so a peer that ignores
         // the request flag still yields the same reply.
         let deadline = ReadDeadline::new(expired);
-        let items = handle_non_grouped(metas, options, scope.compress(), limit, &deadline);
+        let items = handle_non_grouped(metas, options, scope, limit, &deadline);
         let mut items = deadline.finish(items)?;
         if exclude_empty {
             items.retain(|item| !item.data.is_empty());
@@ -463,7 +463,13 @@ fn process_mrange(
     let mut items = if is_grouped {
         handle_grouping(metas, options, &ReadDeadline::new(&|| false))?
     } else {
-        handle_non_grouped(metas, options, false, None, &ReadDeadline::new(&|| false))
+        handle_non_grouped(
+            metas,
+            options,
+            MRangeScope::Client,
+            None,
+            &ReadDeadline::new(&|| false),
+        )
     };
 
     // EXCLUDEEMPTY is rejected together with GROUPBY at parse time, so this only
@@ -613,10 +619,13 @@ pub(crate) fn sort_mrange_results(results: &mut [MRangeSeriesResult], is_grouped
 fn handle_non_grouped(
     metas: Vec<MRangeSeriesMeta>,
     options: MRangeOptions,
-    compress: bool,
+    scope: MRangeScope,
     limit: Option<SampleLimit>,
     deadline: &ReadDeadline<'_>,
 ) -> Vec<MRangeSeriesResult> {
+    let compress = scope.compress();
+    // A shard ships its series in time order; only a reverse `twa` read reaches it reversed.
+    let descending = scope.is_shard() && options.is_reverse;
     let is_multi = options
         .range
         .aggregation
@@ -659,7 +668,7 @@ fn handle_non_grouped(
                     }
                 }
             };
-            SeriesResultData::Rows(iter.collect())
+            SeriesResultData::Rows(collect_ascending(iter, descending))
         } else {
             let iter = match limit {
                 Some(SampleLimit::Tail(count)) => create_range_tail_iterator(
@@ -677,7 +686,7 @@ fn handle_non_grouped(
                     }
                 }
             };
-            let samples = iter.collect::<Vec<_>>();
+            let samples = collect_ascending(iter, descending);
             // Only a response that crosses the network is worth compressing —
             // and only once it holds enough samples to pay for the chunk
             // header (see `samples_to_chunk`).
@@ -1368,10 +1377,21 @@ pub struct SnapshotSeries {
     pub rts_empty: bool,
 }
 
+/// Collects `iter`, reversing it when `descending`: a shard reads descending TWA newest first,
+/// and the wire carries ascending samples.
+fn collect_ascending<T>(iter: impl Iterator<Item = T>, descending: bool) -> Vec<T> {
+    let mut items: Vec<T> = iter.collect();
+    if descending {
+        items.reverse();
+    }
+    items
+}
+
 /// Whether a snapshot can stand in for the series: `FILTER_BY_TS` needs the
 /// series-backed base reader.
 fn snapshot_supports(range: &RangeOptions) -> bool {
-    range.timestamp_filter.is_none()
+    // A snapshot holds the query window only; TWA reads neighbors outside it.
+    range.timestamp_filter.is_none() && !range.reads_neighbors()
 }
 
 /// Whether a TS.MRANGE, or a shard's share of a clustered one, can be answered from snapshots.
@@ -1943,6 +1963,65 @@ mod tests {
         keys
     }
 
+    #[test]
+    fn grouped_twa_calculates_forward_then_reverses_reduced_buckets() {
+        let a = make_series(&[
+            (2, 2.0),
+            (8, f64::NAN),
+            (12, 12.0),
+            (18, 18.0),
+            (22, f64::NAN),
+            (28, 28.0),
+        ]);
+        let b = make_series(&[(0, 0.0), (9, 9.0), (11, f64::NAN), (19, 19.0), (30, 30.0)]);
+        let members = [meta(&a, "a", None), meta(&b, "b", None)];
+        let grouping = RangeGroupingOptions {
+            group_label: "fleet".into(),
+            aggregation: AggregationType::Sum.into(),
+        };
+        let mut options = multi_options(10);
+        options.range.date_range = crate::series::TimestampRange::from_timestamps(0, 30).unwrap();
+        let aggregation = options.range.aggregation.as_mut().unwrap();
+        aggregation.aggregations = smallvec::smallvec![AggregationType::Twa.into()];
+        aggregation.report_empty = true;
+        let expected = vec![
+            Sample::new(0, 10.5),
+            Sample::new(10, 29.0),
+            Sample::new(20, 49.0),
+            Sample::new(30, 30.0),
+        ];
+        assert_eq!(
+            get_grouped_samples(&members, &options, &grouping, None),
+            expected
+        );
+        options.is_reverse = true;
+        assert_eq!(
+            get_grouped_samples(&members, &options, &grouping, Some(2)),
+            expected.into_iter().rev().take(2).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn grouped_twa_and_ordinary_columns_reduce_independently() {
+        let a = make_series(&[(0, 0.0), (10, 10.0), (20, 20.0), (30, 30.0)]);
+        let b = make_series(&[(0, 0.0), (10, 20.0), (20, 40.0), (30, 60.0)]);
+        let members = [meta(&a, "a", None), meta(&b, "b", None)];
+        let grouping = RangeGroupingOptions {
+            group_label: "fleet".into(),
+            aggregation: AggregationType::Sum.into(),
+        };
+        let mut options = multi_options(10);
+        options.range.date_range = crate::series::TimestampRange::from_timestamps(0, 30).unwrap();
+        options.range.aggregation.as_mut().unwrap().aggregations =
+            smallvec::smallvec![AggregationType::Twa.into(), AggregationType::Avg.into()];
+        options.is_reverse = true;
+        let rows = get_grouped_rows(&members, &options, &grouping, Some(2));
+        assert_eq!(rows[0].timestamp, 30);
+        assert_eq!(rows[0].values.as_slice(), &[90.0, 90.0]);
+        assert_eq!(rows[1].timestamp, 20);
+        assert_eq!(rows[1].values.as_slice(), &[75.0, 60.0]);
+    }
+
     /// EXCLUDEEMPTY drops exactly the series that report nothing, and it judges
     /// the *reported* payload rather than the stored series: a series whose only
     /// in-range sample is NaN still reports and is kept, while one emptied by
@@ -2109,8 +2188,13 @@ mod tests {
         let options = multi_options(100);
         let metas = vec![meta(&s1, "a", None), meta(&s2, "b", None)];
 
-        let mut results =
-            handle_non_grouped(metas, options, false, None, &ReadDeadline::new(&|| false));
+        let mut results = handle_non_grouped(
+            metas,
+            options,
+            MRangeScope::Client,
+            None,
+            &ReadDeadline::new(&|| false),
+        );
         sort_mrange_results(&mut results, false);
 
         assert_eq!(results.len(), 2);
@@ -2469,7 +2553,7 @@ mod tests {
                     let mut live = handle_non_grouped(
                         metas,
                         options.clone(),
-                        false,
+                        MRangeScope::Client,
                         None,
                         &ReadDeadline::new(&|| false),
                     );
@@ -2570,7 +2654,7 @@ mod tests {
                         let mut live = handle_non_grouped(
                             metas,
                             options.clone(),
-                            true,
+                            MRangeScope::RemoteShard,
                             limit,
                             &ReadDeadline::new(&|| false),
                         );
@@ -3145,7 +3229,7 @@ mod tests {
                                 let mut live = handle_non_grouped(
                                     metas,
                                     options.clone(),
-                                    false,
+                                    MRangeScope::Client,
                                     Some(limit),
                                     &ReadDeadline::new(&|| false),
                                 );

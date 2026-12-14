@@ -1,11 +1,125 @@
+import math
+import os
+
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 from valkey import ResponseError, Valkey, ValkeyCluster
 from valkeytestframework.conftest import resource_port_tracker
 from valkey_timeseries_test_case import ValkeyTimeSeriesClusterTestCase
+from twa_strategies import LIST_PARTNERS, MODULE_PARTNERS, load, mismatch, range_query, series
 import pytest
+
+
+def _exact(reply):
+    """A reply with every number as a float and NaN as a string, so `==` compares bits."""
+    if isinstance(reply, (list, tuple)):
+        return [_exact(part) for part in reply]
+    value = float(reply)
+    return "NaN" if math.isnan(value) else value
 
 
 class TestTimeSeriesMRangeClustered(ValkeyTimeSeriesClusterTestCase):
     """Integration tests for TS.MRANGE and TS.MREVRANGE in clustered mode."""
+
+    def test_twa_grouping_and_count_across_shards(self):
+        """Owners calculate TWA with neighbors outside the query window."""
+        cluster = self.new_cluster_client()
+        keys = ["twa:{slot1}:left", "twa:{slot2}:right"]
+        assert cluster.get_node_from_key(keys[0]).name != cluster.get_node_from_key(keys[1]).name
+        for key, points in zip(keys, [
+            [(0, 1), (9, "NaN"), (10, 4), (19, 8), (20, 3), (29, 6), (30, 7)],
+            [(0, 2), (9, 9), (10, "NaN"), (19, 3), (20, 5), (29, "NaN"), (30, 8)],
+        ]):
+            cluster.execute_command("TS.CREATE", key, "LABELS", "group", "twa")
+            for timestamp, value in points:
+                cluster.execute_command("TS.ADD", key, timestamp, value)
+        coordinator = self.new_client_for_primary(0)
+        forward = [cluster.execute_command("TS.RANGE", key, 5, 30,
+                                           "AGGREGATION", "twa", 10, "EMPTY")
+                   for key in keys]
+        expected = [(row[0], sum(float(source[index][1]) for source in forward))
+                    for index, row in enumerate(forward[0])]
+        assert len({len(rows) for rows in forward}) == 1
+        for command in ("TS.MRANGE", "TS.MREVRANGE"):
+            reverse = command == "TS.MREVRANGE"
+            result = coordinator.execute_command(
+                command, 5, 30, "AGGREGATION", "twa", 10, "EMPTY", "COUNT", 2,
+                "FILTER", "group=twa", "GROUPBY", "group", "REDUCE", "sum")
+            rows = [(int(t), float(v)) for t, v in result[0][2]]
+            wanted = (expected[::-1] if reverse else expected)[:2]
+            assert [t for t, _ in rows] == [t for t, _ in wanted]
+            assert [v for _, v in rows] == pytest.approx([v for _, v in wanted])
+            # Ungrouped reverse rows retain their own traversal direction.
+            result = coordinator.execute_command(
+                command, 5, 30, "AGGREGATION", "twa", 10, "EMPTY", "COUNT", 2,
+                "FILTER", "group=twa")
+            expected_by_key = {
+                key.encode(): cluster.execute_command(
+                    "TS.REVRANGE" if reverse else "TS.RANGE", key, 5, 30,
+                    "AGGREGATION", "twa", 10, "EMPTY", "COUNT", 2)
+                for key in keys
+            }
+            for key, _, rows in result:
+                wanted = expected_by_key[key]
+                assert [t for t, _ in rows] == [t for t, _ in wanted]
+                assert [float(v) for _, v in rows] == pytest.approx([float(v) for _, v in wanted])
+
+    def test_twa_reverse_count_equals_the_forward_rows_reversed(self):
+        """A reverse read lists the forward rows newest first (DIV-0073), whichever shard path
+        serves it: a reducer the shards cannot pre-reduce, and columns beside twa on the
+        coordinator's own series. 100 at 19 lifts bucket 20 above 1 only through its
+        incoming line."""
+        cluster = self.new_cluster_client()
+        keys = ["twa:{slot1}:left", "twa:{slot2}:right"]
+        assert cluster.get_node_from_key(keys[0]).name != cluster.get_node_from_key(keys[1]).name
+        for key in keys:
+            cluster.execute_command("TS.CREATE", key, "LABELS", "group", "twa")
+            for timestamp, value in ((11, 0), (19, 100), (21, 0), (28, 0), (31, 0)):
+                cluster.execute_command("TS.ADD", key, timestamp, value)
+        coordinator = self.new_client_for_primary(0)
+
+        def rows(reply):
+            return [[int(row[0]), *map(float, row[1:])] for row in reply]
+
+        query = (5, 30, "AGGREGATION", "twa", 10)
+        grouped = ("FILTER", "group=twa", "GROUPBY", "group", "REDUCE", "share>1")
+        forward = rows(coordinator.execute_command("TS.MRANGE", *query, *grouped)[0][2])
+        assert forward == [[10, 1.0], [20, 1.0]]
+        backward = coordinator.execute_command("TS.MREVRANGE", *query, "COUNT", 2, *grouped)
+        assert rows(backward[0][2]) == forward[::-1]
+
+        mixed = (5, 30, "AGGREGATION", "twa,avg", 10)
+        replies = coordinator.execute_command("TS.MREVRANGE", *mixed, "COUNT", 2, "FILTER", "group=twa")
+        assert len(replies) == 2
+        for key, _, reply in replies:
+            forward = rows(cluster.execute_command("TS.RANGE", key.decode(), *mixed))
+            assert rows(reply) == forward[::-1][:2], key
+
+    @settings(max_examples=int(os.environ.get("TWA_MAX_EXAMPLES", "100")) // 4,
+              derandomize=not os.environ.get("TWA_RANDOM"),
+              deadline=None,
+              suppress_health_check=[HealthCheck.function_scoped_fixture,
+                                     HealthCheck.filter_too_much])
+    @given(data=st.data())
+    def test_twa_rows_of_each_shard_equal_its_own_range(self, data):
+        """Ungrouped TS.MRANGE and TS.MREVRANGE list each series' own TS.RANGE or
+        TS.REVRANGE rows, whichever shard owns it."""
+        cluster = self.new_cluster_client()
+        keys = ["twa:{slot1}:left", "twa:{slot2}:right"]
+        members = [data.draw(series(near_limit=False), label=key) for key in keys]
+        for key, samples in zip(keys, members):
+            cluster.delete(key)
+            load(cluster, key, samples, "LABELS", "group", "twa")
+        both = sorted((s for samples in members for s in samples), key=lambda s: s[0])
+        command = data.draw(range_query("unused", both, LIST_PARTNERS + MODULE_PARTNERS),
+                            label="command")
+        name = command[0].removeprefix("TS.")
+        replies = self.new_client_for_primary(0).execute_command(
+            f"TS.M{name}", *command[2:], "FILTER", "group=twa")
+        actual = {key.decode(): _exact(reply) for key, _, reply in replies}
+        expected = {key: _exact(cluster.execute_command(f"TS.{name}", key, *command[2:]))
+                    for key in keys}
+        assert expected == actual, mismatch(members=members, command=command)
 
     def setup_clustered_data(self):
         """Create test time series with hash tags for cluster slot alignment."""
