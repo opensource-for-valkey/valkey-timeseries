@@ -1,0 +1,866 @@
+THIRD-PARTY NOTICES
+===================
+
+valkey-timeseries is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It includes material from the third parties listed below, each under its own license.
+This file covers what ships in the module binary (the cdylib built from this crate):
+
+  Part 1  Source code copied, ported or adapted into this repository
+  Part 2  Rust crates statically linked into the module
+  Part 3  License texts
+  Part 4  NOTICE files reproduced as Apache-2.0 section 4(d) requires
+
+Out of scope: dev-dependencies, build-dependencies (prost-build, protox), crates only the
+tools/ binaries use (redis, sha2, bon, rand_distr), the Python test suite's packages, and the
+Docker images the test and benchmark harnesses run. None of them is distributed with the
+module. Papers, blog posts and other references cited for an algorithm, where no code was
+copied, are listed in the source and in docs/, not here.
+
+
+===============================================================================
+Part 1. Source code copied, ported or adapted into this repository
+===============================================================================
+
+Every file listed here keeps the upstream copyright and license header (or the credit in its
+directory's README) that it was imported with.
+
+-------------------------------------------------------------------------------
+Prometheus
+-------------------------------------------------------------------------------
+Source:    https://github.com/prometheus/prometheus
+License:   Apache-2.0
+Copyright: Copyright The Prometheus Authors
+NOTICE:    reproduced in Part 4
+Files:     src/common/search_expr/              (from util/searchexpr)
+           src/common/strings/filter/build.rs   (from web/api/v1/search.go)
+           src/common/strings/filter/combining.rs, term.rs, wrapping.rs
+                                                (from web/api/v1/search_filters.go)
+           src/common/strings/similarity/subsequence.rs, substring.rs
+           src/series/chunks/stream/varbit.rs
+           src/series/index/querier.rs
+           src/series/index/postings_query_tests.rs
+                                                (from tsdb/index/postings_test.go and
+                                                 tsdb/querier_test.go)
+
+-------------------------------------------------------------------------------
+valkey-search (protocol definitions)
+-------------------------------------------------------------------------------
+Source:    https://github.com/valkey-io/valkey-search (the likely origin: its coordinator
+           .proto carries the same header)
+License:   Apache-2.0 (as stated in the file headers)
+Copyright: Copyright 2024 Google LLC
+Files:     proto/v1/common.proto
+           proto/v1/envelope.proto
+           (and the code generated from them under proto/v1/generated/)
+
+-------------------------------------------------------------------------------
+rusty-chunkenc
+-------------------------------------------------------------------------------
+Source:    https://github.com/SINTEF/rusty-chunkenc
+License:   Apache-2.0
+Copyright: Copyright 2024 SINTEF
+Files:     src/series/chunks/gorilla/ (mostly copied; see its README.md)
+
+-------------------------------------------------------------------------------
+tsz-rs
+-------------------------------------------------------------------------------
+Source:    https://github.com/jeromefroe/tsz-rs
+License:   MIT
+Copyright: Copyright (c) 2016 Jerome Froelich
+Files:     the bit-stream code used by src/series/chunks/gorilla/ (see that directory's
+           README.md)
+
+-------------------------------------------------------------------------------
+Chimp
+-------------------------------------------------------------------------------
+Source:    https://github.com/panagiotisl/chimp (package gr.aueb.delorean.chimp)
+License:   Apache-2.0
+Copyright: The Chimp authors
+Files:     src/series/chunks/chimp/encoder.rs (port of Chimp / ChimpDecompressor)
+
+-------------------------------------------------------------------------------
+ELF (Erasing-based Lossless Floating-point compression)
+-------------------------------------------------------------------------------
+Source:    https://github.com/Spatio-Temporal-Lab/elf (package org.urbcomp.startdb.compress.elf)
+License:   none published (the upstream repository has no license file)
+Copyright: The ELF authors
+Files:     src/series/chunks/chimp/elf64.rs (port of Elf64Utils)
+           src/series/chunks/chimp/compressor.rs (the AbstractElfCompressor /
+           AbstractElfDecompressor layer)
+
+-------------------------------------------------------------------------------
+redis-aggregation
+-------------------------------------------------------------------------------
+Source:    https://github.com/cryptorelay/redis-aggregation
+License:   Apache-2.0
+Copyright: Copyright 2023-present huangyi
+Files:     src/aggregators/handlers.rs (initial code)
+
+-------------------------------------------------------------------------------
+opendata
+-------------------------------------------------------------------------------
+Source:    https://github.com/databricks/opendata
+           (timeseries/src/promql/operators/rollup.rs)
+License:   MIT
+Copyright: Copyright (c) 2025 opendata-oss
+Files:     src/aggregators/kahan.rs (kahan_inc)
+
+-------------------------------------------------------------------------------
+Perfolizer
+-------------------------------------------------------------------------------
+Source:    https://github.com/AndreyAkinshin/perfolizer
+License:   MIT
+Copyright: Copyright (c) 2020-2025 Andrey Akinshin
+           Copyright (c) 2013-2020 .NET Foundation and contributors
+Files:     src/analysis/math/beta_function.rs
+           src/analysis/quantile_estimators/hyndman_fan_quantile_estimator.rs
+           other parts of src/analysis/ (see src/analysis/README.md)
+
+-------------------------------------------------------------------------------
+SciRS2 (scirs2-series)
+-------------------------------------------------------------------------------
+Source:    https://github.com/cool-japan/scirs
+License:   Apache-2.0 (upstream repository license)
+Copyright: Copyright 2025-2026 COOLJAPAN OU (Team KitaSan)
+Files:     parts of src/analysis/ (see src/analysis/README.md)
+
+-------------------------------------------------------------------------------
+anofox-forecast
+-------------------------------------------------------------------------------
+Source:    https://github.com/sipemu/anofox-forecast (src/seasonality)
+License:   MIT
+Copyright: Copyright (c) 2025 Simon Müller
+Files:     src/analysis/seasonality/stl.rs
+           src/analysis/seasonality/mstl.rs
+
+-------------------------------------------------------------------------------
+augurs
+-------------------------------------------------------------------------------
+Source:    https://github.com/grafana/augurs (augurs-seasons, augurs-testing)
+License:   MIT OR Apache-2.0
+Copyright: Copyright (c) 2023-2024 Ben Sully
+Files:     src/analysis/seasonality/periodogram.rs (see README-PERIODOGRAM.MD)
+           src/analysis/seasonality/test_data.rs (test data)
+
+-------------------------------------------------------------------------------
+peakdetect
+-------------------------------------------------------------------------------
+Source:    https://github.com/MicahParks/peakdetect
+License:   Apache-2.0
+Copyright: The peakdetect authors
+Files:     src/analysis/outliers/smoothed_zscores.rs
+
+-------------------------------------------------------------------------------
+nohash-hasher
+-------------------------------------------------------------------------------
+Source:    https://github.com/paritytech/nohash-hasher
+License:   MIT OR Apache-2.0
+Copyright: Copyright 2018-2020 Parity Technologies (UK) Ltd.
+Files:     src/common/hash/no_hash.rs
+
+-------------------------------------------------------------------------------
+arc-interner
+-------------------------------------------------------------------------------
+Source:    https://github.com/ryzhyk/arc-interner
+License:   MIT
+Copyright: Copyright (c) 2021-2024 Leonid Ryzhyk
+Files:     src/common/string_interner.rs
+
+-------------------------------------------------------------------------------
+jaro_winkler
+-------------------------------------------------------------------------------
+Source:    https://github.com/joshuaclayton/jaro_winkler
+License:   MIT
+Copyright: Copyright (c) 2022 Josh Clayton
+Files:     src/common/strings/similarity/jaro_winkler.rs
+
+-------------------------------------------------------------------------------
+Polars
+-------------------------------------------------------------------------------
+Source:    https://github.com/pola-rs/polars (crates/polars-utils/src/idx_vec.rs)
+License:   MIT
+Copyright: Copyright (c) 2020 Ritchie Vink
+           Some portions Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES.
+           All rights reserved.
+Files:     src/common/unit_vec.rs
+
+-------------------------------------------------------------------------------
+Credited as inspiration (no code copied)
+-------------------------------------------------------------------------------
+- fuzzy, https://github.com/Nexucis/fuzzy, MIT, Copyright (c) 2020 Augustin Husson, and
+  fuzzy, https://github.com/mattyork/fuzzy, MIT, Copyright (c) 2012 Matt York: the
+  subsequence scoring in src/common/strings/similarity/subsequence.rs.
+- seasonal, https://github.com/welch/seasonal: the periodogram approach augurs-seasons
+  is based on.
+
+
+===============================================================================
+Part 2. Rust crates statically linked into the module
+===============================================================================
+
+The crates below are compiled into the module binary: the normal (non-dev, non-build)
+dependency graph of valkey-timeseries with default features, on Linux and macOS, excluding
+procedural macros, which run only at compile time. Versions are those pinned in Cargo.lock.
+Each crate's full license text and notices are in its source package on crates.io.
+
+Where a crate is offered under a choice of licenses, valkey-timeseries uses it under MIT or
+Apache-2.0 if one of them is offered. Otherwise it uses the license shown.
+
+To regenerate the list after a dependency change:
+
+  for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+           x86_64-apple-darwin aarch64-apple-darwin; do
+    cargo tree -e normal,no-proc-macro --target $t --prefix none \
+      --format '{p} {l}' -p valkey-timeseries
+  done | sed 's/ (\*)//' | sort -u
+
+addr2line 0.27.1  (Apache-2.0 OR MIT)
+    Copyright (c) 2016-2018 The gimli Developers
+    https://github.com/gimli-rs/addr2line
+
+adler2 2.0.1  (0BSD OR MIT OR Apache-2.0)
+    Copyright (c) Jonas Schievink
+    https://github.com/oyvindln/adler2
+
+ahash 0.8.12  (MIT OR Apache-2.0)
+    Copyright (c) 2018 Tom Kaitchuck
+    https://github.com/tkaitchuck/ahash
+
+aho-corasick 1.1.5  (Unlicense OR MIT)
+    Copyright (c) 2015 Andrew Gallant
+    https://github.com/BurntSushi/aho-corasick
+
+allocator-api2 0.2.21  (MIT OR Apache-2.0)
+    Zakarum
+    https://github.com/zakarumych/allocator-api2
+
+allocator-api2 0.4.0  (MIT OR Apache-2.0)
+    Zakarum
+    https://github.com/zakarumych/allocator-api2
+
+approx 0.5.1  (Apache-2.0)
+    Brendan Zabarauskas
+    https://github.com/brendanzab/approx
+
+arc-swap 1.9.5  (MIT OR Apache-2.0)
+    Copyright (c) 2017 arc-swap developers
+    https://github.com/vorner/arc-swap
+
+arrayvec 0.7.8  (MIT OR Apache-2.0)
+    Copyright (c) Ulrik Sverdrup "bluss" 2015-2023
+    https://github.com/bluss/arrayvec
+
+backtrace 0.3.77  (MIT OR Apache-2.0)
+    Copyright (c) 2014 Alex Crichton
+    https://github.com/rust-lang/backtrace-rs
+
+bitflags 1.3.2  (MIT OR Apache-2.0)
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/bitflags/bitflags
+
+bitflags 2.13.2  (MIT OR Apache-2.0)
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/bitflags/bitflags
+
+blart 0.6.0  (MIT OR Apache-2.0)
+    Copyright (c) 2021 Declan Kelly
+    https://github.com/declanvk/blart
+
+bytes 1.12.2  (MIT)
+    Copyright (c) 2018 Carl Lerche
+    https://github.com/tokio-rs/bytes
+
+cfg-if 1.0.5  (MIT OR Apache-2.0)
+    Copyright (c) 2014 Alex Crichton
+    https://github.com/rust-lang/cfg-if
+
+chacha20 0.10.2  (MIT OR Apache-2.0)
+    Copyright (c) 2019-2026 The RustCrypto Project Developers
+    https://github.com/RustCrypto/stream-ciphers
+
+cpufeatures 0.3.1  (MIT OR Apache-2.0)
+    Copyright (c) 2020-2026 The RustCrypto Project Developers
+    https://github.com/RustCrypto/utils
+
+crc16 0.4.0  (MIT)
+    Copyright (c) 2016 Anatoly Ikorsky
+    https://github.com/blackbeam/rust-crc16
+
+croaring 2.9.0  (Apache-2.0)
+    croaring-rs developers
+    https://github.com/RoaringBitmap/croaring-rs
+
+croaring-sys 5.5.5  (Apache-2.0)
+    croaring-rs developers
+    bundles CRoaring, Copyright 2016-2022 The CRoaring authors (Apache-2.0 OR MIT)
+    https://github.com/RoaringBitmap/croaring-rs
+
+crossbeam-deque 0.8.8  (MIT OR Apache-2.0)
+    Copyright (c) 2019 The Crossbeam Project Developers
+    https://github.com/crossbeam-rs/crossbeam
+
+crossbeam-epoch 0.9.21  (MIT OR Apache-2.0)
+    Copyright (c) 2019 The Crossbeam Project Developers
+    https://github.com/crossbeam-rs/crossbeam
+
+crossbeam-utils 0.8.23  (MIT OR Apache-2.0)
+    Copyright (c) 2019 The Crossbeam Project Developers
+    https://github.com/crossbeam-rs/crossbeam
+
+datasketches 0.7.1  (Apache-2.0)
+    Copyright 2025-2026 The Apache Software Foundation (NOTICE reproduced below)
+    https://github.com/apache/datasketches-rust
+
+either 1.19.0  (MIT OR Apache-2.0)
+    Copyright (c) 2015 The either authors
+    https://github.com/rayon-rs/either
+
+equivalent 1.0.3  (Apache-2.0 OR MIT)
+    Copyright (c) 2016-2023 The equivalent authors
+    https://github.com/indexmap-rs/equivalent
+
+float-cmp 0.10.0  (MIT)
+    Copyright (c) 2014-2020 Optimal Computing (NZ) Ltd
+    https://github.com/mikedilger/float-cmp
+
+foldhash 0.2.0  (Zlib)
+    Copyright (c) 2024 Orson Peters
+    https://github.com/orlp/foldhash
+
+gen_ops 0.4.0  (MIT)
+    Copyright (c) 2022 K Vinayak
+    https://github.com/K-Vinayak/gen_ops
+
+get-size2 0.11.1  (MIT OR Apache-2.0)
+    Copyright (c) 2022 Denis Kerp & 2025 Nicolas
+    https://github.com/bircni/get-size2
+
+getrandom 0.3.4  (MIT OR Apache-2.0)
+    Copyright (c) 2018-2025 The rust-random Project Developers
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-random/getrandom
+
+getrandom 0.4.3  (MIT OR Apache-2.0)
+    Copyright (c) 2018-2026 The rust-random Project Developers
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-random/getrandom
+
+gimli 0.34.0  (MIT OR Apache-2.0)
+    Copyright (c) 2015 The Rust Project Developers
+    https://github.com/gimli-rs/gimli
+
+halfbrown 0.4.0  (Apache-2.0 OR MIT)
+    Heinz N. Gies
+    https://github.com/Licenser/halfbrown
+
+hashbrown 0.16.1  (MIT OR Apache-2.0)
+    Copyright (c) 2016 Amanieu d'Antras
+    https://github.com/rust-lang/hashbrown
+
+itertools 0.14.0  (MIT OR Apache-2.0)
+    bluss
+    https://github.com/rust-itertools/itertools
+
+itertools 0.15.0  (MIT OR Apache-2.0)
+    bluss
+    https://github.com/rust-itertools/itertools
+
+itoa 1.0.19  (MIT OR Apache-2.0)
+    David Tolnay
+    https://github.com/dtolnay/itoa
+
+krcf 0.4.0  (Apache-2.0)
+    Bing-su
+    https://github.com/Bing-su/krcf
+
+krcflib 4.0.2  (Apache-2.0)
+    Bing-su
+    modified from aws/random-cut-forest-by-aws, Copyright Amazon.com, Inc. or its affiliates
+    https://github.com/Bing-su/krcf
+
+lexical-parse-float 1.0.6  (MIT OR Apache-2.0)
+    Copyright (c) Alex Huszagh
+    includes notices from The Go Authors, V8 and others (see the crate's license files)
+    https://github.com/Alexhuszagh/rust-lexical
+
+lexical-parse-integer 1.0.6  (MIT OR Apache-2.0)
+    Copyright (c) Alex Huszagh
+    includes notices from The Go Authors, V8 and others (see the crate's license files)
+    https://github.com/Alexhuszagh/rust-lexical
+
+lexical-util 1.0.7  (MIT OR Apache-2.0)
+    Alex Huszagh
+    https://github.com/Alexhuszagh/rust-lexical
+
+libc 0.2.191  (MIT OR Apache-2.0)
+    Copyright (c) The Rust Project Developers
+    https://github.com/rust-lang/libc
+
+libm 0.2.16  (MIT)
+    Copyright (c) 2018 Jorge Aparicio
+    includes notices from musl libc, FreeBSD and Sun Microsystems (see the crate's LICENSE.txt)
+    https://github.com/rust-lang/compiler-builtins
+
+linkme 0.3.38  (MIT OR Apache-2.0)
+    David Tolnay
+    https://github.com/dtolnay/linkme
+
+lock_api 0.4.14  (MIT OR Apache-2.0)
+    Copyright (c) 2016 The Rust Project Developers
+    https://github.com/Amanieu/parking_lot
+
+log 0.4.35  (MIT OR Apache-2.0)
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-lang/log
+
+logos 0.16.1  (MIT OR Apache-2.0)
+    Copyright (c) 2018 Maciej Hirsz
+    https://github.com/maciejhirsz/logos
+
+memchr 2.8.3  (Unlicense OR MIT)
+    Copyright (c) 2015 Andrew Gallant
+    https://github.com/BurntSushi/memchr
+
+memoffset 0.7.1  (MIT)
+    Copyright (c) 2017 Gilad Naaman
+    https://github.com/Gilnaa/memoffset
+
+metered 0.10.0-rc.1  (Apache-2.0 OR MIT)
+    Simon Chemouil
+    https://github.com/magnet/metered-rs
+
+metered-core 0.10.0-rc.1  (Apache-2.0 OR MIT)
+    Simon Chemouil
+    https://github.com/magnet/metered-rs
+
+min-max-heap 1.3.0  (MIT OR Apache-2.0)
+    Copyright (c) 2016 Jesse A. Tov
+    https://github.com/tov/min-max-heap-rs
+
+miniz_oxide 0.9.1  (MIT OR Zlib OR Apache-2.0)
+    Copyright (c) 2017-2024 oyvindln, Frommi
+    Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
+    https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
+
+multiversion 0.8.1  (MIT OR Apache-2.0)
+    Copyright (c) 2019 Caleb Zulawski
+    https://github.com/calebzulawski/multiversion
+
+nix 0.26.4  (MIT)
+    Copyright (c) 2015 Carl Lerche + nix-rust Authors
+    https://github.com/nix-rust/nix
+
+num 0.4.3  (MIT OR Apache-2.0)
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-num/num
+
+num-bigint 0.4.8  (MIT OR Apache-2.0)
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-num/num-bigint
+
+num-complex 0.4.6  (MIT OR Apache-2.0)
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-num/num-complex
+
+num-integer 0.1.47  (MIT OR Apache-2.0)
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-num/num-integer
+
+num-iter 0.1.46  (MIT OR Apache-2.0)
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-num/num-iter
+
+num-rational 0.4.2  (MIT OR Apache-2.0)
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-num/num-rational
+
+num-traits 0.2.19  (MIT OR Apache-2.0)
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-num/num-traits
+
+object 0.40.0  (Apache-2.0 OR MIT)
+    Copyright (c) 2015 The Gimli Developers
+    https://github.com/gimli-rs/object
+
+once_cell 1.21.4  (MIT OR Apache-2.0)
+    Aleksey Kladov
+    https://github.com/matklad/once_cell
+
+orx-concurrent-bag 4.0.1  (MIT OR Apache-2.0)
+    Copyright (c) 2024 Ugur Arikan
+    https://github.com/orxfun/orx-concurrent-bag
+
+orx-concurrent-iter 4.3.1  (MIT OR Apache-2.0)
+    Copyright (c) 2024 Ugur Arikan
+    https://github.com/orxfun/orx-concurrent-iter
+
+orx-concurrent-iter 5.0.0  (MIT OR Apache-2.0)
+    Copyright (c) 2024 Ugur Arikan
+    https://github.com/orxfun/orx-concurrent-iter
+
+orx-concurrent-ordered-bag 4.0.1  (MIT OR Apache-2.0)
+    Copyright (c) 2024 Ugur Arikan
+    https://github.com/orxfun/orx-ordered-concurrent-bag
+
+orx-fixed-vec 4.1.0  (MIT OR Apache-2.0)
+    Copyright (c) 2023 Ugur Arikan
+    https://github.com/orxfun/orx-fixed-vec
+
+orx-iterable 1.3.0  (MIT OR Apache-2.0)
+    Copyright (c) 2024 Ugur Arikan
+    https://github.com/orxfun/orx-iterable
+
+orx-meta 1.3.0  (MIT OR Apache-2.0)
+    Copyright (c) 2024 Ugur Arikan
+    https://github.com/orxfun/orx-meta
+
+orx-parallel 4.1.1  (MIT OR Apache-2.0)
+    Copyright (c) 2024 Ugur Arikan
+    https://github.com/orxfun/orx-parallel
+
+orx-pinned-concurrent-col 3.0.1  (MIT OR Apache-2.0)
+    Copyright (c) 2024 Ugur Arikan
+    https://github.com/orxfun/orx-pinned-concurrent-col
+
+orx-pinned-vec 4.1.0  (MIT OR Apache-2.0)
+    Copyright (c) 2023 Ugur Arikan
+    https://github.com/orxfun/orx-pinned-vec
+
+orx-priority-queue 1.9.0  (MIT OR Apache-2.0)
+    Copyright (c) 2023 Ugur Arikan
+    https://github.com/orxfun/orx-priority-queue
+
+orx-pseudo-default 2.1.0  (MIT OR Apache-2.0)
+    Copyright (c) 2024 Ugur Arikan
+    https://github.com/orxfun/orx-pseudo-default
+
+orx-self-or 1.2.0  (MIT OR Apache-2.0)
+    Copyright (c) 2024 Ugur Arikan
+    https://github.com/orxfun/orx-self-or
+
+orx-split-vec 4.1.1  (MIT OR Apache-2.0)
+    Copyright (c) 2023 Ugur Arikan
+    https://github.com/orxfun/orx-split-vec
+
+papaya 0.2.5  (MIT)
+    Ibraheem Ahmed
+    https://github.com/ibraheemdev/papaya
+
+parking_lot 0.12.5  (MIT OR Apache-2.0)
+    Copyright (c) 2016 The Rust Project Developers
+    https://github.com/Amanieu/parking_lot
+
+parking_lot_core 0.9.12  (MIT OR Apache-2.0)
+    Copyright (c) 2016 The Rust Project Developers
+    https://github.com/Amanieu/parking_lot
+
+pin-utils 0.1.1  (MIT OR Apache-2.0)
+    Copyright (c) 2018 The pin-utils authors
+    https://github.com/rust-lang/pin-utils
+
+ppv-lite86 0.2.21  (MIT OR Apache-2.0)
+    Copyright (c) 2019 The CryptoCorrosion Contributors
+    https://github.com/cryptocorrosion/cryptocorrosion
+
+primal-check 0.3.4  (MIT OR Apache-2.0)
+    Copyright (c) 2014 Huon Wilson
+    https://github.com/huonw/primal
+
+prost 0.14.6  (Apache-2.0)
+    Dan Burkert, Lucio Franco, Casper Meijn, Tokio Contributors
+    https://github.com/tokio-rs/prost
+
+rand 0.10.4  (MIT OR Apache-2.0)
+    Copyright (c) 2018 Developers of the Rand project
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-random/rand
+
+rand 0.9.5  (MIT OR Apache-2.0)
+    Copyright (c) 2018 Developers of the Rand project
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-random/rand
+
+rand_chacha 0.9.0  (MIT OR Apache-2.0)
+    Copyright (c) 2018 Developers of the Rand project
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-random/rand
+
+rand_core 0.10.1  (MIT OR Apache-2.0)
+    Copyright (c) 2018-2026 The Rand Project Developers
+    https://github.com/rust-random/rand_core
+
+rand_core 0.9.5  (MIT OR Apache-2.0)
+    Copyright (c) 2018 Developers of the Rand project
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-random/rand
+
+range-set-blaze 0.8.0  (MIT OR Apache-2.0)
+    Carl Kadie
+    https://github.com/CarlKCarlK/range-set-blaze
+
+rayon 1.12.0  (MIT OR Apache-2.0)
+    Copyright (c) 2010 The Rust Project Developers
+    https://github.com/rayon-rs/rayon
+
+rayon-core 1.13.0  (MIT OR Apache-2.0)
+    Copyright (c) 2010 The Rust Project Developers
+    https://github.com/rayon-rs/rayon
+
+regex 1.13.2  (MIT OR Apache-2.0)
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-lang/regex
+
+regex-automata 0.4.19  (MIT OR Apache-2.0)
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-lang/regex
+
+regex-syntax 0.8.12  (MIT OR Apache-2.0)
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-lang/regex
+
+rustc-demangle 0.1.28  (MIT OR Apache-2.0)
+    Copyright (c) 2014 Alex Crichton
+    https://github.com/rust-lang/rustc-demangle
+
+rustfft 6.4.1  (MIT OR Apache-2.0)
+    Copyright (c) 2015 The RustFFT Developers
+    https://github.com/ejmahler/RustFFT
+
+ryu 1.0.23  (Apache-2.0 OR BSL-1.0)
+    David Tolnay
+    https://github.com/dtolnay/ryu
+
+scopeguard 1.2.0  (MIT OR Apache-2.0)
+    Copyright (c) 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers
+    https://github.com/bluss/scopeguard
+
+seize 0.5.1  (MIT)
+    Copyright (c) 2022 Ibraheem Ahmed
+    https://github.com/ibraheemdev/seize
+
+serde 1.0.229  (MIT OR Apache-2.0)
+    Erick Tryzelaar, David Tolnay
+    https://github.com/serde-rs/serde
+
+serde_core 1.0.229  (MIT OR Apache-2.0)
+    Erick Tryzelaar, David Tolnay
+    https://github.com/serde-rs/serde
+
+serde_json 1.0.157  (MIT OR Apache-2.0)
+    The serde_json authors
+    https://github.com/serde-rs/json
+
+simd-json 0.19.0  (Apache-2.0 OR MIT)
+    Heinz N. Gies, Sunny Gleason
+    https://github.com/simd-lite/simd-json
+
+simdutf8 0.1.5  (MIT OR Apache-2.0)
+    Hans Kratz
+    https://github.com/rusticstuff/simdutf8
+
+smallvec 1.16.6  (MIT OR Apache-2.0)
+    Copyright (c) 2018 The Servo Project Developers
+    https://github.com/smallvec/smallvec
+
+speedate 0.18.0  (MIT)
+    Copyright (c) 2022 Samuel Colvin
+    https://github.com/pydantic/speedate
+
+statrs 0.19.1  (MIT)
+    Copyright (c) 2016 Michael Ma
+    https://github.com/statrs-dev/statrs
+
+strength_reduce 0.2.4  (MIT OR Apache-2.0)
+    Copyright (c) 2015 The RustFFT Developers
+    http://github.com/ejmahler/strength_reduce
+
+strum 0.28.0  (MIT)
+    Copyright (c) 2019 Peter Glotfelty
+    https://github.com/Peternator7/strum
+
+target-features 0.1.6  (MIT OR Apache-2.0)
+    Copyright (c) 2022 Caleb Zulawski
+    https://github.com/calebzulawski/target-features
+
+thiserror 2.0.21  (MIT OR Apache-2.0)
+    David Tolnay
+    https://github.com/dtolnay/thiserror
+
+transpose 0.2.3  (MIT OR Apache-2.0)
+    Copyright (c) 2022 The transpose developers
+    https://github.com/ejmahler/transpose
+
+valkey-module 0.2.0  (BSD-3-Clause)
+    Copyright (c) 2019, Redis Labs Modules
+    https://github.com/valkey-io/valkeymodule-rs
+
+value-trait 0.12.3  (Apache-2.0 OR MIT)
+    Heinz N. Gies
+    https://github.com/simd-lite/value-trait
+
+welch-sde 0.1.0  (MIT)
+    Copyright (c) 2022 Rod Conan
+    https://github.com/rconan/welch-sde
+
+xxhash-rust 0.8.21  (BSL-1.0)
+    Douman
+    https://github.com/DoumanAsh/xxhash-rust
+
+zerocopy 0.8.63  (BSD-2-Clause OR Apache-2.0 OR MIT)
+    Copyright (c) 2019-2023 The Fuchsia Authors
+    https://github.com/google/zerocopy
+
+zmij 1.0.23  (MIT)
+    David Tolnay
+    https://github.com/dtolnay/zmij
+
+
+===============================================================================
+Part 3. License texts
+===============================================================================
+
+-------------------------------------------------------------------------------
+Apache License, Version 2.0
+-------------------------------------------------------------------------------
+The full text is in the LICENSE file at the root of this repository, and at
+https://www.apache.org/licenses/LICENSE-2.0
+
+-------------------------------------------------------------------------------
+MIT License
+-------------------------------------------------------------------------------
+Applies to each component above marked MIT, with that component's copyright line in
+place of <copyright notice>:
+
+<copyright notice>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-------------------------------------------------------------------------------
+BSD 3-Clause License (valkey-module)
+-------------------------------------------------------------------------------
+Copyright (c) 2019, Redis Labs Modules
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* Neither the name of the copyright holder nor the names of its
+  contributors may be used to endorse or promote products derived from
+  this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+-------------------------------------------------------------------------------
+zlib License (foldhash)
+-------------------------------------------------------------------------------
+Copyright (c) 2024 Orson Peters
+
+This software is provided 'as-is', without any express or implied warranty. In
+no event will the authors be held liable for any damages arising from the use of
+this software.
+
+Permission is granted to anyone to use this software for any purpose, including
+commercial applications, and to alter it and redistribute it freely, subject to
+the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim
+    that you wrote the original software. If you use this software in a product,
+    an acknowledgment in the product documentation would be appreciated but is
+    not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+    misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.
+
+-------------------------------------------------------------------------------
+Boost Software License 1.0 (xxhash-rust)
+-------------------------------------------------------------------------------
+Boost Software License - Version 1.0 - August 17th, 2003
+
+Permission is hereby granted, free of charge, to any person or organization
+obtaining a copy of the software and accompanying documentation covered by
+this license (the "Software") to use, reproduce, display, distribute,
+execute, and transmit the Software, and to prepare derivative works of the
+Software, and to permit third-parties to whom the Software is furnished to
+do so, all subject to the following:
+
+The copyright notices in the Software and this entire statement, including
+the above license grant, this restriction and the following disclaimer,
+must be included in all copies of the Software, in whole or in part, and
+all derivative works of the Software, unless such copies or derivative
+works are solely in the form of machine-executable object code generated by
+a source language processor.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, TITLE AND NON-INFRINGEMENT. IN NO EVENT
+SHALL THE COPYRIGHT HOLDERS OR ANYONE DISTRIBUTING THE SOFTWARE BE LIABLE
+FOR ANY DAMAGES OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+===============================================================================
+Part 4. NOTICE files
+===============================================================================
+
+-------------------------------------------------------------------------------
+Prometheus (code ported in Part 1)
+-------------------------------------------------------------------------------
+The Prometheus systems and service monitoring server
+Copyright 2012-2015 The Prometheus Authors
+
+This product includes software developed at
+SoundCloud Ltd. (https://soundcloud.com/).
+
+(The rest of the Prometheus NOTICE lists components of Prometheus that this
+repository does not include.)
+
+-------------------------------------------------------------------------------
+Apache DataSketches Rust (crate datasketches)
+-------------------------------------------------------------------------------
+Apache DataSketches Rust
+Copyright 2025-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+-------------------------------------------------------------------------------
+RandomCutForest (upstream of crate krcflib)
+-------------------------------------------------------------------------------
+RandomCutForest
+Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.

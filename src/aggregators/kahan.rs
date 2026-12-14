@@ -199,7 +199,9 @@ pub(crate) fn mean_of(sum: &KahanSum, shadow: f64, count: f64) -> f64 {
 ///
 /// Returns (new_sum, new_compensation)
 ///
-/// Copyright (c) 2024-present, OpenData project, and contributors
+/// Adapted from opendata (https://github.com/databricks/opendata,
+/// `timeseries/src/promql/operators/rollup.rs`).
+/// Copyright (c) 2025 opendata-oss. Licensed under the MIT License.
 // Safe to inline: Rust has no fast-math, so LLVM may not reassociate these operations.
 #[inline(always)]
 fn kahan_inc(inc: f64, sum: f64, c: f64) -> (f64, f64) {
