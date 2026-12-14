@@ -89,7 +89,7 @@ fn assert_loadable(ts: &TimeSeries) {
 
 /// `verify_stream` compares a chunk with a from-scratch re-encode of its samples, so a chunk
 /// that was saved, loaded and then appended to must encode exactly as one that never stopped.
-/// Chimp carries `stored_val`, `last_alpha` and a hint-recheck counter across the hop; if the
+/// Chimp carries `stored_val` and its leading/trailing-zero window across the hop; if the
 /// hop changed any of them, `RESTORE` of a live series would start failing after its next
 /// append. Both persisted formats hold the same codec state, so the wire format stands in for
 /// the RDB one.

@@ -1,7 +1,7 @@
 //! Port of `gr.aueb.delorean.chimp.Chimp` / `ChimpDecompressor`.
 //!
-//! Chimp is a streaming XOR-based floating-point codec. The ELF layer feeds it
-//! the (possibly erased) raw bit patterns of `f64` values and reads them back.
+//! Chimp is a streaming XOR-based floating-point codec. The sample codec
+//! (`compressor`) feeds it the raw bit patterns of `f64` values and reads them back.
 //!
 //! Each value after the first is its XOR with the previous one, under a 2-bit flag:
 //!
@@ -278,10 +278,9 @@ impl ChimpEnc {
     /// [`add_value`](Self::add_value) with `prefix_len` bits of `prefix` written
     /// immediately before the value's own header, in the same writer call.
     ///
-    /// The ELF layer owns the 1–6-bit case marker that precedes every Chimp value;
-    /// handing it in here lets marker, Chimp flag, leading-zero code and width go
-    /// out as one write, and for most values the payload too. The bit layout is
-    /// exactly what the separate writes produced.
+    /// A caller-owned marker handed in here goes out in the same write as the Chimp flag,
+    /// leading-zero code and width, and for most values the payload too. The bit layout is
+    /// exactly what the separate writes would produce. The sample codec passes no prefix.
     #[inline(always)]
     pub fn add_value_prefixed(
         &mut self,
@@ -318,9 +317,7 @@ impl ChimpEnc {
     /// Emit the `xor == 0` flag for a value the caller has already established
     /// is unchanged.
     ///
-    /// Equivalent to `add_value` with the stored value, but the Elf layer
-    /// recognises repeats before erasure, so it no longer knows which bit
-    /// pattern (raw or erased) was last fed in here.
+    /// Equivalent to `add_value` with the stored value, without the XOR.
     pub fn add_repeat(&mut self, out: &mut BitStream) -> io::Result<()> {
         self.add_repeat_prefixed(out, 0, 0)
     }
@@ -521,8 +518,8 @@ impl ChimpDec {
     }
 
     /// [`read_value`](Self::read_value), also reporting whether the value was
-    /// unchanged (the `xor == 0` case). The Elf layer needs that flag to tell a
-    /// repeat apart from a value that merely shares the previous `alpha`.
+    /// unchanged (the `xor == 0` case), so the caller can return its last decoded
+    /// value without converting the bits again.
     #[inline(always)]
     pub fn read_value_flagged(&mut self, inp: &mut BitStreamReader) -> io::Result<(u64, bool)> {
         let repeat = self.next(inp)?;
@@ -621,7 +618,7 @@ mod tests {
 
     #[test]
     fn corrupt_trailing_window_header_is_rejected() {
-        // ELF-free Chimp stream: first value 64 raw bits, then flag 01, the top lz code and
+        // Chimp stream: first value 64 raw bits, then flag 01, the top lz code and
         // sig 0 (=64): lz + 64 > 64 must be an error, not an overflowing shift.
         let mut w = BitStream::new();
         w.write_bits(64, 1.5f64.to_bits()).unwrap();

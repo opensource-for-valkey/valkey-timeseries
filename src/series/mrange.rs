@@ -2943,7 +2943,7 @@ mod tests {
     /// A series on its own timestamp grid over many small chunks.
     fn stepped_series(first: i64, step: i64, count: i64, offset: f64) -> TimeSeries {
         let mut series = TimeSeries::new();
-        series.chunk_size_bytes = 64;
+        series.chunk_size_bytes = crate::series::chunks::MIN_CHUNK_SIZE;
         for i in 0..count {
             let _ = series.add(first + i * step, offset + (i % 13) as f64, None);
         }

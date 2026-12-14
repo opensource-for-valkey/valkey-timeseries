@@ -1,8 +1,8 @@
 # Chimp golden streams
 
-These fixtures were generated from this repository's encoder at
-`9b0499227`, the
-Chimp grammar as that commit left it. They carry no module encoding version: the
+These fixtures were generated from this repository's encoder after the ELF
+layer was removed (2026-12-14, `refactor/elf-reimplementation`): plain Chimp
+values under delta-of-delta timestamps. They carry no module encoding version: the
 grammar changed in place before any release. They contain no RedisTimeSeries
 source or test data.
 
@@ -12,9 +12,8 @@ hexadecimal output of `ChimpCompressor::serialize`; subsequent lines contain
 `timestamp value_bits_hex`. Literal IEEE 754 bits keep the expected values
 independent of future changes to the random generators.
 
-`drift_q2` exercises the decimal-place (`11` + alpha) header, the previous-alpha
-hint and 3-bit repeats; `counter` exercises integers stored raw under reused
-windows; `noisy` exercises full-precision values stored raw. Every fixture uses
+`drift_q2` exercises two-place decimals and 2-bit repeats; `counter` exercises
+integers under reused windows; `noisy` exercises full-precision values. Every fixture uses
 jittered timestamps, so it carries non-zero delta-of-deltas.
 
 The tests in `chimp_chunk_tests.rs` (`fixtures` module) re-encode the samples and

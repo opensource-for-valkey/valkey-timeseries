@@ -1,4 +1,4 @@
-//! Sample-level ElfOnChimp iterator.
+//! Sample-level Chimp iterator.
 //!
 //! Reads the interleaved timestamp/value records of a [`ChimpCompressor`] back
 //! in order.
