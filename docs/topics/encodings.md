@@ -6,9 +6,8 @@ rubric for choosing the right encoding based on your data.
 
 Compression figures (sizes, ratios, winners) come from the committed baseline,
 `benches/baselines/compression_baseline.csv`, which reflects the current Chimp
-grammar. Latency figures come from `latency_report` runs that include the Chimp
-grammar change and the Gorilla changes (see
-[Latency summary](#latency-summary) for how they were taken). For the Gorilla
+grammar. Latency figures come from `latency_report` runs of the current codecs
+(see [Latency summary](#latency-summary) for how they were taken). For the Gorilla
 changes and their fixed-sample A/B results, see
 [the Gorilla evaluation](../benchmarks/gorilla-evaluation.md); for the Chimp
 encoder changes, measured the same way, see
@@ -27,8 +26,8 @@ builds is not supported.
 | Encoding | Discriminant | Origin | Compression | Best For |
 |---|---|---|---|---|
 | **Uncompressed** | 1 | — | None (16 B/sample) | High-throughput ingest, heavy backfill, very short series |
-| **Gorilla** | 2 | Facebook Gorilla (2015) | XOR + delta-of-delta | Repetitive data (constants, flags, discrete sets); fastest encode |
-| **Chimp** | 3 (default) | Chimp (2022) | Chimp XOR + delta-of-delta | Unknown workloads, full-precision gauges; fastest decode |
+| **Gorilla** | 2 | Facebook Gorilla (2015) | XOR + delta-of-delta | Repetitive data (constants, flags, discrete sets) |
+| **Chimp** | 3 (default) | Chimp (2022) | Chimp XOR + delta-of-delta | Unknown workloads, full-precision gauges; the faster compressed reader |
 
 The default encoding is **Chimp**, but it can be changed at runtime via the
 `ts-encoding` Valkey config parameter (`CHIMP`, `GORILLA`, or `UNCOMPRESSED`).
@@ -135,25 +134,22 @@ constant series.
 - Sequential/causal: each point compresses using only the previous point
 
 **Strengths:**
-- The faster compressed encoder: in the 2026-11-08 latency run Chimp took
-  1.22–1.34× Gorilla's bulk-encode time and 1.25–1.38× its append time
-  (1,000–10,000 samples per chunk). That run predates the removal of Chimp's ELF
-  layer and has not been repeated since
 - Unbeatable on repetition: constants (0.25 B/sample, 64×), discrete sets
   (12×) and counters are Gorilla's best shapes; it wins constants by 1.50× and
   discrete sets by 1.17× over Chimp
 - Delta-of-delta timestamps collapse regular intervals to 1 bit
 - Mature, well-understood algorithm with predictable behavior
+- Encodes at about Chimp's speed: 5–8% faster at 10,000 samples per chunk, 2–5%
+  slower at 1,000
 
 **Weaknesses:**
-- Slower to read than Chimp (0.82–0.83× Gorilla's decode time in the same
-  pre-removal run)
+- Slower to read: Chimp decodes in 0.76–0.82× Gorilla's time and scans in
+  0.77–0.80× of it
 - No special handling for decimal precision — floating-point noise in the low
   mantissa bits consumes bits
 - Wins only 6 of 28 measured scenarios against Chimp's 22
 
 **When to use:**
-- Write-heavy ingest where encode cost dominates
 - Series dominated by repetition: constants, flags, discrete/enumerated values
 - Data with regular or near-regular, strictly ascending timestamps
 
@@ -245,9 +241,8 @@ escapes each cost one bit more than they did (38 and 70, from 37 and 69). Becaus
   of the two general-purpose encodings (3.20 vs Gorilla's 3.16), the most
   scenario wins (22 of 28 against Gorilla), and 25 of 28 scenarios within 5% of
   the better of the two
-- The faster reader: decode in 0.82–0.83× Gorilla's time, full-range reads in
-  0.84–0.85× and scans in 0.81–0.83× (1,000–10,000 samples per chunk; measured
-  with the ELF layer, which only added work)
+- The faster reader: decode in 0.76–0.82× Gorilla's time, full-range reads in
+  0.80–0.86× and scans in 0.77–0.80× (1,000–10,000 samples per chunk)
 - 2-bit fixed-width control flags enable efficient branch prediction
 - Accepts every `f64` including NaN and ±inf, stored by bit pattern, so payload
   bits such as a Prometheus stale marker survive the round trip unchanged
@@ -257,8 +252,8 @@ escapes each cost one bit more than they did (38 and 70, from 37 and 69). Becaus
   than Gorilla
 - Repetition costs 1.5×: 3 bits per sample against Gorilla's 2, which loses the
   constant workload by 1.50× and discrete by 1.17×
-- Encode cost was 1.22–1.38× Gorilla's with the ELF layer; it has not been
-  re-measured without it
+- Slightly slower to encode than Gorilla in long chunks: 1.05× its bulk-encode
+  time and 1.08× its append time at 10,000 samples (0.95× and 0.98× at 1,000)
 
 **When to use:**
 - Any series whose shape you do not know in advance
@@ -305,11 +300,11 @@ and 15 of 28 do the same for Gorilla.
 
 | Concern | Recommendation |
 |---|---|
-| **Maximize ingest throughput** | **Uncompressed** — roughly 50–70× cheaper bulk encode than either compressed encoding |
+| **Maximize ingest throughput** | **Uncompressed** — roughly 40–60× cheaper bulk encode than either compressed encoding |
 | **Minimize storage, shape known** | Per the data-type table above |
 | **Minimize storage, shape unknown** | **Chimp** — higher geomean (3.20 vs 3.16) and 22 of 28 wins over Gorilla |
-| **Minimize decode / scan latency** | **Chimp** — decodes in 0.82–0.83× and scans in 0.81–0.83× Gorilla's time |
-| **Minimize encode latency** | **Gorilla** — Chimp takes 1.22–1.34× its bulk-encode and 1.25–1.38× its append time |
+| **Minimize decode / scan latency** | **Chimp** — decodes in 0.76–0.82× and scans in 0.77–0.80× Gorilla's time |
+| **Minimize encode latency** | **Uncompressed**. The compressed encodings are close: Chimp takes 0.95–1.05× Gorilla's bulk-encode and 0.98–1.08× its append time, depending on chunk length and workload |
 | **Predictable memory** | **Uncompressed** — exactly 16 B/sample, `chunk_size / 16` samples |
 | **Best balance (default)** | **Chimp** — the shipped default; see [On the default](#on-the-default) |
 
@@ -360,14 +355,17 @@ The shipped default is **Chimp** (`DEFAULT_CHUNK_ENCODING` in
 
 The measurements support that choice for an unknown workload. Against Gorilla,
 Chimp wins 22 of 28 scenarios, has the higher geometric-mean ratio (3.20 vs 3.16)
-and lands within 5% of the better of the two in 25 of 28. It is also the cheaper reader on all three read paths.
+and lands within 5% of the better of the two in 25 of 28. It is also the cheaper
+reader on all three read paths, and encodes at about Gorilla's speed.
 
 The margins are small, and Gorilla has the shallower floor: its worst scenario
 reaches 0.88 of Chimp's ratio, while Chimp reaches 0.67 of Gorilla's on constant
 series.
 
-If ingest is your binding constraint, or your series are dominated by
-repetition (constants, flags, discrete sets), set `ts-encoding GORILLA`.
+If your series are dominated by repetition (constants, flags, discrete sets),
+set `ts-encoding GORILLA`. Ingest speed alone is not a reason to: the two encode
+at similar speeds, and which is faster depends on the workload (see
+[Latency summary](#latency-summary)).
 
 If you are choosing per-series with `TS.CREATE ... ENCODING`, keep the default
 unless the data-type table above points elsewhere.
@@ -427,42 +425,41 @@ go wrong.
 
 ### Latency summary
 
-Measured on 2026-11-08, **with the ELF layer still in Chimp**; not repeated
-since. Taken with the Chimp grammar change, the Chimp encoder changes
-and the Gorilla changes in place. Every workload and timestamp model was run at
-1,000 and 10,000 samples per chunk, 500 iterations after 50 warmups. Five passes
-alternated with a build of the code before those changes, and each cell is the
-fastest of its five medians.
+Measured on 2026-12-15 with the current codecs. Every workload and timestamp
+model was run at 1,000 and 10,000 samples per chunk, 500 iterations after 50
+warmups. Each cell is the fastest of five passes' medians.
 
 Median time per operation across the 36 workload × timestamp cells, in
 microseconds. Lower is better.
 
 | Encoding | Samples | Encode bulk | Encode append | Decode iter | `get_range` | Scan mid 10% |
 |---|---:|---:|---:|---:|---:|---:|
-| Uncompressed | 1,000 | 0.21 | 1.83 | 0.88 | 0.21 | 0.04 |
-| Gorilla | 1,000 | **10.3** | **10.9** | 11.3 | 11.6 | 4.98 |
-| Chimp | 1,000 | 11.8 | 13.0 | **10.0** | **10.8** | **4.23** |
-| Uncompressed | 10,000 | 2.02 | 17.7 | 8.79 | 2.04 | 0.04 |
-| Gorilla | 10,000 | **120** | **127** | 150 | 156 | 70.9 |
-| Chimp | 10,000 | 143 | 153 | **112** | **120** | **53.5** |
+| Uncompressed | 1,000 | 0.21 | 1.79 | 0.88 | 0.25 | <0.05 |
+| Gorilla | 1,000 | 9.96 | 10.6 | 9.44 | 11.6 | 4.85 |
+| Chimp | 1,000 | **8.69** | **9.81** | **7.65** | **9.79** | **4.00** |
+| Uncompressed | 10,000 | 2.04 | 18.2 | 8.83 | 2.29 | <0.05 |
+| Gorilla | 10,000 | 127 | 133 | 139 | 156 | 70.1 |
+| Chimp | 10,000 | **102** | **112** | **102** | **119** | **53.1** |
 
 Chimp's time divided by Gorilla's. Each figure is the median of the per-cell ratios
 (Chimp and Gorilla on the same workload and timestamp model), so it differs from
-dividing the column medians above: at 1,000 samples those give 1.15× for bulk encode
-and 0.88× for decode.
+dividing the column medians above, and is the fairer comparison: at 10,000 samples
+the column medians give 0.80× for bulk encode, but Chimp is slower in 19 of the 36
+cells.
 
 | Samples | Encode bulk | Encode append | Decode iter | `get_range` | Scan mid 10% |
 |---:|---:|---:|---:|---:|---:|
-| 1,000 | 1.22× | 1.25× | 0.82× | 0.85× | 0.83× |
-| 10,000 | 1.34× | 1.38× | 0.83× | 0.84× | 0.81× |
+| 1,000 | 0.95× | 0.98× | 0.76× | 0.80× | 0.77× |
+| 10,000 | 1.05× | 1.08× | 0.82× | 0.86× | 0.80× |
 
-Read this as: compression costs one to two orders of magnitude on encode against
-a raw `Vec`, Gorilla is the cheaper encoder, and Chimp is the cheaper reader on
-all three read paths. Uncompressed times under a microsecond are a few ticks of
-the 42 ns timer, so ratios against them are not meaningful.
+Encode depends on the workload. At 10,000 samples, Chimp's append takes 0.88–0.96×
+Gorilla's time on counters, constants and discrete sets, and 1.05–1.24× on the
+others.
 
-Against the code before these changes, Chimp encode is 28–34 % faster and its
-reads 10–15 % faster; Gorilla encode is 6–11 % faster and its reads 2–7 % faster.
+Read this as: either compressed encoding costs far more to encode than a raw
+`Vec`, the two encode at similar speeds, and Chimp is the cheaper reader on all
+three read paths. Uncompressed times under a microsecond are a few ticks of the
+42 ns timer, so ratios against them are not precise.
 
 ### Workload detail (4 KiB chunks, regular timestamps)
 
