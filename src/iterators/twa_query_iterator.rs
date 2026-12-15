@@ -391,14 +391,17 @@ impl<'a> TwaQueryIterator<'a> {
             let after = facts.after;
             if let Some((ref mut low, ref mut high)) = bounds {
                 // With a real sample on both sides the rows reach both edges. With one on one
-                // side only, they reach that edge if the window holds a real sample.
-                let one_side = before.is_some() != after.is_some();
-                if before.is_some() && after.is_some() || one_side && source.has_real(query.window)
+                // side only, they reach that edge if the window holds a real sample. Ask only
+                // when a bound can move: the answer can read the whole window.
+                let widen_low = before.is_some() && *low != floor(query.window.start);
+                let widen_high = after.is_some() && *high != floor(query.window.end);
+                if (widen_low || widen_high)
+                    && (before.is_some() && after.is_some() || source.has_real(query.window))
                 {
-                    if before.is_some() {
+                    if widen_low {
                         *low = floor(query.window.start);
                     }
-                    if after.is_some() {
+                    if widen_high {
                         *high = floor(query.window.end);
                     }
                 }
