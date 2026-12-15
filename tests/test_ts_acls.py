@@ -217,6 +217,114 @@ class TestTimeSeriesACL(ValkeyTimeSeriesTestCaseBase):
         with pytest.raises(Exception, match="No permissions to access a key"):
             pattern_client.execute_command('TS.ADD', 'ts:forbidden:metric1', '*', 100.0)
 
+    def test_ts_add_key_refusals_come_from_the_server(self):
+        """TS.ADD leaves its key check to the server, which checks the key its key spec
+        declares before the handler runs. Pin every way a client reaches the handler: a
+        refusal that went missing here would mean the key spec no longer covers the key."""
+        self.client.execute_command('TS.CREATE', 'ts:forbidden:existing')
+        self.client.execute_command('TS.CREATE', 'ts:readonly:existing')
+        self.create_test_user('add_pattern_user', 'password123', [
+            '+@all', '~ts:allowed:*', '%R~ts:readonly:*'
+        ])
+        client = self.get_user_client('add_pattern_user', 'password123')
+
+        assert client.execute_command('TS.ADD', 'ts:allowed:m', 1000, 1.0) == 1000
+
+        denied = "No permissions to access a key"
+        # An existing series (no auto-create) and a missing one, outside the user's patterns.
+        for key in ('ts:forbidden:existing', 'ts:forbidden:missing'):
+            with pytest.raises(ResponseError, match=denied):
+                client.execute_command('TS.ADD', key, 1000, 1.0)
+        # A read-only grant does not cover a write.
+        for key in ('ts:readonly:existing', 'ts:readonly:missing'):
+            with pytest.raises(ResponseError, match=denied):
+                client.execute_command('TS.ADD', key, 1000, 1.0)
+
+        # Queued in a transaction: refused when queued, and the transaction is discarded.
+        client.execute_command('MULTI')
+        with pytest.raises(ResponseError, match=denied):
+            client.execute_command('TS.ADD', 'ts:forbidden:existing', 2000, 1.0)
+        with pytest.raises(ResponseError, match="Transaction discarded"):
+            client.execute_command('EXEC')
+
+        # Called from a script, with the key declared and not.
+        with pytest.raises(ResponseError, match=denied):
+            client.execute_command(
+                'EVAL', "return redis.call('TS.ADD', KEYS[1], 3000, 1)", 1, 'ts:forbidden:existing')
+        with pytest.raises(ResponseError, match=denied):
+            client.execute_command(
+                'EVAL', "return redis.call('TS.ADD', 'ts:forbidden:existing', 3000, 1)", 0)
+
+        # Nothing was written or created by any of the refused calls.
+        assert self.client.execute_command('TS.RANGE', 'ts:forbidden:existing', '-', '+') == []
+        assert self.client.execute_command('TS.RANGE', 'ts:readonly:existing', '-', '+') == []
+        assert self.client.execute_command(
+            'EXISTS', 'ts:forbidden:missing', 'ts:readonly:missing') == 0
+
+        # The key the server checks is the one the handler writes, as a write.
+        # One command name, so the client hands back the reply as it came.
+        keys = self.client.execute_command('COMMAND GETKEYSANDFLAGS', 'TS.ADD', 'k', 1, 1)
+        assert len(keys) == 1
+        assert keys[0][0] == b'k'
+        assert {bytes(flag).lower() for flag in keys[0][1]} == {b'rw', b'update'}
+
+    def test_ts_madd_key_refusals_come_from_the_server(self):
+        """TS.MADD leaves its key checks to the server too: its key spec names every key in the
+        command (every third argument), and one key the caller may not write refuses the whole
+        command before the handler runs, so no item of it is stored."""
+        for key in ('ts:allowed:a', 'ts:allowed:b', 'ts:forbidden:c', 'ts:readonly:d'):
+            self.client.execute_command('TS.CREATE', key)
+        self.create_test_user('madd_pattern_user', 'password123', [
+            '+@all', '~ts:allowed:*', '%R~ts:readonly:*'
+        ])
+        client = self.get_user_client('madd_pattern_user', 'password123')
+
+        assert client.execute_command(
+            'TS.MADD', 'ts:allowed:a', 1000, 1.0, 'ts:allowed:b', 1000, 1.0) == [1000, 1000]
+
+        denied = "No permissions to access a key"
+        # The refused key last, in the middle and first; then a key granted for reads only.
+        for args in (
+            ('ts:allowed:a', 2000, 1.0, 'ts:allowed:b', 2000, 1.0, 'ts:forbidden:c', 2000, 1.0),
+            ('ts:allowed:a', 2000, 1.0, 'ts:forbidden:c', 2000, 1.0, 'ts:allowed:b', 2000, 1.0),
+            ('ts:forbidden:c', 2000, 1.0, 'ts:allowed:a', 2000, 1.0),
+            ('ts:allowed:a', 2000, 1.0, 'ts:readonly:d', 2000, 1.0),
+            # A key that does not exist is refused the same way, not reported per item.
+            ('ts:allowed:a', 2000, 1.0, 'ts:forbidden:missing', 2000, 1.0),
+        ):
+            with pytest.raises(ResponseError, match=denied):
+                client.execute_command('TS.MADD', *args)
+
+        # Queued in a transaction: refused when queued, and the transaction is discarded.
+        client.execute_command('MULTI')
+        with pytest.raises(ResponseError, match=denied):
+            client.execute_command('TS.MADD', 'ts:allowed:a', 3000, 1.0, 'ts:forbidden:c', 3000, 1.0)
+        with pytest.raises(ResponseError, match="Transaction discarded"):
+            client.execute_command('EXEC')
+
+        # Called from a script, with the keys declared and not.
+        script = "return redis.call('TS.MADD', '%s', 4000, 1, '%s', 4000, 1)"
+        with pytest.raises(ResponseError, match=denied):
+            client.execute_command(
+                'EVAL', "return redis.call('TS.MADD', KEYS[1], 4000, 1, KEYS[2], 4000, 1)",
+                2, 'ts:allowed:a', 'ts:forbidden:c')
+        with pytest.raises(ResponseError, match=denied):
+            client.execute_command('EVAL', script % ('ts:allowed:a', 'ts:forbidden:c'), 0)
+
+        # Only the first, fully permitted command stored anything.
+        for key in ('ts:allowed:a', 'ts:allowed:b'):
+            assert self.client.execute_command('TS.RANGE', key, '-', '+') == [[1000, b'1']]
+        for key in ('ts:forbidden:c', 'ts:readonly:d'):
+            assert self.client.execute_command('TS.RANGE', key, '-', '+') == []
+        assert self.client.execute_command('EXISTS', 'ts:forbidden:missing') == 0
+
+        # The keys the server checks are the ones the handler writes, each as a write.
+        keys = self.client.execute_command(
+            'COMMAND GETKEYSANDFLAGS', 'TS.MADD', 'a', 1, 1, 'b', 1, 1, 'c', 1, 1)
+        assert [entry[0] for entry in keys] == [b'a', b'b', b'c']
+        for entry in keys:
+            assert {bytes(flag).lower() for flag in entry[1]} == {b'rw', b'update'}
+
     def test_acl_with_compaction_workflow(self):
         """Test ACL permissions in a complete compaction workflow"""
 

@@ -24,6 +24,7 @@ use orx_parallel::Par;
 use simd_json::base::{ValueAsArray, ValueAsScalar};
 use simd_json::borrowed::Value;
 use simd_json::prelude::ValueObjectAccess;
+use smallvec::SmallVec;
 use valkey_module::{Context, ValkeyError, ValkeyResult};
 
 /// Most samples one `TS.ADDBULK` payload may carry.
@@ -379,10 +380,32 @@ fn fill_chunks(
     key: &[u8],
 ) -> (Vec<SampleAddResult>, usize) {
     let mut results = Vec::with_capacity(samples.len());
+    let stored = fill_chunks_reporting(
+        chunks,
+        samples,
+        encoding,
+        chunk_size,
+        key,
+        &mut |_, result| results.push(result),
+    );
+    (results, stored)
+}
+
+/// [`fill_chunks`] handing each sample's result to `report` as `(position in samples,
+/// result)`, in order, for a caller with somewhere of its own to put them. Returns how many
+/// samples were stored.
+fn fill_chunks_reporting(
+    chunks: &mut Vec<TimeSeriesChunk>,
+    samples: &[Sample],
+    encoding: ChunkEncoding,
+    chunk_size: usize,
+    key: &[u8],
+    report: &mut impl FnMut(usize, SampleAddResult),
+) -> usize {
     let mut stored = 0usize;
     let mut failed = None;
-    let mut rest = samples;
-    while !rest.is_empty() {
+    let mut at = 0usize;
+    while at < samples.len() {
         if chunks.last().is_none_or(|c| c.is_full()) {
             if let Some(full) = chunks.last_mut() {
                 seal_chunk(full);
@@ -392,15 +415,17 @@ fn fill_chunks(
         let Some(chunk) = chunks.last_mut() else {
             unreachable!("a chunk was just pushed");
         };
-        // The chunk is not full, so this stores a sample or fails on one: `rest` shrinks.
-        let (appended, error) = chunk.append_until_full(rest);
-        results.extend(rest[..appended].iter().map(|s| SampleAddResult::Ok(*s)));
+        // The chunk is not full, so this stores a sample or fails on one: `at` advances.
+        let (appended, error) = chunk.append_until_full(&samples[at..]);
+        for sample in &samples[at..at + appended] {
+            report(at, SampleAddResult::Ok(*sample));
+            at += 1;
+        }
         stored += appended;
-        rest = &rest[appended..];
         if let Some(e) = error {
             failed.get_or_insert(e);
-            results.push(SampleAddResult::Error(error_consts::CANNOT_ADD_SAMPLE));
-            rest = &rest[1..];
+            report(at, SampleAddResult::Error(error_consts::CANNOT_ADD_SAMPLE));
+            at += 1;
         }
     }
     if let Some(e) = failed {
@@ -409,7 +434,87 @@ fn fill_chunks(
             key_for_display(key)
         ));
     }
-    (results, stored)
+    stored
+}
+
+/// Appends `samples` to the series as that many single adds would, for samples that only
+/// extend it: strictly ascending and all newer than its last sample. Each outcome goes to
+/// `report` as `(position in samples, result)`.
+///
+/// This is the merge with everything such a batch does not need left out. It is already in
+/// the order it is stored in, repeats nothing, cannot fall below the retention window (which
+/// trails the last sample) and all goes to the tail: so there is no sort, no grouping by chunk
+/// and no vector of results or of input indices to fill and copy out of. Without rounding or
+/// an IGNORE window the samples are encoded straight from the caller's slice.
+///
+/// Nothing is split afterwards, as nothing is after single adds. A chunk below
+/// `HEADROOM_MIN_CHUNK_SIZE` may end past its size by part of its last sample, enough for
+/// `should_split` in the smallest ones, but halving those only costs memory.
+pub(super) fn append_past_last(
+    series: &mut TimeSeries,
+    samples: &[Sample],
+    report: &mut impl FnMut(usize, SampleAddResult),
+) {
+    debug_assert!(
+        samples.is_sorted_by(|a, b| a.timestamp < b.timestamp)
+            && samples
+                .first()
+                .zip(series.last_sample)
+                .is_none_or(|(first, last)| first.timestamp > last.timestamp),
+        "the samples must only extend the series"
+    );
+
+    // Rounding changes what is stored, and IGNORE drops an append that lands within its time
+    // window of the sample before it (`SampleDuplicatePolicy::is_duplicate`). Most series have
+    // neither; one that does gets its samples rewritten into `kept`, each with its position.
+    let ignore = series.sample_duplicates;
+    let rewrites = series.rounding.is_some() || ignore.max_time_delta > 0;
+    // On the stack for the few samples per series a batch over many series carries.
+    let mut kept: SmallVec<[Sample; 16]> = SmallVec::new();
+    let mut kept_at: SmallVec<[usize; 16]> = SmallVec::new();
+    if rewrites {
+        kept.reserve(samples.len());
+        kept_at.reserve(samples.len());
+        // The last stored sample as single adds would leave it: an ignored sample stores
+        // nothing, so the next one is compared with the same sample again.
+        let mut last = series.last_sample;
+        for (at, sample) in samples.iter().enumerate() {
+            let sample = Sample {
+                timestamp: sample.timestamp,
+                value: series.adjust_value(sample.value),
+            };
+            if let Some(last) = last
+                && ignore.is_duplicate(&sample, &last, None)
+            {
+                report(at, SampleAddResult::Ignored(last.timestamp));
+                continue;
+            }
+            last = Some(sample);
+            kept.push(sample);
+            kept_at.push(at);
+        }
+    }
+    let to_store = if rewrites { kept.as_slice() } else { samples };
+    if to_store.is_empty() {
+        return;
+    }
+
+    drop_empty_chunks_of_empty_series(series);
+    let (encoding, chunk_size) = (series.chunk_encoding, series.chunk_size_bytes);
+    let stored = fill_chunks_reporting(
+        &mut series.chunks,
+        to_store,
+        encoding,
+        chunk_size,
+        &series.key,
+        &mut |at, result| report(if rewrites { kept_at[at] } else { at }, result),
+    );
+    // A series must not hold an empty chunk next to others.
+    if series.chunks.len() > 1 && series.chunks.last().is_some_and(|c| c.is_empty()) {
+        series.chunks.pop();
+    }
+    series.total_samples += stored;
+    series.update_first_last_timestamps();
 }
 
 /// Appends `group` (samples newer than every chunk) to the last chunk until it is full, then
@@ -1478,6 +1583,159 @@ mod tests {
             // The same rule everywhere: the three paths cut chunks at the same samples.
             assert_eq!(chunk_lens(&batched), chunk_lens(&single), "{encoding:?}");
             assert_eq!(chunk_lens(&whole), chunk_lens(&single), "{encoding:?}");
+        }
+    }
+
+    /// Everything a later command can observe of a series: its samples (values by bit
+    /// pattern, NaN included), count, first timestamp, last sample and how the chunks are cut.
+    type Observed = (Vec<(i64, u64)>, usize, i64, Option<(i64, u64)>, Vec<usize>);
+
+    fn observed(series: &TimeSeries) -> Observed {
+        (
+            series
+                .iter()
+                .map(|smp| (smp.timestamp, smp.value.to_bits()))
+                .collect(),
+            series.total_samples,
+            series.first_timestamp,
+            series
+                .last_sample
+                .map(|smp| (smp.timestamp, smp.value.to_bits())),
+            chunk_lens(series),
+        )
+    }
+
+    /// Batches that only extend a series, from one sample to several chunks' worth, over every
+    /// encoding, with and without rounding, an IGNORE window and retention, into an empty
+    /// series, a nearly empty one and one with a part-filled tail: the batched append must
+    /// answer and leave exactly what that many single adds do.
+    #[test]
+    fn appends_past_the_last_sample_match_single_adds() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let encodings = [
+            ChunkEncoding::Uncompressed,
+            ChunkEncoding::Gorilla,
+            ChunkEncoding::Chimp,
+        ];
+        let policies = [
+            DuplicatePolicy::Block,
+            DuplicatePolicy::KeepLast,
+            DuplicatePolicy::Sum,
+        ];
+
+        for case in 0..3_000 {
+            let mut series = TimeSeries {
+                chunk_encoding: encodings[next(3) as usize],
+                chunk_size_bytes: [48, 64, 256, 4096][next(4) as usize],
+                retention: Duration::from_millis([0, 50][next(2) as usize]),
+                ..Default::default()
+            };
+            series.sample_duplicates.policy = Some(policies[next(3) as usize]);
+            if next(2) == 0 {
+                series.sample_duplicates.max_time_delta = 100;
+                series.sample_duplicates.max_value_delta = 1.0;
+            }
+            if next(3) == 0 {
+                series.rounding = Some(crate::common::rounding::RoundingStrategy::DecimalDigits(1));
+            }
+            let mut ts = 1_000i64;
+            let seeded = [0, 1, 3, 40][next(4) as usize];
+            for _ in 0..seeded {
+                ts += 1 + 40 * next(4) as i64;
+                series.add(ts, next(4) as f64, None);
+            }
+            // An empty series may still hold the one empty chunk a load keeps.
+            if seeded == 0 && next(2) == 0 {
+                series.append_chunk();
+            }
+
+            let longest = [4, 40, 400][next(3) as usize];
+            let len = 1 + next(longest) as usize;
+            let batch: Vec<Sample> = (0..len)
+                .map(|_| {
+                    ts += 1 + 40 * next(4) as i64;
+                    let value = match next(8) {
+                        0 => f64::NAN,
+                        v => v as f64 * 0.375,
+                    };
+                    s(ts, value)
+                })
+                .collect();
+
+            let mut batched = series.clone();
+            let mut batched_results = vec![SampleAddResult::Error("not reported"); len];
+            append_past_last(&mut batched, &batch, &mut |at, result| {
+                batched_results[at] = result;
+            });
+
+            let mut single = series.clone();
+            let single_results: Vec<SampleAddResult> = batch
+                .iter()
+                .map(|smp| single.add_deferring_retention(smp.timestamp, smp.value, None))
+                .collect();
+
+            let text = |results: &[SampleAddResult]| -> Vec<String> {
+                results.iter().map(|r| format!("{r:?}")).collect()
+            };
+            assert_eq!(
+                (text(&batched_results), observed(&batched)),
+                (text(&single_results), observed(&single)),
+                "case {case}: {:?}, chunk size {}, policy {:?}, ignore {}, rounding {:?}, \
+                 retention {:?}, stored {seeded}, batch {batch:?}",
+                series.chunk_encoding,
+                series.chunk_size_bytes,
+                series.sample_duplicates.policy,
+                series.sample_duplicates.max_time_delta,
+                series.rounding,
+                series.retention,
+            );
+        }
+    }
+
+    /// The smallest chunks may take a last sample past the split threshold (48 + 12 bytes here).
+    /// Single adds leave such a chunk whole, so the batched append does too.
+    #[test]
+    fn an_append_leaves_the_smallest_chunks_as_single_adds_do() {
+        let timestamps = [
+            1_700_000_000_000,
+            1_700_000_001_000,
+            1_700_000_002_005,
+            1_700_000_003_010,
+            40_001_700_000_004_015,
+        ];
+        let batch: Vec<Sample> = timestamps
+            .iter()
+            .enumerate()
+            .map(|(i, &ts)| s(ts, [1.0, -1.0000000000000002][i % 2]))
+            .collect();
+        for encoding in [ChunkEncoding::Gorilla, ChunkEncoding::Chimp] {
+            let mut batched = TimeSeries {
+                chunk_encoding: encoding,
+                chunk_size_bytes: 48,
+                ..Default::default()
+            };
+            let mut single = batched.clone();
+
+            append_past_last(&mut batched, &batch, &mut |_, result| {
+                assert!(result.is_ok());
+            });
+            for smp in &batch {
+                assert!(
+                    single
+                        .add_deferring_retention(smp.timestamp, smp.value, None)
+                        .is_ok()
+                );
+            }
+
+            assert!(batched.chunks[0].should_split(), "{encoding:?}");
+            assert_eq!(chunk_lens(&batched), vec![5], "{encoding:?}");
+            assert_eq!(observed(&batched), observed(&single), "{encoding:?}");
         }
     }
 

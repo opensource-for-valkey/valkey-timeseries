@@ -4,7 +4,9 @@
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 use valkey_timeseries::common::{Sample, Timestamp};
-use valkey_timeseries::series::{PerSeriesSamples, TimeSeries, multi_series_merge_samples};
+use valkey_timeseries::series::{
+    PerSeriesSamples, SampleAddResult, TimeSeries, multi_series_merge_samples,
+};
 
 const SEED_SAMPLES: i64 = 20_000;
 const STEP: Timestamp = 10;
@@ -36,8 +38,11 @@ fn bench_madd_merge(c: &mut Criterion) {
     let base = seeded();
     let last = base.last_sample.map_or(0, |s| s.timestamp);
 
-    for batch in [16usize, 256, 4096] {
+    // The appends are timed at every size a `TS.MADD` group commonly has: how a group that only
+    // extends its series is applied depends on its size.
+    for batch in [2usize, 8, 16, 32, 64, 128, 256, 1024, 4096] {
         let append: Vec<Timestamp> = (1..=batch as i64).map(|i| last + i * STEP).collect();
+        let append_only = ![16, 256, 4096].contains(&batch);
         let backfill = shuffled((0..batch as i64).map(|i| i * 2 * STEP).collect());
         // The back-fill with every timestamp twice, which TS.MADD applies item by item.
         let mut repeats = backfill.clone();
@@ -50,6 +55,9 @@ fn bench_madd_merge(c: &mut Criterion) {
             ("backfill_shuffled", &backfill),
             ("backfill_repeats", &repeats),
         ] {
+            if append_only && case != "append_sorted" {
+                continue;
+            }
             group.bench_with_input(
                 BenchmarkId::new(case, batch),
                 timestamps,
@@ -57,11 +65,19 @@ fn bench_madd_merge(c: &mut Criterion) {
                     b.iter_batched(
                         || base.clone(),
                         |mut series| {
-                            let mut group = PerSeriesSamples::new(&mut series);
-                            for (index, &ts) in timestamps.iter().enumerate() {
-                                group.add_sample(Sample::new(ts, index as f64), index);
-                            }
-                            black_box(multi_series_merge_samples(vec![group], None));
+                            // The handler's sample array and the index of each one.
+                            let samples: Vec<Sample> = timestamps
+                                .iter()
+                                .enumerate()
+                                .map(|(index, &ts)| Sample::new(ts, index as f64))
+                                .collect();
+                            let indices: Vec<usize> = (0..samples.len()).collect();
+                            let group = PerSeriesSamples::new(&mut series, &samples, &indices);
+                            // The handler's reply buffer: one slot per input sample.
+                            let mut results =
+                                vec![SampleAddResult::Error("not reported"); timestamps.len()];
+                            multi_series_merge_samples(vec![group], None, &mut results);
+                            black_box(results);
                             series
                         },
                         BatchSize::LargeInput,
