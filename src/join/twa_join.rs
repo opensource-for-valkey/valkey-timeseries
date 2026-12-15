@@ -54,12 +54,10 @@ pub(super) fn twa_rows<'a>(
         }
         other => bound(other),
     };
-    // Without EMPTY, a `+` end stops the survey at the window's first row, unless
-    // `ALIGN end` needs the last one. A closed end needs its closing row, which only the
-    // survey reads.
-    let tail = end.is_some()
-        || aggregation.report_empty
-        || matches!(aggregation.alignment, BucketAlignment::End);
+    // Without EMPTY, the survey stops at the window's first row, so COUNT bounds the work.
+    // Only `ALIGN end` with a `+` end needs the last row first.
+    let tail = aggregation.report_empty
+        || end.is_none() && matches!(aggregation.alignment, BucketAlignment::End);
     let (source, window) = TwaStream::survey(make, bound(start), end, tail);
     TwaQueryIterator::new(source, TwaQuery::new(aggregation, window, false))
         .map(|row| Sample::new(row.timestamp, row.values[0]))
@@ -72,6 +70,8 @@ pub(crate) type StreamMaker<'a> = Box<dyn Fn() -> Box<dyn Iterator<Item = Sample
 pub(crate) struct TwaStream<'a> {
     make: StreamMaker<'a>,
     facts: WindowFacts,
+    /// Whether the survey read the whole window, and so found `facts.after`.
+    surveyed_tail: bool,
     /// Gap neighbors, found by cursors that move forward only.
     cursor: RefCell<Option<NeighborCursor<'a>>>,
 }
@@ -136,17 +136,17 @@ impl<'a> TwaStream<'a> {
     /// Surveys `make`'s stream over `[start, end]`, where `None` is the stream's own first or
     /// last timestamp (0 for an empty stream), and returns the source and its window.
     ///
-    /// Without `tail`, which only an open `end` may omit, the survey stops at the window's
-    /// first sample: the reader ends the buckets, and the window ends at `Timestamp::MAX`. No
-    /// sample is past an open end, so the last bucket has no closing sample, and its lines end
-    /// at its last real sample with either window end. EMPTY and `ALIGN end` need `tail`.
+    /// Without `tail`, the survey stops at the window's first sample, and the reader ends the
+    /// buckets. An open end is then `Timestamp::MAX`: no sample is past it, so the last bucket
+    /// has no closing sample, and its lines end at its last real sample with either window end.
+    /// A closed end's closing sample is read only when the last bucket needs it. EMPTY, and
+    /// `ALIGN end` with an open end, need `tail`.
     fn survey(
         make: StreamMaker<'a>,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         tail: bool,
     ) -> (TwaSource<'a>, BucketInterval) {
-        debug_assert!(tail || end.is_none(), "a closed end needs the whole survey");
         let (low, high) = (
             start.unwrap_or(Timestamp::MIN),
             end.unwrap_or(Timestamp::MAX),
@@ -185,6 +185,7 @@ impl<'a> TwaStream<'a> {
         let source = TwaSource::Stream(Box::new(Self {
             make,
             facts,
+            surveyed_tail: tail,
             cursor: RefCell::new(None),
         }));
         (source, window)
@@ -225,10 +226,16 @@ impl<'a> TwaStream<'a> {
         self.facts
     }
 
-    /// The nearest real sample after the window. A stream has no open bucket, so this is
-    /// EMPTY's bound, which the survey found.
-    pub(crate) fn after(&self) -> Option<Sample> {
-        self.facts.after
+    /// The nearest real sample after `window`, which closes the last bucket. A stream has no
+    /// open bucket, so this is also EMPTY's bound. A survey that stopped at the window's first
+    /// sample did not read it, so it is read here, once the last bucket needs it.
+    pub(crate) fn after(&self, window: BucketInterval) -> Option<Sample> {
+        if self.surveyed_tail {
+            return self.facts.after;
+        }
+        (self.make)()
+            .skip_while(|p| p.timestamp <= window.end)
+            .find(|p| !p.value.is_nan())
     }
 
     /// The two nearest real samples at or before `interval`'s start, and at or after its end.
@@ -336,30 +343,40 @@ mod tests {
             let samples: Vec<_> = (0..100_000).map(|t| Sample::new(t, t as f64)).collect();
             let samples = &samples;
             let reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
-            let counter = reads.clone();
-            let make: StreamMaker<'_> = Box::new(move || {
-                let counter = counter.clone();
-                Box::new(
-                    samples
-                        .iter()
-                        .copied()
-                        .inspect(move |_| counter.set(counter.get() + 1)),
-                )
-            });
+            let counted = || -> StreamMaker<'_> {
+                let counter = reads.clone();
+                Box::new(move || {
+                    let counter = counter.clone();
+                    Box::new(
+                        samples
+                            .iter()
+                            .copied()
+                            .inspect(move |_| counter.set(counter.get() + 1)),
+                    )
+                })
+            };
             let aggregation = AggregationOptions {
                 aggregations: smallvec![AggregationType::Twa.into()],
                 bucket_duration: 10,
                 ..Default::default()
             };
-            let (source, window) = TwaStream::survey(make, None, None, false);
-            let got: Vec<_> =
-                TwaQueryIterator::new(source, TwaQuery::new(&aggregation, window, false))
-                    .take(5)
-                    .map(|row| (row.timestamp, row.values[0]))
-                    .collect();
-            let want: Vec<_> = (0..5).map(|k| (k * 10, k as f64 * 10.0 + 5.0)).collect();
-            assert_eq!(got, want);
-            assert!(reads.get() < 100, "read {} samples", reads.get());
+            // An open end, and a closed one near the stream's end.
+            for end in [None, Some(99_990)] {
+                reads.set(0);
+                let (source, window) = TwaStream::survey(counted(), None, end, false);
+                let got: Vec<_> =
+                    TwaQueryIterator::new(source, TwaQuery::new(&aggregation, window, false))
+                        .take(5)
+                        .map(|row| (row.timestamp, row.values[0]))
+                        .collect();
+                let want: Vec<_> = (0..5).map(|k| (k * 10, k as f64 * 10.0 + 5.0)).collect();
+                assert_eq!(got, want, "end {end:?}");
+                assert!(
+                    reads.get() < 100,
+                    "end {end:?}: read {} samples",
+                    reads.get()
+                );
+            }
         }
 
         proptest! {
@@ -373,11 +390,14 @@ mod tests {
                 start in 0i64..320,
                 len in 0i64..320,
                 aggregation in aggregation(),
+                lazy in any::<bool>(),
             ) {
                 let window = BucketInterval { start, end: start + len };
                 let query = |aggregation: &AggregationOptions| TwaQuery::new(aggregation, window, false);
                 let expected = rows(TwaQueryIterator::new(TwaSource::Samples(&samples), query(&aggregation)));
-                let (source, got_window) = TwaStream::survey(stream(&samples), Some(start), Some(start + len), true);
+                // A closed end needs the whole survey only for EMPTY.
+                let tail = !lazy || aggregation.report_empty;
+                let (source, got_window) = TwaStream::survey(stream(&samples), Some(start), Some(start + len), tail);
                 prop_assert_eq!(got_window, window);
                 prop_assert_eq!(rows(TwaQueryIterator::new(source, query(&aggregation))), expected);
             }

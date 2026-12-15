@@ -164,6 +164,15 @@ pub(super) fn closing(
 
 // 3. Recalculating the buckets beside a change.
 
+/// What changed the source, which sets how a rewritten neighbor reaches the next rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Change {
+    /// An ingest. The neighbor's new value cascades as a written sample, like the bucket's own.
+    Write,
+    /// A removal, which cascades only its rewritten span: the neighbor is added to that span.
+    Removal,
+}
+
 /// A TWA bucket depends on the nearest samples outside it, so a change in
 /// `[start, end]` can change the closest bucket on either side. Only buckets the
 /// destination already holds, and the open bucket, are refreshed. A closed bucket that
@@ -180,6 +189,7 @@ pub(super) fn closing(
 /// refreshed.
 pub(super) fn refresh_neighbors(
     ctx: &mut CompactionContext,
+    change: Change,
     start: Timestamp,
     end: Timestamp,
     min_ts: Timestamp,
@@ -233,8 +243,10 @@ pub(super) fn refresh_neighbors(
             recalculate_current_bucket(ctx, bucket, last, floor)?;
         } else if !partly_dropped && ctx.dest.get_sample(bucket)?.is_some() {
             recalculate_bucket(ctx, bucket, last, floor, null_ts_filter)?;
-            // A removal cascades only its rewritten span, so name this bucket too.
-            ctx.note_rewritten(bucket, last);
+            // Marking the span on an ingest would make the next rule rebuild its open bucket.
+            if change == Change::Removal {
+                ctx.note_rewritten(bucket, last);
+            }
         }
     }
     Ok(())
@@ -268,6 +280,7 @@ pub(super) fn refresh_after_backfill(
     });
     refresh_neighbors(
         ctx,
+        Change::Write,
         bucket_start,
         bucket_last,
         min_ts,

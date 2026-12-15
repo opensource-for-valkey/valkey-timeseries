@@ -417,6 +417,7 @@ fn handle_sample_compaction(ctx: &mut CompactionContext, sample: Sample) -> Tsdb
             refresh_successor(ctx, bucket_last, |_| min_ts)?;
             twa::refresh_neighbors(
                 ctx,
+                twa::Change::Write,
                 sample_bucket_start,
                 bucket_last,
                 min_ts,
@@ -561,9 +562,15 @@ fn handle_compaction_range_removal(
         ctx.rewritten = Some((first_bucket_start.min(retracted_from), Timestamp::MAX));
     }
     let min_ts = ctx.parent.get_min_timestamp();
-    twa::refresh_neighbors(ctx, first_bucket_start, span_end, min_ts, None, |_| {
-        Some(min_ts)
-    })?;
+    twa::refresh_neighbors(
+        ctx,
+        twa::Change::Removal,
+        first_bucket_start,
+        span_end,
+        min_ts,
+        None,
+        |_| Some(min_ts),
+    )?;
 
     Ok(())
 }

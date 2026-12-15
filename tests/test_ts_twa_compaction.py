@@ -180,6 +180,24 @@ class TestTWACompaction(ValkeyTimeSeriesTestCaseBase):
                 "TS.RANGE", "chain:middle", "-", "+", "AGGREGATION", second, 10)
             assert_rows(self.rows("chain:destination"), expected[:-1])
 
+    @pytest.mark.parametrize("first", ["twa", "avg"])
+    def test_a_back_fill_leaves_a_chained_rules_open_bucket_as_avg_does(self, first):
+        """A back-fill refreshes the twa neighbors as written samples. It does not mark them as
+        a removed span, which would make the next rule rebuild its open bucket and count the
+        middle samples written before that rule existed."""
+        for key in ("chain:source", "chain:middle", "chain:destination"):
+            self.client.execute_command("TS.CREATE", key, "DUPLICATE_POLICY", "last")
+        self.client.execute_command(
+            "TS.CREATERULE", "chain:source", "chain:middle", "AGGREGATION", first, 10)
+        self.add([(t, t) for t in range(0, 131, 10)], "chain:source")
+        self.client.execute_command(
+            "TS.CREATERULE", "chain:middle", "chain:destination", "AGGREGATION", "count", 100)
+        self.add([(140, 140), (150, 150)], "chain:source")
+        latest = ("TS.GET", "chain:destination", "LATEST")
+        assert self.client.execute_command(*latest) == [100, b"2"]
+        self.client.execute_command("TS.ADD", "chain:source", 55, 999)
+        assert self.client.execute_command(*latest) == [100, b"2"]
+
     def test_dump_restore_preserves_open_integral_and_links(self):
         self.rule()
         self.add([(2, 2), (8, "NaN"), (12, 12)])

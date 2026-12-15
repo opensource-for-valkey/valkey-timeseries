@@ -184,7 +184,7 @@ impl<'a> TwaSource<'a> {
             return None;
         }
         if let Self::Stream(stream) = self {
-            return stream.after();
+            return stream.after(window);
         }
         let past = BucketInterval {
             start: window.end + 1,
