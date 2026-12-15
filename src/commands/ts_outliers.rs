@@ -17,9 +17,7 @@ use crate::common::threads::Reservation;
 use crate::common::{Sample, Timestamp};
 use crate::config::outliers_max_samples;
 use crate::series::{RangeSnapshot, TimeSeries, TimestampRange, get_timeseries};
-use valkey_module::{
-    AclPermissions, Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
-};
+use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 // Keep the RCF resource requirements bounded before they reach krcf. In
 // particular, krcf allocates storage proportional to sample_size * num_trees
@@ -148,7 +146,8 @@ fn process_request(
     // Everything that can refuse without the samples runs before the read, which is the expensive
     // part on the main thread: the RCF budget, the sample cap and, for the lane, its queue place.
     let read = {
-        let series = get_timeseries(ctx, &key, Some(AclPermissions::ACCESS))?;
+        // No module-side ACL check: the key spec covers `key` (see TS.RANGE).
+        let series = get_timeseries(ctx, &key, None)?;
         // TS.RANGE's window, resolved once for routing and the read: `-` is 0 and `+` the
         // largest timestamp, so `- +30ms` is [0, 30] and `+ +` is empty, never the series'
         // first or last sample. The readers clamp the start to the retention floor themselves.

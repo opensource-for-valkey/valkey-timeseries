@@ -6,9 +6,7 @@ use crate::common::context::notify_keyspace_event;
 use crate::common::{Sample, Timestamp};
 use crate::error_consts;
 use crate::series::{SampleAddResult, TimeSeries, create_and_store_series, try_get_timeseries_mut};
-use valkey_module::{
-    AclPermissions, Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
-};
+use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 acl_categories!(TS_INCRBY, "ts.incrby", "write timeseries");
 #[valkey_module_macros::command({
@@ -19,7 +17,7 @@ acl_categories!(TS_INCRBY, "ts.incrby", "write timeseries");
     since: "1.0.0",
     arity: -3,
     key_spec: [{
-        flags: [ReadWrite, Update],
+        flags: [ReadWrite, Access, Update],
         begin_search: Index({ index: 1 }),
         find_keys: Range({ last_key: 0, steps: 1, limit: 0 })
     }]
@@ -37,7 +35,7 @@ acl_categories!(TS_DECRBY, "ts.decrby", "write timeseries");
     since: "1.0.0",
     arity: -3,
     key_spec: [{
-        flags: [ReadWrite, Update],
+        flags: [ReadWrite, Access, Update],
         begin_search: Index({ index: 1 }),
         find_keys: Range({ last_key: 0, steps: 1, limit: 0 })
     }]
@@ -67,11 +65,9 @@ fn incr_decr(ctx: &Context, args: Vec<ValkeyString>, is_increment: bool) -> Valk
     let delta_arg = args[2].clone();
     let create_options = args[3..].to_vec();
 
-    let outcome = if let Some(mut series) = try_get_timeseries_mut(
-        ctx,
-        &key_name,
-        Some(AclPermissions::UPDATE | AclPermissions::ACCESS),
-    )? {
+    // No module-side ACL check: the key spec covers the key (see TS.ADD). It declares `Access` as
+    // well as `Update`, as the server's own INCRBY does: the new value depends on the stored one.
+    let outcome = if let Some(mut series) = try_get_timeseries_mut(ctx, &key_name, None)? {
         handle_update(ctx, &mut series, &key_name, timestamp, delta, is_increment)?
     } else {
         create_series_and_update(ctx, args, timestamp, delta, is_increment)?
