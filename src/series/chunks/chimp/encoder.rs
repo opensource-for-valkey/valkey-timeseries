@@ -246,6 +246,12 @@ impl ChimpEnc {
         }
     }
 
+    /// The last value written, as bits; `0` before the first.
+    #[inline(always)]
+    pub fn stored_val(&self) -> u64 {
+        self.stored_val
+    }
+
     /// The codec state, for serialization.
     pub fn state(&self) -> ChimpEncState {
         ChimpEncState {
@@ -517,34 +523,23 @@ impl ChimpDec {
         Ok(self.stored_val)
     }
 
-    /// [`read_value`](Self::read_value), also reporting whether the value was
-    /// unchanged (the `xor == 0` case), so the caller can return its last decoded
-    /// value without converting the bits again.
     #[inline(always)]
-    pub fn read_value_flagged(&mut self, inp: &mut BitStreamReader) -> io::Result<(u64, bool)> {
-        let repeat = self.next(inp)?;
-        Ok((self.stored_val, repeat))
-    }
-
-    #[inline(always)]
-    fn next(&mut self, inp: &mut BitStreamReader) -> io::Result<bool> {
+    fn next(&mut self, inp: &mut BitStreamReader) -> io::Result<()> {
         if self.first {
             self.first = false;
             self.stored_val = inp.read_bits(64)?;
-            Ok(false)
+            Ok(())
         } else {
             self.next_value(inp)
         }
     }
 
-    /// Returns `true` when the encoded XOR was zero, i.e. the value repeats.
-    ///
     /// The header — a 2-bit flag, then for two of the cases an `LZ_CODE_BITS`
     /// leading-zero code and for one of those a 6-bit significant-bit count — is
     /// read with a single `TRAILING_HEADER_BITS` peek and one `skip`, so a value
     /// costs one header read plus the payload read instead of up to three.
     #[inline(always)]
-    fn next_value(&mut self, inp: &mut BitStreamReader) -> io::Result<bool> {
+    fn next_value(&mut self, inp: &mut BitStreamReader) -> io::Result<()> {
         const CODE_MASK: u64 = (1 << LZ_CODE_BITS) - 1;
         let head = inp.peek_upto(TRAILING_HEADER_BITS as u8);
         let flag = (head >> (LZ_CODE_BITS + 6)) as i32;
@@ -600,10 +595,9 @@ impl ChimpDec {
             _ => {
                 // flag == 0: xor was zero, value unchanged.
                 inp.skip(2)?;
-                return Ok(true);
             }
         }
-        Ok(false)
+        Ok(())
     }
 }
 

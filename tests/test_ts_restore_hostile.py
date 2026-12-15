@@ -9,6 +9,8 @@ payloads must still restore.
 The payload codec is in `series_payload.py`.
 """
 
+import struct
+
 import pytest
 from valkey import ResponseError
 from series_payload import CHUNK_FIELDS, U64, Payload, Series, empty_chunk, set_token
@@ -62,10 +64,17 @@ class TestRestoreHostilePayloads(ValkeyTimeSeriesTestCaseBase):
         s = Series(payload)
         f = lambda name: s.chunk_field(0, name)  # noqa: E731
 
+        # Gorilla stores the last value as a double; Chimp's is its stored value, as bits.
+        def last_value(v):
+            if encoding == "CHIMP":
+                return {f("stored_val"): struct.unpack("<Q", struct.pack("<d", v))[0]}
+            return {f("last_value"): v}
+
         # The field map points where it should: every edit below is a forgery, not a misparse.
         t = payload.tokens
         assert (t[f("count")][1], t[f("first_ts")][1], t[f("last_ts")][1]) == (20, 1000, 20000)
-        assert t[f("last_value")][1] == 30.0 and isinstance(t[f("stream")][1], bytes)
+        assert all(t[i][1] == v for i, v in last_value(30.0).items())
+        assert isinstance(t[f("stream")][1], bytes)
         assert t[f("free_bits")][1] < 8
         assert t[s.fields["encoding"]][1] == encoding.lower().encode()
         # And an honest edit through the same map restores and shows up.
@@ -77,7 +86,7 @@ class TestRestoreHostilePayloads(ValkeyTimeSeriesTestCaseBase):
             "count 2^60": {f("count"): 1 << 60},
             "count 5 of 20": {f("count"): 5},
             "count 0 over a full stream": {f("count"): 0},
-            "a last sample never written": {f("last_ts"): 99000, f("last_value"): 12345.0},
+            "a last sample never written": {f("last_ts"): 99000, **last_value(12345.0)},
             "first and last swapped": {f("first_ts"): 20000, f("last_ts"): 1000},
             "negative first timestamp": {f("first_ts"): -101},
             "zeroed stream": {f("stream"): b"\0" * len(payload.tokens[f("stream")][1])},

@@ -124,7 +124,8 @@ class Payload:
 CHUNK_FIELDS = {
     2: ["max_size", "count", "first_ts", "last_ts", "last_value", "ts_delta", "leading",
         "trailing", "stream", "free_bits"],
-    3: ["max_size", "count", "first_ts", "last_ts", "last_value", "last_delta",
+    # Chimp's last value is `stored_val`, its bits.
+    3: ["max_size", "count", "first_ts", "last_ts", "last_delta",
         "stored_lz", "stored_tz", "stored_val", "first", "stream", "free_bits"],
 }
 
@@ -184,7 +185,7 @@ def empty_chunk(span):
     empty = {
         2: {"count": 0, "first_ts": 0, "last_ts": 0, "last_value": 0.0, "ts_delta": 0,
             "leading": 0, "trailing": 0, "stream": b"", "free_bits": 0},
-        3: {"count": 0, "first_ts": 0, "last_ts": 0, "last_value": 0.0, "last_delta": 0,
+        3: {"count": 0, "first_ts": 0, "last_ts": 0, "last_delta": 0,
             "stored_lz": 64, "stored_tz": 0, "stored_val": 0, "first": 1,
             "stream": b"", "free_bits": 0},
     }[kind]

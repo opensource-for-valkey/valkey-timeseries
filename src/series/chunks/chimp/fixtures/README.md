@@ -1,10 +1,10 @@
 # Chimp golden streams
 
 These fixtures were generated from this repository's encoder after the ELF
-layer was removed (2026-12-14, `refactor/elf-reimplementation`): plain Chimp
-values under delta-of-delta timestamps. They carry no module encoding version: the
-grammar changed in place before any release. They contain no RedisTimeSeries
-source or test data.
+layer was removed (2026-12-14, `refactor/elf-reimplementation`; the header lost its
+`last_value` double the same day): plain Chimp values under delta-of-delta timestamps.
+They carry no module encoding version: the grammar changed in place before any release.
+They contain no RedisTimeSeries source or test data.
 
 Each input is 32 samples from `generate_dataset`, using the named workload,
 `TimestampModel::Jitter`, and `dataset_seed` for that key. The first line is the

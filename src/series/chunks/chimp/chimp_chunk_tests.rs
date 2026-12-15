@@ -1,8 +1,7 @@
 use super::ChimpChunk;
 use crate::common::Sample;
 use crate::common::encoding::{
-    try_read_f64_le, try_read_signed_varint, try_read_uvarint, write_f64_le, write_signed_varint,
-    write_uvarint,
+    try_read_signed_varint, try_read_uvarint, write_signed_varint, write_uvarint,
 };
 use crate::error::TsdbError;
 use crate::series::DuplicatePolicy;
@@ -395,7 +394,6 @@ struct CodecHeader {
     first_timestamp: i64,
     last_timestamp: i64,
     last_delta: i64,
-    last_value: f64,
     stored_lz: i64,
     stored_tz: i64,
     stored_val: u64,
@@ -412,7 +410,6 @@ impl CodecHeader {
             first_timestamp: try_read_signed_varint(buf).ok().unwrap(),
             last_timestamp: try_read_signed_varint(buf).ok().unwrap(),
             last_delta: try_read_signed_varint(buf).ok().unwrap(),
-            last_value: try_read_f64_le(buf).ok().unwrap(),
             stored_lz: try_read_signed_varint(buf).ok().unwrap(),
             stored_tz: try_read_signed_varint(buf).ok().unwrap(),
             stored_val: try_read_uvarint(buf).ok().unwrap(),
@@ -428,7 +425,6 @@ impl CodecHeader {
         write_signed_varint(&mut out, self.first_timestamp);
         write_signed_varint(&mut out, self.last_timestamp);
         write_signed_varint(&mut out, self.last_delta);
-        write_f64_le(&mut out, self.last_value);
         write_signed_varint(&mut out, self.stored_lz);
         write_signed_varint(&mut out, self.stored_tz);
         write_uvarint(&mut out, self.stored_val);

@@ -17,10 +17,8 @@
 use super::chimp_iterator::ChimpIterator;
 use super::encoder::{ChimpDec, ChimpEnc, ChimpEncState};
 use crate::common::encoding::{
-    try_read_f64_le, try_read_signed_varint, try_read_uvarint, write_f64_le, write_signed_varint,
-    write_uvarint,
+    try_read_signed_varint, try_read_uvarint, write_signed_varint, write_uvarint,
 };
-use crate::common::hash::hash_f64;
 use crate::common::rdb::{
     RdbSerializable, rdb_load_timestamp, rdb_load_usize, rdb_save_timestamp, rdb_save_usize,
 };
@@ -62,7 +60,6 @@ pub struct ChimpCompressor {
     first_timestamp: Timestamp,
     last_timestamp: Timestamp,
     last_delta: i64,
-    last_value: f64,
     /// Not part of the codec state: excluded from `Hash`, `PartialEq` and persistence.
     #[cfg(test)]
     pub(crate) stats: ChimpStats,
@@ -91,7 +88,6 @@ impl Hash for ChimpCompressor {
         self.first_timestamp.hash(state);
         self.last_timestamp.hash(state);
         self.last_delta.hash(state);
-        hash_f64(self.last_value, state);
     }
 }
 
@@ -101,7 +97,6 @@ impl PartialEq for ChimpCompressor {
             && self.first_timestamp == other.first_timestamp
             && self.last_timestamp == other.last_timestamp
             && self.last_delta == other.last_delta
-            && self.last_value.to_bits() == other.last_value.to_bits()
             && self.chimp == other.chimp
             && self.writer == other.writer
     }
@@ -118,7 +113,6 @@ impl ChimpCompressor {
             first_timestamp: 0,
             last_timestamp: 0,
             last_delta: 0,
-            last_value: 0.0,
             #[cfg(test)]
             stats: ChimpStats::default(),
         }
@@ -157,9 +151,10 @@ impl ChimpCompressor {
         self.last_timestamp
     }
 
-    /// Value of the most recently added sample, or `0.0` if empty.
+    /// Value of the most recently added sample, or `0.0` if empty. Chimp's stored value is
+    /// that sample's bits, and `0` before the first.
     pub fn last_value(&self) -> f64 {
-        self.last_value
+        f64::from_bits(self.chimp.stored_val())
     }
 
     /// Drop every sample and reset the codec state.
@@ -170,7 +165,6 @@ impl ChimpCompressor {
         self.first_timestamp = 0;
         self.last_timestamp = 0;
         self.last_delta = 0;
-        self.last_value = 0.0;
         #[cfg(test)]
         {
             self.stats = ChimpStats::default();
@@ -183,16 +177,16 @@ impl ChimpCompressor {
     }
 
     /// The persisted header, writable, as a forged payload could set it:
-    /// `(count, first_timestamp, last_timestamp, last_value, last_delta)`.
+    /// `(count, first_timestamp, last_timestamp, last_delta)`. The last value is Chimp's
+    /// stored value: see [`set_stored_val_for_test`](Self::set_stored_val_for_test).
     #[cfg(test)]
     pub(crate) fn header_mut_for_test(
         &mut self,
-    ) -> (&mut u64, &mut Timestamp, &mut Timestamp, &mut f64, &mut i64) {
+    ) -> (&mut u64, &mut Timestamp, &mut Timestamp, &mut i64) {
         (
             &mut self.count,
             &mut self.first_timestamp,
             &mut self.last_timestamp,
-            &mut self.last_value,
             &mut self.last_delta,
         )
     }
@@ -247,7 +241,6 @@ impl ChimpCompressor {
             .ok_or_else(|| io::Error::other("sample count overflows"))?;
         self.write_timestamp::<R>(timestamp)?;
         self.write_value::<R>(value)?;
-        self.last_value = value;
         self.count = count;
         #[cfg(test)]
         {
@@ -276,7 +269,6 @@ impl ChimpCompressor {
         rdb_save_usize(rdb, self.count as usize);
         rdb_save_timestamp(rdb, self.first_timestamp);
         rdb_save_timestamp(rdb, self.last_timestamp);
-        raw::save_double(rdb, self.last_value);
         raw::save_signed(rdb, self.last_delta);
         raw::save_signed(rdb, state.stored_lz as i64);
         raw::save_signed(rdb, state.stored_tz as i64);
@@ -289,7 +281,6 @@ impl ChimpCompressor {
         let count = rdb_load_usize(rdb)? as u64;
         let first_timestamp = rdb_load_timestamp(rdb)?;
         let last_timestamp = rdb_load_timestamp(rdb)?;
-        let last_value = raw::load_double(rdb)?;
         let last_delta = raw::load_signed(rdb)?;
         let stored_lz = raw::load_signed(rdb)?;
         let stored_tz = raw::load_signed(rdb)?;
@@ -306,7 +297,6 @@ impl ChimpCompressor {
             first_timestamp,
             last_timestamp,
             last_delta,
-            last_value,
             #[cfg(test)]
             stats: ChimpStats::default(),
         })
@@ -321,7 +311,6 @@ impl ChimpCompressor {
         write_signed_varint(buf, self.first_timestamp);
         write_signed_varint(buf, self.last_timestamp);
         write_signed_varint(buf, self.last_delta);
-        write_f64_le(buf, self.last_value);
         write_signed_varint(buf, state.stored_lz as i64);
         write_signed_varint(buf, state.stored_tz as i64);
         write_uvarint(buf, state.stored_val);
@@ -337,7 +326,6 @@ impl ChimpCompressor {
         let first_timestamp = read_signed_varint(&mut buf)?;
         let last_timestamp = read_signed_varint(&mut buf)?;
         let last_delta = read_signed_varint(&mut buf)?;
-        let last_value = try_read_f64_le(&mut buf).map_err(|_| TsdbError::ChunkDecoding)?;
         let stored_lz = read_signed_varint(&mut buf)?;
         let stored_tz = read_signed_varint(&mut buf)?;
         let stored_val = read_uvarint(&mut buf)?;
@@ -354,7 +342,6 @@ impl ChimpCompressor {
             first_timestamp,
             last_timestamp,
             last_delta,
-            last_value,
             #[cfg(test)]
             stats: ChimpStats::default(),
         })
@@ -367,7 +354,6 @@ impl ChimpCompressor {
         dig.add_long_long(self.first_timestamp);
         dig.add_long_long(self.last_timestamp);
         dig.add_long_long(self.last_delta);
-        dig.add_long_long(self.last_value.to_bits() as c_longlong);
         dig.add_long_long(state.stored_lz.into());
         dig.add_long_long(state.stored_tz.into());
         dig.add_long_long(state.stored_val as c_longlong);
@@ -379,7 +365,7 @@ impl ChimpCompressor {
     /// previous value.
     #[inline(always)]
     fn write_value<const R: bool>(&mut self, v: f64) -> io::Result<()> {
-        if self.count > 0 && v.to_bits() == self.last_value.to_bits() {
+        if self.count > 0 && v.to_bits() == self.chimp.stored_val() {
             #[cfg(test)]
             {
                 self.stats.repeats += 1;
@@ -422,8 +408,6 @@ pub struct ChimpDecompressor<'a> {
     sample_count: u64,
     last_timestamp: Timestamp,
     last_delta: i64,
-    /// The previously decoded value, returned verbatim for a repeat.
-    last_value: f64,
 }
 
 impl<'a> ChimpDecompressor<'a> {
@@ -435,7 +419,6 @@ impl<'a> ChimpDecompressor<'a> {
             sample_count,
             last_timestamp: 0,
             last_delta: 0,
-            last_value: 0.0,
         }
     }
 
@@ -471,15 +454,7 @@ impl<'a> ChimpDecompressor<'a> {
 
     #[inline]
     fn read_value(&mut self) -> io::Result<f64> {
-        let (bits, repeat) = self.chimp.read_value_flagged(&mut self.reader)?;
-        if repeat {
-            // The stored bits are the previous value's; returning it verbatim skips the
-            // conversion.
-            return Ok(self.last_value);
-        }
-        let value = f64::from_bits(bits);
-        self.last_value = value;
-        Ok(value)
+        self.chimp.read_value(&mut self.reader).map(f64::from_bits)
     }
 
     /// Consume the rest of the stream into a `Vec<Sample>`.
@@ -925,7 +900,7 @@ mod tests {
 
     #[test]
     fn appending_after_serialization_still_detects_repeats() {
-        // Repeat detection reads `last_value`, so it has to survive a
+        // Repeat detection reads Chimp's stored value, so it has to survive a
         // serialization round trip: split at every point and keep going.
         let samples: Vec<Sample> = (0..24).map(|i| Sample::new(1000 + i * 10, 7.5)).collect();
 

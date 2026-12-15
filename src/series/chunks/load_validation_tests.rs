@@ -244,10 +244,10 @@ fn gorilla_forged_bounds_are_rejected() {
 #[test]
 fn chimp_forged_bounds_are_rejected() {
     forged_bounds_are_rejected::<crate::series::chunks::ChimpCompressor>(|e, first, last, v| {
-        let (_, f, l, value, _) = e.header_mut_for_test();
+        let (_, f, l, _) = e.header_mut_for_test();
         *f = first;
         *l = last;
-        *value = v;
+        e.set_stored_val_for_test(v.to_bits());
     });
 }
 
@@ -275,7 +275,7 @@ fn forged_tail_state_is_rejected() {
     assert!(chimp.verify_stream().is_err(), "chimp stored_val");
 
     let mut chimp: ChimpChunk = chunk_of(&base_samples());
-    *chimp.encoder.header_mut_for_test().4 += 1;
+    *chimp.encoder.header_mut_for_test().3 += 1;
     assert!(chimp.verify_stream().is_err(), "chimp last_delta");
 
     let mut gorilla: GorillaChunk = chunk_of(&base_samples());
