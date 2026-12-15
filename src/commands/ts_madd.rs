@@ -46,6 +46,11 @@ struct SeriesGroup<'a> {
 /// hashes a key.
 const KEY_SCAN_MAX: usize = 8;
 
+/// Most distinct keys room is set aside for at once when a command passes [`KEY_SCAN_MAX`].
+/// It covers a batch that names a new key per item up to this size in one allocation; a larger
+/// command may repeat a few keys, so past it the room grows with the keys seen.
+const KEY_RESERVE_MAX: usize = 256;
+
 /// Numbers a command's distinct keys from 0, in order of first appearance.
 ///
 /// A run of one key is answered from the key before it. Past that, a few distinct keys are
@@ -59,7 +64,7 @@ struct KeyIds<'a> {
     few: SmallVec<[&'a [u8]; KEY_SCAN_MAX]>,
     /// Every distinct key once there are more; empty until then.
     many: AHashMap<&'a [u8], usize>,
-    /// The most distinct keys the command can hold, which sizes `many` once.
+    /// The most distinct keys the command can hold, which bounds what `many` first reserves.
     at_most: usize,
 }
 
@@ -96,7 +101,8 @@ impl<'a> KeyIds<'a> {
             if id < KEY_SCAN_MAX {
                 self.few.push(key);
             } else {
-                self.many.reserve(self.at_most.max(id + 1));
+                self.many
+                    .reserve(self.at_most.clamp(id + 1, KEY_RESERVE_MAX));
                 self.many
                     .extend(self.few.iter().enumerate().map(|(id, seen)| (*seen, id)));
                 self.many.insert(key, id);
@@ -432,7 +438,7 @@ fn parse_args<'a>(
             };
             // Past the few keys a scan covers, any of the items left may name a new one.
             if groups.len() == groups.capacity() {
-                groups.reserve(sample_count - item);
+                groups.reserve((sample_count - item).min(KEY_RESERVE_MAX));
             }
             groups.push(SeriesGroup {
                 key,
@@ -602,6 +608,26 @@ mod tests {
                 "case {case}: {keys:?}"
             );
         }
+    }
+
+    /// A large command may repeat a few keys, so passing the scan must not set aside room for a
+    /// key per item.
+    #[test]
+    fn key_ids_do_not_reserve_for_every_item_of_a_large_command() {
+        let names: Vec<Vec<u8>> = (0..=KEY_SCAN_MAX)
+            .map(|i| format!("series:{i}").into_bytes())
+            .collect();
+        let mut ids = KeyIds::new(1_000_000);
+        for name in &names {
+            ids.id_of(name);
+        }
+        assert_eq!(ids.many.len(), KEY_SCAN_MAX + 1);
+        // A hash map may round a reservation up to twice what was asked for.
+        assert!(
+            ids.many.capacity() <= 2 * KEY_RESERVE_MAX,
+            "room for {} keys",
+            ids.many.capacity()
+        );
     }
 
     #[test]
