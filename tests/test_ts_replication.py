@@ -511,6 +511,27 @@ class TestTimeSeriesReplication(ReplicationTestCase):
                 assert result[0][0] == 1000 + i * 100
                 assert float(result[0][1]) == 10 + i
 
+    def test_replication_ts_madd_now_items_share_one_clock_reading(self):
+        """Every `*` of one TS.MADD is the same instant, on the primary and on the replica.
+
+        The replica is sent one resolved timestamp for all of them. The batch takes several
+        milliseconds to parse, so an item that read the clock for itself would be stored later
+        than the timestamp replicated for it, and later than the items before it.
+        """
+        key = "ts:madd_now"
+        items = 100_000
+        assert self.client.execute_command("TS.CREATE", key, "DUPLICATE_POLICY", "LAST") == b"OK"
+
+        args = ["TS.MADD"]
+        for i in range(items):
+            args += [key, "*", i]
+        replies = self.client.execute_command(*args)
+
+        assert len(replies) == items
+        assert set(replies) == {replies[0]}
+        samples = self.assert_series_matches_replica(key)
+        assert [ts for ts, _ in samples] == [replies[0]]
+
     def test_replication_ts_deleterule(self):
         """Test that TS.DELETERULE replicates correctly"""
         source_key = "ts:delrule_src"

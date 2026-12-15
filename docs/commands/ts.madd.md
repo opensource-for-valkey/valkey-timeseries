@@ -19,7 +19,9 @@ missing key fails with a per-item error and creates nothing, leaving the rest of
 ## Required Arguments
 
 - `key`: The name of the time series key
-- `timestamp`: The timestamp of the sample (in milliseconds since epoch). Use `*` to use the server's current time
+- `timestamp`: The timestamp of the sample (in milliseconds since epoch). Use `*` to use the server's current time.
+  The clock is read once per command, so every `*` in one `TS.MADD` is the same timestamp, and replicas store
+  that timestamp too
 - `value`: The numeric value of the sample (float or integer)
 
 At least one triplet must be provided, and the total number of arguments after the command name must be a multiple of 3.

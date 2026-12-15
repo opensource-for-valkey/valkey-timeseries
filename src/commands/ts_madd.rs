@@ -182,6 +182,8 @@ pub fn ts_madd_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         return Err(ValkeyError::WrongArity);
     }
 
+    // The command's one clock reading: every `*` item stores `now` and is replicated as
+    // `current_ts`, the same value as an argument.
     let now = current_time_millis();
     let current_ts = ctx.create_string(now.to_string());
 
@@ -190,7 +192,7 @@ pub fn ts_madd_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         mut groups,
         all_inputs,
         rewrote_args,
-    } = parse_args(ctx, &args[1..], &current_ts)?;
+    } = parse_args(ctx, &args[1..], now, &current_ts)?;
 
     // Results aligned by original input order
     let results = handle_update(ctx, &mut groups, &all_inputs);
@@ -364,6 +366,7 @@ fn handle_update_sequentially(
 fn parse_args<'a>(
     ctx: &'a Context,
     args: &'a [ValkeyString],
+    now: Timestamp,
     current_ts: &'a ValkeyString,
 ) -> ValkeyResult<ParsedCommand<'a>> {
     let sample_count = args.len() / 3;
@@ -446,11 +449,7 @@ fn parse_args<'a>(
         let (timestamp, value) = if !res.is_ok() {
             (0, 0.0)
         } else {
-            let parsed = match plain_timestamp {
-                Some(ts) => Ok(ts),
-                None => parse_timestamp(timestamp_str),
-            };
-            let ts = match parsed {
+            let ts = match item_timestamp(plain_timestamp, timestamp_str, now) {
                 Ok(ts) => ts,
                 Err(ValkeyError::Str(msg)) => {
                     res = SampleAddResult::Error(msg);
@@ -492,6 +491,19 @@ fn parse_args<'a>(
         all_inputs,
         rewrote_args,
     })
+}
+
+/// The timestamp one item stores: `plain` when its argument was a run of digits, otherwise
+/// whatever `text` (the argument) parses to.
+///
+/// `*` is `now`, the command's one clock reading, and never a reading of its own: the replica
+/// is sent `now` for the item, and a second reading can fall in the next millisecond.
+fn item_timestamp(plain: Option<Timestamp>, text: &str, now: Timestamp) -> ValkeyResult<Timestamp> {
+    match plain {
+        Some(ts) => Ok(ts),
+        None if text == "*" => Ok(now),
+        None => parse_timestamp(text),
+    }
 }
 
 fn handle_replication(ctx: &Context, inputs: &[ParsedInput], rewrote_args: bool) {
@@ -602,6 +614,27 @@ mod tests {
 
         assert_eq!(samples, vec![s(11), s(14), s(10), s(12)]);
         assert_eq!(indices, vec![1, 4, 0, 2]);
+    }
+
+    /// The replica is sent the command's one clock reading for a `*` item, so that reading is
+    /// what the item must store. An item that read the clock for itself could land a
+    /// millisecond after the timestamp replicated for it, and after another `*` item's.
+    #[test]
+    fn a_now_timestamp_is_the_commands_one_clock_reading() {
+        // Nowhere near the real clock, so a second reading of it cannot pass for this one.
+        let now: Timestamp = 1_234;
+        assert_eq!(item_timestamp(None, "*", now).unwrap(), now);
+    }
+
+    #[test]
+    fn an_explicit_timestamp_does_not_depend_on_the_clock_reading() {
+        let now: Timestamp = 1_234;
+        assert_eq!(item_timestamp(Some(5_000), "", now).unwrap(), 5_000);
+        assert_eq!(
+            item_timestamp(None, "1970-01-01T00:00:01Z", now).unwrap(),
+            1_000
+        );
+        assert!(item_timestamp(None, "not a timestamp", now).is_err());
     }
 
     #[test]
