@@ -226,9 +226,9 @@ fn add_samples_internal(
         return;
     }
     if is_pure_append(input.series, samples) {
-        // What single adds would do, encoded a chunk at a time, for a group of any size: in a
-        // benchmark of this function it tied with a loop of single adds at two samples and
-        // took less time from eight up (a third less at 64). The results arrive in timestamp
+        // What single adds would do, encoded a chunk at a time, for a group of any size: the
+        // `append_sorted` cases of `benches/ingest_batch.rs` take about 0.4x the time they took
+        // through the merge below, from 16 samples to 4,096. The results arrive in timestamp
         // order, so `added` needs no sort.
         let (added, added_order) = (&mut input.added, &mut input.added_order);
         append_past_last(input.series, samples, &mut |at, result| {

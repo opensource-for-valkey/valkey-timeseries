@@ -447,7 +447,9 @@ fn fill_chunks_reporting(
 /// and no vector of results or of input indices to fill and copy out of. Without rounding or
 /// an IGNORE window the samples are encoded straight from the caller's slice.
 ///
-/// No chunk ends past its size here (see [`fill_chunks`]), so nothing needs splitting after it.
+/// Nothing is split afterwards, as nothing is after single adds. A chunk below
+/// `HEADROOM_MIN_CHUNK_SIZE` may end past its size by part of its last sample, enough for
+/// `should_split` in the smallest ones, but halving those only costs memory.
 pub(super) fn append_past_last(
     series: &mut TimeSeries,
     samples: &[Sample],
@@ -1630,7 +1632,7 @@ mod tests {
         for case in 0..3_000 {
             let mut series = TimeSeries {
                 chunk_encoding: encodings[next(3) as usize],
-                chunk_size_bytes: [64, 256, 4096][next(3) as usize],
+                chunk_size_bytes: [48, 64, 256, 4096][next(4) as usize],
                 retention: Duration::from_millis([0, 50][next(2) as usize]),
                 ..Default::default()
             };
@@ -1693,6 +1695,47 @@ mod tests {
                 series.rounding,
                 series.retention,
             );
+        }
+    }
+
+    /// The smallest chunks may take a last sample past the split threshold (48 + 12 bytes here).
+    /// Single adds leave such a chunk whole, so the batched append does too.
+    #[test]
+    fn an_append_leaves_the_smallest_chunks_as_single_adds_do() {
+        let timestamps = [
+            1_700_000_000_000,
+            1_700_000_001_000,
+            1_700_000_002_005,
+            1_700_000_003_010,
+            40_001_700_000_004_015,
+        ];
+        let batch: Vec<Sample> = timestamps
+            .iter()
+            .enumerate()
+            .map(|(i, &ts)| s(ts, [1.0, -1.0000000000000002][i % 2]))
+            .collect();
+        for encoding in [ChunkEncoding::Gorilla, ChunkEncoding::Chimp] {
+            let mut batched = TimeSeries {
+                chunk_encoding: encoding,
+                chunk_size_bytes: 48,
+                ..Default::default()
+            };
+            let mut single = batched.clone();
+
+            append_past_last(&mut batched, &batch, &mut |_, result| {
+                assert!(result.is_ok());
+            });
+            for smp in &batch {
+                assert!(
+                    single
+                        .add_deferring_retention(smp.timestamp, smp.value, None)
+                        .is_ok()
+                );
+            }
+
+            assert!(batched.chunks[0].should_split(), "{encoding:?}");
+            assert_eq!(chunk_lens(&batched), vec![5], "{encoding:?}");
+            assert_eq!(observed(&batched), observed(&single), "{encoding:?}");
         }
     }
 
