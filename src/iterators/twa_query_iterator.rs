@@ -48,11 +48,9 @@ pub(crate) struct WindowFacts {
     pub(crate) last: Option<Sample>,
     /// The nearest real sample before the window.
     pub(crate) before: Option<Sample>,
-    /// EMPTY's bounds: the nearest real stored sample after the window, and whether the
-    /// window holds a real stored one. `LATEST`'s open bucket is a bucket of its own, not
-    /// data to fill towards, as for the other aggregators.
+    /// EMPTY's bound: the nearest real stored sample after the window. `LATEST`'s open
+    /// bucket is a bucket of its own, not data to fill towards, as for the other aggregators.
     pub(crate) after: Option<Sample>,
-    pub(crate) has_real: bool,
 }
 
 impl<'a> TwaSource<'a> {
@@ -173,8 +171,16 @@ impl<'a> TwaSource<'a> {
             after: empty
                 .then(|| self.read_stored(past, false).find(real_past))
                 .flatten(),
-            has_real: empty && self.read_stored(window, false).any(|p| !p.value.is_nan()),
         }
+    }
+
+    /// Whether `window` holds a real stored sample. It can read the whole window, so EMPTY asks
+    /// only when the answer decides its bounds.
+    fn has_real(&self, window: BucketInterval) -> bool {
+        if let Self::Stream(stream) = self {
+            return stream.has_real();
+        }
+        self.read_stored(window, false).any(|p| !p.value.is_nan())
     }
 
     /// The nearest real sample after `window`, `LATEST`'s open bucket included: the last
@@ -382,9 +388,13 @@ impl<'a> TwaQueryIterator<'a> {
             (floor(first.timestamp), floor(last))
         });
         if query.aggregation.report_empty {
-            let (after, has_real) = (facts.after, facts.has_real);
+            let after = facts.after;
             if let Some((ref mut low, ref mut high)) = bounds {
-                if before.is_some() && after.is_some() || has_real {
+                // With a real sample on both sides the rows reach both edges. With one on one
+                // side only, they reach that edge if the window holds a real sample.
+                let one_side = before.is_some() != after.is_some();
+                if before.is_some() && after.is_some() || one_side && source.has_real(query.window)
+                {
                     if before.is_some() {
                         *low = floor(query.window.start);
                     }

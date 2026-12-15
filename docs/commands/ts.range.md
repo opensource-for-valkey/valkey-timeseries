@@ -120,6 +120,10 @@ outside the query may contribute; `FILTER_BY_TS` and `FILTER_BY_VALUE` apply to
 those neighbors too. A zero-duration interval returns its interpolated or actual
 sample value.
 
+To find a neighbor, `twa` reads past NaNs and filtered samples, up to the
+series' edge. So a short window next to a long run of NaNs, or next to samples
+that a filter rejects, reads that run.
+
 NaNs inside a populated bucket are skipped. A NaN that arrives from a preceding
 NaN-only bucket, or the raw NaN that closes the bucket, stops interpolation on
 that side. These rules follow time order in both directions: `TS.REVRANGE`

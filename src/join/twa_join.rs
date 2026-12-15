@@ -70,8 +70,10 @@ pub(crate) type StreamMaker<'a> = Box<dyn Fn() -> Box<dyn Iterator<Item = Sample
 pub(crate) struct TwaStream<'a> {
     make: StreamMaker<'a>,
     facts: WindowFacts,
-    /// Whether the survey read the whole window, and so found `facts.after`.
+    /// Whether the survey read the whole window, and so found `facts.after` and `has_real`.
     surveyed_tail: bool,
+    /// Whether the window holds a real sample; known only after a whole survey (EMPTY).
+    has_real: bool,
     /// Gap neighbors, found by cursors that move forward only.
     cursor: RefCell<Option<NeighborCursor<'a>>>,
 }
@@ -152,6 +154,7 @@ impl<'a> TwaStream<'a> {
             end.unwrap_or(Timestamp::MAX),
         );
         let mut facts = WindowFacts::default();
+        let mut has_real = false;
         let (mut stream_first, mut stream_last) = (None, None);
         for sample in make() {
             stream_first = stream_first.or(Some(sample));
@@ -167,7 +170,7 @@ impl<'a> TwaStream<'a> {
             } else if sample.timestamp <= high {
                 facts.first = facts.first.or(Some(sample));
                 facts.last = Some(sample);
-                facts.has_real |= real;
+                has_real |= real;
             } else if real {
                 facts.after = Some(sample);
                 break;
@@ -186,6 +189,7 @@ impl<'a> TwaStream<'a> {
             make,
             facts,
             surveyed_tail: tail,
+            has_real,
             cursor: RefCell::new(None),
         }));
         (source, window)
@@ -224,6 +228,13 @@ impl<'a> TwaStream<'a> {
     /// The window's facts, which the survey found.
     pub(crate) fn facts(&self) -> WindowFacts {
         self.facts
+    }
+
+    /// Whether the window holds a real sample. Only EMPTY asks, and EMPTY surveys the whole
+    /// window.
+    pub(crate) fn has_real(&self) -> bool {
+        debug_assert!(self.surveyed_tail, "only a whole survey finds has_real");
+        self.has_real
     }
 
     /// The nearest real sample after `window`, which closes the last bucket. A stream has no

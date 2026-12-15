@@ -18,7 +18,7 @@ acl_categories!(TS_RANGE, "ts.range", "read timeseries");
     name: "ts.range",
     flags: [ReadOnly],
     summary: "Query a range of samples from a time series in forward order.",
-    complexity: "O(N) where N is the number of samples in the requested range.",
+    complexity: "O(N) where N is the number of samples in the requested range. With twa, N also counts the samples read to the nearest real sample on each side of it.",
     since: "1.0.0",
     arity: -4,
     key_spec: [{
@@ -42,7 +42,7 @@ acl_categories!(TS_REVRANGE, "ts.revrange", "read timeseries");
     name: "ts.revrange",
     flags: [ReadOnly],
     summary: "Query a range of samples from a time series in reverse order.",
-    complexity: "O(N) where N is the number of samples in the requested range.",
+    complexity: "O(N) where N is the number of samples in the requested range. With twa, N also counts the samples read to the nearest real sample on each side of it.",
     since: "1.0.0",
     arity: -4,
     key_spec: [{
