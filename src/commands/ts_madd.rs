@@ -1,5 +1,4 @@
 use crate::commands::command_parser::{parse_timestamp, parse_value_arg};
-use crate::common::acl::KeyAccess;
 use crate::common::block_on_keys::signal_timeseries_ready;
 use crate::common::context::notify_keyspace_event;
 use crate::common::logging::log_warning;
@@ -15,9 +14,7 @@ use ahash::{AHashMap, AHashSet};
 use smallvec::SmallVec;
 use std::collections::hash_map::Entry;
 use std::ops::DerefMut;
-use valkey_module::{
-    AclPermissions, Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
-};
+use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 #[derive(Debug)]
 struct ParsedInput<'a> {
@@ -375,9 +372,11 @@ fn parse_args<'a>(
     let mut groups: Vec<SeriesGroup> = Vec::with_capacity(KEY_SCAN_MAX.min(sample_count));
     let mut all_inputs: Vec<ParsedInput<'a>> = Vec::with_capacity(sample_count);
     let mut rewrote_args = false;
-    // The caller's identity is resolved once for the command; each key then
-    // costs one permission check (or none when the user may reach every key).
-    let access = KeyAccess::new(ctx, AclPermissions::UPDATE);
+    // No key checks of our own here. The command's `key_spec` names every key (every third
+    // argument) with the write access `Update` asks for, so the server has already checked
+    // each of them against the caller before dispatching, and refuses the whole command if
+    // one fails: for a client's own command, when one is queued in `MULTI`, and for each
+    // call a script makes. `tests/test_ts_acls.py` pins those refusals.
 
     for (item, chunk) in args.chunks_exact(3).enumerate() {
         let key = &chunk[0];
@@ -400,10 +399,7 @@ fn parse_args<'a>(
         // cannot be written: every item naming the key reports it.
         let (group_id, first_seen) = key_ids.id_of(key.as_slice());
         if first_seen {
-            let (series, err) = match access
-                .check(key)
-                .and_then(|()| try_get_timeseries_mut(ctx, key, None))
-            {
+            let (series, err) = match try_get_timeseries_mut(ctx, key, None) {
                 Ok(Some(guard)) => (Some(guard), SampleAddResult::Ok(Sample::default())),
                 // Unlike TS.ADD, TS.MADD does not create the series: a missing
                 // key is a per-item error and the keyspace is left alone
@@ -417,7 +413,7 @@ fn parse_args<'a>(
                     None,
                     SampleAddResult::Error(error_consts::INVALID_TIMESERIES_KEY),
                 ),
-                // ACL refusals (`KeyAccess::check`) and lookup failures arrive here.
+                // Lookup failures arrive here.
                 Err(ValkeyError::Str(err)) => (None, SampleAddResult::Error(err)),
                 // Nothing on this path builds another error; should one appear, it is
                 // not a permission problem, so do not report it as one.

@@ -9,9 +9,7 @@ use crate::error_consts;
 use crate::series::{
     DuplicatePolicy, SampleAddResult, TimeSeries, create_and_store_series, try_get_timeseries_mut,
 };
-use valkey_module::{
-    AclPermissions, Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
-};
+use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 acl_categories!(TS_ADD, "ts.add", "write timeseries");
 ///
@@ -52,12 +50,17 @@ pub fn ts_add_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // RTS replies "TSDB: the key is not a TSDB key" for the auto-create write
     // commands (TS.ADD/TS.MADD) but keeps the standard WRONGTYPE error for the
     // read/modify commands — match that split (compat finding #7).
-    let guard = try_get_timeseries_mut(ctx, &args[1], Some(AclPermissions::UPDATE)).map_err(
-        |e| match e {
-            ValkeyError::WrongType => ValkeyError::Str(error_consts::INVALID_TIMESERIES_KEY),
-            e => e,
-        },
-    )?;
+    //
+    // No key check of our own here. The key is the one the command's `key_spec` declares, with
+    // the write access `Update` asks for, so the server has already checked it against the
+    // caller before dispatching: for a client's own command, when one is queued in `MULTI`, and
+    // for each call a script makes. Repeating it meant resolving the caller by name on every
+    // sample, about a tenth of the command's CPU. `tests/test_ts_acls.py` pins the refusals, so
+    // a change to the key spec that opened this up would fail there.
+    let guard = try_get_timeseries_mut(ctx, &args[1], None).map_err(|e| match e {
+        ValkeyError::WrongType => ValkeyError::Str(error_consts::INVALID_TIMESERIES_KEY),
+        e => e,
+    })?;
 
     if let Some(mut guard) = guard {
         // The series already exists, so the creation options are inert — RTS does

@@ -34,7 +34,7 @@ An array of results, one for each sample added, in the order they were provided.
 ## Errors
 
 - `ERR wrong number of arguments` if the number of arguments is not a multiple of 3 or is less than 3
-- `TSDB: invalid permissions` if the user lacks the required ACL permissions
+- A `NOPERM` error if the user may not write to one of the keys. The server refuses the whole command before any sample is stored, including the samples for keys the user may write.
 
 Per-item errors are returned in place of that item's result and do not abort the rest of the batch:
 
