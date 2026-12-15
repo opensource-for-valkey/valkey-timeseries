@@ -13,6 +13,7 @@ use crate::series::{
 };
 use ahash::{AHashMap, AHashSet};
 use smallvec::SmallVec;
+use std::collections::hash_map::Entry;
 use std::ops::DerefMut;
 use valkey_module::{
     AclPermissions, Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
@@ -26,20 +27,129 @@ struct ParsedInput<'a> {
     timestamp: Timestamp,
     value: f64,
     res: SampleAddResult,
+    /// The item's key, as an index into the command's groups.
+    group: usize,
 }
 
-#[derive(Default)]
-struct SeriesSamples<'a> {
+/// One distinct key of the command.
+struct SeriesGroup<'a> {
+    key: &'a ValkeyString,
     series: Option<SeriesGuardMut<'a>>,
+    /// Why the key cannot be written, which every item naming it reports; `Ok` otherwise.
     err: SampleAddResult,
-    /// Indices into the command's `all_inputs`, in argument order.
-    samples: SmallVec<[usize; 4]>,
+    /// How many of the key's items parsed, and so are to be written.
+    accepted: usize,
+    /// The series' sample count before the merge, so blocked `TS.READ` readers are woken only
+    /// for a series that actually gained a sample.
+    count_before: usize,
+}
+
+/// Distinct keys [`KeyIds`] finds by comparing against each one before it moves them to a
+/// hash map. A command that fans many samples into a few series stays under it, and never
+/// hashes a key.
+const KEY_SCAN_MAX: usize = 8;
+
+/// Numbers a command's distinct keys from 0, in order of first appearance.
+///
+/// A run of one key is answered from the key before it. Past that, a few distinct keys are
+/// compared one by one, and more than [`KEY_SCAN_MAX`] go to a hash map of key bytes to id:
+/// the bytes are read from each argument once, and the map's entries stay small because the
+/// groups themselves live in a vector the ids index.
+struct KeyIds<'a> {
+    /// The key last asked for, and its id.
+    last: Option<(&'a [u8], usize)>,
+    /// The distinct keys, at their ids, while there are at most `KEY_SCAN_MAX`.
+    few: SmallVec<[&'a [u8]; KEY_SCAN_MAX]>,
+    /// Every distinct key once there are more; empty until then.
+    many: AHashMap<&'a [u8], usize>,
+    /// The most distinct keys the command can hold, which sizes `many` once.
+    at_most: usize,
+}
+
+impl<'a> KeyIds<'a> {
+    fn new(at_most: usize) -> Self {
+        Self {
+            last: None,
+            few: SmallVec::new(),
+            many: AHashMap::new(),
+            at_most,
+        }
+    }
+
+    /// The id of `key`, and whether this is the first time the key is seen.
+    fn id_of(&mut self, key: &'a [u8]) -> (usize, bool) {
+        if let Some((last, id)) = self.last
+            && last == key
+        {
+            return (id, false);
+        }
+        let found = if !self.many.is_empty() {
+            let next = self.many.len();
+            match self.many.entry(key) {
+                Entry::Occupied(entry) => (*entry.get(), false),
+                Entry::Vacant(entry) => {
+                    entry.insert(next);
+                    (next, true)
+                }
+            }
+        } else if let Some(id) = self.few.iter().position(|seen| *seen == key) {
+            (id, false)
+        } else {
+            let id = self.few.len();
+            if id < KEY_SCAN_MAX {
+                self.few.push(key);
+            } else {
+                self.many.reserve(self.at_most.max(id + 1));
+                self.many
+                    .extend(self.few.iter().enumerate().map(|(id, seen)| (*seen, id)));
+                self.many.insert(key, id);
+            }
+            (id, true)
+        };
+        self.last = Some((key, found.0));
+        found
+    }
+}
+
+/// Every group's accepted samples in one array, group after group and in argument order
+/// within a group, with the argument index of each one beside it.
+///
+/// `group_sizes` is how many accepted items each group has, by group id, and `items` are the
+/// accepted items as `(argument index, group id, sample)` in argument order. Group `g`'s
+/// samples are the `group_sizes[g]` entries that follow those of the groups before it.
+fn lay_out_by_group(
+    group_sizes: impl Iterator<Item = usize>,
+    items: impl Iterator<Item = (usize, usize, Sample)>,
+) -> (Vec<Sample>, Vec<usize>) {
+    let mut total = 0usize;
+    // Where each group's next sample goes.
+    let mut next: SmallVec<[usize; KEY_SCAN_MAX]> = group_sizes
+        .map(|size| {
+            let start = total;
+            total += size;
+            start
+        })
+        .collect();
+    let mut samples = vec![Sample::default(); total];
+    let mut indices = vec![0usize; total];
+    for (index, group, sample) in items {
+        let at = next[group];
+        next[group] += 1;
+        samples[at] = sample;
+        indices[at] = index;
+    }
+    debug_assert!(
+        next.last().is_none_or(|&end| end == total),
+        "every group must receive as many samples as it declared"
+    );
+    (samples, indices)
 }
 
 /// Everything parsed from the arguments, in argument order, plus the per-key
-/// groups that reference it by index.
+/// groups the items refer to by index.
 struct ParsedCommand<'a> {
-    input_map: AHashMap<&'a ValkeyString, SeriesSamples<'a>>,
+    /// One per distinct key, in order of first appearance.
+    groups: Vec<SeriesGroup<'a>>,
     all_inputs: Vec<ParsedInput<'a>>,
     /// True when some `*` timestamp was resolved to a concrete time: the
     /// replica must then see the resolved arguments, not the original ones.
@@ -75,20 +185,18 @@ pub fn ts_madd_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         return Err(ValkeyError::WrongArity);
     }
 
-    let sample_count = arg_count / 3;
-
     let now = current_time_millis();
     let current_ts = ctx.create_string(now.to_string());
 
     // Parse once, keep inputs already in original order (no regroup+sort later)
     let ParsedCommand {
-        mut input_map,
+        mut groups,
         all_inputs,
         rewrote_args,
     } = parse_args(ctx, &args[1..], &current_ts)?;
 
     // Results aligned by original input order
-    let results = handle_update(ctx, &mut input_map, &all_inputs, sample_count)?;
+    let results = handle_update(ctx, &mut groups, &all_inputs);
 
     handle_replication(ctx, &all_inputs, rewrote_args);
 
@@ -111,16 +219,12 @@ pub fn ts_madd_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
 fn handle_update(
     ctx: &Context,
-    input_map: &mut AHashMap<&ValkeyString, SeriesSamples>,
+    groups: &mut [SeriesGroup],
     all_inputs: &[ParsedInput],
-    sample_count: usize,
-) -> ValkeyResult<Vec<SampleAddResult>> {
-    // Start with parse-time results; merge-time results will overwrite only successful parses.
+) -> Vec<SampleAddResult> {
+    // Start with the parse-time results: an item that failed to parse, or whose key cannot be
+    // written, already carries its error. The merge overwrites the others.
     let mut results: Vec<SampleAddResult> = all_inputs.iter().map(|i| i.res).collect();
-    results.resize(
-        sample_count,
-        SampleAddResult::Error(error_consts::INVALID_VALUE),
-    );
 
     // A batch that writes a rule's source and, further down, its destination is applied item by
     // item (see `handle_update_sequentially`). Every other batch merges per series, which is
@@ -130,84 +234,85 @@ fn handle_update(
     // TS.MADD, so it is outside the batch here too: counting it would send the replica down the
     // other path. Its guard is released first, because the rule walk and the cascades may open
     // it, and the batch must hold a guard only on series it treats as members.
-    for samples in input_map.values_mut() {
-        if !samples.samples.iter().any(|&i| all_inputs[i].res.is_ok()) {
-            samples.series = None;
+    for group in groups.iter_mut() {
+        if group.accepted == 0 {
+            group.series = None;
         }
     }
-    let members: AHashSet<&[u8]> = input_map
+    // Only a series with a rule can feed another, and most batches have none: ask that before
+    // hashing every key into the member set the walk needs.
+    let has_rules = groups
         .iter()
-        .filter(|(_, s)| s.series.is_some())
-        .map(|(k, _)| k.as_slice())
-        .collect();
-    if batch_feeds_itself(
-        ctx,
-        input_map.values().filter_map(|s| s.series.as_deref()),
-        |key| members.contains(key),
-    ) {
-        handle_update_sequentially(ctx, input_map, all_inputs, &mut results);
-        return Ok(results);
+        .filter_map(|g| g.series.as_deref())
+        .any(|series| !series.rules.is_empty());
+    let feeds_itself = has_rules && {
+        let members: AHashSet<&[u8]> = groups
+            .iter()
+            .filter(|g| g.series.is_some())
+            .map(|g| g.key.as_slice())
+            .collect();
+        batch_feeds_itself(
+            ctx,
+            groups.iter().filter_map(|g| g.series.as_deref()),
+            |key| members.contains(key),
+        )
+    };
+    if feeds_itself {
+        handle_update_sequentially(ctx, groups, all_inputs, &mut results);
+        return results;
     }
 
-    let mut per_series_samples: Vec<PerSeriesSamples> = Vec::with_capacity(4);
-    // Sample counts before the merge, so blocked `TS.READ` readers are woken only for series
-    // that actually gained a sample. Collected here because the mutable borrows taken by
-    // `PerSeriesSamples` below run until the merge returns.
-    let mut counts_before: SmallVec<[(&ValkeyString, usize); 8]> = SmallVec::new();
-
-    for (key, samples) in input_map.iter_mut() {
-        let res = samples.err;
-        if !res.is_ok() {
-            // Series-level error applies to every sample in that series
-            for &idx in samples.samples.iter() {
-                results[idx] = res;
-            }
-            continue;
-        }
-
-        let Some(series) = &mut samples.series else {
+    // One array of samples for the whole command, each group a slice of it: a group handed to
+    // the merge is then a few words, where a sample buffer per group was several hundred bytes
+    // for each of a hundred series and grew by reallocation for a series with many samples.
+    let (samples, indices) = lay_out_by_group(
+        groups.iter().map(|g| g.accepted),
+        all_inputs
+            .iter()
+            .enumerate()
+            .filter(|(_, input)| input.res.is_ok())
+            .map(|(index, input)| {
+                let sample = Sample::new(input.timestamp, input.value);
+                (index, input.group, sample)
+            }),
+    );
+    let mut per_series_samples: Vec<PerSeriesSamples> = Vec::with_capacity(groups.len());
+    let (mut samples_left, mut indices_left) = (samples.as_slice(), indices.as_slice());
+    for group in groups.iter_mut() {
+        let (group_samples, group_indices);
+        (group_samples, samples_left) = samples_left.split_at(group.accepted);
+        (group_indices, indices_left) = indices_left.split_at(group.accepted);
+        // Still open means it has an item to write (see above).
+        let Some(series) = &mut group.series else {
             continue;
         };
-
-        counts_before.push((*key, series.total_samples));
-
-        let mut s = PerSeriesSamples::new(series.deref_mut());
-        for &idx in samples.samples.iter() {
-            let input = &all_inputs[idx];
-            if input.res.is_ok() {
-                s.add_sample(Sample::new(input.timestamp, input.value), idx);
-            }
-            // parse errors are already in `results` from initialization above
-        }
-
-        if !s.is_empty() {
-            per_series_samples.push(s);
-        }
+        // Read here because the mutable borrow `PerSeriesSamples` takes below runs until the
+        // merge returns.
+        group.count_before = series.total_samples;
+        per_series_samples.push(PerSeriesSamples::new(
+            series.deref_mut(),
+            group_samples,
+            group_indices,
+        ));
     }
 
     // Merge results overwrite the OK entries with final add results
-    let merged: SmallVec<[(usize, SampleAddResult); 8]> =
-        multi_series_merge_samples(per_series_samples, Some(ctx));
-    for (index, res) in merged {
-        if let Some(slot) = results.get_mut(index) {
-            *slot = res;
-        }
-    }
+    multi_series_merge_samples(per_series_samples, Some(ctx), &mut results);
 
     // The merge leaves the retention trim to us so the counts above still compare like for
-    // like: a trim can drop more samples than the batch added.
-    for (key, count_before) in counts_before {
-        if let Some(samples) = input_map.get_mut(key)
-            && let Some(series) = &mut samples.series
-        {
-            if series.total_samples > count_before {
-                signal_timeseries_ready(ctx, key);
-            }
-            series.apply_retention();
+    // like: a trim can drop more samples than the batch added. The series visited are the ones
+    // the loop above took a count for.
+    for group in groups.iter_mut() {
+        let Some(series) = &mut group.series else {
+            continue;
+        };
+        if series.total_samples > group.count_before {
+            signal_timeseries_ready(ctx, group.key);
         }
+        series.apply_retention();
     }
 
-    Ok(results)
+    results
 }
 
 /// Applies the items one at a time, in argument order, each with its compaction cascade, as
@@ -217,20 +322,20 @@ fn handle_update(
 /// The batch's guards are released first, so no series is borrowed twice: each item opens its
 /// series, applies the sample and runs the rules, and lets go before the next item, whose own
 /// cascade may write that series. Merging per series instead applied every direct write before
-/// any rule, in hash-map order, so the destination's final value depended on the hash seed.
+/// any rule, so the destination's final value depended on the order the series were merged in.
 ///
 /// Results, the retention trim (deferred to the end, as on the merge path) and the `TS.READ`
 /// wake-up are what `handle_update` produces for the same items.
 fn handle_update_sequentially(
     ctx: &Context,
-    input_map: &mut AHashMap<&ValkeyString, SeriesSamples>,
+    groups: &mut [SeriesGroup],
     all_inputs: &[ParsedInput],
     results: &mut [SampleAddResult],
 ) {
     let mut counts_before: SmallVec<[(&ValkeyString, usize); 8]> = SmallVec::new();
-    for (key, samples) in input_map.iter_mut() {
-        if let Some(series) = samples.series.take() {
-            counts_before.push((*key, series.total_samples));
+    for group in groups.iter_mut() {
+        if let Some(series) = group.series.take() {
+            counts_before.push((group.key, series.total_samples));
         }
     }
 
@@ -243,11 +348,10 @@ fn handle_update_sequentially(
             results[index] = SampleAddResult::Error(error_consts::INVALID_TIMESERIES_KEY);
             continue;
         };
-        let mut group = PerSeriesSamples::new(series.deref_mut());
-        group.add_sample(Sample::new(input.timestamp, input.value), index);
-        for (i, res) in multi_series_merge_samples(vec![group], Some(ctx)) {
-            results[i] = res;
-        }
+        let sample = [Sample::new(input.timestamp, input.value)];
+        let group =
+            PerSeriesSamples::new(series.deref_mut(), &sample, std::slice::from_ref(&index));
+        multi_series_merge_samples(vec![group], Some(ctx), results);
     }
 
     for (key, count_before) in counts_before {
@@ -267,15 +371,15 @@ fn parse_args<'a>(
 ) -> ValkeyResult<ParsedCommand<'a>> {
     let sample_count = args.len() / 3;
 
-    let mut input_map: AHashMap<&ValkeyString, SeriesSamples> =
-        AHashMap::with_capacity(sample_count);
+    let mut key_ids = KeyIds::new(sample_count);
+    let mut groups: Vec<SeriesGroup> = Vec::with_capacity(KEY_SCAN_MAX.min(sample_count));
     let mut all_inputs: Vec<ParsedInput<'a>> = Vec::with_capacity(sample_count);
     let mut rewrote_args = false;
     // The caller's identity is resolved once for the command; each key then
     // costs one permission check (or none when the user may reach every key).
     let access = KeyAccess::new(ctx, AclPermissions::UPDATE);
 
-    for (sample_index, chunk) in args.chunks_exact(3).enumerate() {
+    for (item, chunk) in args.chunks_exact(3).enumerate() {
         let key = &chunk[0];
 
         let raw_timestamp_in = &chunk[1];
@@ -292,39 +396,52 @@ fn parse_args<'a>(
             }
         };
 
-        let series_samples = input_map.entry(key).or_default();
-
-        // Resolve per-series guard once (first time we see a key); cache series-level error.
-        if series_samples.samples.is_empty() {
-            series_samples.err = match access
+        // Open each series once, the first time its key is seen, and keep the reason when it
+        // cannot be written: every item naming the key reports it.
+        let (group_id, first_seen) = key_ids.id_of(key.as_slice());
+        if first_seen {
+            let (series, err) = match access
                 .check(key)
                 .and_then(|()| try_get_timeseries_mut(ctx, key, None))
             {
-                Ok(Some(guard)) => {
-                    series_samples.series = Some(guard);
-                    SampleAddResult::Ok(Sample::default())
-                }
+                Ok(Some(guard)) => (Some(guard), SampleAddResult::Ok(Sample::default())),
                 // Unlike TS.ADD, TS.MADD does not create the series: a missing
                 // key is a per-item error and the keyspace is left alone
                 // (RedisTimeSeries parity — a mistyped key in a batch must not
                 // silently materialize a series).
-                Ok(None) => SampleAddResult::Error(error_consts::INVALID_TIMESERIES_KEY),
-                Err(ValkeyError::WrongType) => {
-                    SampleAddResult::Error(error_consts::INVALID_TIMESERIES_KEY)
-                }
+                Ok(None) => (
+                    None,
+                    SampleAddResult::Error(error_consts::INVALID_TIMESERIES_KEY),
+                ),
+                Err(ValkeyError::WrongType) => (
+                    None,
+                    SampleAddResult::Error(error_consts::INVALID_TIMESERIES_KEY),
+                ),
                 // ACL refusals (`KeyAccess::check`) and lookup failures arrive here.
-                Err(ValkeyError::Str(err)) => SampleAddResult::Error(err),
+                Err(ValkeyError::Str(err)) => (None, SampleAddResult::Error(err)),
                 // Nothing on this path builds another error; should one appear, it is
                 // not a permission problem, so do not report it as one.
                 Err(err) => {
                     log_warning(format!("TS.MADD: opening a series failed: {err}"));
-                    SampleAddResult::Error(error_consts::INTERNAL_ERROR)
+                    (None, SampleAddResult::Error(error_consts::INTERNAL_ERROR))
                 }
             };
+            // Past the few keys a scan covers, any of the items left may name a new one.
+            if groups.len() == groups.capacity() {
+                groups.reserve(sample_count - item);
+            }
+            groups.push(SeriesGroup {
+                key,
+                series,
+                err,
+                accepted: 0,
+                count_before: 0,
+            });
         }
+        let group = &mut groups[group_id];
 
         // Parse timestamp/value only if the series is usable.
-        let mut res = series_samples.err;
+        let mut res = group.err;
         let (timestamp, value) = if !res.is_ok() {
             (0, 0.0)
         } else {
@@ -351,7 +468,9 @@ fn parse_args<'a>(
             (ts, v)
         };
 
-        series_samples.samples.push(sample_index);
+        if res.is_ok() {
+            group.accepted += 1;
+        }
         all_inputs.push(ParsedInput {
             key,
             raw_timestamp,
@@ -359,11 +478,12 @@ fn parse_args<'a>(
             timestamp,
             value,
             res,
+            group: group_id,
         });
     }
 
     Ok(ParsedCommand {
-        input_map,
+        groups,
         all_inputs,
         rewrote_args,
     })
@@ -391,5 +511,97 @@ fn handle_replication(ctx: &Context, inputs: &[ParsedInput], rewrote_args: bool)
 
     for input in inputs.iter().filter(|i| i.res.is_ok()) {
         notify_keyspace_event(ctx, c"ts.add", input.key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plain reference: the position of each key among the distinct keys before it.
+    fn ids_by_position<'a>(keys: &[&'a [u8]]) -> Vec<(usize, bool)> {
+        let mut seen: Vec<&'a [u8]> = Vec::new();
+        keys.iter()
+            .map(|key| match seen.iter().position(|k| k == key) {
+                Some(id) => (id, false),
+                None => {
+                    seen.push(key);
+                    (seen.len() - 1, true)
+                }
+            })
+            .collect()
+    }
+
+    fn ids_of(keys: &[&[u8]]) -> Vec<(usize, bool)> {
+        let mut ids = KeyIds::new(keys.len());
+        keys.iter().map(|key| ids.id_of(key)).collect()
+    }
+
+    #[test]
+    fn key_ids_number_keys_in_order_of_first_appearance() {
+        let keys: [&[u8]; 7] = [b"b", b"b", b"a", b"b", b"", b"a", b"ab"];
+        assert_eq!(
+            ids_of(&keys),
+            vec![
+                (0, true),
+                (0, false),
+                (1, true),
+                (0, false),
+                (2, true),
+                (1, false),
+                (3, true)
+            ]
+        );
+    }
+
+    /// Runs, alternations and one-off keys, with fewer and with more distinct keys than a scan
+    /// covers, so the move to the hash map happens at every point of a command.
+    #[test]
+    fn key_ids_agree_with_a_scan_of_the_keys_seen() {
+        let names: Vec<Vec<u8>> = (0..4 * KEY_SCAN_MAX)
+            .map(|i| format!("series:{i:04}").into_bytes())
+            .collect();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+
+        for case in 0..2_000 {
+            let distinct = 1 + next(names.len());
+            let len = 1 + next(6 * KEY_SCAN_MAX);
+            let mut keys: Vec<&[u8]> = Vec::with_capacity(len);
+            while keys.len() < len {
+                let key = names[next(distinct)].as_slice();
+                // Often a run of the same key, as a batch for one series has.
+                let run = if next(3) == 0 { 1 + next(5) } else { 1 };
+                keys.extend(std::iter::repeat_n(key, run.min(len - keys.len())));
+            }
+            assert_eq!(
+                ids_of(&keys),
+                ids_by_position(&keys),
+                "case {case}: {keys:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn samples_are_laid_out_group_after_group_in_argument_order() {
+        let s = |timestamp: i64| Sample::new(timestamp, timestamp as f64);
+        // Three groups; the middle one has no accepted item, and item 3 was rejected.
+        let items = [(0, 2, s(10)), (1, 0, s(11)), (2, 2, s(12)), (4, 0, s(14))];
+
+        let (samples, indices) = lay_out_by_group([2, 0, 2].into_iter(), items.into_iter());
+
+        assert_eq!(samples, vec![s(11), s(14), s(10), s(12)]);
+        assert_eq!(indices, vec![1, 4, 0, 2]);
+    }
+
+    #[test]
+    fn a_command_with_nothing_accepted_lays_out_nothing() {
+        let (samples, indices) = lay_out_by_group([0, 0].into_iter(), std::iter::empty());
+        assert!(samples.is_empty() && indices.is_empty());
     }
 }
