@@ -77,6 +77,19 @@ class TestTWAProperties(ValkeyTimeSeriesTestCaseBase):
         assert _exact(client.execute_command(*join, *tail)) == rows
         assert _exact(client.execute_command(*join, "COUNT", 1, *tail)) == rows[:1]
 
+    def test_retention_does_not_move_an_align_start_grid(self):
+        """Retention clips the window, but `ALIGN start` anchors the grid on the requested
+        start, as for `avg`. The rows are the reference's."""
+        client = self.fresh()
+        load(client, "twa:kept", [(t, t % 7) for t in range(0, 301, 10)], "RETENTION", 100)
+        rows = {
+            aggregator: _exact(client.execute_command(
+                "TS.RANGE", "twa:kept", 150, 300, "ALIGN", "start", "AGGREGATION", aggregator, 30))
+            for aggregator in ("twa", "avg")
+        }
+        assert rows["twa"] == [[180, 2.0], [210, 10 / 3], [240, 3.0], [270, 8 / 3], [300, 6.0]]
+        assert [t for t, _ in rows["twa"]] == [t for t, _ in rows["avg"]]
+
     @_SETTINGS
     @given(data=st.data(), shape=st.sampled_from(["RANGE", "MRANGE", "NRANGE"]))
     def test_reverse_read_is_the_forward_read_reversed(self, data, shape):
@@ -140,7 +153,9 @@ class TestTWAProperties(ValkeyTimeSeriesTestCaseBase):
         """
         client = self.fresh()
         samples = data.draw(series(near_limit=False), label="samples")
-        load(client, "twa:model", samples)
+        # Retention clips the window but not the grid an explicit start anchors.
+        retention = data.draw(st.sampled_from([0, 0]) | st.integers(1, 160), label="retention")
+        load(client, "twa:model", samples, "RETENTION", retention)
         command = data.draw(
             range_query("twa:model", samples, LIST_PARTNERS + MODULE_PARTNERS), label="command")
         self.assert_columns_equal_them_alone(client, samples, command)

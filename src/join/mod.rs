@@ -12,6 +12,7 @@ mod asof;
 mod join_handler;
 mod join_iter;
 mod join_reducer;
+mod twa_join;
 
 #[cfg(test)]
 mod join_handler_tests;
@@ -21,6 +22,7 @@ use asof::JoinAsOfIter;
 pub use join_handler::{JoinInputs, JoinResultType};
 pub use join_iter::create_join_iter;
 pub use join_reducer::JoinReducer;
+pub(crate) use twa_join::TwaStream;
 
 /// One joined row: a sample from either side, or both. Exact joins pair equal timestamps;
 /// an ASOF row pairs a left sample with the right sample it matched.

@@ -8,16 +8,14 @@
 //! - `links`: `LATEST`, relinking after `RENAME`, and rule-cycle checks;
 //! - `compaction_policy`: `ts-compaction-policy`, the rules created for a new series.
 
-use crate::aggregators::{
-    AggregationHandler, Aggregator, BucketInterval, TwaAggregator, TwaOpening, calc_bucket_start,
-};
+use crate::aggregators::{AggregationHandler, Aggregator, TwaAggregator, calc_bucket_start};
 use crate::common::rdb::{
     RdbSerializable, rdb_load_bool, rdb_load_timestamp, rdb_save_bool, rdb_save_timestamp,
 };
 use crate::common::{Sample, Timestamp};
 use crate::error::TsdbResult;
 use crate::error_consts;
-use crate::series::{SeriesLink, SeriesSampleIterator, TimeSeries};
+use crate::series::{SeriesLink, TimeSeries};
 use get_size2::GetSize;
 use std::sync::atomic::AtomicU64;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, raw};
@@ -26,6 +24,7 @@ mod cascade;
 mod compaction_policy;
 mod engine;
 mod links;
+mod twa;
 
 pub use cascade::apply_compaction;
 pub(crate) use cascade::fail_next_compaction;
@@ -94,14 +93,10 @@ impl CompactionRule {
         let last = self.bucket_last(bucket_start);
         let (aggregator, has_samples) =
             self.rebuild_bucket_through(parent, bucket_start, min_ts, last);
-        // A twa bucket closes with the first sample after it.
-        let end = self.bucket_end(bucket_start);
-        let closing = (self.aggregator.reads_neighbors() && end > bucket_start)
-            .then(|| {
-                parent
-                    .stored_range_iter(end.max(min_ts), Timestamp::MAX)
-                    .next()
-            })
+        let closing = self
+            .aggregator
+            .reads_neighbors()
+            .then(|| twa::closing(self, parent, bucket_start, min_ts))
             .flatten();
         RebuiltCompactionBucket {
             aggregator,
@@ -146,28 +141,8 @@ impl CompactionRule {
             }
         };
         if let Aggregator::Twa(twa) = &mut aggregator {
-            let mut before =
-                SeriesSampleIterator::new(parent, min_ts, bucket_start.saturating_sub(1), true)
-                    .take_while(|p| p.timestamp < bucket_start);
-            // The previous bucket's last real sample, else its last sample, which is NaN.
-            let incoming = before.next().map(|raw| {
-                let previous_start = self.calc_bucket_start(raw.timestamp);
-                if raw.value.is_nan() {
-                    before
-                        .take_while(|p| p.timestamp >= previous_start)
-                        .find(|p| !p.value.is_nan())
-                        .unwrap_or(raw)
-                } else {
-                    raw
-                }
-            });
-            twa.begin(TwaOpening {
-                interval: BucketInterval {
-                    start: bucket_start,
-                    end: end.max(bucket_start),
-                },
-                incoming,
-            });
+            let incoming = twa::carried_in(self, parent, bucket_start, min_ts);
+            twa::open(twa, bucket_start, end, incoming);
         } else {
             engine::begin_bucket(&mut aggregator, parent, bucket_start, min_ts);
         }

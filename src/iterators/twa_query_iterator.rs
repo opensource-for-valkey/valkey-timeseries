@@ -2,15 +2,13 @@
 //! Reads for neighbors are independent of the query cursor, so lookahead never
 //! consumes a sample that still belongs to a future bucket.
 use crate::aggregators::{
-    AggregationType, BucketColumns, BucketInterval, TwaGap, TwaNeighbors, TwaOpening,
-    bucket_start_for,
+    AggregationType, BucketAlignment, BucketColumns, BucketInterval, TwaGap, TwaNeighbors,
+    TwaOpening, bucket_start_for,
 };
 use crate::common::{MultiSample, Sample, Timestamp};
 use crate::iterators::TimestampFilterIterator;
 use crate::series::request_types::{AggregationOptions, RangeOptions};
 use crate::series::{SeriesSampleIterator, TimeSeries, TimestampValue};
-use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::iter::Peekable;
 
 /// Sample filters shared by bucket reads and neighboring sample searches.
@@ -39,148 +37,22 @@ pub(crate) enum TwaSource<'a> {
     #[cfg(test)]
     Samples(&'a [Sample]),
     /// Read forward only, and made again for each pass, so it is never held in memory.
-    Stream(Box<TwaStream<'a>>),
-}
-
-/// Makes the derived stream again, from its start, for each pass.
-type StreamMaker<'a> = Box<dyn Fn() -> Box<dyn Iterator<Item = Sample> + 'a> + 'a>;
-
-/// A derived stream, with the facts about its window that one survey pass found.
-pub(crate) struct TwaStream<'a> {
-    make: StreamMaker<'a>,
-    facts: WindowFacts,
-    /// Gap neighbors, found by cursors that move forward only.
-    cursor: RefCell<Option<NeighborCursor<'a>>>,
+    Stream(Box<crate::join::TwaStream<'a>>),
 }
 
 /// What a query needs to know about its window before its first row.
 #[derive(Clone, Copy, Default)]
-struct WindowFacts {
-    first: Option<Sample>,
+pub(crate) struct WindowFacts {
+    pub(crate) first: Option<Sample>,
     /// `None` with a `first` only after a stream survey that stopped at `first`.
-    last: Option<Sample>,
+    pub(crate) last: Option<Sample>,
     /// The nearest real sample before the window.
-    before: Option<Sample>,
+    pub(crate) before: Option<Sample>,
     /// EMPTY's bounds: the nearest real stored sample after the window, and whether the
     /// window holds a real stored one. `LATEST`'s open bucket is a bucket of its own, not
     /// data to fill towards, as for the other aggregators.
-    after: Option<Sample>,
-    has_real: bool,
-}
-
-/// The nearest real samples around a gap interval, for intervals that only move forward.
-struct NeighborCursor<'a> {
-    behind: Peekable<Box<dyn Iterator<Item = Sample> + 'a>>,
-    /// The two newest real samples at or before the last interval's start, oldest first.
-    left: [Option<Sample>; 2],
-    ahead: Box<dyn Iterator<Item = Sample> + 'a>,
-    /// Real samples read ahead, at or after the last interval's end, oldest first.
-    right: VecDeque<Sample>,
-    at: BucketInterval,
-}
-
-impl<'a> NeighborCursor<'a> {
-    /// Cursors at the start of the stream.
-    fn new(make: &StreamMaker<'a>) -> Self {
-        Self {
-            behind: make().peekable(),
-            left: [None; 2],
-            ahead: make(),
-            right: VecDeque::new(),
-            at: BucketInterval {
-                start: Timestamp::MIN,
-                end: Timestamp::MIN,
-            },
-        }
-    }
-
-    /// The two real samples on each side of `interval`. `interval` must not move back.
-    fn neighbors(&mut self, interval: BucketInterval) -> TwaNeighbors {
-        while let Some(sample) = self.behind.next_if(|p| p.timestamp <= interval.start) {
-            if !sample.value.is_nan() {
-                self.left = [self.left[1], Some(sample)];
-            }
-        }
-        while self
-            .right
-            .front()
-            .is_some_and(|p| p.timestamp < interval.end)
-        {
-            self.right.pop_front();
-        }
-        while self.right.len() < 2 {
-            let Some(sample) = self.ahead.next() else {
-                break;
-            };
-            if sample.timestamp >= interval.end && !sample.value.is_nan() {
-                self.right.push_back(sample);
-            }
-        }
-        self.at = interval;
-        TwaNeighbors {
-            left: self.left.iter().flatten().copied().collect(),
-            right: self.right.iter().take(2).copied().collect(),
-        }
-    }
-}
-
-impl<'a> TwaStream<'a> {
-    /// Surveys `make`'s stream over `[start, end]`, where `None` is the stream's own first or
-    /// last timestamp (0 for an empty stream), and returns the source and its window.
-    ///
-    /// Without `tail`, which only an open `end` may omit, the survey stops at the window's
-    /// first sample: the reader ends the buckets, and the window ends at `Timestamp::MAX`. No
-    /// sample is past an open end, so the last bucket has no closing sample, and its lines end
-    /// at its last real sample with either window end. EMPTY and `ALIGN end` need `tail`.
-    pub(crate) fn survey(
-        make: StreamMaker<'a>,
-        start: Option<Timestamp>,
-        end: Option<Timestamp>,
-        tail: bool,
-    ) -> (TwaSource<'a>, BucketInterval) {
-        debug_assert!(tail || end.is_none(), "a closed end needs the whole survey");
-        let (low, high) = (
-            start.unwrap_or(Timestamp::MIN),
-            end.unwrap_or(Timestamp::MAX),
-        );
-        let mut facts = WindowFacts::default();
-        let (mut stream_first, mut stream_last) = (None, None);
-        for sample in make() {
-            stream_first = stream_first.or(Some(sample));
-            stream_last = Some(sample);
-            let real = !sample.value.is_nan();
-            if sample.timestamp < low {
-                if real {
-                    facts.before = Some(sample);
-                }
-            } else if !tail {
-                facts.first = (sample.timestamp <= high).then_some(sample);
-                break;
-            } else if sample.timestamp <= high {
-                facts.first = facts.first.or(Some(sample));
-                facts.last = Some(sample);
-                facts.has_real |= real;
-            } else if real {
-                facts.after = Some(sample);
-                break;
-            }
-        }
-        let open_end = if tail {
-            stream_last.map_or(0, |p| p.timestamp)
-        } else {
-            Timestamp::MAX
-        };
-        let window = BucketInterval {
-            start: start.unwrap_or(stream_first.map_or(0, |p| p.timestamp)),
-            end: end.unwrap_or(open_end),
-        };
-        let source = TwaSource::Stream(Box::new(Self {
-            make,
-            facts,
-            cursor: RefCell::new(None),
-        }));
-        (source, window)
-    }
+    pub(crate) after: Option<Sample>,
+    pub(crate) has_real: bool,
 }
 
 impl<'a> TwaSource<'a> {
@@ -213,20 +85,7 @@ impl<'a> TwaSource<'a> {
             return Box::new(std::iter::empty());
         }
         match self {
-            Self::Stream(stream) => {
-                let (start, end) = (interval.start, interval.end);
-                let forward = (stream.make)()
-                    .skip_while(move |p| p.timestamp < start)
-                    .take_while(move |p| p.timestamp <= end);
-                if reverse {
-                    debug_assert!(false, "a stream is read forward only");
-                    let mut samples: Vec<_> = forward.collect();
-                    samples.reverse();
-                    Box::new(samples.into_iter())
-                } else {
-                    Box::new(forward)
-                }
-            }
+            Self::Stream(stream) => stream.read(interval, reverse),
             #[cfg(test)]
             Self::Samples(samples) => {
                 let start = samples.partition_point(|p| p.timestamp < interval.start);
@@ -286,11 +145,8 @@ impl<'a> TwaSource<'a> {
 
     /// The newest real sample in `interval`.
     fn newest_real(&self, interval: BucketInterval) -> Option<Sample> {
-        if let Self::Stream(_) = self {
-            return self
-                .read(interval, false)
-                .filter(|p| !p.value.is_nan())
-                .last();
+        if let Self::Stream(stream) = self {
+            return stream.newest_real(interval);
         }
         self.read(interval, true).find(|p| !p.value.is_nan())
     }
@@ -298,7 +154,7 @@ impl<'a> TwaSource<'a> {
     /// `empty`: whether to find EMPTY's facts too.
     fn facts(&self, window: BucketInterval, empty: bool) -> WindowFacts {
         if let Self::Stream(stream) = self {
-            return stream.facts;
+            return stream.facts();
         }
         let past = BucketInterval {
             start: window.end.saturating_add(1),
@@ -328,8 +184,7 @@ impl<'a> TwaSource<'a> {
             return None;
         }
         if let Self::Stream(stream) = self {
-            // A stream has no open bucket, so this is EMPTY's bound, which the survey found.
-            return stream.facts.after;
+            return stream.after();
         }
         let past = BucketInterval {
             start: window.end + 1,
@@ -342,14 +197,7 @@ impl<'a> TwaSource<'a> {
     /// The two nearest real samples at or before `interval`'s start, and at or after its end.
     fn neighbors(&self, interval: BucketInterval) -> TwaNeighbors {
         if let Self::Stream(stream) = self {
-            let mut cursor = stream.cursor.borrow_mut();
-            let moved_back = cursor
-                .as_ref()
-                .is_some_and(|c| interval.start < c.at.start || interval.end < c.at.end);
-            if cursor.is_none() || moved_back {
-                *cursor = Some(NeighborCursor::new(&stream.make));
-            }
-            return cursor.as_mut().unwrap().neighbors(interval);
+            return stream.neighbors(interval);
         }
         let mut left: Vec<_> = self
             .read(
@@ -820,6 +668,8 @@ impl Iterator for TwaQueryIterator<'_> {
                 self.gap_neighbors = None;
                 None
             } else {
+                // As the reference reads it, a gap bucket that starts below 0 spans [0, width):
+                // pinned by tests/compat/test_compat_twa_nan.py's three-bucket matrix.
                 Some(self.gap(self.interval(key.max(0))))
             };
             let in_gap = !columns.has_samples();
@@ -864,11 +714,19 @@ pub(crate) fn create_twa_series_iterator<'a>(
     {
         end = end.max(latest.timestamp);
     }
-    let aggregation = options
+    let mut aggregation = options
         .aggregation
-        .as_ref()
+        .clone()
         .expect("TWA needs aggregation options");
-    let query = TwaQuery::new(aggregation, BucketInterval { start, end }, reverse);
+    // The grid is anchored on the requested bounds, as the other aggregators' is, not on the
+    // window that retention clips.
+    let (requested_start, requested_end) = options.get_timestamp_range();
+    aggregation.alignment = BucketAlignment::Timestamp(
+        aggregation
+            .alignment
+            .get_aligned_timestamp(requested_start, requested_end),
+    );
+    let query = TwaQuery::new(&aggregation, BucketInterval { start, end }, reverse);
     TwaQueryIterator::new(
         TwaSource::Series {
             series,
@@ -882,7 +740,7 @@ pub(crate) fn create_twa_series_iterator<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aggregators::{BucketAlignment, BucketTimestamp};
+    use crate::aggregators::BucketTimestamp;
     use smallvec::smallvec;
 
     fn query(reverse: bool, empty: bool) -> TwaQuery {
@@ -957,167 +815,5 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].timestamp, 1);
         assert!(rows[1].values[0] > 1.0);
-    }
-
-    mod stream_properties {
-        use super::*;
-        use proptest::prelude::*;
-        use smallvec::SmallVec;
-
-        const OTHERS: [AggregationType; 8] = [
-            AggregationType::Last,
-            AggregationType::First,
-            AggregationType::Avg,
-            AggregationType::Count,
-            AggregationType::Max,
-            AggregationType::Increase,
-            AggregationType::Rate,
-            AggregationType::StdS,
-        ];
-
-        fn samples() -> impl Strategy<Value = Vec<Sample>> {
-            prop::collection::btree_map(
-                0i64..300,
-                prop_oneof![1 => Just(f64::NAN), 2 => (-50i32..50).prop_map(f64::from)],
-                0..40,
-            )
-            .prop_map(|m| m.into_iter().map(|(t, v)| Sample::new(t, v)).collect())
-        }
-
-        fn aggregation() -> impl Strategy<Value = AggregationOptions> {
-            (
-                prop::sample::subsequence(OTHERS.to_vec(), 0..3),
-                any::<bool>(),
-                1u64..60,
-                prop_oneof![
-                    Just(BucketAlignment::Default),
-                    Just(BucketAlignment::Start),
-                    Just(BucketAlignment::End),
-                    (0i64..20).prop_map(BucketAlignment::Timestamp),
-                ],
-                any::<bool>(),
-            )
-                .prop_map(|(others, twa_last, width, alignment, empty)| {
-                    let mut aggregations: SmallVec<[_; 6]> = smallvec![AggregationType::Twa.into()];
-                    for other in others {
-                        aggregations.push(other.into());
-                    }
-                    if twa_last {
-                        aggregations.rotate_left(1);
-                    }
-                    AggregationOptions {
-                        aggregations: aggregations.into_iter().collect(),
-                        bucket_duration: width,
-                        alignment,
-                        timestamp_output: BucketTimestamp::Start,
-                        report_empty: empty,
-                    }
-                })
-        }
-
-        fn rows(iter: TwaQueryIterator<'_>) -> Vec<(i64, Vec<u64>)> {
-            iter.take(400)
-                .map(|row| {
-                    let bits = row
-                        .values
-                        .iter()
-                        .map(|v| {
-                            if v.is_nan() {
-                                f64::NAN.to_bits()
-                            } else {
-                                v.to_bits()
-                            }
-                        })
-                        .collect();
-                    (row.timestamp, bits)
-                })
-                .collect()
-        }
-
-        fn stream(samples: &[Sample]) -> StreamMaker<'_> {
-            Box::new(move || Box::new(samples.iter().copied()))
-        }
-
-        /// Without EMPTY, COUNT ends the read: the survey stops at the window's first sample.
-        #[test]
-        fn count_stops_reading_a_stream() {
-            let samples: Vec<_> = (0..100_000).map(|t| Sample::new(t, t as f64)).collect();
-            let samples = &samples;
-            let reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
-            let counter = reads.clone();
-            let make: StreamMaker<'_> = Box::new(move || {
-                let counter = counter.clone();
-                Box::new(
-                    samples
-                        .iter()
-                        .copied()
-                        .inspect(move |_| counter.set(counter.get() + 1)),
-                )
-            });
-            let aggregation = AggregationOptions {
-                aggregations: smallvec![AggregationType::Twa.into()],
-                bucket_duration: 10,
-                ..Default::default()
-            };
-            let (source, window) = TwaStream::survey(make, None, None, false);
-            let got: Vec<_> =
-                TwaQueryIterator::new(source, TwaQuery::new(&aggregation, window, false))
-                    .take(5)
-                    .map(|row| (row.timestamp, row.values[0]))
-                    .collect();
-            let want: Vec<_> = (0..5).map(|k| (k * 10, k as f64 * 10.0 + 5.0)).collect();
-            assert_eq!(got, want);
-            assert!(reads.get() < 100, "read {} samples", reads.get());
-        }
-
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(5_000))]
-
-            /// A stream read forward only, in passes, gives the rows a slice of the same
-            /// samples gives.
-            #[test]
-            fn a_stream_gives_the_rows_of_a_slice(
-                samples in samples(),
-                start in 0i64..320,
-                len in 0i64..320,
-                aggregation in aggregation(),
-            ) {
-                let window = BucketInterval { start, end: start + len };
-                let query = |aggregation: &AggregationOptions| TwaQuery::new(aggregation, window, false);
-                let expected = rows(TwaQueryIterator::new(TwaSource::Samples(&samples), query(&aggregation)));
-                let (source, got_window) = TwaStream::survey(stream(&samples), Some(start), Some(start + len), true);
-                prop_assert_eq!(got_window, window);
-                prop_assert_eq!(rows(TwaQueryIterator::new(source, query(&aggregation))), expected);
-            }
-
-            /// `-` and `+` are the stream's own first and last timestamps.
-            #[test]
-            fn an_open_bound_is_the_streams_own_edge(
-                samples in samples(),
-                start in prop::option::of(0i64..320),
-                end in prop::option::of(0i64..320),
-                aggregation in aggregation(),
-                lazy in any::<bool>(),
-            ) {
-                let window = BucketInterval {
-                    start: start.unwrap_or(samples.first().map_or(0, |p| p.timestamp)),
-                    end: end.unwrap_or(samples.last().map_or(0, |p| p.timestamp)),
-                };
-                let query = TwaQuery::new(&aggregation, window, false);
-                let expected = rows(TwaQueryIterator::new(TwaSource::Samples(&samples), query));
-                let tail = !lazy
-                    || end.is_some()
-                    || aggregation.report_empty
-                    || end.is_none() && aggregation.alignment == BucketAlignment::End;
-                let (source, got_window) = TwaStream::survey(stream(&samples), start, end, tail);
-                if tail || end.is_some() {
-                    prop_assert_eq!(got_window, window);
-                } else {
-                    prop_assert_eq!(got_window, BucketInterval { end: Timestamp::MAX, ..window });
-                }
-                let query = TwaQuery::new(&aggregation, got_window, false);
-                prop_assert_eq!(rows(TwaQueryIterator::new(source, query)), expected);
-            }
-        }
     }
 }

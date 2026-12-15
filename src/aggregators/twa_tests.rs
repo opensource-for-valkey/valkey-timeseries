@@ -161,6 +161,29 @@ fn an_average_of_the_largest_finite_value_stays_finite() {
 }
 
 #[test]
+fn a_line_with_an_infinite_end_is_that_infinity_inside_a_clipped_bucket() {
+    let inf = f64::INFINITY;
+    // The line from 0 to 10 is clipped at 5, so a point inside it is interpolated.
+    for (start, end, expected) in [
+        (inf, inf, inf),
+        (-inf, -inf, -inf),
+        (inf, 1.0, inf),
+        (1.0, -inf, -inf),
+    ] {
+        let closing = Some(sample(10, end));
+        let result = twa_bucket(bucket(0, 5, None, closing), &[sample(0, start)]);
+        assert_eq!(result, expected, "{start} to {end}");
+        let gap = twa_bucket(bucket(2, 5, Some(sample(0, start)), closing), &[]);
+        assert_eq!(gap, expected, "gap {start} to {end}");
+    }
+    let opposite = twa_bucket(
+        bucket(0, 5, None, Some(sample(10, -inf))),
+        &[sample(0, inf)],
+    );
+    assert!(opposite.is_nan(), "{opposite}");
+}
+
+#[test]
 fn timestamp_subtraction_does_not_overflow() {
     let result = twa_bucket(
         bucket(i64::MIN, i64::MAX, None, None),

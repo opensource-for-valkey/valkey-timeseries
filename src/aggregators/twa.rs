@@ -193,6 +193,8 @@ fn timestamp_distance(start: Timestamp, end: Timestamp) -> f64 {
 
 /// The value at `timestamp` on the line from `a` to `b`. A point between two finite values
 /// is finite: when the slope overflows, the line is drawn through scaled values instead.
+/// A line with an infinite end is that infinity inside, and NaN between opposite
+/// infinities, as `avg` of the two ends is.
 fn interpolate(a: Sample, b: Sample, timestamp: Timestamp) -> f64 {
     if timestamp == a.timestamp {
         return a.value;
@@ -200,12 +202,15 @@ fn interpolate(a: Sample, b: Sample, timestamp: Timestamp) -> f64 {
     if timestamp == b.timestamp {
         return b.value;
     }
+    if a.value.is_infinite() || b.value.is_infinite() {
+        return a.value + b.value;
+    }
     let point_between = |from: f64, to: f64| {
         from + (to - from) * timestamp_distance(a.timestamp, timestamp)
             / timestamp_distance(a.timestamp, b.timestamp)
     };
     let value = point_between(a.value, b.value);
-    if value.is_finite() || !(a.value.is_finite() && b.value.is_finite()) {
+    if value.is_finite() {
         value
     } else {
         // Undoing the scale can round past the limit; the point lies between its ends.

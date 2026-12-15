@@ -1,13 +1,13 @@
-use crate::aggregators::{AggregateIterator, BucketAlignment};
+use crate::aggregators::AggregateIterator;
 use crate::common::threads::{join, request_par_threads};
 use crate::common::time::current_time_millis;
 use crate::common::{Sample, Timestamp};
-use crate::iterators::{TwaQuery, TwaQueryIterator, TwaStream};
 use crate::join::join_reducer::ReducerFn;
+use crate::join::twa_join::twa_rows;
 use crate::join::{JoinOptions, JoinValue, create_join_iter};
 use crate::series::chunks::utils::filter_timestamp_slice;
 use crate::series::types::ValueFilter;
-use crate::series::{RangeSnapshot, TimeSeries, TimestampValue};
+use crate::series::{RangeSnapshot, TimeSeries};
 use itertools::{Either, EitherOrBoth};
 use std::cell::Cell;
 use valkey_module::{ValkeyError, ValkeyResult};
@@ -338,53 +338,10 @@ where
     };
     if aggregation.reads_neighbors() {
         let make = Box::new(move || Box::new(projected()) as Box<dyn Iterator<Item = Sample> + 'a>);
-        // `-` and `+` are the joined rows' own first and last timestamps (0 with no rows). The
-        // survey finds them for a `-` start and a `+` end; either one elsewhere costs a pass.
-        let (start, end) = (options.date_range.start, options.date_range.end);
-        let extent =
-            matches!(start, TimestampValue::Latest) || matches!(end, TimestampValue::Earliest);
-        let extent = extent.then(|| {
-            let mut rows = make();
-            let first = rows.next().map_or(0, |p| p.timestamp);
-            // Only a `+` start reads the last timestamp here; an open end is the survey's.
-            let last = if matches!(start, TimestampValue::Latest) {
-                rows.last().map_or(first, |p| p.timestamp)
-            } else {
-                first
-            };
-            (first, last)
-        });
-        let bound = |bound: TimestampValue| match (bound, extent) {
-            (TimestampValue::Earliest, Some((first, _))) => Some(first),
-            (TimestampValue::Latest, Some((_, last))) => Some(last),
-            (TimestampValue::Earliest | TimestampValue::Latest, None) => None,
-            (other, _) => Some(other.as_timestamp(Some(now))),
-        };
-        // A relative end counts from the resolved start: from 0 after `-` (`- +50ms` ends at
-        // 50, as in TS.RANGE), from the last joined timestamp after `+`.
-        let end = match end {
-            TimestampValue::Relative(delta) => {
-                let from = match start {
-                    TimestampValue::Latest => extent.map_or(0, |(_, last)| last),
-                    other => other.as_timestamp(Some(now)),
-                };
-                Some(from.saturating_add(delta))
-            }
-            other => bound(other),
-        };
-        // Without EMPTY, a `+` end stops the survey at the window's first row, unless
-        // `ALIGN end` needs the last one. A closed end needs its closing row, which only the
-        // survey reads.
-        let tail = end.is_some()
-            || aggregation.report_empty
-            || matches!(aggregation.alignment, BucketAlignment::End);
-        let (source, window) = TwaStream::survey(make, bound(start), end, tail);
-        let query = TwaQuery::new(aggregation, window, false);
         return JoinResultType::Samples(
-            TwaQueryIterator::new(source, query)
+            twa_rows(make, options, aggregation, now)
                 .take(count)
                 .take_while(|_| budget.is_none_or(Budget::spend))
-                .map(|row| Sample::new(row.timestamp, row.values[0]))
                 .collect(),
         );
     }
