@@ -1,4 +1,4 @@
-use crate::commands::command_parser::{parse_timestamp, parse_value_arg};
+use crate::commands::command_parser::{parse_plain_timestamp, parse_timestamp, parse_value_arg};
 use crate::common::block_on_keys::signal_timeseries_ready;
 use crate::common::context::notify_keyspace_event;
 use crate::common::logging::log_warning;
@@ -384,8 +384,13 @@ fn parse_args<'a>(
         let raw_timestamp_in = &chunk[1];
         let raw_value = &chunk[2];
 
-        // Normalize replication timestamp first ("*" becomes the concrete current timestamp)
-        let (raw_timestamp, timestamp_str) = {
+        // A run of digits is milliseconds and is read from the bytes. Anything else goes to the
+        // general parser as text, which first normalizes the replication timestamp ("*" becomes
+        // the concrete current timestamp).
+        let plain_timestamp = parse_plain_timestamp(raw_timestamp_in.as_slice());
+        let (raw_timestamp, timestamp_str) = if plain_timestamp.is_some() {
+            (raw_timestamp_in, "")
+        } else {
             let s = raw_timestamp_in.try_as_str()?;
             if s == "*" {
                 rewrote_args = true;
@@ -441,7 +446,11 @@ fn parse_args<'a>(
         let (timestamp, value) = if !res.is_ok() {
             (0, 0.0)
         } else {
-            let ts = match parse_timestamp(timestamp_str) {
+            let parsed = match plain_timestamp {
+                Some(ts) => Ok(ts),
+                None => parse_timestamp(timestamp_str),
+            };
+            let ts = match parsed {
                 Ok(ts) => ts,
                 Err(ValkeyError::Str(msg)) => {
                     res = SampleAddResult::Error(msg);

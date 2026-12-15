@@ -1,5 +1,6 @@
 use crate::commands::command_parser::{
-    CommandArgToken, parse_command_arg_token, parse_timestamp, parse_value_arg,
+    CommandArgToken, parse_command_arg_token, parse_plain_timestamp, parse_timestamp,
+    parse_value_arg,
 };
 use crate::commands::ts_create::parse_series_options;
 use crate::common::block_on_keys::signal_timeseries_ready;
@@ -42,8 +43,15 @@ pub fn ts_add_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         return Err(ValkeyError::WrongArity);
     }
 
-    let timestamp_str = args[2].try_as_str()?;
-    let timestamp = parse_timestamp(timestamp_str)?;
+    // A run of digits is milliseconds and is read from the bytes; anything else, `*` included,
+    // goes to the general parser as text.
+    let (timestamp, timestamp_is_now) = match parse_plain_timestamp(args[2].as_slice()) {
+        Some(timestamp) => (timestamp, false),
+        None => {
+            let timestamp_str = args[2].try_as_str()?;
+            (parse_timestamp(timestamp_str)?, timestamp_str == "*")
+        }
+    };
 
     let value = parse_value_arg(&args[3])?;
 
@@ -72,7 +80,7 @@ pub fn ts_add_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             &mut guard,
             args,
             timestamp,
-            timestamp_str,
+            timestamp_is_now,
             value,
             on_duplicate,
             false,
@@ -95,7 +103,7 @@ pub fn ts_add_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         &mut series,
         original_args,
         timestamp,
-        timestamp_str,
+        timestamp_is_now,
         value,
         on_duplicate,
         true,
@@ -124,7 +132,7 @@ fn handle_add(
     series: &mut TimeSeries,
     args: Vec<ValkeyString>,
     timestamp: Timestamp,
-    timestamp_str: &str,
+    timestamp_is_now: bool,
     value: f64,
     on_duplicate: Option<DuplicatePolicy>,
     created: bool,
@@ -140,15 +148,11 @@ fn handle_add(
     let (replication_timestamp, ts, value) = match result {
         SampleAddResult::Ignored(res_ts) => {
             ignored = true;
-            let timestamp = if timestamp_str == "*" {
-                Some(res_ts)
-            } else {
-                None
-            };
+            let timestamp = if timestamp_is_now { Some(res_ts) } else { None };
             (timestamp, res_ts, value)
         }
         SampleAddResult::Ok(added) => {
-            let timestamp = if timestamp_str == "*" {
+            let timestamp = if timestamp_is_now {
                 Some(added.timestamp)
             } else {
                 None
