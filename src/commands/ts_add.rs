@@ -1,5 +1,6 @@
 use crate::commands::command_parser::{
-    CommandArgToken, parse_command_arg_token, parse_timestamp, parse_value_arg,
+    CommandArgToken, parse_command_arg_token, parse_plain_timestamp, parse_timestamp,
+    parse_value_arg,
 };
 use crate::commands::ts_create::parse_series_options;
 use crate::common::block_on_keys::signal_timeseries_ready;
@@ -9,9 +10,7 @@ use crate::error_consts;
 use crate::series::{
     DuplicatePolicy, SampleAddResult, TimeSeries, create_and_store_series, try_get_timeseries_mut,
 };
-use valkey_module::{
-    AclPermissions, Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
-};
+use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 acl_categories!(TS_ADD, "ts.add", "write timeseries");
 ///
@@ -44,20 +43,32 @@ pub fn ts_add_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         return Err(ValkeyError::WrongArity);
     }
 
-    let timestamp_str = args[2].try_as_str()?;
-    let timestamp = parse_timestamp(timestamp_str)?;
+    // A run of digits is milliseconds and is read from the bytes; anything else, `*` included,
+    // goes to the general parser as text.
+    let (timestamp, timestamp_is_now) = match parse_plain_timestamp(args[2].as_slice()) {
+        Some(timestamp) => (timestamp, false),
+        None => {
+            let timestamp_str = args[2].try_as_str()?;
+            (parse_timestamp(timestamp_str)?, timestamp_str == "*")
+        }
+    };
 
     let value = parse_value_arg(&args[3])?;
 
     // RTS replies "TSDB: the key is not a TSDB key" for the auto-create write
     // commands (TS.ADD/TS.MADD) but keeps the standard WRONGTYPE error for the
     // read/modify commands — match that split (compat finding #7).
-    let guard = try_get_timeseries_mut(ctx, &args[1], Some(AclPermissions::UPDATE)).map_err(
-        |e| match e {
-            ValkeyError::WrongType => ValkeyError::Str(error_consts::INVALID_TIMESERIES_KEY),
-            e => e,
-        },
-    )?;
+    //
+    // No key check of our own here. The key is the one the command's `key_spec` declares, with
+    // the write access `Update` asks for, so the server has already checked it against the
+    // caller before dispatching: for a client's own command, when one is queued in `MULTI`, and
+    // for each call a script makes. Repeating it meant resolving the caller by name on every
+    // sample, about a tenth of the command's CPU. `tests/test_ts_acls.py` pins the refusals, so
+    // a change to the key spec that opened this up would fail there.
+    let guard = try_get_timeseries_mut(ctx, &args[1], None).map_err(|e| match e {
+        ValkeyError::WrongType => ValkeyError::Str(error_consts::INVALID_TIMESERIES_KEY),
+        e => e,
+    })?;
 
     if let Some(mut guard) = guard {
         // The series already exists, so the creation options are inert — RTS does
@@ -69,7 +80,7 @@ pub fn ts_add_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             &mut guard,
             args,
             timestamp,
-            timestamp_str,
+            timestamp_is_now,
             value,
             on_duplicate,
             false,
@@ -92,7 +103,7 @@ pub fn ts_add_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         &mut series,
         original_args,
         timestamp,
-        timestamp_str,
+        timestamp_is_now,
         value,
         on_duplicate,
         true,
@@ -121,7 +132,7 @@ fn handle_add(
     series: &mut TimeSeries,
     args: Vec<ValkeyString>,
     timestamp: Timestamp,
-    timestamp_str: &str,
+    timestamp_is_now: bool,
     value: f64,
     on_duplicate: Option<DuplicatePolicy>,
     created: bool,
@@ -137,15 +148,11 @@ fn handle_add(
     let (replication_timestamp, ts, value) = match result {
         SampleAddResult::Ignored(res_ts) => {
             ignored = true;
-            let timestamp = if timestamp_str == "*" {
-                Some(res_ts)
-            } else {
-                None
-            };
+            let timestamp = if timestamp_is_now { Some(res_ts) } else { None };
             (timestamp, res_ts, value)
         }
         SampleAddResult::Ok(added) => {
-            let timestamp = if timestamp_str == "*" {
+            let timestamp = if timestamp_is_now {
                 Some(added.timestamp)
             } else {
                 None

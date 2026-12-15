@@ -146,6 +146,26 @@ pub fn parse_timestamp(arg: &str) -> ValkeyResult<Timestamp> {
     parse_timestamp_internal(arg).map_err(|e| ValkeyError::Str(timestamp_error(&e)))
 }
 
+/// Most digits a plain timestamp can have and still fit an `i64` whatever they are.
+const PLAIN_TIMESTAMP_MAX_DIGITS: usize = 18;
+
+/// A timestamp argument that is nothing but decimal digits, the form every client sends
+/// milliseconds in, read straight from the bytes. `None` for anything else (`*`, a sign, a
+/// fraction or exponent, RFC3339, 19 digits or more), which [`parse_timestamp`] then judges.
+///
+/// The write commands try this first: it needs no UTF-8 validation of the argument and no scan
+/// for the fractional forms, which is most of what a timestamp costs there.
+#[inline]
+pub fn parse_plain_timestamp(bytes: &[u8]) -> Option<Timestamp> {
+    if bytes.is_empty() || bytes.len() > PLAIN_TIMESTAMP_MAX_DIGITS {
+        return None;
+    }
+    bytes.iter().try_fold(0i64, |acc, &byte| {
+        byte.is_ascii_digit()
+            .then(|| acc * 10 + i64::from(byte - b'0'))
+    })
+}
+
 pub fn parse_timestamp_range_value(arg: &str) -> ValkeyResult<TimestampValue> {
     TimestampValue::try_from(arg)
 }
@@ -1793,6 +1813,65 @@ mod tests {
         }
         for accepted in [Sum, Avg, Min, Max, Count, Range, StdP, CountIf, Share, All] {
             assert!(is_valid_reducer(&accepted), "{accepted:?}");
+        }
+    }
+
+    /// Whatever the digit fast path accepts, it must read exactly as the general parser does;
+    /// everything else it must leave to that parser.
+    #[test]
+    fn plain_timestamp_matches_the_general_parser() {
+        for s in [
+            "0",
+            "1",
+            "1700000000000",
+            "000123",
+            "000000000000000000",
+            "999999999999999999",
+        ] {
+            let fast =
+                parse_plain_timestamp(s.as_bytes()).unwrap_or_else(|| panic!("{s} declined"));
+            assert_eq!(fast, parse_timestamp(s).unwrap(), "{s}");
+        }
+        // `*`, a sign, a fraction or exponent (seconds, DIV-0041), RFC3339, stray bytes, and 19
+        // digits, which can overflow an `i64`.
+        for s in [
+            "",
+            "*",
+            "-1",
+            "+1",
+            "1.5",
+            "1e3",
+            "1700000000000 ",
+            " 1700000000000",
+            "1000000000000000000",
+            "9223372036854775808",
+            "2026-12-14T00:00:00Z",
+            "abc",
+            "12\u{0}34",
+            "１２３",
+        ] {
+            assert!(
+                parse_plain_timestamp(s.as_bytes()).is_none(),
+                "{s:?} accepted"
+            );
+        }
+        assert!(parse_plain_timestamp(&[b'1', 0xFF]).is_none());
+
+        // Every length the fast path takes, against the general parser.
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        for case in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let len = 1 + case % 18;
+            let text: String = (0..len)
+                .map(|i| char::from(b'0' + ((state >> (3 * i)) % 10) as u8))
+                .collect();
+            assert_eq!(
+                parse_plain_timestamp(text.as_bytes()),
+                Some(parse_timestamp(&text).unwrap()),
+                "{text}"
+            );
         }
     }
 
