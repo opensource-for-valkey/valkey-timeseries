@@ -124,10 +124,12 @@ Valkey module (Rust crate) exposing `TS.*` commands via `valkey_module!` in `src
   threshold says sequential, use a plain loop.
 - Commands that reach keys their `key_spec` does not name resolve the caller once with
   `common::acl::KeyAccess` and check each key through it (`TS.MDEL`, the querier); never cache one
-  across commands. `TS.ADD` and `TS.MADD` make no key check of their own: every key they write is in
-  their `key_spec`, so the server has checked it before dispatch (`tests/test_ts_acls.py` pins the
-  refusals; keep the spec and the handler in step). `TS.MADD` replicates verbatim when every item was
-  accepted and no `*` timestamp was rewritten.
+  across commands. `TS.ADD` and `TS.MADD` do not repeat the update check on the keys in their
+  arguments: those are in the `key_spec`, so the server has checked them before dispatch
+  (`tests/test_ts_acls.py` pins the refusals; keep the spec and the handler in step). That covers
+  nothing else: auto-create still checks `INSERT`, and compaction destinations are not in the spec
+  (`TS.CREATERULE` checks them when it links them). `TS.MADD` replicates verbatim when every item
+  was accepted and no `*` timestamp was rewritten.
 
 ## Testing
 
