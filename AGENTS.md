@@ -126,11 +126,11 @@ Valkey module (Rust crate) exposing `TS.*` commands via `valkey_module!` in `src
   `common::acl::KeyAccess` and check each key through it (`TS.MDEL`, the querier); never cache one
   across commands. Commands whose `key_spec` names their keys do not check them again: the server
   has checked them before dispatch, so the `key_spec` flags must declare everything the handler
-  needs (`TS.INCRBY` is `Access` + `Update`). `tests/test_ts_acls.py` pins the refusals; keep the
-  spec and the handler in step. `create_and_store_series` relies on this too: insert, update and
-  delete are one write permission to the server. The exception is `TS.READ`, which checks again
-  when a blocked client wakes, since access may have been revoked meanwhile. `TS.MADD` replicates
-  verbatim when every item was accepted and no `*` timestamp was rewritten.
+  needs (`TS.INCRBY` and `TS.CREATERULE` are `Access` + `Update`). `tests/test_ts_acls.py` pins the
+  refusals; keep the spec and the handler in step. `create_and_store_series` relies on this too:
+  insert, update and delete are one write permission to the server. The exception is `TS.READ`,
+  which checks again when a blocked client wakes, since access may have been revoked meanwhile.
+  `TS.MADD` replicates verbatim when every item was accepted and no `*` timestamp was rewritten.
 
 ## Testing
 

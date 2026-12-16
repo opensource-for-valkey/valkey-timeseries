@@ -335,9 +335,9 @@ class TestTimeSeriesACL(ValkeyTimeSeriesTestCaseBase):
         ('write', ['TS.ADDBULK', '@:a', '{"timestamps":[5000],"values":[5]}']),
         ('write', ['TS.ADDBULK', '@:bulk', '{"timestamps":[5000],"values":[5]}']),
         ('write', ['TS.DEL', '@:a', 5000, 5000]),
-        ('write', ['TS.CREATERULE', 'w:a', '@:b', 'AGGREGATION', 'avg', 1000]),
+        ('read+write', ['TS.CREATERULE', 'rw:a', '@:b', 'AGGREGATION', 'avg', 1000]),
+        ('read+write', ['TS.CREATERULE', '@:a', 'rw:b', 'AGGREGATION', 'avg', 1000]),
         ('write', ['TS.DELETERULE', 'w:a', '@:b']),
-        ('write', ['TS.CREATERULE', '@:a', 'w:b', 'AGGREGATION', 'avg', 1000]),
         ('write', ['TS.DELETERULE', '@:a', 'w:b']),
         ('read+write', ['TS.INCRBY', '@:a', 1]),
         ('read+write', ['TS.INCRBY', '@:incr', 1]),
@@ -399,8 +399,15 @@ class TestTimeSeriesACL(ValkeyTimeSeriesTestCaseBase):
         granted = {'r': ('read',), 'w': ('write',), 'rw': ('read', 'write', 'read+write')}
         for prefix, accesses in granted.items():
             for access, template in self.KEY_SPEC_COMMANDS:
-                if access in accesses:
-                    client.execute_command(*[str(arg).replace('@', prefix) for arg in template])
+                if access not in accesses:
+                    continue
+                argv = [str(arg).replace('@', prefix) for arg in template]
+                # A rule to delete, and none left over: a pair of keys can hold only one.
+                if argv[0] == 'TS.DELETERULE':
+                    self.client.execute_command('TS.CREATERULE', *argv[1:], 'AGGREGATION', 'avg', 1000)
+                client.execute_command(*argv)
+                if argv[0] == 'TS.CREATERULE':
+                    self.client.execute_command('TS.DELETERULE', *argv[1:3])
 
     def test_key_refusals_hold_in_transactions_and_scripts(self):
         """The other ways a client reaches these handlers are checked by the server as well."""
@@ -433,6 +440,30 @@ class TestTimeSeriesACL(ValkeyTimeSeriesTestCaseBase):
         keys = self.client.execute_command('COMMAND GETKEYSANDFLAGS', command, 'k', 1)
         assert [entry[0] for entry in keys] == [b'k']
         assert {bytes(flag).lower() for flag in keys[0][1]} == {b'rw', b'access', b'update'}
+
+    def test_createrule_key_spec_declares_read_and_write(self):
+        """A rule reads its source on the caller's behalf, so the spec declares both."""
+        keys = self.client.execute_command(
+            'COMMAND GETKEYSANDFLAGS', 'TS.CREATERULE', 'src', 'dst', 'AGGREGATION', 'avg', 1000)
+        assert [entry[0] for entry in keys] == [b'src', b'dst']
+        for _, flags in keys:
+            assert {bytes(flag).lower() for flag in flags} == {b'rw', b'access', b'update'}
+
+    def test_createrule_needs_read_access_to_the_source(self):
+        """A rule copies its source's data into the destination, so a caller who may write the
+        source but not read it must not be able to create one."""
+        self.client.execute_command('TS.CREATE', 'writeonly:src')
+        self.client.execute_command('TS.CREATE', 'own:dst')
+        self.create_test_user('rule_user', 'password123', ['+@all', '%W~writeonly:*', '~own:*'])
+        client = self.get_user_client('rule_user', 'password123')
+
+        with pytest.raises(ResponseError, match="No permissions to access a key"):
+            client.execute_command(
+                'TS.CREATERULE', 'writeonly:src', 'own:dst', 'AGGREGATION', 'sum', 1000)
+
+        self.client.execute_command('TS.ADD', 'writeonly:src', 1000, 42)
+        self.client.execute_command('TS.ADD', 'writeonly:src', 2000, 1)
+        assert client.execute_command('TS.RANGE', 'own:dst', '-', '+') == []
 
     def test_acl_with_compaction_workflow(self):
         """Test ACL permissions in a complete compaction workflow"""
