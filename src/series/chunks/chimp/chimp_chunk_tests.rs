@@ -1,8 +1,7 @@
 use super::ChimpChunk;
 use crate::common::Sample;
 use crate::common::encoding::{
-    try_read_f64_le, try_read_signed_varint, try_read_uvarint, write_f64_le, write_signed_varint,
-    write_uvarint,
+    try_read_signed_varint, try_read_uvarint, write_signed_varint, write_uvarint,
 };
 use crate::error::TsdbError;
 use crate::series::DuplicatePolicy;
@@ -70,8 +69,8 @@ fn test_clear() {
     assert_eq!(chunk.first_timestamp(), 0);
     assert_eq!(chunk.last_timestamp(), 0);
 
-    // A cleared chunk must be usable again, which means the Chimp XOR state and
-    // the ELF `last_alpha` were reset along with the bit stream.
+    // A cleared chunk must be usable again, which means the Chimp XOR state was
+    // reset along with the bit stream.
     let more = generate_samples(50);
     for sample in more.iter() {
         chunk.add_sample(sample).unwrap();
@@ -251,9 +250,8 @@ fn test_serialize_roundtrip() {
     assert_eq!(decompress(&restored), decompress(&chunk));
 }
 
-/// The codec carries state across samples on both layers: Chimp's previous
-/// value and rounded leading-zero count, and ELF's `last_alpha`, plus the
-/// timestamp delta. If any of it is lost on the way through `serialize`,
+/// The codec carries state across samples: Chimp's previous value and
+/// leading/trailing-zero window, plus the timestamp delta. If any of it is lost on the way through `serialize`,
 /// samples appended afterwards decode as garbage — so a restored chunk must
 /// produce the same stream as one that was never persisted.
 #[test]
@@ -289,9 +287,8 @@ fn test_append_after_serialize_roundtrip() {
     }
 }
 
-/// Same contract as above, but across value shapes that keep switching ELF
-/// case: erasable decimals (which move `last_alpha`), values ELF stores raw,
-/// and non-finite ones.
+/// Same contract as above, but across value shapes that keep reopening the
+/// Chimp window: short decimals, full-width bit patterns, and zeros.
 #[test]
 fn test_append_after_serialize_roundtrip_mixed_cases() {
     let mut samples = Vec::new();
@@ -358,41 +355,33 @@ fn test_deserialize_rejects_corrupt_codec_state() {
     let header = CodecHeader::parse(&buf);
     assert_eq!(ChimpChunk::deserialize(&header.write()).unwrap(), chunk);
     assert_ne!(header.stored_lz, 64, "the fixture must have an open window");
-    let with = |last_alpha, stored_lz, stored_tz| CodecHeader {
-        last_alpha,
+    let with = |stored_lz, stored_tz| CodecHeader {
         stored_lz,
         stored_tz,
         ..header.clone()
     };
     // Each case breaks one field; the same rewrite with valid values loads.
-    let alpha = header.last_alpha;
     // (32..=54 are extended windows.)
-    for (a, lz, tz) in [
-        (alpha, 0, 0),
-        (-1, 0, 0),
-        (15, 24, 39),
-        (alpha, 32, 31),
-        (alpha, 54, 9),
-        (alpha, 64, 0),
-    ] {
+    for (lz, tz) in [(0, 0), (24, 39), (32, 31), (54, 9), (64, 0)] {
         assert!(
-            ChimpChunk::deserialize(&with(a, lz, tz).write()).is_ok(),
-            "{a} {lz} {tz}"
+            ChimpChunk::deserialize(&with(lz, tz).write()).is_ok(),
+            "{lz} {tz}"
         );
     }
-    let mut cases = vec![(-2, 0, 0), (16, 0, 0), (1 << 40, 0, 0)];
-    cases.extend([-1, 1, 25, 63, 65, i64::from(i32::MAX), (1 << 32) + 8].map(|lz| (alpha, lz, 0)));
-    cases.extend([-1, 64, (1 << 32) + 2].map(|tz| (alpha, 0, tz)));
-    cases.extend([31, 55].map(|lz| (alpha, lz, 0)));
-    cases.extend([(24, 40), (8, 56), (54, 10), (64, 1)].map(|(lz, tz)| (alpha, lz, tz)));
-    for (a, lz, tz) in cases {
-        let corrupt = with(a, lz, tz).write();
+    let mut cases: Vec<(i64, i64)> = [-1, 1, 25, 63, 65, i64::from(i32::MAX), (1 << 32) + 8]
+        .map(|lz| (lz, 0))
+        .to_vec();
+    cases.extend([-1, 64, (1 << 32) + 2].map(|tz| (0, tz)));
+    cases.extend([31, 55].map(|lz| (lz, 0)));
+    cases.extend([(24, 40), (8, 56), (54, 10), (64, 1)]);
+    for (lz, tz) in cases {
+        let corrupt = with(lz, tz).write();
         assert!(
             matches!(
                 ChimpChunk::deserialize(&corrupt),
                 Err(TsdbError::ChunkDecoding)
             ),
-            "last_alpha {a}, stored_lz {lz}, stored_tz {tz}"
+            "stored_lz {lz}, stored_tz {tz}"
         );
     }
 }
@@ -405,8 +394,6 @@ struct CodecHeader {
     first_timestamp: i64,
     last_timestamp: i64,
     last_delta: i64,
-    last_value: f64,
-    last_alpha: i64,
     stored_lz: i64,
     stored_tz: i64,
     stored_val: u64,
@@ -423,8 +410,6 @@ impl CodecHeader {
             first_timestamp: try_read_signed_varint(buf).ok().unwrap(),
             last_timestamp: try_read_signed_varint(buf).ok().unwrap(),
             last_delta: try_read_signed_varint(buf).ok().unwrap(),
-            last_value: try_read_f64_le(buf).ok().unwrap(),
-            last_alpha: try_read_signed_varint(buf).ok().unwrap(),
             stored_lz: try_read_signed_varint(buf).ok().unwrap(),
             stored_tz: try_read_signed_varint(buf).ok().unwrap(),
             stored_val: try_read_uvarint(buf).ok().unwrap(),
@@ -440,8 +425,6 @@ impl CodecHeader {
         write_signed_varint(&mut out, self.first_timestamp);
         write_signed_varint(&mut out, self.last_timestamp);
         write_signed_varint(&mut out, self.last_delta);
-        write_f64_le(&mut out, self.last_value);
-        write_signed_varint(&mut out, self.last_alpha);
         write_signed_varint(&mut out, self.stored_lz);
         write_signed_varint(&mut out, self.stored_tz);
         write_uvarint(&mut out, self.stored_val);
@@ -527,9 +510,9 @@ fn test_is_full_respects_max_size() {
     assert_eq!(decompress(&chunk), &samples[..added]);
 }
 
-/// The ELF layer exists to beat plain binary XOR coders on decimal-origin
-/// data. If it stops doing that on a three-decimal-digit series, something has
-/// regressed.
+/// Chimp's leading/trailing-zero windows should beat Gorilla's XOR coding on
+/// decimal-origin data. If they stop doing that on a three-decimal-digit series,
+/// something has regressed.
 #[test]
 fn test_beats_gorilla_on_decimal_data() {
     let samples = generate_samples(4096);

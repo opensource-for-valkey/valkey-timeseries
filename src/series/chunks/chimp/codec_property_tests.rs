@@ -11,7 +11,7 @@
 //! - (c) corrupted streams and serialized blobs: decoding returns `Ok`/`Err` without
 //!   panicking and terminates, with the true sample count and with `u64::MAX`.
 //!
-//! The test also asserts that the generator reached every ELF case, Chimp flag (including
+//! The test also asserts that the generator reached repeats, every Chimp flag (including
 //! the extended `01` window) and timestamp tier, so a generator change cannot silently stop
 //! covering one.
 
@@ -270,10 +270,7 @@ fn generate(rng: &mut Rng) -> Vec<Sample> {
 struct Coverage {
     streams: u64,
     samples: u64,
-    elf_repeat: u64,
-    elf_case_0: u64,
-    elf_case_10: u64,
-    elf_case_11: u64,
+    repeats: u64,
     flag_00: u64,
     flag_10: u64,
     flag_01: u64,
@@ -304,7 +301,7 @@ fn assert_decodes(bytes: &[u8], expected: &[Sample], ctx: &str) {
     }
 }
 
-/// Encode with the leading-zero log on, counting the Chimp flags and ELF cases written.
+/// Encode with the leading-zero log on, counting the Chimp flags and repeats written.
 fn encode_counting(samples: &[Sample], cov: &mut Coverage) -> ChimpCompressor {
     let fresh = || LeadingZeroLog {
         by_header: [[0; 64]; 3],
@@ -340,10 +337,7 @@ fn encode_counting(samples: &[Sample], cov: &mut Coverage) -> ChimpCompressor {
     cov.flag_00 += c.count().saturating_sub(1) - written;
 
     let s = &c.stats;
-    cov.elf_repeat += u64::from(s.repeats);
-    cov.elf_case_0 += u64::from(s.same_alpha);
-    cov.elf_case_10 += u64::from(s.raw);
-    cov.elf_case_11 += u64::from(s.new_alpha);
+    cov.repeats += u64::from(s.repeats);
     c
 }
 
@@ -505,10 +499,7 @@ fn chimp_codec_properties() {
 
     let c = &cov;
     for (name, n) in [
-        ("ELF repeat", c.elf_repeat),
-        ("ELF case 0", c.elf_case_0),
-        ("ELF case 10", c.elf_case_10),
-        ("ELF case 11", c.elf_case_11),
+        ("repeat", c.repeats),
         ("Chimp flag 00", c.flag_00),
         ("Chimp flag 10", c.flag_10),
         ("Chimp flag 01", c.flag_01),

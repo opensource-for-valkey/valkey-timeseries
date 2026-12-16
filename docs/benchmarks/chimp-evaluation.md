@@ -250,6 +250,14 @@ flat decode ≤ 2 ns/sample and no non-flat row worse than 2 %.
   periodic_q2/irregular +13.3 %.
 - The brief's form and five variants were tried. The remaining cost appeared to come from
   the per-sample iterator call chain and code layout rather than the run check itself.
+- Retried 2026-12-14 after ELF was removed. A flat record is now `000`, so a 64-bit window
+  holds 21 of them, and `next_sample` is smaller. The scan started only after a sample with
+  delta-of-delta 0 and a repeated value. Each sample still checked a pending-run counter on
+  entry. Inline and out-of-line forms were tried. Results vs the base, over 36 cells at
+  10,000 samples in 6 rotated rounds: flat regular decode −15 % (middle scan −23 %), but
+  constant/jitter +6.9 %, other rows +1.5..+3 % decode and +2..+5 % `get_range`, jitter
+  geomean +2.5 %. Rejected again. Don't retry without a batch decode API that keeps the
+  run check out of the per-sample path.
 
 **Two-pass block decode with vectorized recovery.** Rejected at its gate, which required
 `_q2` decode at −10 % or better.

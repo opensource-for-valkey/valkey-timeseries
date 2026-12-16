@@ -38,8 +38,8 @@ class TestTimeseriesDumpRestore(ValkeyTimeSeriesTestCaseBase):
 
     @pytest.mark.parametrize('values', ['quantized', 'counter_2p50'])
     def test_chimp_dump_restore_and_append(self, values):
-        """Decimal-place headers, reused windows and the timestamp tiers survive sealed
-        chunks, DUMP/RESTORE and continued writes."""
+        """Reused windows and the timestamp tiers survive sealed chunks, DUMP/RESTORE and
+        continued writes."""
         client = self.client
         client.execute_command('TS.CREATE', 'src', 'ENCODING', 'CHIMP', 'CHUNK_SIZE', 512,
                                'DUPLICATE_POLICY', 'LAST')

@@ -1,4 +1,4 @@
-//! ElfOnChimp: the ELF erasing layer over the Chimp XOR float codec.
+//! Chimp: the Chimp XOR float codec with delta-of-delta timestamps.
 //!
 //! [`ChimpCompressor`] / [`ChimpDecompressor`] are the raw codec;
 //! [`ChimpChunk`] wraps them as a [`TimeSeriesChunk`](crate::series::chunks::TimeSeriesChunk)
@@ -7,7 +7,6 @@
 mod chimp_chunk;
 mod chimp_iterator;
 mod compressor;
-mod elf64;
 mod encoder;
 
 #[cfg(test)]
