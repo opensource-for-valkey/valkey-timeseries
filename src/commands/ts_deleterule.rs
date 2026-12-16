@@ -2,7 +2,7 @@ use crate::common::context::notify_keyspace_event;
 use crate::error_consts;
 use crate::series::{get_timeseries_mut, try_get_timeseries_mut};
 use std::ffi::CStr;
-use valkey_module::{AclPermissions, Context, VALKEY_OK, ValkeyError, ValkeyResult, ValkeyString};
+use valkey_module::{Context, VALKEY_OK, ValkeyError, ValkeyResult, ValkeyString};
 
 const DELETERULE_SRC_EVENT: &CStr = c"ts.deleterule:src";
 const DELETERULE_DEST_EVENT: &CStr = c"ts.deleterule:dest";
@@ -44,16 +44,15 @@ pub fn ts_deleterule_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
         return Err(ValkeyError::Str(error_consts::COMPACTION_RULE_NOT_FOUND));
     }
 
-    // Get source time series (must exist, writable)
-    let mut source_series = get_timeseries_mut(ctx, source_key, Some(AclPermissions::UPDATE))?;
+    // Get source time series (must exist). No module-side ACL check on either key: the key
+    // spec covers both (see TS.ADD).
+    let mut source_series = get_timeseries_mut(ctx, source_key, None)?;
 
     // Get the destination series. A destination that does not exist can not be the
     // target of a rule, so it is reported as a missing rule rather than a missing
     // key — matching RTS, which only ever looks the destination up through the
     // source's rule list.
-    let Some(mut dest_series) =
-        try_get_timeseries_mut(ctx, dest_key, Some(AclPermissions::UPDATE))?
-    else {
+    let Some(mut dest_series) = try_get_timeseries_mut(ctx, dest_key, None)? else {
         return Err(ValkeyError::Str(error_consts::COMPACTION_RULE_NOT_FOUND));
     };
 

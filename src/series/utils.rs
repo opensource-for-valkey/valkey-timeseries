@@ -225,6 +225,10 @@ pub fn create_and_store_internal(
 /// a different series. (The old corner case — a command erroring after an auto-create left the
 /// primary with an empty series the replica never saw — is gone: the `TS.CREATE` is already
 /// queued.)
+///
+/// No ACL check here: `key` must be one the calling command's key spec declares with a write flag.
+/// The server has then checked it, and its write permission is one permission, so `Update` covers
+/// the insert. A caller with a key from anywhere else must check it first.
 pub fn create_and_store_series<'a>(
     ctx: &'a Context,
     key: &ValkeyString,
@@ -232,9 +236,6 @@ pub fn create_and_store_series<'a>(
     explicit_create: bool,
     add_compactions: bool,
 ) -> ValkeyResult<SeriesGuardMut<'a>> {
-    // Check before anything is stored, replicated or notified: a denial after
-    // the create would leave the key behind.
-    check_key_permissions(ctx, key, &AclPermissions::INSERT)?;
     create_and_store_internal(ctx, key, options, explicit_create)?;
 
     let mut series = get_timeseries_mut(ctx, key, None)?;

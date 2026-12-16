@@ -5,6 +5,7 @@
 //! decision here.
 
 use crate::commands::parse_nonnegative_duration_ms;
+use crate::common::acl::check_key_permissions;
 use crate::common::binop::ComparisonOperator;
 use crate::common::block_on_keys::{
     BlockOutcome, BlockedKeyHandler, ReadyStatus, block_client_on_key,
@@ -298,6 +299,9 @@ fn collect_samples(series: &TimeSeries, cursor: Cursor, options: &ReadOptions) -
 /// Shared by the initial call and by both blocked-client callbacks. Readiness is always
 /// re-evaluated from current stored data: retention, out-of-order writes, or another client may
 /// have changed the qualifying set since the signal that woke us.
+///
+/// Checks no permissions: the key spec covers the initial call (see TS.RANGE), and
+/// [`PendingRead::reread`] checks for a client that has waited since.
 fn read_current(
     ctx: &Context,
     key: &ValkeyString,
@@ -305,7 +309,7 @@ fn read_current(
     resolved: Option<Cursor>,
     options: &ReadOptions,
 ) -> ValkeyResult<(Cursor, ReadOutcome)> {
-    let guard = try_get_timeseries(ctx, key, Some(AclPermissions::ACCESS))?;
+    let guard = try_get_timeseries(ctx, key, None)?;
     let series = guard.as_deref();
 
     // A blocked client keeps the cursor it resolved at block time; a fresh call resolves now.
@@ -327,7 +331,11 @@ struct PendingRead {
 impl PendingRead {
     /// Re-read and decide. Shared by both callbacks, which differ only in what they do when the
     /// threshold is still unmet.
+    ///
+    /// The server checked the caller when the command was dispatched, not now, and its access may
+    /// have been revoked while it waited, so this checks again.
     fn reread(&self, ctx: &ReplyContext) -> ValkeyResult<ReadOutcome> {
+        check_key_permissions(ctx.context(), &self.key, &AclPermissions::ACCESS)?;
         read_current(
             ctx.context(),
             &self.key,
