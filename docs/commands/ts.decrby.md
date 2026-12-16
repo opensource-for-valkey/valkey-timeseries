@@ -28,7 +28,7 @@ TS.DECRBY key value
 
 | Argument | Description | Default |
 | --- | --- | --- |
-| `TIMESTAMP timestamp` | Timestamp in milliseconds, or `*` for the current time. If omitted, an existing latest sample is updated at its timestamp; on a new series, the current time is used. | Existing latest timestamp or current time |
+| `TIMESTAMP timestamp` | Timestamp in milliseconds, or `*` for the current server time. | Current server time |
 | `RETENTION duration` | Retention period in milliseconds. Duration expressions such as `1d` are also accepted. | Module configuration |
 | `DUPLICATE_POLICY policy` | Policy used when creating the series: `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`, or `SUM`. | `BLOCK` |
 | `ENCODING <COMPRESSED\|UNCOMPRESSED>` | Storage encoding for a newly created series. | `COMPRESSED` |
@@ -52,7 +52,7 @@ Returns the timestamp of the sample affected by the decrement as an integer.
 - If the key does not exist, `TS.DECRBY` creates the series and stores the negative of `value` as its first sample.
 - If the key exists, the decrement is subtracted from its latest sample.
 - An explicit timestamp must be equal to or greater than the latest timestamp. A timestamp equal to the latest sample updates that sample in place; a later timestamp appends a new sample with the decremented value.
-- `TIMESTAMP *` uses the current server time. Without `TIMESTAMP`, an existing series updates its latest timestamp, while a new series uses the current server time.
+- `TIMESTAMP *` and an omitted `TIMESTAMP` both use the server time at which the call runs, also inside a transaction or script. Calls that run in the same millisecond update one sample; otherwise each call appends its own. To update the latest sample in place, pass its timestamp.
 - A decrement cannot be applied when the latest sample is `NaN`; `NaN` is also invalid as the decrement value.
 - Retention and compaction rules are applied after a successful update.
 - Keyspace notifications use the `ts.decrby` event.
@@ -101,7 +101,7 @@ TS.DECRBY measurement 1.23456 DECIMAL_DIGITS 2
 - `ERR wrong number of arguments` — A required argument is missing.
 - `TSDB: invalid increase/decrease value` — The decrement is not a valid number or is `NaN`.
 - `TSDB: invalid timestamp` — The timestamp cannot be parsed.
-- `TSDB: timestamp must be equal to or higher than the maximum existing timestamp` — The timestamp is older than the latest sample.
+- `TSDB: timestamp must be equal to or higher than the maximum existing timestamp` — The timestamp, or the current server time when none is given, is older than the latest sample.
 - `TSDB: cannot increment/decrement NaN value` — The latest sample is `NaN`.
 - `WRONGTYPE` — The key exists but is not a time series.
 

@@ -2,9 +2,7 @@ use crate::commands::command_parser::parse_timestamp_range;
 use crate::common::context::notify_keyspace_event;
 use crate::series::with_timeseries_mut;
 use std::ffi::CStr;
-use valkey_module::{
-    AclPermissions, Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
-};
+use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 const DEL_EVENT: &CStr = c"ts.del";
 
@@ -34,20 +32,20 @@ pub fn ts_del_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let key = args.next_arg()?;
 
     let date_range = parse_timestamp_range(&mut args)?;
-    let (count, start_ts, end_ts) =
-        with_timeseries_mut(ctx, &key, Some(AclPermissions::DELETE), |series| {
-            let (start_ts, end_ts) = date_range.get_series_range(series, None, false);
+    // No module-side ACL check: the key spec covers `key` (see TS.ADD).
+    let (count, start_ts, end_ts) = with_timeseries_mut(ctx, &key, None, |series| {
+        let (start_ts, end_ts) = date_range.get_series_range(series, None, false);
 
-            // A range below the retention window is not an error: RedisTimeSeries deletes
-            // whatever the range intersects and reports the count (0 when it covers only
-            // already-expired time). Rejecting it here was an over-strict divergence found by
-            // the differential fuzzer.
-            let count = series
-                .remove_range_with_compaction(ctx, &key, start_ts, end_ts)
-                .map_err(|_e| ValkeyError::String("TSDB: error deleting range".to_string()))?;
-            // todo: better error
-            Ok((count, start_ts, end_ts))
-        })?;
+        // A range below the retention window is not an error: RedisTimeSeries deletes
+        // whatever the range intersects and reports the count (0 when it covers only
+        // already-expired time). Rejecting it here was an over-strict divergence found by
+        // the differential fuzzer.
+        let count = series
+            .remove_range_with_compaction(ctx, &key, start_ts, end_ts)
+            .map_err(|_e| ValkeyError::String("TSDB: error deleting range".to_string()))?;
+        // todo: better error
+        Ok((count, start_ts, end_ts))
+    })?;
 
     // Propagate the resolved bounds, as TS.MDEL does. The range grammar accepts relative and
     // symbolic bounds (`-1h`, `*`, `-`, `+`); replicated verbatim, a replica or an AOF replay

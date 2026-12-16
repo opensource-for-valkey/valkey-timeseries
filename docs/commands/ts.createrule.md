@@ -94,7 +94,7 @@ Returns `OK` on success.
 
 ## Permissions
 
-Requires `UPDATE` permission on both the source and destination time series keys.
+Requires read and write permission on both the source and destination time series keys. Read permission is needed because the rule copies data derived from the source into the destination.
 
 ## Examples
 

@@ -12,9 +12,7 @@ use crate::series::{
     live_source_key,
 };
 use std::ffi::CStr;
-use valkey_module::{
-    AclPermissions, Context, NextArg, VALKEY_OK, ValkeyError, ValkeyResult, ValkeyString,
-};
+use valkey_module::{Context, NextArg, VALKEY_OK, ValkeyError, ValkeyResult, ValkeyString};
 
 const CREATERULE_SRC_EVENT: &CStr = c"ts.createrule:src";
 const CREATERULE_DEST_EVENT: &CStr = c"ts.createrule:dest";
@@ -24,7 +22,8 @@ acl_categories!(TS_CREATERULE, "ts.createrule", "write timeseries");
 /// TS.CREATERULE sourceKey destKey AGGREGATION aggregator bucketDuration [alignTimestamp]
 ///
 /// Creates a compaction rule from sourceKey to destKey with a specific aggregator and bucket duration.
-/// sourceKey must be different from destKey, and the user must be authorized to read from sourceKey and write to destKey.
+/// sourceKey must be different from destKey, and the user must have read and write permission
+/// on both keys: the rule copies data derived from sourceKey into destKey.
 ///
 #[valkey_module_macros::command({
     name: "ts.createrule",
@@ -34,7 +33,7 @@ acl_categories!(TS_CREATERULE, "ts.createrule", "write timeseries");
     since: "1.0.0",
     arity: -6,
     key_spec: [{
-        flags: [ReadWrite, Update],
+        flags: [ReadWrite, Access, Update],
         begin_search: Index({ index: 1 }),
         find_keys: Range({ last_key: 1, steps: 1, limit: 0 })
     }]
@@ -61,9 +60,10 @@ pub fn ts_createrule_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
     // acquired only after cycle detection so recursive reachability checks
     // cannot alias either series.
     let rule = {
-        // Opened for its existence, type and ACL checks.
-        let _source_series = get_timeseries(ctx, &source_key, Some(AclPermissions::UPDATE))?;
-        let dest_series = get_timeseries(ctx, &dest_key, Some(AclPermissions::UPDATE))?;
+        // Opened for its existence and type checks. No module-side ACL check on either key:
+        // the key spec covers both (see TS.ADD).
+        let _source_series = get_timeseries(ctx, &source_key, None)?;
+        let dest_series = get_timeseries(ctx, &dest_key, None)?;
 
         // A source link whose source no longer has a rule for this key (the source was deleted
         // or overwritten, or this key is a `RESTORE`d copy of a destination) is stale, and is
@@ -81,8 +81,8 @@ pub fn ts_createrule_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
 
     check_new_rule_links(ctx, &source_key, &dest_key)?;
 
-    let mut source_series = get_timeseries_mut(ctx, &source_key, Some(AclPermissions::UPDATE))?;
-    let mut dest_series = get_timeseries_mut(ctx, &dest_key, Some(AclPermissions::UPDATE))?;
+    let mut source_series = get_timeseries_mut(ctx, &source_key, None)?;
+    let mut dest_series = get_timeseries_mut(ctx, &dest_key, None)?;
 
     // Any rule `source` still holds for `dest` is stale (the live case was refused above: `dest`
     // was deleted and re-created, or overwritten). Drop it, or the old rule would shadow the new

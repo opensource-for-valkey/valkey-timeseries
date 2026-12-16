@@ -325,6 +325,146 @@ class TestTimeSeriesACL(ValkeyTimeSeriesTestCaseBase):
         for entry in keys:
             assert {bytes(flag).lower() for flag in entry[1]} == {b'rw', b'update'}
 
+    # Every command whose key spec names its keys and that leaves the key check to the server:
+    # the access it needs and its argument list, with `@` for the key under test. A command that
+    # takes two keys appears once per position, its other key one the user may use. TS.ADD and
+    # TS.MADD have tests of their own above.
+    KEY_SPEC_COMMANDS = [
+        ('write', ['TS.CREATE', '@:created']),
+        ('write', ['TS.ALTER', '@:a', 'RETENTION', 0]),
+        ('write', ['TS.ADDBULK', '@:a', '{"timestamps":[5000],"values":[5]}']),
+        ('write', ['TS.ADDBULK', '@:bulk', '{"timestamps":[5000],"values":[5]}']),
+        ('write', ['TS.DEL', '@:a', 5000, 5000]),
+        ('read+write', ['TS.CREATERULE', 'rw:a', '@:b', 'AGGREGATION', 'avg', 1000]),
+        ('read+write', ['TS.CREATERULE', '@:a', 'rw:b', 'AGGREGATION', 'avg', 1000]),
+        ('write', ['TS.DELETERULE', 'w:a', '@:b']),
+        ('write', ['TS.DELETERULE', '@:a', 'w:b']),
+        ('read+write', ['TS.INCRBY', '@:a', 1]),
+        ('read+write', ['TS.INCRBY', '@:incr', 1]),
+        ('read+write', ['TS.DECRBY', '@:a', 1]),
+        ('read+write', ['TS.DECRBY', '@:decr', 1]),
+        ('read', ['TS.READ', '@:a', '-']),
+        ('read', ['TS.OUTLIERS', '@:a', '-', '+']),
+        ('read', ['TS.JOIN', 'r:a', '@:b', '-', '+']),
+        ('read', ['TS.JOIN', '@:a', 'r:b', '-', '+']),
+        ('read', ['TS.NRANGE', 2, 'r:a', '@:b', '-', '+']),
+        ('read', ['TS.NRANGE', 2, '@:a', 'r:b', '-', '+']),
+        ('read', ['TS.NREVRANGE', 2, 'r:a', '@:b', '-', '+']),
+        ('read', ['TS.NREVRANGE', 2, '@:a', 'r:b', '-', '+']),
+    ]
+
+    def _key_spec_user(self):
+        """A client allowed to read `r:*`, write `w:*` and do both to `rw:*`, with two series
+        under each of those prefixes and under `none:*`, which it may not touch."""
+        for prefix in ('r', 'w', 'rw', 'none'):
+            for key in (f'{prefix}:a', f'{prefix}:b'):
+                # Enough samples for TS.OUTLIERS to run.
+                for ts in range(1000, 2000, 100):
+                    self.client.execute_command('TS.ADD', key, ts, 1.0)
+        self.create_test_user('keyspec_split_user', 'password123', [
+            '+@all', '%R~r:*', '%W~w:*', '~rw:*'
+        ])
+        return self.get_user_client('keyspec_split_user', 'password123')
+
+    def _keyspace(self):
+        return {
+            key: (self.client.execute_command('TS.RANGE', key, '-', '+'),
+                  self.client.execute_command('TS.INFO', key))
+            for key in sorted(self.client.keys('*'))
+        }
+
+    def test_key_refusals_come_from_the_server(self):
+        """The handlers do not check the keys their key specs name, so a key the caller may not
+        use must be refused by the server, with its own error, and leave nothing changed."""
+        client = self._key_spec_user()
+        before = self._keyspace()
+
+        refused = {
+            'read': ('w', 'none'),
+            'write': ('r', 'none'),
+            'read+write': ('r', 'w', 'none'),
+        }
+        for access, template in self.KEY_SPEC_COMMANDS:
+            for prefix in refused[access]:
+                argv = [str(arg).replace('@', prefix) for arg in template]
+                with pytest.raises(ResponseError) as exc_info:
+                    client.execute_command(*argv)
+                assert "No permissions to access a key" in str(exc_info.value), argv
+
+        assert self._keyspace() == before
+
+    def test_key_spec_commands_need_no_more_than_they_declare(self):
+        """The same commands run for a caller with exactly the access they need."""
+        client = self._key_spec_user()
+        granted = {'r': ('read',), 'w': ('write',), 'rw': ('read', 'write', 'read+write')}
+        for prefix, accesses in granted.items():
+            for access, template in self.KEY_SPEC_COMMANDS:
+                if access not in accesses:
+                    continue
+                argv = [str(arg).replace('@', prefix) for arg in template]
+                # A rule to delete, and none left over: a pair of keys can hold only one.
+                if argv[0] == 'TS.DELETERULE':
+                    self.client.execute_command('TS.CREATERULE', *argv[1:], 'AGGREGATION', 'avg', 1000)
+                client.execute_command(*argv)
+                if argv[0] == 'TS.CREATERULE':
+                    self.client.execute_command('TS.DELETERULE', *argv[1:3])
+
+    def test_key_refusals_hold_in_transactions_and_scripts(self):
+        """The other ways a client reaches these handlers are checked by the server as well."""
+        client = self._key_spec_user()
+        before = self._keyspace()
+        denied = "No permissions to access a key"
+        for _, template in self.KEY_SPEC_COMMANDS:
+            argv = [str(arg).replace('@', 'none') for arg in template]
+            client.execute_command('MULTI')
+            with pytest.raises(ResponseError, match=denied):
+                client.execute_command(*argv)
+            with pytest.raises(ResponseError, match="Transaction discarded"):
+                client.execute_command('EXEC')
+            with pytest.raises(ResponseError, match=denied):
+                client.execute_command('EVAL', 'return redis.call(unpack(ARGV))', 0, *argv)
+        assert self._keyspace() == before
+
+    @pytest.mark.parametrize('command', ['TS.NRANGE', 'TS.NREVRANGE'])
+    @pytest.mark.parametrize('numkeys', ['02', '+2', ' 2', '2 ', '2.0', '0x2', '-2', '0', '99', 'x'])
+    def test_nrange_refuses_a_numkeys_the_server_cannot_resolve(self, command, numkeys):
+        """With a numkeys it cannot read, the server finds no keys to check and dispatches the
+        command. The handler must refuse the same spellings, or it would read unchecked keys."""
+        client = self._key_spec_user()
+        with pytest.raises(ResponseError, match="numkeys|wrong number of arguments"):
+            client.execute_command(command, numkeys, 'r:a', 'none:b', '-', '+')
+
+    @pytest.mark.parametrize('command', ['TS.INCRBY', 'TS.DECRBY'])
+    def test_incrby_key_spec_declares_read_and_write(self, command):
+        """The new value is computed from the stored one, so the spec declares both."""
+        keys = self.client.execute_command('COMMAND GETKEYSANDFLAGS', command, 'k', 1)
+        assert [entry[0] for entry in keys] == [b'k']
+        assert {bytes(flag).lower() for flag in keys[0][1]} == {b'rw', b'access', b'update'}
+
+    def test_createrule_key_spec_declares_read_and_write(self):
+        """A rule reads its source on the caller's behalf, so the spec declares both."""
+        keys = self.client.execute_command(
+            'COMMAND GETKEYSANDFLAGS', 'TS.CREATERULE', 'src', 'dst', 'AGGREGATION', 'avg', 1000)
+        assert [entry[0] for entry in keys] == [b'src', b'dst']
+        for _, flags in keys:
+            assert {bytes(flag).lower() for flag in flags} == {b'rw', b'access', b'update'}
+
+    def test_createrule_needs_read_access_to_the_source(self):
+        """A rule copies its source's data into the destination, so a caller who may write the
+        source but not read it must not be able to create one."""
+        self.client.execute_command('TS.CREATE', 'writeonly:src')
+        self.client.execute_command('TS.CREATE', 'own:dst')
+        self.create_test_user('rule_user', 'password123', ['+@all', '%W~writeonly:*', '~own:*'])
+        client = self.get_user_client('rule_user', 'password123')
+
+        with pytest.raises(ResponseError, match="No permissions to access a key"):
+            client.execute_command(
+                'TS.CREATERULE', 'writeonly:src', 'own:dst', 'AGGREGATION', 'sum', 1000)
+
+        self.client.execute_command('TS.ADD', 'writeonly:src', 1000, 42)
+        self.client.execute_command('TS.ADD', 'writeonly:src', 2000, 1)
+        assert client.execute_command('TS.RANGE', 'own:dst', '-', '+') == []
+
     def test_acl_with_compaction_workflow(self):
         """Test ACL permissions in a complete compaction workflow"""
 

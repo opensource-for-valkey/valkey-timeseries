@@ -8,7 +8,7 @@ use crate::series::request_types::{NRangeOptions, RangeOptions};
 use crate::series::utils::get_timeseries;
 use smallvec::smallvec;
 use std::collections::VecDeque;
-use valkey_module::{AclPermissions, Context, ValkeyResult};
+use valkey_module::{Context, ValkeyResult};
 
 /// One input key of a TS.NRANGE query: the series it names, plus its still-open compaction
 /// bucket when `LATEST` asks for it. The latest sample is resolved up front because it needs
@@ -24,9 +24,13 @@ pub(crate) struct NRangeSeriesMeta<'a> {
 /// Run a TS.NRANGE / TS.NREVRANGE query: open every requested key, then pivot the per-key
 /// ranges into one row per timestamp.
 ///
-/// Every key must exist and be readable by the caller; a missing key is an error, as it is for
+/// Every key must exist; a missing key is an error, as it is for
 /// TS.RANGE, rather than a column of NaN (which would be indistinguishable from a key that
 /// exists but has no samples).
+///
+/// The caller's read access is the server's to check: the command's key spec names every key, and
+/// `parse_numkeys_and_keys` reads `numkeys` through the parser the server resolves the spec with, so
+/// a count the server cannot read (which leaves it no keys to check) is refused before this runs.
 pub(crate) fn process_nrange_query(
     ctx: &Context,
     options: &NRangeOptions,
@@ -34,7 +38,7 @@ pub(crate) fn process_nrange_query(
     let guards = options
         .keys
         .iter()
-        .map(|key| get_timeseries(ctx, key, Some(AclPermissions::ACCESS)))
+        .map(|key| get_timeseries(ctx, key, None))
         .collect::<ValkeyResult<Vec<_>>>()?;
 
     let metas: Vec<NRangeSeriesMeta> = guards

@@ -5,7 +5,7 @@ use crate::series::{
     DuplicatePolicy, TimeSeries, bulk_insert_samples, create_and_store_series, parse_bulk_payload,
     try_get_timeseries_mut,
 };
-use valkey_module::{AclPermissions, Context, ValkeyResult, ValkeyString, ValkeyValue};
+use valkey_module::{Context, ValkeyResult, ValkeyString, ValkeyValue};
 
 acl_categories!(TS_ADDBULK, "ts.addbulk", "write timeseries");
 ///
@@ -45,9 +45,10 @@ pub fn ts_addbulk_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let options = parse_series_options(args, 3, &[])?;
     let on_duplicate = options.on_duplicate;
 
-    // The key is checked (type, ACL) before the payload is parsed, so a caller who may not
-    // write the key learns that rather than whether its payload parses.
-    if let Some(mut guard) = try_get_timeseries_mut(ctx, &key, Some(AclPermissions::UPDATE))? {
+    // The key is opened before the payload is parsed, so a key of another type is reported
+    // rather than whether the payload parses. No module-side ACL check: the key spec covers
+    // `key` (see TS.ADD).
+    if let Some(mut guard) = try_get_timeseries_mut(ctx, &key, None)? {
         let samples = parse_bulk_payload(&mut payload)?;
         return process_series(ctx, &mut guard, samples, on_duplicate);
     }

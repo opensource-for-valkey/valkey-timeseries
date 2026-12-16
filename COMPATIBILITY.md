@@ -20,6 +20,15 @@ The following are explicitly **not** goals of Valkey TimeSeries compatibility wi
 
 **Security Architecture.** Valkey TimeSeries's security architecture is somewhat more restrictive than RedisTimeSeries. Valkey TimeSeries enforces a user's ACL keyspace restrictions on label-based, multi-series query operations (`TS.MRANGE`, `TS.MREVRANGE`, `TS.MGET`, `TS.QUERYINDEX`, `TS.QUERYLABELS`, and the label-discovery commands), so a client only sees series whose keys it is permitted to access; RedisTimeSeries applies these restrictions less consistently. `TS.QUERYLABELS` is deliberate about this: unlike `TS.QUERYINDEX`, which reveals every matching key regardless of read access, it silently omits unreadable series so that label names/values belonging only to them never appear in the result.
 
+Commands that name their keys are also stricter about read-only and write-only key permissions (`%R~` and `%W~`). Valkey TimeSeries requires write permission for every command that changes a key, read permission for every command that returns its data or metadata, and both for `TS.INCRBY` and `TS.DECRBY`, whose result depends on the stored value (the server's own `INCRBY` requires both as well). RedisTimeSeries 8.12 accepts either permission for some of these commands:
+
+| Key permission | Accepted by RedisTimeSeries, refused by Valkey TimeSeries |
+| --- | --- |
+| Read only (`%R~`) | `TS.ALTER`, `TS.DEL`, `TS.INCRBY`, `TS.DECRBY`, `TS.DELETERULE` |
+| Write only (`%W~`) | `TS.INCRBY`, `TS.DECRBY`, `TS.GET`, `TS.INFO`, `TS.READ` |
+
+Users granted full access to a key (`~`) are not affected.
+
 ## Expected Compatibility
 
 This section describes the areas where Valkey TimeSeries intends to behave the same as RedisTimeSeries from an application's point of view. **Observable differences in these areas are considered bugs.** If an application written against RedisTimeSeries produces different results, fails where it previously succeeded, or succeeds where it previously failed in any of the following dimensions, that is a defect in Valkey TimeSeries and should be reported as such.
@@ -360,6 +369,8 @@ When a multi-series command returns labels (via `WITHLABELS` or `SELECTED_LABELS
 ### 9. Review ACL keyspace restrictions
 
 If ACL keyspace restrictions are used, these should be reviewed, as Valkey TimeSeries is more restrictive in some cases: label-based multi-series queries only return series whose keys the calling user is permitted to access. A query that appeared to return a complete result set under RedisTimeSeries may return a filtered subset under Valkey TimeSeries when the user's key permissions are narrower than the set of matching series.
+
+Also review users with read-only or write-only key permissions (`%R~` or `%W~`). In particular, a client that calls `TS.INCRBY` or `TS.DECRBY` needs both permissions on the key (see _Security Architecture_ under Non-Goals).
 
 In a cluster, give each user the same ACL rules on every node, including database rules (`db=`, Valkey 9.1 and later). Valkey TimeSeries assumes they match; a multi-series command fails if a shard plainly denies the caller the selected database, but other mismatches are not detected.
 

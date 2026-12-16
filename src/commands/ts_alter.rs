@@ -6,7 +6,7 @@ use crate::series::index::get_timeseries_index;
 use crate::series::{TimeSeries, TimeSeriesOptions, with_timeseries_mut};
 use std::ffi::CStr;
 use std::ops::Deref;
-use valkey_module::{AclPermissions, Context, VALKEY_OK, ValkeyError, ValkeyResult, ValkeyString};
+use valkey_module::{Context, VALKEY_OK, ValkeyError, ValkeyResult, ValkeyString};
 
 const ALTER_EVENT: &CStr = c"ts.alter";
 
@@ -41,7 +41,8 @@ pub fn ts_alter_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let mut args = args;
     let key = args.remove(1);
 
-    with_timeseries_mut(ctx, &key, Some(AclPermissions::UPDATE), |series| {
+    // No module-side ACL check: the key spec covers `key` (see TS.ADD).
+    with_timeseries_mut(ctx, &key, None, |series| {
         // Parse onto an empty baseline, not the module configuration: an option the
         // command did not name must stay `None` so it can be left untouched.
         //

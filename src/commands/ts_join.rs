@@ -6,9 +6,7 @@ use crate::error_consts;
 use crate::join::{JoinInputs, JoinOptions, JoinResultType};
 use crate::series::get_timeseries;
 use itertools::EitherOrBoth;
-use valkey_module::{
-    AclPermissions, Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
-};
+use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 acl_categories!(TS_JOIN, "ts.join", "read timeseries");
 /// TS.JOIN key1 key2 fromTimestamp toTimestamp
@@ -49,9 +47,10 @@ pub fn ts_join_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         return Err(ValkeyError::Str(error_consts::DUPLICATE_JOIN_KEYS));
     }
 
-    // A missing key is an error here, not an empty join.
-    let left_series = get_timeseries(ctx, &left_key, Some(AclPermissions::ACCESS))?;
-    let right_series = get_timeseries(ctx, &right_key, Some(AclPermissions::ACCESS))?;
+    // A missing key is an error here, not an empty join. No module-side ACL check: the key spec
+    // covers both keys (see TS.RANGE).
+    let left_series = get_timeseries(ctx, &left_key, None)?;
+    let right_series = get_timeseries(ctx, &right_key, None)?;
     let inputs = JoinInputs::read(&left_series, &right_series, &options)?;
 
     // A large join answers from the analysis lane, so it does not hold the main thread for the

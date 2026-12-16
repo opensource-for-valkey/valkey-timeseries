@@ -26,7 +26,7 @@ copy.
 | `sum` / `avg` on mixed-magnitude buckets (including `GROUPBY … REDUCE`) | Numerically different — valkey-timeseries is the stable, reproducible one |
 | Error message *wording*, log messages | Not part of the contract |
 | Ordering of series in multi-series replies, ordering of labels | Undefined in both — do not depend on it |
-| ACL enforcement on multi-series queries | Stricter here |
+| ACL enforcement on multi-series queries, and of read-only / write-only key permissions | Stricter here |
 
 ---
 
@@ -160,6 +160,10 @@ label-discovery commands), so a client only sees series it is permitted to acces
 RedisTimeSeries applies these less consistently. A query that looked complete there may
 return a filtered subset here when the user's key permissions are narrower than the set of
 matching series.
+
+Read-only (`%R~`) and write-only (`%W~`) key permissions are also enforced more strictly. In
+particular, `TS.INCRBY` and `TS.DECRBY` need both permissions on the key, where
+RedisTimeSeries accepts either. `COMPATIBILITY.md` lists the affected commands.
 
 ### 7. Clean up sloppy syntax
 
