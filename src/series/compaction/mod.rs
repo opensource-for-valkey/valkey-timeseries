@@ -404,6 +404,10 @@ impl TimeSeries {
     /// rewrite rollup history from what is left. The start of the range alone decides, whether
     /// or not a sample matches, as on the reference.
     ///
+    /// Only the bucket's own span counts. The sample before it, which a `twa` bucket or a
+    /// counter's baseline also reads, may have expired: the delete is accepted, as on the
+    /// reference, and the bucket is rebuilt to what a range query over the source reports.
+    ///
     /// Not part of [`Self::remove_range_with_compaction`]: a replica or an AOF replay must apply
     /// the delete its primary already accepted.
     pub(crate) fn check_delete_start(&self, start_ts: Timestamp) -> TsdbResult<()> {

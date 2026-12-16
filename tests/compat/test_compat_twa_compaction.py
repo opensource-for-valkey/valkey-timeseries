@@ -95,6 +95,20 @@ def test_div0071_empty_source_clears_publication_eligibility(diff):
     assert int(reference[0][0]) == 10 and float(reference[0][1]) == 0.0
 
 
+def test_del_rebuilds_a_retained_bucket_without_its_expired_predecessor(diff):
+    """Bucket 100 is inside the retention window (floor 90), but the sample at 80 that it carried
+    in is not. Both engines accept the delete and rebuild the bucket from what the source holds,
+    so it equals the source's own `TS.RANGE ... AGGREGATION twa`."""
+    source, dest = rule(diff, "twa:expired-carry", width=100, retention=120)
+    for timestamp, value in ((80, 10), (120, 20), (190, 30), (210, 40)):
+        diff("TS.ADD", source, timestamp, value)
+    diff("TS.RANGE", dest, "-", "+")
+    assert diff("TS.DEL", source, 120, 120) == 1
+    rebuilt = diff("TS.RANGE", dest, 100, 199)
+    assert [(int(ts), float(value)) for ts, value in rebuilt] == [(100, 32.5)]
+    assert diff("TS.RANGE", source, "-", "+", "AGGREGATION", "twa", 100)[:1] == rebuilt
+
+
 def test_rule_on_a_populated_source_starts_with_its_first_write(diff):
     """docs/commands/ts.createrule.md: a `twa` rule starts with the first write after it is
     created. Its first bucket has no incoming segment from older samples, on both engines,

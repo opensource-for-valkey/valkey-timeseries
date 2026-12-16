@@ -31,6 +31,8 @@ that timestamp, if one exists.
   (the last sample's timestamp minus the retention period). Otherwise the command is refused and nothing is deleted,
   because recomputing that bucket from the remaining samples would rewrite rollup history. `-` means timestamp 0 for
   this check, so with wall-clock timestamps `TS.DEL key - +` is always refused on such a series.
+  Only the bucket's own samples count: a `twa` or counter bucket also reads the sample before it, and if that one has
+  expired the bucket is recomputed without it, as [`TS.RANGE`](ts.range.md) over the source would.
 - The time-series key itself is retained, even when all its samples are deleted.
 - Keyspace notifications use the `ts.del` event.
 
