@@ -98,3 +98,26 @@ class TestTimeSeriesMdel(ValkeyTimeSeriesTestCaseBase):
 
         data = self.client.execute_command('TS.RANGE', 'dst', 1, 40)
         assert len(data) == 0
+
+    @pytest.mark.parametrize('batch_feeds_itself', [False, True])
+    def test_mdel_range_skips_a_series_whose_rollup_history_expired(self, batch_feeds_itself):
+        """TS.MDEL leaves alone the series TS.DEL would refuse, and deletes from the others.
+        A destination matching the filter too takes the one-series-at-a-time path."""
+        c = self.client
+        dst_labels = ['LABELS', 'name', 'cpu'] if batch_feeds_itself else []
+        c.execute_command('TS.CREATE', 'src', 'RETENTION', 10, 'LABELS', 'name', 'cpu')
+        c.execute_command('TS.CREATE', 'dst', *dst_labels)
+        c.execute_command('TS.CREATERULE', 'src', 'dst', 'AGGREGATION', 'avg', 10)
+        c.execute_command('TS.CREATE', 'plain', 'RETENTION', 10, 'LABELS', 'name', 'cpu')
+        for value, ts in enumerate((0, 5, 8, 11, 15), start=1):
+            c.execute_command('TS.ADD', 'src', ts, value)
+            c.execute_command('TS.ADD', 'plain', ts, value)
+
+        assert c.execute_command('TS.MDEL', 9, 11, 'FILTER', 'name=cpu') == 1
+        assert c.execute_command('TS.RANGE', 'src', '-', '+') == [[5, b'2'], [8, b'3'], [11, b'4'], [15, b'5']]
+        assert c.execute_command('TS.RANGE', 'dst', '-', '+') == [[0, b'2']]
+        assert c.execute_command('TS.RANGE', 'plain', '-', '+') == [[5, b'2'], [8, b'3'], [15, b'5']]
+
+        # A range that starts in a bucket `src` still holds in full reaches every series.
+        assert c.execute_command('TS.MDEL', 10, 11, 'FILTER', 'name=cpu') == 1
+        assert c.execute_command('TS.RANGE', 'dst', '-', '+') == [[0, b'2']]

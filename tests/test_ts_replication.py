@@ -5,6 +5,7 @@ import time
 from typing import List
 
 import pytest
+from valkey import ResponseError
 
 # Hypothesis drives one test here (the replica-oracle fuzzer); without it only that test skips.
 try:
@@ -1223,6 +1224,27 @@ class TestTimeSeriesReplication(ReplicationTestCase):
         self.assert_rule_state_equivalent(src)
         self.client.execute_command("TS.ADD", src, 7000, 9)                    # closes it again
         self.assert_compaction_equivalent(src, dst)
+
+    def test_replication_ts_del_is_not_refused_by_the_replica(self):
+        """The retention check on a source with rules is for clients. A replica applies the delete
+        its primary accepted, even when its own rules would have refused it: here a rule that only
+        the writable replica has."""
+        src, dst = "ts:delgate:src", "ts:delgate:dst"
+        self.client.execute_command("TS.CREATE", src, "RETENTION", 10)
+        for ts in (0, 5, 8, 11, 15):
+            self.client.execute_command("TS.ADD", src, ts, 1)
+        self.wait_for_replication()
+
+        replica = self.replicas[0].client
+        replica.config_set("replica-read-only", "no")
+        replica.execute_command("TS.CREATE", dst)
+        replica.execute_command("TS.CREATERULE", src, dst, "AGGREGATION", "sum", 10)
+        with pytest.raises(ResponseError, match="beyond the series retention period"):
+            replica.execute_command("TS.DEL", src, 8, 11)
+
+        assert self.client.execute_command("TS.DEL", src, 8, 11) == 2
+        self.wait_for_replication()
+        assert replica.execute_command("TS.RANGE", src, "-", "+") == [[5, b"1"], [15, b"1"]]
 
     def test_replication_ts_del_after_compaction_failure(self):
         """A rule failing on the primary does not stop TS.DEL from replicating: the source delete

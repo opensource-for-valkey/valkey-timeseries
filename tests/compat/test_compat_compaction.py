@@ -290,6 +290,52 @@ class TestDeleteInteraction:
         diff("TS.DEL", "c:deld:dst", 0, 0)
         _probe(diff, "c:deld:src", "c:deld:dst")
 
+    @pytest.mark.parametrize(
+        "bounds",
+        [(9, 11), (8, 8), (5, 20), (0, 0), (1, 2), (0, 20), ("-", "+"), ("-", 11)],
+    )
+    def test_del_reaching_an_expired_bucket_is_refused(self, diff, bounds):
+        """The bucket holding fromTimestamp starts below the retention floor (5), so the source
+        cannot recompute it: both engines refuse, whether or not a sample matches."""
+        _rule(diff, "c:delx:src", "c:delx:dst", "avg", 10)
+        diff("TS.ALTER", "c:delx:src", "RETENTION", 10)
+        for ts, value in [(0, 1.0), (5, 2.0), (8, 3.0), (11, 4.0), (15, 5.0)]:
+            diff("TS.ADD", "c:delx:src", ts, value)
+        with pytest.raises(ResponseError, match="beyond the series retention period"):
+            diff("TS.DEL", "c:delx:src", *bounds)
+        _probe(diff, "c:delx:src", "c:delx:dst")
+
+    @pytest.mark.parametrize("bounds", [(10, 11), (11, 11), (15, 15), (100, 200)])
+    def test_del_from_a_retained_bucket_keeps_expired_history(self, diff, bounds):
+        _rule(diff, "c:dell:src", "c:dell:dst", "avg", 10)
+        diff("TS.ALTER", "c:dell:src", "RETENTION", 10)
+        for ts, value in [(0, 1.0), (5, 2.0), (8, 3.0), (11, 4.0), (15, 5.0)]:
+            diff("TS.ADD", "c:dell:src", ts, value)
+        diff("TS.DEL", "c:dell:src", *bounds)
+        diff("TS.RANGE", "c:dell:dst", "-", "+")
+
+    def test_del_before_an_unexpired_series_is_refused(self, diff):
+        """Nothing expired here, but `-` is timestamp 0, whose bucket is below the floor (37)."""
+        _rule(diff, "c:delu:src", "c:delu:dst", "avg", 10)
+        diff("TS.ALTER", "c:delu:src", "RETENTION", 20)
+        for ts, value in [(40, 1.0), (50, 2.0), (57, 3.0)]:
+            diff("TS.ADD", "c:delu:src", ts, value)
+        with pytest.raises(ResponseError, match="beyond the series retention period"):
+            diff("TS.DEL", "c:delu:src", "-", "+")
+        diff("TS.DEL", "c:delu:src", 40, 45)
+        _probe(diff, "c:delu:src", "c:delu:dst")
+
+    @pytest.mark.parametrize("align, refused, accepted", [(0, 39, 40), (5, 44, 45)])
+    def test_del_refusal_follows_the_rule_grid(self, diff, align, refused, accepted):
+        _rule(diff, "c:delg:src", "c:delg:dst", "avg", 10, align)
+        diff("TS.ALTER", "c:delg:src", "RETENTION", 20)
+        for ts in range(0, 60, 3):
+            diff("TS.ADD", "c:delg:src", ts, ts)
+        with pytest.raises(ResponseError, match="beyond the series retention period"):
+            diff("TS.DEL", "c:delg:src", refused, 48)
+        diff("TS.DEL", "c:delg:src", accepted, 48)
+        _probe(diff, "c:delg:src", "c:delg:dst")
+
 
 class TestRetentionInteraction:
     """Retention applied eagerly on add, matching RTS.

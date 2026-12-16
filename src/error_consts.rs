@@ -174,6 +174,8 @@ pub const WITH_LABELS_AND_SELECTED_LABELS_SPECIFIED: &str =
 pub const EMPTY_SELECTED_LABELS: &str = "TSDB: SELECT_LABELS should have at least 1 parameter";
 pub const EXCLUDE_EMPTY_WITH_GROUPBY: &str = "TSDB: EXCLUDEEMPTY is not allowed with GROUPBY";
 pub const COMPACTION_CIRCULAR_DEPENDENCY: &str = "TSDB: circular dependency in compaction rules";
+/// Verbatim from the 8.12 reference (black-box probe, 2026-12-16).
+pub const DELETE_BEYOND_RETENTION: &str = "TSDB: When a series has compactions, deleting samples or compaction buckets beyond the series retention period is not possible";
 pub const COMPACTION_RULE_NOT_FOUND: &str = "TSDB: compaction rule does not exist";
 pub const INVALID_COMPARISON_OPERATOR: &str = "TSDB: invalid comparison operator";
 pub const TOO_MANY_SAMPLES: &str = "TSDB: too many samples";
