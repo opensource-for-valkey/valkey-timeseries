@@ -69,7 +69,7 @@ Valkey module (Rust crate) exposing `TS.*` commands via `valkey_module!` in `src
   `TS._DEBUG` (dispatcher, subcommands, and the fanout commands only it uses) lives in
   `src/commands/debug/`.
 - `src/series/` — storage, chunk encodings, compaction, background tasks, indexes, serialization.
-  - `chunks/`: five encodings — **Chimp** (ELF-on-Chimp, default), **Gorilla**, **Uncompressed**, and
+  - `chunks/`: five encodings — **Chimp** (default), **Gorilla**, **Uncompressed**, and
     two *block* codecs, **PCO** (pcodec + delta) and **ALP** (framed ALP vectors + delta)
     (`DEFAULT_CHUNK_ENCODING` in `src/config.rs`; details in `docs/topics/encodings.md`). Storage
     encoding is a user choice; cluster *wire* encoding is a separate, internal policy (see
