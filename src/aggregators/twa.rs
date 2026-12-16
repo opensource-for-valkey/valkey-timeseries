@@ -163,6 +163,11 @@ impl TwaState {
             std::mem::swap(&mut a, &mut b);
         }
         if a.timestamp == b.timestamp {
+            // LATEST at a stored sample's timestamp: with no line through the bucket, the later
+            // sample is its value, as the closed bucket will be.
+            if self.duration == 0.0 && self.opening.interval.contains(b.timestamp) {
+                self.point_value = Some(b.value);
+            }
             return;
         }
         let interval = self.opening.interval;

@@ -1661,3 +1661,24 @@
     directions. Forward and grouped values are the reference's, except EMPTY edge rows on a
     grid that crosses zero, which follow DIV-0054 in both directions.
   since: 0.1.0
+
+# Behavior-kind: owner sign-off is required in the introducing PR (§5.3).
+# Probed on redis:8.12 (2026-12-15). documentation_only: the delta is one bucket's value, which no
+# regex could scope away from real bugs. Pinned by tests/compat/test_compat_twa_pins.py.
+- id: DIV-0074
+  command: TS.RANGE / TS.REVRANGE / TS.MRANGE / TS.MREVRANGE / TS.NRANGE / TS.NREVRANGE
+  kind: behavior
+  documentation_only: true
+  description: >
+    `LATEST` with a `twa` column, on a compaction destination that holds a direct write newer
+    than the rule's open bucket, reads the stored samples only. RedisTimeSeries 8.12 reads the
+    open bucket after the newer write: source samples (0, 4), (5, 6), (12, 20), (15, 30) under
+    `avg 10`, then `TS.ADD d 50 99`, give bucket 50 about 1.14e20 in `TS.RANGE d - + LATEST
+    AGGREGATION twa 10`; here it is 99, and bucket 0 is 14.4 on both.
+  rationale: >
+    Owner sign-off pending (behavior kind, §5.3). A twa line joins samples in time order; an
+    open bucket behind the stored tail is not in order, and the reference's value is an
+    artifact of a negative time step. Reading the stored data gives one value per bucket in
+    both directions, and is what a dirty rule's `LATEST` already gives. Raw `LATEST` reads and
+    the other aggregators are unchanged.
+  since: 0.1.0

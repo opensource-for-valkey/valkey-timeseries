@@ -172,6 +172,45 @@ mod tests {
         assert!(result[0].value.is_finite());
     }
 
+    /// EMPTY with COUNT 1 over a closed window of 100,000 joined rows reads only the rows its
+    /// first bucket needs. `join_within`'s budget counts every input sample each pass reads:
+    /// 3 passes (the window's first row, the row before it, the reader) each read at most 3
+    /// joined rows of 2 inputs, and the one bucket returned is charged too.
+    #[test]
+    fn twa_join_empty_count_reads_only_its_first_rows() {
+        let left = series((0..100_000).map(|ts| (ts, 1.0)));
+        let right = series((0..100_000).map(|ts| (ts, 1.0)));
+        let mut options = twa_options(0, 99_999, 1);
+        options.count = Some(1);
+        let inputs = JoinInputs::read(&left, &right, &options).unwrap();
+        let result = inputs
+            .join_within(&options, 3 * 3 * 2 + 1)
+            .expect("the first bucket fits its budget");
+        assert_eq!(scalar_result(result), vec![Sample::new(0, 2.0)]);
+    }
+
+    /// A run of EMPTY gaps finds its neighbors with cursors that only move forward, so the join
+    /// reads each joined row a fixed number of times, not once per gap: the reader, the two
+    /// neighbor cursors, the window's last row and at most one more pass each read the 100 rows
+    /// once (2 inputs a row), single-row edge reads add a few, and each bucket is charged.
+    #[test]
+    fn twa_join_gap_neighbors_read_each_row_a_fixed_number_of_times() {
+        let rows = 100;
+        let left = series((0..rows).map(|k| (k * 100, k as f64)));
+        let right = series((0..rows).map(|k| (k * 100, 1.0)));
+        let options = twa_options(0, (rows - 1) * 100, 10);
+        let inputs = JoinInputs::read(&left, &right, &options).unwrap();
+        let full = scalar_result(inputs.join(&options));
+        assert_eq!(full.len(), 991);
+        // Interpolated across a gap: halfway from 1 + 1 at 100 to 2 + 1 at 200.
+        assert_eq!(full[15], Sample::new(150, 2.55));
+        let bound = full.len() + 2 * (5 * rows as usize + 10);
+        let within = inputs
+            .join_within(&options, bound)
+            .expect("the gaps fit their budget");
+        assert_eq!(scalar_result(within), full);
+    }
+
     fn get_left_sample(value: &JoinValue) -> Sample {
         match value {
             EitherOrBoth::Left(l) => *l,

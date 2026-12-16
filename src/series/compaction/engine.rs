@@ -233,7 +233,7 @@ fn handle_mixed_batch_compaction(
                 let bucket_start = ctx.rule.calc_bucket_start(ts);
                 if Some(bucket_start) != open_bucket || advanced.binary_search(&ts).is_err() {
                     backfilled.push((ts, max));
-                } else if !retention.is_zero() {
+                } else if !retention.is_zero() || ctx.rule.aggregator.reads_neighbors() {
                     // A fold still streams as the one folded sample, but RedisTimeSeries treats
                     // the repeat as an upsert and re-reads the open bucket through the window in
                     // force at that moment. Where that floor lies inside the bucket, the re-read
@@ -242,9 +242,16 @@ fn handle_mixed_batch_compaction(
                     // leaves the open bucket at -1 on RTS, not 0. Any accepted repeat does this,
                     // FIRST included, whether or not the stored value changed. A counter also
                     // re-reads the baseline it carries in from before the bucket, which the floor
-                    // can drop even when it lies below the bucket's start.
+                    // can drop even when it lies below the bucket's start. A `twa` re-read, with
+                    // or without retention, carries in the sample before the bucket, which the
+                    // streamed fold lacks when the rule was created after that sample: rule twa
+                    // 10 made after `(5, 10)`, then `TS.MADD s 15 12 s 15 20 s 25 0` gives bucket
+                    // 10 = 16.25 on RTS, as single writes do, not 15.
                     let floor = floor_at(retention, max);
-                    if floor > bucket_start || ctx.rule.aggregator.carries_baseline() {
+                    if floor > bucket_start
+                        || ctx.rule.aggregator.carries_baseline()
+                        || ctx.rule.aggregator.reads_neighbors()
+                    {
                         refolded.push((bucket_start, floor));
                     }
                 }

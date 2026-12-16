@@ -404,3 +404,203 @@ class TestTWARuleMatchesQuery(ValkeyTimeSeriesTestCaseBase):
                 assert_rows(published, expected)
             except AssertionError as error:
                 raise AssertionError(f"after write {step} of {writes[:step + 1]}") from error
+
+
+# Values and write kinds the one-level property above does not draw: infinities, INCRBY and
+# DECRBY, and TS.ADDBULK.
+_WIDE_VALUE = st.one_of(st.just("NaN"), st.just("inf"), st.just("-inf"), st.integers(-20, 20))
+
+
+@st.composite
+def _wide_write(draw, key, high):
+    kind = draw(st.sampled_from(["add", "backfill", "madd", "dup", "del", "incr", "addbulk"]))
+    if kind == "add":
+        return ("TS.ADD", key, high + draw(st.integers(1, 8)), draw(_WIDE_VALUE))
+    if kind == "backfill":
+        return ("TS.ADD", key, draw(st.integers(0, max(high, 0))), draw(_WIDE_VALUE))
+    if kind == "dup":
+        return ("TS.ADD", key, draw(st.integers(0, max(high, 0))), draw(_WIDE_VALUE),
+                "ON_DUPLICATE", draw(st.sampled_from(["FIRST", "MIN", "MAX", "SUM"])))
+    if kind == "del":
+        low = draw(st.integers(0, max(high, 0)))
+        return ("TS.DEL", key, low, low + draw(st.integers(0, 12)))
+    if kind == "incr":
+        return (draw(st.sampled_from(["TS.INCRBY", "TS.DECRBY"])), key, draw(st.integers(1, 5)),
+                "TIMESTAMP", high + draw(st.integers(0, 8)))
+    stamps = draw(st.lists(st.one_of(st.integers(0, max(high, 0)),
+                                     st.integers(high + 1, high + 12)), min_size=1, max_size=6))
+    if kind == "addbulk":
+        stamps = sorted(stamps)
+        values = [draw(st.integers(-20, 20)) for _ in stamps]
+        return ("TS.ADDBULK", key, json.dumps({"timestamps": stamps, "values": values}))
+    items = []
+    for stamp in stamps:
+        items += [key, stamp, draw(_WIDE_VALUE)]
+    return ("TS.MADD", *items)
+
+
+def _written_stamps(write):
+    if write[0] == "TS.ADD":
+        return [int(write[2])]
+    if write[0] == "TS.MADD":
+        return [int(x) for x in write[2::3]]
+    if write[0] in ("TS.INCRBY", "TS.DECRBY"):
+        return [int(write[4])]
+    if write[0] == "TS.ADDBULK":
+        return json.loads(write[2])["timestamps"]
+    return []
+
+
+@st.composite
+def _wide_sequences(draw, key="src"):
+    writes, high = [], 0
+    for _ in range(draw(st.integers(1, 30))):
+        write = draw(_wide_write(key, high))
+        high = max([high] + _written_stamps(write))
+        writes.append(write)
+    return writes
+
+
+_CHAIN_AGGREGATORS = ["twa", "avg", "last", "first", "sum", "count", "min", "max"]
+
+
+@st.composite
+def _chains(draw):
+    first = draw(st.sampled_from(["twa", "avg", "last"]))
+    second = draw(st.sampled_from(_CHAIN_AGGREGATORS))
+    if "twa" not in (first, second):
+        second = "twa"
+    width = draw(st.sampled_from([1, 3, 5, 10]))
+    return (first, width, draw(st.integers(0, width - 1)),
+            second, width * draw(st.integers(1, 4)), None)
+
+
+def _closed_rows_match(c, key, query_key, aggregator, width, alignment, context):
+    """`key`'s rows before the bucket that holds `query_key`'s last sample equal the query
+    `TS.RANGE query_key ... AGGREGATION aggregator width ALIGN alignment`."""
+    last = c.execute_command("TS.GET", query_key)
+    if not last:
+        return
+    open_start = int(last[0]) - (int(last[0]) - alignment) % width
+    expected = [row for row in c.execute_command(
+        "TS.RANGE", query_key, "-", "+", "AGGREGATION", aggregator, width, "ALIGN", alignment)
+        if int(row[0]) < open_start]
+    published = [row for row in c.execute_command("TS.RANGE", key, "-", "+")
+                 if int(row[0]) < open_start]
+    try:
+        assert_rows(published, expected)
+    except AssertionError as error:
+        raise AssertionError(f"{key} vs {aggregator} of {query_key}, {context}") from error
+
+
+class TestTWAChainMatchesQuery(ValkeyTimeSeriesTestCaseBase):
+    """Each level of a chain that holds a twa rule publishes the query of the level above it."""
+
+    @settings(max_examples=int(os.environ.get("TWA_MAX_EXAMPLES", "100")),
+              deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+    @given(writes=_wide_sequences(), chain=_chains())
+    def test_each_level_equals_the_query_of_the_level_above(self, writes, chain):
+        """Without retention, after each write, every closed bucket of `mid` is the query of
+        `src`, and every closed bucket of `dst` is the query of `mid`. The writes include
+        infinities, INCRBY and DECRBY, and TS.ADDBULK."""
+        first, width, alignment, second, width2, _ = chain
+        alignment2 = alignment % width2
+        c = self.client
+        c.flushall()
+        c.execute_command("TS.CREATE", "src", "DUPLICATE_POLICY", "LAST")
+        c.execute_command("TS.CREATE", "mid", "DUPLICATE_POLICY", "LAST")
+        c.execute_command("TS.CREATE", "dst")
+        c.execute_command("TS.CREATERULE", "src", "mid", "AGGREGATION", first, width, alignment)
+        c.execute_command("TS.CREATERULE", "mid", "dst", "AGGREGATION", second, width2,
+                          alignment2)
+        for step, write in enumerate(writes):
+            try:
+                c.execute_command(*write)
+            except Exception:
+                continue
+            context = f"after write {step} of {writes[:step + 1]}, chain {chain}"
+            _closed_rows_match(c, "mid", "src", first, width, alignment, context)
+            _closed_rows_match(c, "dst", "mid", second, width2, alignment2, context)
+
+
+class TestTWAChainBatchEqualsSingleWrites(ValkeyTimeSeriesTestCaseBase):
+    """A batch into the source of a twa -> twa chain leaves each level as single writes do."""
+
+    def _levels(self, batch):
+        c = self.client
+        c.flushall()
+        c.execute_command("TS.CREATE", "src")
+        c.execute_command("TS.CREATE", "mid", "RETENTION", 15, "ENCODING", "COMPRESSED")
+        c.execute_command("TS.CREATE", "dst")
+        c.execute_command("TS.CREATERULE", "src", "mid", "AGGREGATION", "twa", 10)
+        c.execute_command("TS.CREATERULE", "mid", "dst", "AGGREGATION", "twa", 20)
+        c.execute_command("TS.ADD", "src", 116, 4)
+        writes = [(57, 0), (147, 10)]
+        if batch:
+            c.execute_command("TS.MADD", *itertools.chain.from_iterable(("src", t, v)
+                                                                         for t, v in writes))
+        else:
+            for timestamp, value in writes:
+                c.execute_command("TS.ADD", "src", timestamp, value)
+        return [c.execute_command("TS.RANGE", key, "-", "+") for key in ("mid", "dst")]
+
+    def test_a_back_fill_and_an_append_reach_the_last_level_as_single_writes_do(self):
+        """The back-fill at 57 writes `mid`'s bucket 50, which `dst`'s bucket 40 reads, before
+        the append at 147 moves `mid`'s retention past it."""
+        single = self._levels(batch=False)
+        batch = self._levels(batch=True)
+        for got, expected in zip(batch, single):
+            assert_rows(got, expected)
+        assert len(batch[1]) == 1 and int(batch[1][0][0]) == 40
+
+
+class TestTWARuleCreatedAfterSamples(ValkeyTimeSeriesTestCaseBase):
+    """A twa rule made on a source that already holds samples: a batch equals single writes."""
+
+    def _destination(self, prefix, writes, batch):
+        c = self.client
+        c.flushall()
+        c.execute_command("TS.CREATE", "s", "DUPLICATE_POLICY", "LAST")
+        c.execute_command("TS.CREATE", "d")
+        for timestamp, value in prefix:
+            c.execute_command("TS.ADD", "s", timestamp, value)
+        c.execute_command("TS.CREATERULE", "s", "d", "AGGREGATION", "twa", 10)
+        if batch:
+            c.execute_command("TS.MADD", *itertools.chain.from_iterable(("s", t, v)
+                                                                         for t, v in writes))
+        else:
+            for timestamp, value in writes:
+                c.execute_command("TS.ADD", "s", timestamp, value)
+        replies = [c.execute_command("TS.RANGE", "d", "-", "+")]
+        # A NaN-only open bucket has no single LATEST value yet (Redis 8.12 gives 0, NaN or a
+        # denormal), filed as vt-latest-on-a-compaction-with-nan: LATEST is compared only when
+        # the open bucket holds a real sample.
+        last = int(c.execute_command("TS.GET", "s")[0])
+        open_rows = c.execute_command("TS.RANGE", "s", last - last % 10, last)
+        if any(float(value) == float(value) for _, value in open_rows):
+            replies.append(c.execute_command("TS.RANGE", "d", "-", "+", "LATEST"))
+        return replies
+
+    def test_a_repeat_in_the_rules_first_bucket_carries_in_the_sample_before_the_rule(self):
+        """The repeat at 15 re-reads bucket 10, which carries in (5, 10) from before the rule,
+        as Redis 8.12 does for both the batch and single writes."""
+        prefix, writes = [(1, 0), (5, 10)], [(15, 12), (15, 20), (25, 0)]
+        single = self._destination(prefix, writes, batch=False)
+        batch = self._destination(prefix, writes, batch=True)
+        assert_rows(batch[0], single[0])
+        assert_rows(batch[0], [(10, 16.25)])
+
+    @settings(max_examples=int(os.environ.get("TWA_MAX_EXAMPLES", "100")),
+              deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+    @given(prefix=st.lists(st.tuples(st.integers(0, 40), st.integers(-20, 20)), max_size=6),
+           writes=st.lists(st.tuples(st.integers(0, 60),
+                                     st.one_of(st.just("NaN"), st.integers(-20, 20))),
+                           min_size=1, max_size=6))
+    def test_a_batch_equals_single_writes(self, prefix, writes):
+        """Without retention or IGNORE, a TS.MADD after the rule is made leaves the destination,
+        stored and LATEST, as the same items written one by one do."""
+        single = self._destination(prefix, writes, batch=False)
+        batch = self._destination(prefix, writes, batch=True)
+        assert len(batch) == len(single)
+        for stored, expected in zip(batch, single):
+            assert_rows(stored, expected)

@@ -9,6 +9,7 @@ use crate::common::{MultiSample, Sample, Timestamp};
 use crate::iterators::TimestampFilterIterator;
 use crate::series::request_types::{AggregationOptions, RangeOptions};
 use crate::series::{SeriesSampleIterator, TimeSeries, TimestampValue};
+use std::cell::OnceCell;
 use std::iter::Peekable;
 
 /// Sample filters shared by bucket reads and neighboring sample searches.
@@ -40,19 +41,6 @@ pub(crate) enum TwaSource<'a> {
     Stream(Box<crate::join::TwaStream<'a>>),
 }
 
-/// What a query needs to know about its window before its first row.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct WindowFacts {
-    pub(crate) first: Option<Sample>,
-    /// `None` with a `first` only after a stream survey that stopped at `first`.
-    pub(crate) last: Option<Sample>,
-    /// The nearest real sample before the window.
-    pub(crate) before: Option<Sample>,
-    /// EMPTY's bound: the nearest real stored sample after the window. `LATEST`'s open
-    /// bucket is a bucket of its own, not data to fill towards, as for the other aggregators.
-    pub(crate) after: Option<Sample>,
-}
-
 impl<'a> TwaSource<'a> {
     /// The samples in `interval`, `LATEST`'s open bucket included, oldest or newest first.
     fn read(
@@ -82,16 +70,19 @@ impl<'a> TwaSource<'a> {
         if interval.start > interval.end {
             return Box::new(std::iter::empty());
         }
+        #[cfg(test)]
+        tests::count_open(interval, reverse);
         match self {
             Self::Stream(stream) => stream.read(interval, reverse),
             #[cfg(test)]
             Self::Samples(samples) => {
                 let start = samples.partition_point(|p| p.timestamp < interval.start);
                 let end = samples.partition_point(|p| p.timestamp <= interval.end);
+                let slice = &samples[start..end];
                 if reverse {
-                    Box::new(samples[start..end].iter().rev().copied())
+                    Box::new(slice.iter().rev().copied().inspect(tests::count_read))
                 } else {
-                    Box::new(samples[start..end].iter().copied())
+                    Box::new(slice.iter().copied().inspect(tests::count_read))
                 }
             }
             Self::Series {
@@ -116,6 +107,9 @@ impl<'a> TwaSource<'a> {
                             reverse,
                         ))
                     };
+                #[cfg(test)]
+                let base: Box<dyn Iterator<Item = Sample> + 'a> =
+                    Box::new(base.inspect(tests::count_read));
                 // Both readers stay inside `interval`; only LATEST's sample needs the check.
                 let value_filter = filters.value_filter;
                 let latest = latest.filter(|p| {
@@ -149,54 +143,46 @@ impl<'a> TwaSource<'a> {
         self.read(interval, true).find(|p| !p.value.is_nan())
     }
 
-    /// `empty`: whether to find EMPTY's facts too.
-    fn facts(&self, window: BucketInterval, empty: bool) -> WindowFacts {
-        if let Self::Stream(stream) = self {
-            return stream.facts();
-        }
-        let past = BucketInterval {
-            start: window.end.saturating_add(1),
-            end: Timestamp::MAX,
-        };
-        let real_past = |p: &Sample| !p.value.is_nan() && p.timestamp > window.end;
-        WindowFacts {
-            first: self.read(window, false).next(),
-            last: self.read(window, true).next(),
-            before: window.start.checked_sub(1).and_then(|end| {
-                self.newest_real(BucketInterval {
-                    start: Timestamp::MIN,
-                    end,
-                })
-            }),
-            after: empty
-                .then(|| self.read_stored(past, false).find(real_past))
-                .flatten(),
-        }
-    }
-
     /// Whether `window` holds a real stored sample. It can read the whole window, so EMPTY asks
-    /// only when the answer decides its bounds.
-    fn has_real(&self, window: BucketInterval) -> bool {
-        if let Self::Stream(stream) = self {
-            return stream.has_real();
-        }
-        self.read_stored(window, false).any(|p| !p.value.is_nan())
+    /// only when the answer decides its bounds. It reads in row order (newest first when
+    /// `reverse`): the real sample it stops at is the one the first row's bucket reads anyway.
+    fn has_real(&self, window: BucketInterval, reverse: bool) -> bool {
+        self.read_stored(window, reverse).any(|p| !p.value.is_nan())
     }
 
-    /// The nearest real sample after `window`, `LATEST`'s open bucket included: the last
-    /// bucket's closing sample.
-    fn right(&self, window: BucketInterval) -> Option<Sample> {
+    /// Whether `sample`, read from the source, is real and stored: not `LATEST`'s open bucket.
+    fn is_stored_real(&self, sample: Sample) -> bool {
+        let latest = match self {
+            Self::Series { latest, .. } => *latest,
+            _ => None,
+        };
+        !sample.value.is_nan() && latest.is_none_or(|p| p.timestamp != sample.timestamp)
+    }
+
+    /// The window's newest sample.
+    fn newest(&self, window: BucketInterval) -> Option<Sample> {
+        if let Self::Stream(stream) = self {
+            debug_assert_eq!(window, stream.window());
+            return stream.newest();
+        }
+        self.read(window, true).next()
+    }
+
+    /// The nearest real sample after `window`, `LATEST`'s open bucket included only when
+    /// `with_latest`: the last bucket's closing sample.
+    fn right(&self, window: BucketInterval, with_latest: bool) -> Option<Sample> {
         if window.end == Timestamp::MAX {
             return None;
         }
         if let Self::Stream(stream) = self {
-            return stream.after(window);
+            debug_assert_eq!(window, stream.window());
+            return stream.after();
         }
         let past = BucketInterval {
             start: window.end + 1,
             end: Timestamp::MAX,
         };
-        self.read(past, false)
+        self.read_from(past, false, with_latest)
             .find(|p| !p.value.is_nan() && p.timestamp > window.end)
     }
 
@@ -206,7 +192,7 @@ impl<'a> TwaSource<'a> {
             return stream.neighbors(interval);
         }
         let mut left: Vec<_> = self
-            .read(
+            .read_stored(
                 BucketInterval {
                     start: Timestamp::MIN,
                     end: interval.start,
@@ -218,7 +204,7 @@ impl<'a> TwaSource<'a> {
             .collect();
         left.reverse();
         let right = self
-            .read(
+            .read_stored(
                 BucketInterval {
                     start: interval.end,
                     end: Timestamp::MAX,
@@ -250,6 +236,141 @@ impl TwaQuery {
     }
 }
 
+/// The window's edges, each read on first use, so a read that COUNT stops reads only the edges
+/// its first rows need.
+struct Edges {
+    window: BucketInterval,
+    reverse: bool,
+    empty: bool,
+    alignment: Timestamp,
+    width: u64,
+    first: OnceCell<Option<Sample>>,
+    last: OnceCell<Option<Sample>>,
+    /// The nearest real sample before the window.
+    before: OnceCell<Option<Sample>>,
+    /// EMPTY's bound: the nearest real stored sample after the window. `LATEST`'s open
+    /// bucket is a bucket of its own, not data to fill towards, as for the other aggregators.
+    after: OnceCell<Option<Sample>>,
+    has_real: OnceCell<bool>,
+    /// The first and last buckets with a row; `None` when the query has no rows.
+    low: OnceCell<Option<i128>>,
+    high: OnceCell<Option<i128>>,
+}
+
+impl Edges {
+    fn new(query: &TwaQuery, alignment: Timestamp) -> Self {
+        Self {
+            window: query.window,
+            reverse: query.reverse,
+            empty: query.aggregation.report_empty,
+            alignment,
+            width: query.aggregation.bucket_duration,
+            first: OnceCell::new(),
+            last: OnceCell::new(),
+            before: OnceCell::new(),
+            after: OnceCell::new(),
+            has_real: OnceCell::new(),
+            low: OnceCell::new(),
+            high: OnceCell::new(),
+        }
+    }
+
+    fn floor(&self, timestamp: Timestamp) -> i128 {
+        floor_bucket(timestamp, self.alignment, self.width)
+    }
+
+    fn first(&self, source: &TwaSource<'_>) -> Option<Sample> {
+        *self.first.get_or_init(|| match source {
+            TwaSource::Stream(stream) => stream.head().1,
+            _ => source.read(self.window, false).next(),
+        })
+    }
+
+    fn last(&self, source: &TwaSource<'_>) -> Option<Sample> {
+        *self.last.get_or_init(|| source.newest(self.window))
+    }
+
+    fn before(&self, source: &TwaSource<'_>) -> Option<Sample> {
+        *self.before.get_or_init(|| {
+            if let TwaSource::Stream(stream) = source {
+                return stream.head().0;
+            }
+            self.window.start.checked_sub(1).and_then(|end| {
+                source.newest_real(BucketInterval {
+                    start: Timestamp::MIN,
+                    end,
+                })
+            })
+        })
+    }
+
+    fn after(&self, source: &TwaSource<'_>) -> Option<Sample> {
+        *self.after.get_or_init(|| {
+            self.empty
+                .then(|| source.right(self.window, false))
+                .flatten()
+        })
+    }
+
+    fn has_real(&self, source: &TwaSource<'_>) -> bool {
+        *self
+            .has_real
+            .get_or_init(|| source.has_real(self.window, self.reverse))
+    }
+
+    fn low(&self, source: &TwaSource<'_>) -> Option<i128> {
+        *self.low.get_or_init(|| self.bound(source, false))
+    }
+
+    fn high(&self, source: &TwaSource<'_>) -> Option<i128> {
+        *self.high.get_or_init(|| self.bound(source, true))
+    }
+
+    /// The last bucket with a row when `high`, else the first. Without EMPTY, that is the
+    /// bucket of the window's last or first sample. With EMPTY, the rows reach the window's
+    /// edge when a real sample lies past it, and either the window holds one or one lies past
+    /// the other edge too.
+    fn bound(&self, source: &TwaSource<'_>, high: bool) -> Option<i128> {
+        if self.window.start > self.window.end {
+            return None;
+        }
+        let edge = self.floor(if high {
+            self.window.end
+        } else {
+            self.window.start
+        });
+        let sample = if high {
+            self.last(source)
+        } else {
+            self.first(source)
+        };
+        let Some(sample) = sample else {
+            let bracketed =
+                self.empty && self.before(source).is_some() && self.after(source).is_some();
+            return bracketed.then_some(edge);
+        };
+        let own = self.floor(sample.timestamp);
+        let past = |high: bool| {
+            if high {
+                self.after(source)
+            } else {
+                self.before(source)
+            }
+        };
+        // The edge sample, when real and stored, settles it. Else a stored series seeks to the
+        // far exterior sample, and a stream, which reads to it from its start, scans the window.
+        let held = || {
+            source.is_stored_real(sample)
+                || match source {
+                    TwaSource::Stream(_) => self.has_real(source) || past(!high).is_some(),
+                    _ => past(!high).is_some() || self.has_real(source),
+                }
+        };
+        let reaches = self.empty && own != edge && past(high).is_some() && held();
+        Some(if reaches { edge } else { own })
+    }
+}
+
 /// A forward read holds no samples: each column streams. Gap rows are generated lazily, so
 /// COUNT bounds output work even when two stored samples are billions of buckets apart.
 ///
@@ -266,12 +387,10 @@ pub(crate) struct TwaQueryIterator<'a> {
     alignment: Timestamp,
     /// The nearest real sample after the window, found when a bucket first needs it.
     right: Option<Option<Sample>>,
-    bounds: Option<(i128, i128)>,
+    edges: Edges,
     next_bucket: Option<i128>,
     /// Forward: the incoming sample of the next bucket. Unused in reverse.
     carry: Option<Sample>,
-    /// The nearest real sample before the window, the first bucket's incoming sample.
-    before: Option<Sample>,
     /// Reverse: the earliest sample read so far, the closing sample of the next bucket.
     later: Option<Sample>,
     /// Reverse: the newest samples of the next earlier bucket that has any, newest first,
@@ -288,7 +407,8 @@ pub(crate) struct TwaQueryIterator<'a> {
     /// Reverse: the current bucket's samples, in time order.
     points: Vec<Sample>,
     gap_neighbors: Option<TwaNeighbors>,
-    last_fill: Option<LastFill>,
+    /// Present with a `last` column under EMPTY; built by the first value that needs it.
+    last_fill: Option<OnceCell<LastFill>>,
 }
 
 /// EMPTY's value for a `last` column beside `twa` in a gap or a NaN-only bucket: what a
@@ -301,22 +421,22 @@ struct LastFill {
     lookback: f64,
     /// The bucket of the window's first sample.
     first_bucket: Option<i128>,
-    /// The first gap after `first_bucket` while every sample before it is NaN.
-    first_gap: Option<i128>,
+    /// The window's first sample, when it is NaN: where [`Self::first_gap`] starts.
+    first_nan: Option<Sample>,
+    /// The first gap after `first_bucket` while every sample before it is NaN. It can read the
+    /// window's whole leading NaN run, so it is read once, by the first value that needs it.
+    first_gap: OnceCell<Option<i128>>,
 }
 
 impl LastFill {
     /// Finds the readings the fill holds before and at the window's start.
-    fn new(
-        source: &TwaSource<'_>,
-        query: &TwaQuery,
-        bounds: Option<(i128, i128)>,
-        first: Option<Sample>,
-        before: Option<Sample>,
-        floor: impl Fn(Timestamp) -> i128,
-    ) -> Self {
+    fn new(source: &TwaSource<'_>, query: &TwaQuery, edges: &Edges) -> Self {
+        let floor = |t| edges.floor(t);
+        let (first, before) = (edges.first(source), edges.before(source));
         let first_bucket = first.map(|p| floor(p.timestamp));
-        let leading_run = bounds.is_some_and(|(low, _)| first_bucket.is_none_or(|f| low < f));
+        let leading_run = edges
+            .low(source)
+            .is_some_and(|low| first_bucket.is_none_or(|f| low < f));
         let start_bucket = floor(query.window.start);
         let seed = match before.filter(|_| leading_run) {
             Some(p) if i128::from(p.timestamp) < start_bucket => Some(p),
@@ -328,8 +448,25 @@ impl LastFill {
             }
             _ => None,
         };
+        Self {
+            seed: seed.map_or(f64::NAN, |p| p.value),
+            lookback: before.map_or(f64::NAN, |p| p.value),
+            first_bucket,
+            first_nan: first.filter(|p| p.value.is_nan()),
+            first_gap: OnceCell::new(),
+        }
+    }
+
+    /// The first gap after `first_bucket` while every sample before it is NaN, read on first use.
+    fn first_gap(
+        &self,
+        source: &TwaSource<'_>,
+        query: &TwaQuery,
+        floor: impl Fn(Timestamp) -> i128,
+    ) -> Option<i128> {
         let width = i128::from(query.aggregation.bucket_duration);
-        let first_gap = first.filter(|p| p.value.is_nan()).and_then(|first| {
+        *self.first_gap.get_or_init(|| {
+            let first = self.first_nan?;
             let mut bucket = floor(first.timestamp);
             for sample in source.read(query.window, false) {
                 let next = floor(sample.timestamp);
@@ -342,24 +479,16 @@ impl LastFill {
                 bucket = next;
             }
             Some(bucket + width)
-        });
-        Self {
-            seed: seed.map_or(f64::NAN, |p| p.value),
-            lookback: before.map_or(f64::NAN, |p| p.value),
-            first_bucket,
-            first_gap,
-        }
+        })
     }
 
-    /// `real` is the last real sample before `key` in the window.
-    fn value(&self, key: i128, gap: bool, real: Option<Sample>) -> f64 {
-        if let Some(real) = real {
-            return real.value;
-        }
+    /// The value with no real sample before `key` in the window. `first_gap` gives
+    /// [`Self::first_gap`].
+    fn value(&self, key: i128, gap: bool, first_gap: impl FnOnce() -> Option<i128>) -> f64 {
         if self.first_bucket.is_none_or(|first| first >= key) || !self.seed.is_nan() {
             return self.seed;
         }
-        if gap || self.first_gap.is_some_and(|first_gap| first_gap < key) {
+        if gap || first_gap().is_some_and(|first_gap| first_gap < key) {
             self.lookback
         } else {
             f64::NAN
@@ -368,59 +497,37 @@ impl LastFill {
 }
 
 impl<'a> TwaQueryIterator<'a> {
-    /// Finds the window's first and last buckets and the samples just outside it. Rows are
-    /// read lazily from there.
+    /// Resolves the bucket grid and the first bucket. The other edges are read on first use, and
+    /// rows lazily.
     pub fn new(source: TwaSource<'a>, query: TwaQuery) -> Self {
         debug_assert!(
             !query.reverse || !matches!(source, TwaSource::Stream(_)),
             "a stream is read forward only"
         );
-        let facts = source.facts(query.window, query.aggregation.report_empty);
-        let (first, before) = (facts.first, facts.before);
         let alignment = query
             .aggregation
             .alignment
             .get_aligned_timestamp(query.window.start, query.window.end);
-        let floor = |t| floor_bucket(t, alignment, query.aggregation.bucket_duration);
-        // A survey that stopped at `first` leaves the reader to end the buckets.
-        let mut bounds = first.map(|first| {
-            let last = facts.last.map_or(query.window.end, |p| p.timestamp);
-            (floor(first.timestamp), floor(last))
-        });
-        if query.aggregation.report_empty {
-            let after = facts.after;
-            if let Some((ref mut low, ref mut high)) = bounds {
-                // With a real sample on both sides the rows reach both edges. With one on one
-                // side only, they reach that edge if the window holds a real sample. Ask only
-                // when a bound can move: the answer can read the whole window.
-                let widen_low = before.is_some() && *low != floor(query.window.start);
-                let widen_high = after.is_some() && *high != floor(query.window.end);
-                if (widen_low || widen_high)
-                    && (before.is_some() && after.is_some() || source.has_real(query.window))
-                {
-                    if widen_low {
-                        *low = floor(query.window.start);
-                    }
-                    if widen_high {
-                        *high = floor(query.window.end);
-                    }
-                }
-            } else if before.is_some() && after.is_some() {
-                bounds = Some((floor(query.window.start), floor(query.window.end)));
-            }
-        }
-        if query.window.start > query.window.end {
-            bounds = None;
-        }
+        let edges = Edges::new(&query, alignment);
+        let next_bucket = if query.reverse {
+            edges.high(&source)
+        } else {
+            edges.low(&source)
+        };
+        // Forward, the first bucket carries in the sample before the window.
+        let carry = if query.reverse {
+            None
+        } else {
+            edges.before(&source)
+        };
         let reader = source.read(query.window, query.reverse).peekable();
-        let next_bucket = bounds.map(|(low, high)| if query.reverse { high } else { low });
         let last_fill = (query.aggregation.report_empty
             && query
                 .aggregation
                 .aggregations
                 .iter()
                 .any(|config| config.aggregation_type() == AggregationType::Last))
-        .then(|| LastFill::new(&source, &query, bounds, first, before, floor));
+        .then(OnceCell::new);
         let counts = last_fill.is_some()
             || query
                 .aggregation
@@ -433,10 +540,9 @@ impl<'a> TwaQueryIterator<'a> {
             reader,
             alignment,
             right: None,
-            bounds,
+            edges,
             next_bucket,
-            carry: before,
-            before,
+            carry,
             later: None,
             ahead: Vec::new(),
             ahead_key: None,
@@ -610,7 +716,7 @@ impl TwaQueryIterator<'_> {
             .filter(|p| !p.value.is_nan())
             .or(self.ahead.first())
             .copied()
-            .or(self.before);
+            .or_else(|| self.edges.before(&self.source));
         let baseline = self.real_before_bucket();
         let mut columns = BucketColumns::begin(
             &self.query.aggregation.aggregations,
@@ -644,9 +750,20 @@ impl TwaQueryIterator<'_> {
         } else {
             self.reader.peek().copied().map(|p| self.floor(p.timestamp))
         };
-        next.filter(|next| {
-            self.bounds
-                .is_some_and(|(low, high)| low <= *next && *next <= high)
+        // While a sample lies past `next` in row order, `next` is inside the bounds.
+        let more = if self.query.reverse {
+            self.ahead_key.is_some()
+        } else {
+            self.reader.peek().is_some()
+        };
+        next.filter(|&next| {
+            more || if self.query.reverse {
+                self.edges.low(&self.source).is_some_and(|low| low <= next)
+            } else {
+                self.edges
+                    .high(&self.source)
+                    .is_some_and(|high| next <= high)
+            }
         })
     }
 }
@@ -675,7 +792,7 @@ impl Iterator for TwaQueryIterator<'_> {
             let closing = closing.or_else(|| {
                 *self
                     .right
-                    .get_or_insert_with(|| self.source.right(self.query.window))
+                    .get_or_insert_with(|| self.source.right(self.query.window, true))
             });
             let gap = if columns.last_real().is_some() {
                 self.gap_neighbors = None;
@@ -696,7 +813,21 @@ impl Iterator for TwaQueryIterator<'_> {
                     .zip(values.iter_mut())
                 {
                     if config.aggregation_type() == AggregationType::Last && value.is_nan() {
-                        *value = fill.value(key, in_gap, baseline);
+                        if let Some(real) = baseline {
+                            *value = real.value;
+                            continue;
+                        }
+                        let fill = fill
+                            .get_or_init(|| LastFill::new(&self.source, &self.query, &self.edges));
+                        *value = fill.value(key, in_gap, || {
+                            fill.first_gap(&self.source, &self.query, |t| {
+                                floor_bucket(
+                                    t,
+                                    self.alignment,
+                                    self.query.aggregation.bucket_duration,
+                                )
+                            })
+                        });
                     }
                 }
             }
@@ -721,6 +852,13 @@ pub(crate) fn create_twa_series_iterator<'a>(
     latest: Option<Sample>,
     reverse: bool,
 ) -> TwaQueryIterator<'a> {
+    // A twa line needs its samples in time order. An open bucket before the stored tail (a
+    // direct write into the destination) is not, so it is read as the stored data.
+    let latest = latest.filter(|p| {
+        series
+            .last_sample
+            .is_none_or(|last| p.timestamp >= last.timestamp)
+    });
     let (start, mut end) = options.date_range.get_series_range(series, None, true);
     if matches!(options.date_range.end, TimestampValue::Latest)
         && let Some(latest) = latest
@@ -754,7 +892,359 @@ pub(crate) fn create_twa_series_iterator<'a>(
 mod tests {
     use super::*;
     use crate::aggregators::BucketTimestamp;
+    use proptest::prelude::*;
     use smallvec::smallvec;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Samples read on this thread from a `TwaSource::Samples`, or from a stored series
+        /// before its value filter.
+        static READS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count_read(_: &Sample) {
+        READS.with(|reads| reads.set(reads.get() + 1));
+    }
+
+    thread_local! {
+        /// Readers opened on this thread, by interval and direction. A reverse series reader
+        /// copies a chunk on open, before it yields a sample.
+        static OPENS: std::cell::RefCell<Vec<(BucketInterval, bool)>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
+
+    pub(super) fn count_open(interval: BucketInterval, reverse: bool) {
+        OPENS.with(|opens| opens.borrow_mut().push((interval, reverse)));
+    }
+
+    /// Samples in `slice` from `from` outward (backward when `back`) up to and including the
+    /// `reals`-th real sample, or to the slice's edge.
+    fn run(samples: &[Sample], from: i64, back: bool, reals: usize) -> usize {
+        let mut seen = 0;
+        let mut found = 0;
+        let mut step = |p: &Sample| {
+            seen += 1;
+            if !p.value.is_nan() {
+                found += 1;
+            }
+            found < reals
+        };
+        if back {
+            for p in samples.iter().rev().filter(|p| p.timestamp <= from) {
+                if !step(p) {
+                    break;
+                }
+            }
+        } else {
+            for p in samples.iter().filter(|p| p.timestamp >= from) {
+                if !step(p) {
+                    break;
+                }
+            }
+        }
+        seen
+    }
+
+    /// Runs of real values and of NaNs, some long, at increasing timestamps.
+    fn runs() -> impl Strategy<Value = Vec<Sample>> {
+        prop::collection::vec((1usize..80, any::<bool>(), 1i64..4), 1..12).prop_map(|runs| {
+            let mut t = 0;
+            let mut samples = vec![];
+            for (len, nan, step) in runs {
+                for i in 0..len {
+                    t += step;
+                    let value = if nan {
+                        f64::NAN
+                    } else {
+                        (t % 17) as f64 + i as f64
+                    };
+                    samples.push(Sample::new(t, value));
+                }
+            }
+            samples
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4000))]
+
+        /// When COUNT stops a read, the reader has read only the samples of the rows it gave,
+        /// the neighbor runs those rows and the window need (up to the second real sample on
+        /// each side of the rows, the first on each side of the window), and a few more: never
+        /// a whole window that the rows do not cover.
+        #[test]
+        fn count_bounds_the_samples_read(
+            samples in runs(),
+            (start, len) in (-20i64..400, 0i64..600),
+            width in 1u64..40,
+            empty in any::<bool>(),
+            reverse in any::<bool>(),
+            count in 1usize..4,
+            columns in prop::sample::select(vec![
+                vec![AggregationType::Twa],
+                vec![AggregationType::Twa, AggregationType::Last],
+                vec![AggregationType::Twa, AggregationType::Count],
+            ]),
+            in_series in any::<bool>(),
+        ) {
+            let window = BucketInterval { start, end: start + len };
+            let mut config = query(reverse, empty);
+            config.window = window;
+            config.aggregation.bucket_duration = width;
+            config.aggregation.aggregations = columns.into_iter().map(Into::into).collect();
+            // The same samples as a slice, or stored in a series, read by its production readers.
+            let series = in_series.then(|| stored(samples.iter().copied()));
+            let source = series.as_ref().map_or(TwaSource::Samples(&samples), |series| unfiltered(series));
+            READS.with(|reads| reads.set(0));
+            let rows: Vec<_> = TwaQueryIterator::new(source, config).take(count).collect();
+            let read = READS.with(Cell::get);
+            // Only a read that COUNT stopped has rows to bound it by.
+            if rows.len() < count {
+                return Ok(());
+            }
+            let low = rows.iter().map(|r| r.timestamp).min().unwrap();
+            let high = rows.iter().map(|r| r.timestamp).max().unwrap() + width as i64 - 1;
+            let inside = samples
+                .iter()
+                .filter(|p| low <= p.timestamp && p.timestamp <= high)
+                .count();
+            let allowance = inside
+                + run(&samples, low - 1, true, 2)
+                + run(&samples, high + 1, false, 2)
+                + run(&samples, window.start - 1, true, 1)
+                + run(&samples, window.end + 1, false, 1);
+            prop_assert!(
+                read <= 6 * allowance + 8,
+                "read {read} samples for {count} rows {low}..={high} of {window:?}, allowance \
+                 {allowance}, {} samples",
+                samples.len()
+            );
+        }
+    }
+
+    fn stored(samples: impl IntoIterator<Item = Sample>) -> TimeSeries {
+        let mut series = TimeSeries::default();
+        for p in samples {
+            assert!(series.add(p.timestamp, p.value, None).is_ok());
+        }
+        series
+    }
+
+    fn unfiltered(series: &TimeSeries) -> TwaSource<'_> {
+        filtered(series, None)
+    }
+
+    fn filtered(
+        series: &TimeSeries,
+        value_filter: Option<crate::series::ValueFilter>,
+    ) -> TwaSource<'_> {
+        TwaSource::Series {
+            series,
+            filters: TwaFilters {
+                timestamp_filter: None,
+                value_filter,
+            },
+            latest: None,
+        }
+    }
+
+    /// The rows of the first `count` and the samples read for them.
+    fn counted_rows(
+        source: TwaSource<'_>,
+        query: TwaQuery,
+        count: usize,
+    ) -> (Vec<(i64, f64)>, usize) {
+        READS.with(|reads| reads.set(0));
+        let rows = TwaQueryIterator::new(source, query)
+            .take(count)
+            .map(|row| (row.timestamp, row.values[0]))
+            .collect();
+        (rows, READS.with(Cell::get))
+    }
+
+    /// COUNT 5 over a stored series' 98,000-sample window reads the 5 rows' samples, the sample
+    /// past each end of the rows, and one sample at each of the window's 4 edges: never the
+    /// window. In either direction, with and without EMPTY.
+    #[test]
+    fn a_count_read_of_a_stored_series_reads_its_rows_and_their_edges() {
+        let series = stored((0..100_000).map(|t| Sample::new(t, t as f64)));
+        for reverse in [false, true] {
+            for empty in [false, true] {
+                let mut config = query(reverse, empty);
+                config.window = BucketInterval {
+                    start: 1_000,
+                    end: 98_999,
+                };
+                let (rows, read) = counted_rows(unfiltered(&series), config, 5);
+                let first = if reverse { 98_990 } else { 1_000 };
+                let step = if reverse { -10 } else { 10 };
+                let want: Vec<_> = (0..5)
+                    .map(|k| {
+                        // The line from `start` to where the bucket or the window ends.
+                        let start = first + k * step;
+                        let end = (start + 10).min(98_999);
+                        (start, (start + end) as f64 / 2.0)
+                    })
+                    .collect();
+                assert_eq!(rows, want, "reverse {reverse} empty {empty}");
+                assert!(
+                    read <= 5 * 10 + 2 + 4,
+                    "reverse {reverse} empty {empty}: read {read} samples"
+                );
+            }
+        }
+    }
+
+    /// FILTER_BY_VALUE: a COUNT 1 read at one end of a stored window reads its bucket's 10
+    /// samples, the accepted sample past it, and one sample at each of the window's 4 edges.
+    /// It does not read the 99,980 samples the filter rejects at the window's other end.
+    #[test]
+    fn a_value_filter_does_not_read_a_rejected_run_the_rows_do_not_reach() {
+        let accept = crate::series::ValueFilter {
+            min: 0.0,
+            max: 10.0,
+        };
+        for reverse in [false, true] {
+            let accepted = |t: i64| if reverse { t >= 99_980 } else { t < 20 };
+            let series = stored(
+                (0..100_000).map(|t| Sample::new(t, if accepted(t) { 1.0 } else { 1_000.0 })),
+            );
+            for empty in [false, true] {
+                let mut config = query(reverse, empty);
+                config.window = BucketInterval {
+                    start: 0,
+                    end: 99_999,
+                };
+                let (rows, read) = counted_rows(filtered(&series, Some(accept)), config, 1);
+                let want = if reverse { 99_990 } else { 0 };
+                assert_eq!(rows, [(want, 1.0)], "reverse {reverse} empty {empty}");
+                assert!(
+                    read <= 10 + 1 + 4,
+                    "reverse {reverse} empty {empty}: read {read} samples"
+                );
+            }
+        }
+    }
+
+    /// EMPTY's first bucket, with a real sample past each window end and a NaN run inside the
+    /// window, is bounded by the two exterior samples: the NaN run is not read.
+    #[test]
+    fn an_empty_bound_settled_outside_the_window_does_not_read_a_nan_run_in_it() {
+        let mut samples = vec![Sample::new(0, 1.0)];
+        samples.extend((10..=100_005).map(|t| Sample::new(t, f64::NAN)));
+        samples.extend([Sample::new(100_006, 2.0), Sample::new(100_007, 3.0)]);
+        let series = stored(samples);
+        let mut config = query(false, true);
+        config.window = BucketInterval {
+            start: 1,
+            end: 100_005,
+        };
+        config.aggregation.bucket_duration = 1_000_000;
+        config.aggregation.alignment = BucketAlignment::Timestamp(10);
+        let (rows, read) = counted_rows(unfiltered(&series), config, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 0);
+        assert!(read < 100, "read {read} samples");
+    }
+
+    /// EMPTY's first bucket, whose edge sample is real and stored, reads neither the window nor
+    /// a NaN run past it.
+    #[test]
+    fn an_empty_bound_settled_by_its_edge_sample_does_not_read_a_nan_run_past_the_window() {
+        let mut samples = vec![
+            Sample::new(0, 1.0),
+            Sample::new(20, 2.0),
+            Sample::new(21, 2.0),
+        ];
+        samples.extend((100..100_100).map(|t| Sample::new(t, f64::NAN)));
+        let series = stored(samples);
+        let mut config = query(false, true);
+        config.window = BucketInterval { start: 10, end: 99 };
+        config.aggregation.bucket_duration = 10;
+        let (rows, read) = counted_rows(unfiltered(&series), config, 1);
+        assert_eq!(rows, [(10, 1.75)]);
+        assert!(read < 100, "read {read} samples");
+    }
+
+    /// A reverse EMPTY read whose first bucket is settled by the real sample before the window
+    /// opens a reverse reader over the window twice, for its newest sample and for its rows,
+    /// not a third time to look for a real sample in it.
+    #[test]
+    fn a_reverse_empty_bound_settled_before_the_window_opens_the_window_twice() {
+        // The sample just before the window is real, or a NaN with a real sample before it.
+        for start in [1, 2] {
+            let mut samples: Vec<_> = (0..60_000).map(|t| Sample::new(t, 1.0)).collect();
+            samples[1].value = f64::NAN;
+            samples.extend([Sample::new(60_000, f64::NAN), Sample::new(60_003, 2.0)]);
+            let series = stored(samples);
+            let window = BucketInterval { start, end: 60_002 };
+            let mut config = query(true, true);
+            config.window = window;
+            config.aggregation.bucket_duration = 1;
+            OPENS.with(|opens| opens.borrow_mut().clear());
+            let (rows, _) = counted_rows(unfiltered(&series), config, 1);
+            assert_eq!(rows.len(), 1);
+            let opens = OPENS.with(|opens| {
+                opens
+                    .borrow()
+                    .iter()
+                    .filter(|&&(interval, reverse)| reverse && interval == window)
+                    .count()
+            });
+            assert_eq!(
+                opens,
+                2,
+                "start {start}: {:?}",
+                OPENS.with(|o| o.borrow().clone())
+            );
+        }
+    }
+
+    /// EMPTY's bound, when the search past the window ends first, reads on in the window from
+    /// where the search stopped, not again from the window's start.
+    #[test]
+    fn an_empty_bound_reads_the_window_once_when_the_exterior_ends_first() {
+        let mut samples = vec![Sample::new(0, 1.0)];
+        samples.extend((10..100_010).map(|t| Sample::new(t, f64::NAN)));
+        samples.extend([Sample::new(1_000_000, 1.0), Sample::new(1_000_001, 1.0)]);
+        samples.extend((1_000_002..1_050_002).map(|t| Sample::new(t, f64::NAN)));
+        let series = stored(samples);
+        let mut config = query(false, true);
+        config.window = BucketInterval {
+            start: 1,
+            end: 1_000_001,
+        };
+        config.aggregation.bucket_duration = 1_000_000;
+        config.aggregation.alignment = BucketAlignment::Timestamp(10);
+        let (rows, read) = counted_rows(unfiltered(&series), config, 1);
+        assert_eq!(rows.len(), 1);
+        // The exterior run, and the window up to its first real sample, each once.
+        assert!(read < 50_000 + 100_000 + 100, "read {read} samples");
+    }
+
+    /// EMPTY's two bounds that both need the nearest real sample past the window search for it
+    /// once.
+    #[test]
+    fn empty_bounds_search_past_the_window_once() {
+        let mut samples = vec![Sample::new(0, 1.0)];
+        samples.extend((20..100_020).map(|t| Sample::new(t, f64::NAN)));
+        samples.push(Sample::new(100_020, 1.0));
+        samples.extend((300_001..410_001).map(|t| Sample::new(t, f64::NAN)));
+        samples.push(Sample::new(410_001, 1.0));
+        let series = stored(samples);
+        let mut config = query(false, true);
+        config.window = BucketInterval {
+            start: 1,
+            end: 300_000,
+        };
+        config.aggregation.bucket_duration = 200_000;
+        config.aggregation.alignment = BucketAlignment::Timestamp(20);
+        let (rows, read) = counted_rows(unfiltered(&series), config, usize::MAX);
+        assert_eq!(rows, [(0, 1.0), (20, 1.0), (200_020, 1.0)]);
+        // The window's rows and the run past it, each once: a second search adds 200,000.
+        assert!(read < 650_000, "read {read} samples");
+    }
 
     fn query(reverse: bool, empty: bool) -> TwaQuery {
         TwaQuery {

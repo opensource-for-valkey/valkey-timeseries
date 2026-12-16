@@ -10,6 +10,7 @@ matching. Here `-` and `+` are the first and last joined timestamps, not each
 series' own, and a relative end after `+` counts from the last joined one. So
 when the inputs end at different timestamps, `+ +` can bucket a joined row that
 other aggregators, which read each series up to its own last sample, do not return.
+`ALIGN start` with `-`, and `ALIGN end` with `+`, align on those joined timestamps too.
 
 This TWA path reads both retained source timelines to establish those neighbors,
 so its input cost can exceed that of an ordinary JOIN over a narrow range.

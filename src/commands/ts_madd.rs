@@ -294,7 +294,7 @@ fn handle_update(
         // Read here because the mutable borrow `PerSeriesSamples` takes below runs until the
         // merge returns.
         group.count_before = series.total_samples;
-        // A `twa` back-fill under retention (see `TimeSeries::needs_write_order`): its
+        // A `twa` back-fill or repeat (see `TimeSeries::needs_write_order`): its
         // cascades write only series outside the batch, so applying this series' items one at
         // a time, before the other series merge, gives what single writes would.
         if series.needs_write_order(group_samples.iter().copied()) {

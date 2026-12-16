@@ -210,3 +210,24 @@ class TestRestoreHostilePayloads(ValkeyTimeSeriesTestCaseBase):
         client.execute_command("TS.CREATE", "sibling", "LABELS", "tag", "b")
         self.assert_rejected(set_token(payload, {labels[b"tag"]: b"b\x00c"}), "a prefix sibling")
         assert client.execute_command("TS.QUERYINDEX", "tag=b") == [b"sibling"]
+
+    def test_inverted_twa_bucket_interval(self):
+        """A `twa` rule saves its open bucket's interval. One whose start is past its end is
+        refused; the genuine payload restores, and its rule keeps the open bucket."""
+        client = self.client
+        client.config_set("rdbcompression", "no")
+        client.execute_command("TS.CREATE", "twa:src")
+        client.execute_command("TS.CREATE", "twa:dst")
+        client.execute_command("TS.CREATERULE", "twa:src", "twa:dst", "AGGREGATION", "twa", 1000)
+        for ts, value in ((1000, 1), (1500, 2), (1700, 4)):
+            client.execute_command("TS.ADD", "twa:src", ts, value)
+        payload = Payload(client.dump("twa:src"))
+        values = [token[1] for token in payload.tokens]
+        # The rule's destination key and aggregation, then its state: the open interval first.
+        start = values.index(b"twa:dst") + 2
+        assert values[start:start + 2] == [1000, 2000]
+
+        self.assert_rejected(set_token(payload, {start + 1: 999}), "an inverted TWA interval")
+        self.assert_restores(payload.encode(), "twa:src")
+        # Token 0 is the series id, which RESTORE assigns afresh.
+        assert Payload(client.dump("hostile:honest")).tokens[1:] == payload.tokens[1:]
