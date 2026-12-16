@@ -130,6 +130,28 @@ class TestTimestampOption:
         assert _info(diff.reference, "f:ts:implicit")[b"totalSamples"] == 1
         assert _info(diff.subject, "f:ts:implicit")[b"totalSamples"] == 1
 
+    def test_omitted_timestamp_appends_to_a_populated_series(self, diff, counter):
+        """The new sample lands on each engine's own clock, so only its value is compared; the
+        earlier sample must be left alone."""
+        mk_series(diff, "f:ts:append")
+        diff("TS.ADD", "f:ts:append", 1000, 10)
+        diff.both(counter, "f:ts:append", 3)
+        diff("TS.RANGE", "f:ts:append", "-", 1000)
+        ref, sub = (
+            client.execute_command("TS.RANGE", "f:ts:append", 1001, "+")
+            for client in (diff.reference, diff.subject)
+        )
+        assert len(ref) == 1
+        assert [value for _, value in ref] == [value for _, value in sub]
+
+    def test_omitted_timestamp_with_the_last_sample_in_the_future(self, diff, counter):
+        """The clock is then behind the last sample, which is a stale timestamp."""
+        mk_series(diff, "f:ts:future")
+        diff("TS.ADD", "f:ts:future", 99999999999999, 10)
+        with pytest.raises(ResponseError):
+            diff(counter, "f:ts:future", 3)
+        diff("TS.RANGE", "f:ts:future", "-", "+")
+
     def test_stale_timestamp_rejected(self, diff, counter):
         """A timestamp older than the series' last sample is an error for the
         counter commands (unlike TS.ADD, which back-fills)."""

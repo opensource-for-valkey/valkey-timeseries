@@ -1251,6 +1251,10 @@ impl TimeSeries {
             .any(|c| c.has_samples_in_range(min_timestamp, end_time))
     }
 
+    /// Add `delta` to the last sample's value (0 for an empty series) and store the result at
+    /// `timestamp`, or at the current time when there is none. A `timestamp` equal to the last
+    /// sample's updates that sample in place; an older one, or a clock behind the last sample,
+    /// is an error.
     pub fn increment_sample_value(
         &mut self,
         timestamp: Option<Timestamp>,
@@ -1259,20 +1263,17 @@ impl TimeSeries {
         if delta.is_nan() {
             return Err(ValkeyError::Str(error_consts::INVALID_INCREMENT_VALUE));
         }
+        let timestamp = timestamp.unwrap_or_else(current_time_millis);
         // if we have at least one sample, increment the last one
-        let (timestamp, last_ts, value) = if let Some(sample) = self.last_sample {
+        let (last_ts, value) = if let Some(sample) = self.last_sample {
             if sample.value.is_nan() {
                 return Err(ValkeyError::Str(
                     error_consts::CANNOT_INCREMENT_DECREMENT_NAN,
                 ));
             }
-            let last_ts = sample.timestamp;
-            let ts = timestamp.unwrap_or(last_ts);
-            let value = sample.value + delta;
-            (ts, last_ts, value)
+            (sample.timestamp, sample.value + delta)
         } else {
-            let ts = timestamp.unwrap_or_else(current_time_millis);
-            (ts, ts, delta)
+            (timestamp, delta)
         };
 
         if timestamp < last_ts {

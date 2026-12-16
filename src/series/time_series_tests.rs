@@ -1764,10 +1764,29 @@ mod tests {
         let mut ts = TimeSeries::new();
         ts.add(100, 200.0, None);
 
+        let before = current_time_millis();
         let result = ts.increment_sample_value(None, 50.0);
-        assert!(result.is_ok());
-        let sample = ts.get_sample(100).unwrap().unwrap();
-        assert_eq!(sample.value, 250.0);
+        let after = current_time_millis();
+
+        // Appended at the clock's reading; the sample it started from is untouched.
+        let Ok(SampleAddResult::Ok(added)) = result else {
+            panic!("expected an appended sample, got {result:?}");
+        };
+        assert!((before..=after).contains(&added.timestamp));
+        assert_eq!(added.value, 250.0);
+        assert_eq!(ts.total_samples, 2);
+        assert_eq!(ts.get_sample(100).unwrap().unwrap().value, 200.0);
+    }
+
+    #[test]
+    fn test_increment_sample_value_with_no_timestamp_and_last_sample_in_the_future() {
+        let mut ts = TimeSeries::new();
+        let future = current_time_millis() + 3_600_000;
+        ts.add(future, 200.0, None);
+
+        assert!(ts.increment_sample_value(None, 50.0).is_err());
+        assert_eq!(ts.total_samples, 1);
+        assert_eq!(ts.get_sample(future).unwrap().unwrap().value, 200.0);
     }
 
     #[test]
