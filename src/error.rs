@@ -42,6 +42,9 @@ pub enum TsdbError {
     #[error("Error removing range")]
     RemoveRangeError,
 
+    #[error("{}", error_consts::DELETE_BEYOND_RETENTION)]
+    DeleteBeyondRetention,
+
     #[error("Invalid number. {0}")]
     InvalidNumber(String),
 

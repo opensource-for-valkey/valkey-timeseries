@@ -3,7 +3,7 @@ use crate::common::acl::KeyAccess;
 use crate::common::context::{create_key_string, notify_keyspace_event};
 use crate::common::threads::{ParMutRayon, request_par_threads};
 use crate::config::num_threads;
-use crate::error::TsdbResult;
+use crate::error::{TsdbError, TsdbResult};
 use crate::labels::filters::SeriesSelector;
 use crate::series::index::{PostingsBitmap, read_timeseries_index, with_timeseries_postings};
 use crate::series::{
@@ -95,6 +95,7 @@ fn handle_delete_range(
 
     let num_threads = usize::max(num_threads(), 2);
     let mut total_deleted = 0;
+    let mut refused = 0;
     ctx.log_notice(&format!(
         "Starting deletion of range [{start}, {end}] for {} series. Num threads: {num_threads}",
         ids.cardinality()
@@ -108,8 +109,14 @@ fn handle_delete_range(
             break;
         }
 
-        let deleted = delete_range_batch(ctx, series_batch, &keys_batch, start, end)?;
+        let deleted = delete_range_batch(ctx, series_batch, &keys_batch, start, end, &mut refused)?;
         total_deleted += deleted;
+    }
+    if refused > 0 {
+        ctx.log_warning(&format!(
+            "multi-del: skipped {refused} series: {}",
+            TsdbError::DeleteBeyondRetention
+        ));
     }
     Ok(total_deleted)
 }
@@ -120,6 +127,7 @@ fn delete_range_batch(
     keys: &[ValkeyString],
     start_ts: Timestamp,
     end_ts: Timestamp,
+    refused: &mut usize,
 ) -> ValkeyResult<usize> {
     let start_arg = ctx.create_string(start_ts.to_string());
     let end_arg = ctx.create_string(end_ts.to_string());
@@ -146,8 +154,8 @@ fn delete_range_batch(
             let Ok(Some(mut guard)) = try_get_timeseries_mut(ctx, key, None) else {
                 continue;
             };
-            let removed = guard.remove_range(start_ts, end_ts);
-            total_deleted += finish_removal(ctx, key, &mut guard, removed, &range);
+            let removed = remove_checked_range(&mut guard, start_ts, end_ts);
+            total_deleted += finish_removal(ctx, key, &mut guard, removed, &range, refused);
         }
         return Ok(total_deleted);
     }
@@ -159,14 +167,24 @@ fn delete_range_batch(
     let res = series
         .par_mut_rayon()
         .num_threads(threads)
-        .map(|guard| guard.remove_range(start_ts, end_ts))
+        .map(|guard| remove_checked_range(guard, start_ts, end_ts))
         .collect::<Vec<_>>();
 
     let mut total_deleted = 0;
     for ((removed, ts), key) in res.into_iter().zip(series.iter_mut()).zip(keys) {
-        total_deleted += finish_removal(ctx, key, ts, removed, &range);
+        total_deleted += finish_removal(ctx, key, ts, removed, &range, refused);
     }
     Ok(total_deleted)
+}
+
+/// Removes the range unless `TS.DEL` would refuse it on this series.
+fn remove_checked_range(
+    series: &mut TimeSeries,
+    start_ts: Timestamp,
+    end_ts: Timestamp,
+) -> TsdbResult<usize> {
+    series.check_delete_start(start_ts)?;
+    series.remove_range(start_ts, end_ts)
 }
 
 /// The range a `TS.MDEL` removes, with its replicated arguments.
@@ -178,15 +196,21 @@ struct RemovedRange<'a> {
 }
 
 /// What follows one series' removal: the event, the rule resync and the replicated `TS.DEL`.
-/// Returns the number of samples removed.
+/// Returns the number of samples removed; a series the delete may not touch adds to `refused`.
 fn finish_removal(
     ctx: &Context,
     key: &ValkeyString,
     series: &mut TimeSeries,
     removed: TsdbResult<usize>,
     range: &RemovedRange,
+    refused: &mut usize,
 ) -> usize {
     match removed {
+        // Counted, and logged once per command: a broad filter can refuse many series.
+        Err(TsdbError::DeleteBeyondRetention) => {
+            *refused += 1;
+            0
+        }
         Err(err) => {
             ctx.log_warning(&format!(
                 "Got error removing range from series {}: {err:?}",

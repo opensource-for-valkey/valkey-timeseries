@@ -1,4 +1,5 @@
 import pytest
+from valkey import ResponseError
 from valkeytestframework.util.waiters import *
 from valkeytestframework.conftest import resource_port_tracker
 from valkey_timeseries_test_case import ValkeyTimeSeriesTestCaseBase
@@ -193,32 +194,60 @@ class TestTsDelCompaction(ValkeyTimeSeriesTestCaseBase):
         assert final[1][0] == 2000
         assert float(final[1][1]) == 43.0
 
-    def _test_del_with_retention_policy(self):
-        """Test deletion with retention policy constraints"""
-        source_key = 'source:retention'
-        dest_key = 'dest:retention'
+    def setup_expired_bucket(self, source_key, dest_key, aggregation='avg'):
+        """Bucket 0 is published from samples 0, 5 and 8, then the append at 15 moves the retention
+        floor to 5: the source no longer holds all of it."""
+        self.setup_source_and_dest_series(source_key, dest_key, retention=10)
+        self.add_compaction_rule(source_key, dest_key, aggregation, 10)
+        for value, ts in enumerate((0, 5, 8, 11, 15), start=1):
+            self.client.execute_command('TS.ADD', source_key, ts, value)
 
-        # Create a source with 5-second retention
-        self.setup_source_and_dest_series(source_key, dest_key, retention=5000)
-        self.add_compaction_rule(source_key, dest_key, 'avg', 1000)
+    @pytest.mark.parametrize('aggregation', ['avg', 'sum', 'count', 'first', 'increase', 'twa'])
+    def test_del_refuses_a_bucket_older_than_retention(self, aggregation):
+        """Recomputing a bucket the source only partly holds would rewrite rollup history, so the
+        delete is refused and changes nothing."""
+        source_key, dest_key = 'source:expired', 'dest:expired'
+        self.setup_expired_bucket(source_key, dest_key, aggregation)
+        source, dest = (self.client.execute_command('TS.RANGE', key, '-', '+') for key in (source_key, dest_key))
+        assert [ts for ts, _ in dest] == [0]
 
-        current_time = 10000
-        # Add old samples (beyond retention)
-        old_samples_ts = current_time - 6000
-        self.add_samples_to_source(source_key, old_samples_ts, 3, 100, 5.0)
+        # The bucket holding fromTimestamp decides: live samples in it, nothing to delete in it, and
+        # `-` (timestamp 0) are all refused.
+        for bounds in ((9, 11), (8, 8), (5, 20), (0, 0), (1, 2), ('-', '+')):
+            with pytest.raises(ResponseError, match='beyond the series retention period'):
+                self.client.execute_command('TS.DEL', source_key, *bounds)
+        assert self.client.execute_command('TS.RANGE', source_key, '-', '+') == source
+        assert self.client.execute_command('TS.RANGE', dest_key, '-', '+') == dest
 
-        # Add recent samples (within retention)
-        recent_samples_ts = current_time - 2000
-        self.add_samples_to_source(source_key, recent_samples_ts, 3, 100, 15.0)
+        # From the first bucket the source still holds in full, deletes go through.
+        assert self.client.execute_command('TS.DEL', source_key, 10, 11) == 1
+        assert self.client.execute_command('TS.RANGE', dest_key, '-', '+') == dest
 
-        # Try to delete old samples (should fail due to retention)
-        with pytest.raises(Exception) as excinfo:
-            self.client.execute_command('TS.DEL', source_key, old_samples_ts, old_samples_ts + 500)
-        assert "retention" in str(excinfo.value).lower()
+    def test_del_is_refused_when_any_rule_has_an_expired_bucket(self):
+        """Every rule must still hold its bucket, whichever order the rules were created in."""
+        for name, buckets in (('asc', (10, 30)), ('desc', (30, 10))):
+            src = f'source:{name}'
+            self.client.execute_command('TS.CREATE', src, 'RETENTION', 20)
+            for bucket in buckets:
+                dst = f'dest:{name}:{bucket}'
+                self.client.execute_command('TS.CREATE', dst)
+                self.add_compaction_rule(src, dst, 'sum', bucket)
+            for ts in range(0, 60, 3):
+                self.client.execute_command('TS.ADD', src, ts, 1)
+            # Floor 37: 40 starts a 10 ms bucket, but lies in the 30 ms bucket 30..59.
+            with pytest.raises(ResponseError, match='beyond the series retention period'):
+                self.client.execute_command('TS.DEL', src, 40, 40)
+            assert self.client.execute_command('TS.DEL', src, 60, 61) == 0
 
-        # Delete recent samples (should succeed)
-        deleted = self.client.execute_command('TS.DEL', source_key, recent_samples_ts, recent_samples_ts + 200)
-        assert deleted >= 1
+    def test_del_of_expired_time_needs_a_rule_to_be_refused(self):
+        """Without a rule, or without retention, there is no rollup history to protect."""
+        self.setup_expired_bucket('source:norule', 'dest:norule')
+        self.client.execute_command('TS.DELETERULE', 'source:norule', 'dest:norule')
+        assert self.client.execute_command('TS.DEL', 'source:norule', 0, 11) == 3
+
+        self.setup_expired_bucket('source:noret', 'dest:noret')
+        self.client.execute_command('TS.ALTER', 'source:noret', 'RETENTION', 0)
+        assert self.client.execute_command('TS.DEL', 'source:noret', 9, 11) == 1
 
     def test_del_bucket_boundary_handling(self):
         """Test deletion at exact bucket boundaries"""

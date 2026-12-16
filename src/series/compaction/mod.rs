@@ -13,7 +13,7 @@ use crate::common::rdb::{
     RdbSerializable, rdb_load_bool, rdb_load_timestamp, rdb_save_bool, rdb_save_timestamp,
 };
 use crate::common::{Sample, Timestamp};
-use crate::error::TsdbResult;
+use crate::error::{TsdbError, TsdbResult};
 use crate::error_consts;
 use crate::series::{SeriesLink, TimeSeries};
 use get_size2::GetSize;
@@ -397,6 +397,34 @@ impl TimeSeries {
         Some(self.rules.remove(index))
     }
 
+    /// Whether a client may delete a range that starts at `start_ts`.
+    ///
+    /// Refused when a rule's bucket holding `start_ts` starts below the retention floor: the
+    /// source no longer holds all of that bucket, so recomputing it after the delete would
+    /// rewrite rollup history from what is left. The start of the range alone decides, whether
+    /// or not a sample matches, as on the reference.
+    ///
+    /// Only the bucket's own span counts. The sample before it, which a `twa` bucket or a
+    /// counter's baseline also reads, may have expired: the delete is accepted, as on the
+    /// reference, and the bucket is rebuilt to what a range query over the source reports.
+    ///
+    /// Not part of [`Self::remove_range_with_compaction`]: a replica or an AOF replay must apply
+    /// the delete its primary already accepted.
+    pub(crate) fn check_delete_start(&self, start_ts: Timestamp) -> TsdbResult<()> {
+        if self.retention.is_zero() || self.rules.is_empty() {
+            return Ok(());
+        }
+        let floor = self.get_min_timestamp();
+        if self
+            .rules
+            .iter()
+            .any(|rule| rule.calc_bucket_start(start_ts) < floor)
+        {
+            return Err(TsdbError::DeleteBeyondRetention);
+        }
+        Ok(())
+    }
+
     /// Remove `[start_ts, end_ts]` from this series (`key`), then resync its rules.
     ///
     /// Only the source removal can fail the call. Once it is committed, a rule failure is logged
@@ -545,6 +573,41 @@ mod tests {
         assert!(rebuilt.has_samples);
         // Segment 10..15 rises from 10 to 20, and the sample at 25 is not read yet.
         assert_eq!(AggregationHandler::current(&rebuilt.aggregator), Some(15.0));
+    }
+
+    /// The bucket holding the start of the range decides, on every rule's own grid.
+    #[test]
+    fn delete_start_must_be_in_a_bucket_retention_still_covers() {
+        let mut series = series_with(&[(40, 1.0), (57, 2.0)]);
+        series.add_compaction_rule(rule(AggregationType::Sum, 10));
+        assert!(series.check_delete_start(0).is_ok(), "no retention");
+
+        series.retention = std::time::Duration::from_millis(20); // floor 37
+        assert!(series.check_delete_start(39).is_err());
+        assert!(series.check_delete_start(40).is_ok());
+
+        series.rules[0].align_timestamp = 5; // buckets 35, 45
+        assert!(series.check_delete_start(44).is_err());
+        assert!(series.check_delete_start(45).is_ok());
+
+        series.add_compaction_rule(rule(AggregationType::Sum, 30)); // bucket 30..59
+        assert!(series.check_delete_start(45).is_err());
+        assert!(series.check_delete_start(60).is_ok());
+
+        series.rules.clear();
+        assert!(series.check_delete_start(0).is_ok(), "no rule");
+    }
+
+    /// While nothing can have expired the floor is 0, which no bucket starts below, the clamped
+    /// first bucket of an aligned rule included.
+    #[test]
+    fn delete_start_is_free_before_the_retention_window_fills() {
+        let mut series = series_with(&[(0, 1.0), (12, 2.0)]);
+        series.retention = std::time::Duration::from_millis(20);
+        let mut aligned = rule(AggregationType::Sum, 10);
+        aligned.align_timestamp = 5;
+        series.add_compaction_rule(aligned);
+        assert!(series.check_delete_start(2).is_ok());
     }
 
     #[test]

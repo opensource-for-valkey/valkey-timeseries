@@ -354,8 +354,9 @@
   kind: behavior
   documentation_only: true
   description: >
-    TS.DEL over a range covering only already-expired samples reports 0 where RTS
-    reports the number of expired-but-still-stored samples it removed. Root cause is
+    TS.DEL over a range covering only already-expired samples of a series without
+    compaction rules reports 0 where RTS reports the number of expired-but-still-stored
+    samples it removed (with a rule, both engines refuse the delete). Root cause is
     a retention-model difference, not a TS.DEL bug: both engines keep some out-of-window
     samples physically stored and filter them out of every read path, but RTS keeps one
     until its whole chunk expires and lets TS.DEL find and count it, while we trim a

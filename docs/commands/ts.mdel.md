@@ -79,6 +79,9 @@ Deletes all api latency time series that have both `region=us-west` and `status=
 - In cluster mode, without `HASHTAG` or `LOCAL`, the operation fans out to one primary node per shard. With `HASHTAG`,
   it targets only the primary nodes that own the supplied tags. With `LOCAL`, it deletes on the receiving node only.
 - Deleted samples trigger compaction on the affected series
+- With a time range, a series that [`TS.DEL`](ts.del.md#behavior) would refuse, because the range starts in a compaction
+  bucket older than its retention period, is skipped: nothing is deleted from it, it adds nothing to the returned count,
+  and the number of skipped series is logged as a warning
 - Keyspace events are emitted for each modified series (`ts.del`)
 - Use with caution – overly broad filters may delete more data than intended
 
