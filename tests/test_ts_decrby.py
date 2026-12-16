@@ -21,12 +21,11 @@ class TestTsDecrby(ValkeyTimeSeriesTestCaseBase):
         # Verify the new latest value
         latest_sample = self.client.execute_command('TS.GET', 'ts1')
         assert latest_sample[0] == result  # Timestamp should match
-        assert float(latest_sample[1]) == pytest.approx(39.5)  # 50.5 - 10.5
+        assert float(latest_sample[1]) == pytest.approx(39.5)  # 50.0 - 10.5
 
-        # Verify the sample was added
+        # Verify the sample was added, at the server's time, and the earlier one kept
         samples = self.client.execute_command('TS.RANGE', 'ts1', '-', '+')
-        print(samples)
-        assert samples == [[1000, b'39.5']]
+        assert samples == [[1000, b'50'], [result, b'39.5']]
 
     def test_decrby_creates_key(self):
         """Test TS.DECRBY creates a new timeseries if it doesn't exist"""
@@ -139,9 +138,7 @@ class TestTsDecrby(ValkeyTimeSeriesTestCaseBase):
         assert float(latest_sample[1]) == pytest.approx(30.0)
 
         samples = self.client.execute_command('TS.RANGE', 'ts_zero', '-', '+')
-        print(samples)
-        assert len(samples) == 1
-        assert samples[0][0] == result
+        assert samples == [[1000, b'30'], [result, b'30']]
 
     def test_decrby_error_handling(self):
         """Test error conditions for TS.DECRBY"""

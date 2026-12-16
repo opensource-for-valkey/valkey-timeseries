@@ -28,7 +28,7 @@ TS.INCRBY key value
 
 | Argument | Description | Default |
 | --- | --- | --- |
-| `TIMESTAMP timestamp` | Timestamp in milliseconds, or `*` for the current time. If omitted, an existing latest sample is updated at its timestamp; on a new series, the current time is used. | Existing latest timestamp or current time |
+| `TIMESTAMP timestamp` | Timestamp in milliseconds, or `*` for the current server time. | Current server time |
 | `RETENTION duration` | Retention period in milliseconds. Duration expressions such as `1d` are also accepted. | Module configuration |
 | `DUPLICATE_POLICY policy` | Policy used when creating the series: `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`, or `SUM`. | `BLOCK` |
 | `ENCODING <COMPRESSED\|UNCOMPRESSED>` | Storage encoding for a newly created series. | `COMPRESSED` |
@@ -52,7 +52,7 @@ Returns the timestamp of the sample affected by the increment as an integer.
 - If the key does not exist, `TS.INCRBY` creates the series and stores `value` as its first sample.
 - If the key exists, the increment is added to its latest sample.
 - An explicit timestamp must be equal to or greater than the latest timestamp. A timestamp equal to the latest sample updates that sample in place; a later timestamp appends a new sample with the accumulated value.
-- `TIMESTAMP *` uses the current server time. Without `TIMESTAMP`, an existing series updates its latest timestamp, while a new series uses the current server time.
+- `TIMESTAMP *` and an omitted `TIMESTAMP` both use the current server time, so each call normally appends a sample. Calls that share a timestamp, such as those in one transaction or script, update a single sample. To update the latest sample in place, pass its timestamp.
 - An increment cannot be applied when the latest sample is `NaN`; `NaN` is also invalid as the increment value.
 - Retention and compaction rules are applied after a successful update.
 - Keyspace notifications use the `ts.incrby` event.
@@ -101,7 +101,7 @@ TS.INCRBY measurement 1.23456 DECIMAL_DIGITS 2
 - `ERR wrong number of arguments` — A required argument is missing.
 - `TSDB: invalid increase/decrease value` — The increment is not a valid number or is `NaN`.
 - `TSDB: invalid timestamp` — The timestamp cannot be parsed.
-- `TSDB: timestamp must be equal to or higher than the maximum existing timestamp` — The timestamp is older than the latest sample.
+- `TSDB: timestamp must be equal to or higher than the maximum existing timestamp` — The timestamp, or the current server time when none is given, is older than the latest sample.
 - `TSDB: cannot increment/decrement NaN value` — The latest sample is `NaN`.
 - `WRONGTYPE` — The key exists but is not a time series.
 

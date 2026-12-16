@@ -721,9 +721,9 @@ class TestTimeSeriesReplication(ReplicationTestCase):
 
         # Every sample sits on a timestamp the primary reported, not one the replica invented.
         assert {ts for ts, _ in samples} <= set(returned)
-        # The counter total survives regardless of how many increments collapsed into the
-        # same millisecond.
-        assert sum(float(v) for _, v in samples) == 5.0
+        # Each sample holds the running total, so the last one is the whole count however many
+        # increments collapsed into the same millisecond.
+        assert float(samples[-1][1]) == 5.0
 
     def test_replication_ts_decrby_without_timestamp(self):
         """TS.DECRBY without TIMESTAMP replicates the primary's resolved timestamp."""

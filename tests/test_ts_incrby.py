@@ -1,3 +1,7 @@
+import time
+
+import pytest
+from valkey import ResponseError
 from valkeytestframework.util.waiters import *
 from valkeytestframework.conftest import resource_port_tracker
 from valkey_timeseries_test_case import ValkeyTimeSeriesTestCaseBase
@@ -259,3 +263,39 @@ class TestTimeSeriesIncrby(ValkeyTimeSeriesTestCaseBase):
         assert self.client.execute_command(
             "TS.INCRBY", "incr:op2", 5, "METRIC", "timestamp", "TIMESTAMP", 20) == 20
         assert self.ts_info("incr:op2")["labels"] == {"__name__": "timestamp"}
+
+    @pytest.mark.parametrize('command, value', [('TS.INCRBY', b'12'), ('TS.DECRBY', b'8')])
+    def test_omitted_timestamp_appends_at_the_server_time(self, command, value):
+        """Without TIMESTAMP the new value is a new sample at the server's time, as with
+        `TIMESTAMP *`. It used to overwrite the last sample at its old timestamp, so a counter
+        kept no history."""
+        self.client.execute_command('TS.ADD', 'now:a', 1000, 10)
+
+        before = int(time.time() * 1000)
+        ts = self.client.execute_command(command, 'now:a', 2)
+        after = int(time.time() * 1000)
+
+        assert before <= ts <= after
+        assert self.client.execute_command('TS.RANGE', 'now:a', '-', '+') == [[1000, b'10'], [ts, value]]
+
+    @pytest.mark.parametrize('command', ['TS.INCRBY', 'TS.DECRBY'])
+    def test_omitted_timestamp_with_the_last_sample_in_the_future(self, command):
+        """The server's time is then older than the last sample, which is refused like any
+        older timestamp."""
+        future = int(time.time() * 1000) + 3_600_000
+        self.client.execute_command('TS.ADD', 'now:f', future, 10)
+
+        with pytest.raises(ResponseError, match='equal to or higher than the maximum existing timestamp'):
+            self.client.execute_command(command, 'now:f', 2)
+        assert self.client.execute_command('TS.RANGE', 'now:f', '-', '+') == [[future, b'10']]
+
+    def test_omitted_timestamp_closes_compaction_buckets(self):
+        """Increments that move with the clock close the buckets they leave behind."""
+        self.client.execute_command('TS.CREATE', 'now:src')
+        self.client.execute_command('TS.CREATE', 'now:dst')
+        self.client.execute_command(
+            'TS.CREATERULE', 'now:src', 'now:dst', 'AGGREGATION', 'last', 1000)
+        self.client.execute_command('TS.ADD', 'now:src', 1500, 10)
+
+        self.client.execute_command('TS.INCRBY', 'now:src', 2)
+        assert self.client.execute_command('TS.RANGE', 'now:dst', '-', '+') == [[1000, b'10']]
