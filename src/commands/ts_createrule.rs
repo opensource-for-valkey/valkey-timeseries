@@ -22,7 +22,7 @@ acl_categories!(TS_CREATERULE, "ts.createrule", "write timeseries");
 /// TS.CREATERULE sourceKey destKey AGGREGATION aggregator bucketDuration [alignTimestamp]
 ///
 /// Creates a compaction rule from sourceKey to destKey with a specific aggregator and bucket duration.
-/// sourceKey must be different from destKey, and the user must be authorized to read from sourceKey and write to destKey.
+/// sourceKey must be different from destKey, and the user must have write permission on both keys.
 ///
 #[valkey_module_macros::command({
     name: "ts.createrule",
