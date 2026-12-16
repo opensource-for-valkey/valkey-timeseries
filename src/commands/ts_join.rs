@@ -20,7 +20,7 @@ acl_categories!(TS_JOIN, "ts.join", "read timeseries");
     name: "ts.join",
     flags: [ReadOnly],
     summary: "Join the samples of two time series over a timestamp range.",
-    complexity: "O(N+M) where N and M are the number of samples in each series within the range.",
+    complexity: "O(N+M) for the source samples considered. TWA considers both retained timelines; other aggregations consider the requested range.",
     since: "1.0.0",
     arity: -5,
     key_spec: [{

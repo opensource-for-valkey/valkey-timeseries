@@ -84,6 +84,52 @@ class TestTSJoin(ValkeyTimeSeriesTestCaseBase):
         assert [int(row[0][0]) for row in rows] == expected
         assert self.client.execute_command('TS.JOIN', left, right, '-', '+30ms', 'INNER') == []
 
+    def test_a_relative_end_after_minus_bounds_a_twa_join_as_other_aggregators(self):
+        """`twa` reads the same `- +N` window, counted from 0, as `avg` does."""
+        left, right = 'join:relative-twa:left', 'join:relative-twa:right'
+        for i in range(20):
+            self.client.execute_command('TS.ADD', left, 10000 + i * 10, i)
+            self.client.execute_command('TS.ADD', right, 10000 + i * 10, i)
+
+        def buckets(end, aggregator):
+            rows = self.client.execute_command(
+                'TS.JOIN', left, right, '-', end, 'INNER', 'REDUCE', 'sum',
+                'AGGREGATION', aggregator, 20)
+            return [int(ts) for ts, _ in rows]
+
+        assert buckets('+10095ms', 'twa') == buckets('+10095ms', 'avg') == [
+            10000, 10020, 10040, 10060, 10080]
+        assert buckets('+30ms', 'twa') == buckets('+30ms', 'avg') == []
+
+    def test_a_relative_end_after_plus_bounds_a_twa_join_as_other_aggregators(self):
+        """After `+`, a relative end counts from the last joined sample. With equal tails that
+        is each series' last sample too, so `twa` and `avg` bucket the same rows."""
+        left, right = 'join:relative-plus:left', 'join:relative-plus:right'
+        for i in range(20):
+            self.client.execute_command('TS.ADD', left, 10000 + i * 10, i)
+            self.client.execute_command('TS.ADD', right, 10000 + i * 10, i)
+
+        def buckets(end, aggregator):
+            rows = self.client.execute_command(
+                'TS.JOIN', left, right, '+', end, 'INNER', 'REDUCE', 'sum',
+                'AGGREGATION', aggregator, 20)
+            return [int(ts) for ts, _ in rows]
+
+        assert buckets('+5ms', 'twa') == buckets('+5ms', 'avg') == [10180]
+        assert buckets('-1ms', 'twa') == buckets('-1ms', 'avg') == []
+
+    def test_twa_join_bounds_are_the_joined_timelines_edges(self):
+        """`twa` reads `+` as the last joined timestamp. With tails at 200 and 300 an INNER
+        join ends at 100, while `avg` reads each series from its own last sample."""
+        left, right = 'join:tails:left', 'join:tails:right'
+        for key, stamps in ((left, (100, 200)), (right, (100, 300))):
+            for timestamp in stamps:
+                self.client.execute_command('TS.ADD', key, timestamp, 1)
+        for end in ('+', '+5ms'):
+            query = ('TS.JOIN', left, right, '+', end, 'INNER', 'REDUCE', 'sum', 'AGGREGATION')
+            assert self.client.execute_command(*query, 'twa', 10) == [[100, b'2']]
+            assert self.client.execute_command(*query, 'avg', 10) == []
+
     def test_left_join(self):
         """Test left-join operation"""
 

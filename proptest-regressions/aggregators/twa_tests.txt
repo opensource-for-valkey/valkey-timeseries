@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c11002e93da2dfe61b32064b3b54ed7db9b2254aa5e6726e95ea7be658b52f5e # shrinks to case = Case { bucket: TwaBucket { interval: BucketInterval { start: 37, end: 71 }, incoming: Some(Sample { timestamp: 9, value: 10.0 }), closing: Some(Sample { timestamp: 118, value: 1.0 }) }, inside: [Sample { timestamp: 64, value: -3.0 }, Sample { timestamp: 68, value: 0.0 }] }
+cc 78447d89ca9174680f7d212d365fffe0af84882978a12c0390b9715676aedbd4 # shrinks to case = Case { bucket: TwaBucket { interval: BucketInterval { start: 131, end: 238 }, incoming: Some(Sample { timestamp: 67, value: 1.0 }), closing: None }, inside: [Sample { timestamp: 164, value: 1.0 }] }, constant = -1.7976931348623157e308
+cc b8e684cb3057a98fc3284ee1792df44389f3bd65d9d44c686c82dd3cc1a91176 # shrinks to case = Case { bucket: TwaBucket { interval: BucketInterval { start: 145, end: 255 }, incoming: Some(Sample { timestamp: 111, value: 0.0 }), closing: None }, inside: [Sample { timestamp: 147, value: 1.7976931348623157e308 }] }
+cc 7d55a64818981b5ef3e0cb7f63bf9963ec168eee84f8dff8ebd174c0de241828 # shrinks to case = Case { bucket: TwaBucket { interval: BucketInterval { start: 60, end: 144 }, incoming: Some(Sample { timestamp: 31, value: 17.0 }), closing: Some(Sample { timestamp: 159, value: 11.0 }) }, inside: [Sample { timestamp: 92, value: 0.0 }, Sample { timestamp: 102, value: -10.0 }] }

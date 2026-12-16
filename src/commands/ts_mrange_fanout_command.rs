@@ -50,6 +50,39 @@ pub struct MRangeFanoutCommand {
     pushdown_group: bool,
 }
 
+/// Set the shard traversal order and transport limit together.
+fn prepare_shard_range(options: &mut MRangeOptions) -> Option<SampleLimit> {
+    // Ungrouped TWA under COUNT reads in the requested direction, so a shard stops after COUNT
+    // buckets. Its values are the forward read's either way (DIV-0073). Without COUNT the shard
+    // collects every bucket anyway, and a forward read holds no bucket's samples.
+    let descending_twa = options.grouping.is_none()
+        && options.range.reads_neighbors()
+        && options.is_reverse
+        && options.range.count.is_some();
+    // COUNT push-down: capture the requested direction and count before
+    // they are reset below. A shard streaming ascending keeps the tail of a
+    // reverse query (= first `count` in requested order); the coordinator
+    // re-applies COUNT as the final authority either way.
+    let limit = options.range.count.map(|n| {
+        if options.is_reverse && !descending_twa {
+            SampleLimit::Tail(n)
+        } else {
+            SampleLimit::Head(n)
+        }
+    });
+    // These (along with grouping) will be handled after gathering all
+    // results. Shards aggregate/encode ascending, except descending TWA; the
+    // coordinator reverses bucket order and applies the authoritative COUNT.
+    options.range.count = None;
+    // A group is aggregated per series before it is reduced, ascending whatever the reply's
+    // order, which is what the reference does too.
+    options.reply_reverse = options.is_reverse && options.grouping.is_none();
+    if !descending_twa {
+        options.is_reverse = false;
+    }
+    limit
+}
+
 impl MRangeFanoutCommand {
     /// Shards always aggregate each series and pre-apply COUNT; only GROUPBY/REDUCE has a
     /// choice of transport. Multi-aggregation ships one chunk per aggregation column
@@ -136,25 +169,7 @@ impl FanoutClientCommand for MRangeFanoutCommand {
     ) -> ValkeyResult<MRangeShare> {
         let apply_group_reduce = req.apply_group_reduce;
         let mut options: MRangeOptions = req.try_into()?;
-        // COUNT push-down: capture the requested direction and count before
-        // they are reset below. The shard streams ascending, so a reverse
-        // query keeps the tail (= first `count` in requested order); the
-        // coordinator re-applies COUNT as the final authority either way.
-        let limit = options.range.count.map(|n| {
-            if options.is_reverse {
-                SampleLimit::Tail(n)
-            } else {
-                SampleLimit::Head(n)
-            }
-        });
-        // These (along with grouping) will be handled after gathering all
-        // results. Shards always aggregate/encode ascending; the coordinator
-        // reverses bucket order and applies the authoritative COUNT.
-        options.range.count = None;
-        // A group is aggregated per series before it is reduced, ascending whatever the reply's
-        // order, which is what the reference does too.
-        options.reply_reverse = options.is_reverse && options.grouping.is_none();
-        options.is_reverse = false;
+        let limit = prepare_shard_range(&mut options);
 
         if apply_group_reduce && options.grouping.is_some() {
             // GROUPBY/REDUCE push-down: pre-reduce local group members per
@@ -163,7 +178,7 @@ impl FanoutClientCommand for MRangeFanoutCommand {
             let expired = || ctx.expired();
             // Off FILTER_BY_TS, the GIL is held only to resolve and copy the members'
             // chunks; decoding and reducing them runs after it is released.
-            let partials = if options.range.timestamp_filter.is_none() {
+            let partials = if is_snapshot_answerable(&options) {
                 let (_, reducer) = group_partial_reducer(&options)?;
                 let snapshots = {
                     let ctx = ctx.lock_unexpired()?;
@@ -2116,6 +2131,56 @@ mod tests {
                 key_for_display(&series.key)
             );
         }
+    }
+
+    #[test]
+    fn grouped_twa_reverse_count_survives_shard_truncation_and_transport() {
+        use crate::iterators::create_range_iterator;
+        use crate::series::TimeSeries;
+        let raw = [
+            samples(&[
+                (2, 2.0),
+                (8, f64::NAN),
+                (12, 12.0),
+                (18, 18.0),
+                (22, f64::NAN),
+                (28, 28.0),
+            ]),
+            samples(&[(0, 0.0), (9, 9.0), (11, f64::NAN), (19, 19.0), (30, 30.0)]),
+        ];
+        let mut options = mrange_options(0, 30);
+        let mut aggregation = avg_aggregation(10);
+        aggregation.aggregations = smallvec::smallvec![AggregationType::Twa.into()];
+        aggregation.report_empty = true;
+        options.range.aggregation = Some(aggregation);
+        options.grouping = Some(RangeGroupingOptions {
+            group_label: "fleet".into(),
+            aggregation: AggregationType::Sum.into(),
+        });
+        options.is_reverse = true;
+        options.range.count = Some(2);
+        let mut shard = options.clone();
+        let limit = prepare_shard_range(&mut shard).unwrap();
+        let responses = raw
+            .iter()
+            .enumerate()
+            .map(|(index, samples)| {
+                let mut series = TimeSeries::default();
+                for sample in samples {
+                    assert!(series.add(sample.timestamp, sample.value, None).is_ok());
+                }
+                let buckets = create_range_iterator(&series, &shard.range, None, shard.is_reverse);
+                let kept = limit.apply(buckets).collect();
+                to_response(series_result(&format!("s{index}"), Some("a"), kept))
+            })
+            .collect();
+        let mut coordinator = options;
+        coordinator.range.aggregation = None;
+        let results = handle_grouping(responses, &coordinator).unwrap();
+        assert_eq!(
+            result_samples(&results[0]),
+            samples(&[(30, 30.0), (20, 49.0)])
+        );
     }
 
     /// Peer-controlled input: a symbol-table response whose ref arrays point

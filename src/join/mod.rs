@@ -12,6 +12,7 @@ mod asof;
 mod join_handler;
 mod join_iter;
 mod join_reducer;
+mod twa_join;
 
 #[cfg(test)]
 mod join_handler_tests;
@@ -21,6 +22,7 @@ use asof::JoinAsOfIter;
 pub use join_handler::{JoinInputs, JoinResultType};
 pub use join_iter::create_join_iter;
 pub use join_reducer::JoinReducer;
+pub(crate) use twa_join::TwaStream;
 
 /// One joined row: a sample from either side, or both. Exact joins pair equal timestamps;
 /// an ASOF row pairs a left sample with the right sample it matched.
@@ -65,6 +67,13 @@ pub struct JoinOptions {
 }
 
 impl JoinOptions {
+    /// See [`AggregationOptions::reads_neighbors`].
+    pub fn reads_neighbors(&self) -> bool {
+        self.aggregation
+            .as_ref()
+            .is_some_and(AggregationOptions::reads_neighbors)
+    }
+
     /// The option combinations a join accepts. The parser calls this once every argument is
     /// read; `process_join` calls it again before reading either series.
     pub fn validate(&self) -> ValkeyResult<()> {

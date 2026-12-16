@@ -11,8 +11,11 @@ TS.NREVRANGE numkeys key [key ...] fromTimestamp toTimestamp
     [[ALIGN align] AGGREGATION aggregators [aggregators ...] bucketDuration [BUCKETTIMESTAMP bt] [EMPTY]]
 ```
 
-Identical to [TS.NRANGE](ts.nrange.md) except that rows are returned in descending timestamp
+Supports the same arguments as [TS.NRANGE](ts.nrange.md), with rows returned in descending timestamp
 order; see that page for the full argument reference.
+
+Each key's TWA has its forward values (DIV-0073); every aggregator calculates in time order before
+values are combined at matching bucket timestamps.
 
 `COUNT` limits rows in the order they are returned, so here it keeps the **highest** timestamps —
 the last rows `TS.NRANGE` would return, not the first.

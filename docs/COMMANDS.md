@@ -1,5 +1,13 @@
 # Command List
 
+Range commands support time-weighted aggregation with `AGGREGATION twa`,
+including per-series TWA followed by `GROUPBY ... REDUCE sum|avg|...`.
+See [TS.RANGE](commands/ts.range.md#time-weighted-average) for interpolation,
+NaN carry, and empty bucket rules.
+`TS.JOIN` also supports TWA after a scalar transform, or after SEMI/ANTI
+projection, using neighbors from the joined timeline.
+`TS.CREATERULE` supports TWA with the same resumable bucket calculation.
+
 Standalone `TS.LABELNAMES`, `TS.LABELVALUES`, `TS.METRICNAMES` and `TS.QUERYLABELS` run on
 bounded background workers when estimated work is large. `TS.QUERYINDEX` and
 `TS.CARD FILTER_BY_RANGE` share these workers for reads estimated to exceed 512 series. Small requests, transactions and

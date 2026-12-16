@@ -13,6 +13,18 @@ Creates a compaction rule that automatically aggregates data from a source time 
 regular intervals. This is useful for downsampling high-frequency data into lower-resolution time series for long-term
 storage and analysis.
 
+For `twa`, a rule starts with the first write after its creation. It publishes a
+bucket only after a later bucket arrives and only if the bucket contained a real
+sample. NaNs inside a bucket are skipped; the first raw point of the following
+bucket is the closing endpoint, so a NaN there supplies no closing segment.
+`LATEST` exposes the unfinished integral, falling back to its incoming real
+value, or zero when it has no real endpoint.
+
+Corrections and deletions rebuild with the same calculation and refresh the
+neighboring buckets whose endpoints changed. Deleting no samples is inert;
+emptying the source clears the unfinished state. See
+[compatibility](../../COMPATIBILITY.md) for reference mutation-cache differences.
+
 ## Arguments
 
 - **sourceKey**: The key of the source time series to compact from.
@@ -29,6 +41,7 @@ storage and analysis.
     - `increase` — Counter increase over the bucket, from the previous bucket's last sample (handles resets)
     - `irate` — Instantaneous rate from the bucket's last value and the one before it (handles resets)
     - `last` — Last value in the bucket
+    - `twa` — Time-weighted average of straight lines between real samples
     - `sum` — Sum of values
     - `min` — Minimum value
     - `max` — Maximum value

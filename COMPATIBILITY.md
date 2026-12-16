@@ -41,7 +41,22 @@ The set of commands exposed by the module, their argument ordering, their flag a
 
 `TS.READ` carries one deliberate metadata difference from RedisTimeSeries 8.10: its key specification declares `RO` **and** `ACCESS`, where the reference declares `RO` alone. `ACCESS` is the semantically correct flag for a command that returns key data to the caller, it matches every other read command in this module, and dropping it would weaken ACL key-permission checking. The difference is not observable in the reply to any command.
 
-One gap in that surface is worth naming: the `twa` aggregator, which RedisTimeSeries lists for the whole range family, is not supported by this module at all. Every other aggregator RedisTimeSeries documents is, alongside this module's own [extensions](#extensions).
+The `twa` aggregator is supported by range queries, including filtered neighbors,
+reverse reads, mixed columns, EMPTY interpolation, and per-series calculation
+before GROUPBY/REDUCE, and by compaction rules. A reverse read returns the forward
+read's rows newest first; RedisTimeSeries walks buckets backwards and can report
+other values next to NaNs (DIV-0073). Large finite values stay finite where
+RedisTimeSeries overflows to inf (DIV-0072). Every other aggregator
+RedisTimeSeries documents is supported, alongside this module's own
+[extensions](#extensions).
+
+TWA compaction appends match the reference's streaming calculation. Corrections
+and deletions rebuild using the same bucket math and refresh neighboring buckets
+whose endpoints changed. A deletion removing no samples leaves the cached result
+unchanged; emptying a source clears its unfinished state. RedisTimeSeries 8.12
+has cache-dependent mutation anomalies, including finite values becoming NaN or
+roughly `1.98e19` after a no-op deletion. These deliberate differences are pinned
+per engine as DIV-0071; owner sign-off is pending for the introducing PR.
 
 ### Query language and semantics
 
@@ -296,6 +311,10 @@ These meet the criterion — both engines accept, values differ — but are not 
 | A compaction destination whose already-published bucket is back-filled so that its recomputed aggregate is `NaN` — e.g. `std.p` / `std.s` / `var.p` / `var.s` overflowing on values near `1e308` (DIV-0060) | RedisTimeSeries keeps the stale published value, so the destination contradicts its own `TS.RANGE ... AGGREGATION` over the source, which reports `NaN`. Valkey TimeSeries replaces the bucket with the recomputed `NaN`, in both modes: a destination bucket always equals a fresh computation of its source bucket. Stored source data agrees on both engines. |
 | A rule created on a source that already holds samples, before anything opens its bucket: a bucket of pre-rule samples that a back-fill or `TS.DEL` makes the newest one (DIV-0069) | RedisTimeSeries never publishes that bucket, and folds its samples into the next bucket an append opens, under the newer timestamp, or drops them. Its destination then disagrees with its own `TS.RANGE ... AGGREGATION` over the source. Valkey TimeSeries publishes the bucket when it closes, in both modes, so the destination holds every bucket older than the one holding the source's last sample. |
 | The reply to a write that closes a compaction bucket the destination's `IGNORE` drops: `TS.ADD`, `TS.INCRBY` / `TS.DECRBY`, a `TS.MADD` item (DIV-0070) | RedisTimeSeries replies with the destination's last timestamp instead of the written sample's. Valkey TimeSeries replies with the written sample's timestamp, in both modes: the sample was stored, and only the rollup dropped the bucket. Stored data agrees on both engines. |
+| A reverse read with a `twa` column: `TS.REVRANGE`, `TS.MREVRANGE`, `TS.NREVRANGE` (DIV-0073) | RedisTimeSeries walks the buckets backwards and steps over a NaN that its forward walk stops at, so its two directions can give one bucket two values. Valkey TimeSeries returns the forward rows newest first, in both modes. The reference's own grouped `TS.MREVRANGE` agrees. |
+| `LATEST` with a `twa` column on a compaction destination that holds a direct write newer than the rule's open bucket (DIV-0074) | RedisTimeSeries reads the open bucket after the newer write, out of time order, and its bucket holding the write can be about `1e20`. Valkey TimeSeries reads only the stored samples, in both modes and both directions, as it does for a rule whose open bucket must be rebuilt. Raw `LATEST` reads and the other aggregators are unchanged. |
+| `twa` over finite values whose area passes the largest double (DIV-0072) | RedisTimeSeries overflows to `inf`. Valkey TimeSeries calculates the bucket again at a smaller scale and returns the finite average, in both modes. Buckets that do not overflow are unchanged. |
+| A `twa` compaction destination after a correction or deletion in its source (DIV-0071) | RedisTimeSeries keeps a mutation cache, so its result depends on the write history: a deletion that removes no sample can turn a finite bucket into `NaN` or about `1.98e19`. Valkey TimeSeries rebuilds the bucket and its neighbors from the stored source, in both modes, so the destination equals a replay of the source. |
 
 ### What `strict` never affects
 

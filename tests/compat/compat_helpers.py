@@ -24,15 +24,7 @@ ALL_RTS_AGGREGATORS = (
     "twa",
 )
 
-# `twa` is not implemented (DIV-0012, kind `unsupported`): we reply "unknown
-# aggregation type" where RTS computes a time-weighted average. That is a
-# reference-errors-nowhere/subject-errors mismatch on every twa cell, which the
-# registry can not express per-delta — so the matrix parametrization excludes it
-# and test_aggregation_twa_unsupported pins the divergence in one place instead.
-# Delete UNSUPPORTED_AGGREGATORS (and that test) when twa lands.
-UNSUPPORTED_AGGREGATORS = ("twa",)
-
-AGGREGATORS = tuple(a for a in ALL_RTS_AGGREGATORS if a not in UNSUPPORTED_AGGREGATORS)
+AGGREGATORS = ALL_RTS_AGGREGATORS
 
 # Aggregators whose result is defined for a single-sample bucket without
 # variance/stddev degeneracy. std.s/var.s need >= 2 samples; the sample-variance

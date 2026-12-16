@@ -2,6 +2,12 @@
 
 Query multiple time series over a time range, optionally filtering, aggregating, and grouping results.
 
+`AGGREGATION twa` calculates a time-weighted average separately for each source
+before `GROUPBY ... REDUCE` combines cells at the same bucket timestamp.
+Its interpolation and NaN rules are described in [TS.RANGE](ts.range.md#time-weighted-average).
+`REDUCE twa` is invalid: the reducer sees simultaneous values across series,
+which have no elapsed-time interval.
+
 ## Syntax
 
 ```

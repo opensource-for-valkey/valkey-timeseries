@@ -25,10 +25,11 @@ from valkey.exceptions import ResponseError
 
 from compat_helpers import (
     AGGREGATORS,
-    UNSUPPORTED_AGGREGATORS,
     mk_populated,
     mk_series,
 )
+from compat_normalize import diff_replies, normalize_reply
+from twa_direction import forward_form, is_twa_reverse, reversed_rows
 
 RANGE_COMMANDS = ("TS.RANGE", "TS.REVRANGE")
 
@@ -184,19 +185,9 @@ class TestAggregation:
         with pytest.raises(ResponseError):
             diff(range_cmd, "r:bucketneg", "-", "+", "AGGREGATION", "avg", -1000)
 
-    @pytest.mark.parametrize("agg", UNSUPPORTED_AGGREGATORS)
-    def test_unsupported_aggregator_is_rejected_not_wrong(self, diff, range_cmd, agg):
-        """DIV-0012: twa is unimplemented. Pin the *shape* of the gap.
-
-        Asserted against each engine directly rather than through `diff`: this
-        is a known one-sided mismatch, and the point is that our side fails
-        cleanly (a rejection a client can detect) instead of silently returning
-        a differently-computed average. Delete this test when twa lands.
-        """
+    def test_twa_aggregation(self, diff, range_cmd):
         mk_populated(diff, "r:twa", BASE_SAMPLES)
-        diff.reference.execute_command(range_cmd, "r:twa", "-", "+", "AGGREGATION", agg, 1000)
-        with pytest.raises(ResponseError):
-            diff.subject.execute_command(range_cmd, "r:twa", "-", "+", "AGGREGATION", agg, 1000)
+        diff(range_cmd, "r:twa", "-", "+", "AGGREGATION", "twa", 1000)
 
     def test_unknown_aggregator_rejected(self, diff, range_cmd):
         mk_populated(diff, "r:aggbad", BASE_SAMPLES)
@@ -533,10 +524,20 @@ class TestReverseCountMatchesAFullRead:
     def test_every_aggregator(self, diff, range_cmd, aggregator, empty):
         mk_populated(diff, "r:revtail", self.SAMPLES)
         for count in (1, 2, 3, 50):
-            diff(
+            command = (
                 range_cmd, "r:revtail", "-", "+", "COUNT", count,
                 "AGGREGATION", aggregator, 100, *empty,
             )
+            if is_twa_reverse(command):
+                # DIV-0073: the reference's forward rows, newest first.
+                forward, count = forward_form(command)
+                expected = reversed_rows(diff.reference.execute_command(*forward), count)
+                actual = diff.subject.execute_command(*command)
+                assert not [d for d in diff_replies(
+                    normalize_reply(range_cmd, expected), normalize_reply(range_cmd, actual))
+                    if d.kind != "float-format"], (command, expected, actual)
+            else:
+                diff(*command)
 
     @pytest.mark.parametrize("empty", [(), ("EMPTY",)], ids=["no-empty", "empty"])
     @pytest.mark.parametrize(
@@ -1139,6 +1140,19 @@ class TestEmptyFillDivergence:
         the omission is about the fill, not about the bucket being out of range."""
         mk_populated(diff, "r:neg:data", [(0, 0.0), (300, 5.0), (501, 7.0)])
         diff("TS.RANGE", "r:neg:data", *self.QUERY)
+
+    def test_twa_follows_the_same_fill(self, diff):
+        """The `twa` engine reports the same edge bucket, with its interpolated value, in
+        both directions; the reference drops it going forward only."""
+        mk_populated(diff, "r:neg:twa", self.SAMPLES)
+        query = (*self.QUERY[:5], "twa", *self.QUERY[6:])
+        reference = diff.reference.execute_command("TS.RANGE", "r:neg:twa", *query)
+        subject = diff.subject.execute_command("TS.RANGE", "r:neg:twa", *query)
+        assert [row[0] for row in reference] == [0], reference
+        assert [row[0] for row in subject] == [0, 250], subject
+        for client in (diff.reference, diff.subject):
+            rows = client.execute_command("TS.REVRANGE", "r:neg:twa", *query)
+            assert [row[0] for row in rows] == [250, 0], rows
 
     def test_non_negative_grids_agree(self, diff, range_cmd):
         """The boundary of the divergence: shift the same data off timestamp 0 and the

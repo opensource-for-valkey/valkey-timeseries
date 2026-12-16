@@ -110,6 +110,33 @@ Control bucket alignment:
 | `range`    | Difference between max and min | `NaN`              |
 | `first`    | Earliest sample value          | —                  |
 | `last`     | Latest sample value            | —                  |
+| `twa`      | Time-weighted mean of interpolated samples | See below |
+
+### Time-weighted average
+
+`twa` joins real samples with straight lines, clips those lines to the bucket
+and query interval, and divides their area by the time they cover. Neighbors
+outside the query may contribute; `FILTER_BY_TS` and `FILTER_BY_VALUE` apply to
+those neighbors too. A zero-duration interval returns its interpolated or actual
+sample value.
+
+To find its neighbors, `twa` reads past NaNs and samples that `FILTER_BY_VALUE`
+rejects, up to the series' edge. An empty bucket reads up to two real samples on
+each side. So a short window or an empty bucket next to a long run of NaNs or
+rejected samples reads that run. With `FILTER_BY_TS`, `twa` reads only the listed
+timestamps.
+
+NaNs inside a populated bucket are skipped. A NaN that arrives from a preceding
+NaN-only bucket, or the raw NaN that closes the bucket, stops interpolation on
+that side. These rules follow time order in both directions: `TS.REVRANGE`
+returns the `TS.RANGE` rows newest first, with the same values (DIV-0073).
+
+With `EMPTY`, gap buckets use the nearest real samples independently of that
+carry. Two sides interpolate. At a series edge, two real samples establish a
+constant extension of half their spacing, rounded down; a bucket overlapping
+that extension reports the edge value. Without enough support it reports NaN.
+NaN-only buckets use this same calculation when another column, such as
+`countnan`, causes their row to be emitted.
 
 ### Statistical Aggregators
 

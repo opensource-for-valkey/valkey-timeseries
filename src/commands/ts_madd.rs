@@ -294,6 +294,16 @@ fn handle_update(
         // Read here because the mutable borrow `PerSeriesSamples` takes below runs until the
         // merge returns.
         group.count_before = series.total_samples;
+        // A `twa` back-fill or repeat (see `TimeSeries::needs_write_order`): its
+        // cascades write only series outside the batch, so applying this series' items one at
+        // a time, before the other series merge, gives what single writes would.
+        if series.needs_write_order(group_samples.iter().copied()) {
+            for (sample, index) in group_samples.chunks(1).zip(group_indices.chunks(1)) {
+                let one = PerSeriesSamples::new(series.deref_mut(), sample, index);
+                multi_series_merge_samples(vec![one], Some(ctx), &mut results);
+            }
+            continue;
+        }
         per_series_samples.push(PerSeriesSamples::new(
             series.deref_mut(),
             group_samples,

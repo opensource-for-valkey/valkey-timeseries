@@ -32,10 +32,8 @@ from compat_helpers import AGGREGATORS, mk_populated, mk_series
 RANGE_COMMANDS = ("TS.RANGE", "TS.REVRANGE")
 MRANGE_COMMANDS = ("TS.MRANGE", "TS.MREVRANGE")
 
-# Every aggregator name RTS 8.10 accepts as a list element, minus `twa`
-# (DIV-0012: unimplemented here, so a list containing it errors on one side
-# only — pinned by test_twa_inside_a_list_is_rejected). The 8.6 NaN counters
-# are ordinary list elements and are included.
+# Every aggregator name RTS 8.10 accepts as a list element, `twa` included.
+# The 8.6 NaN counters are ordinary list elements and are included.
 LIST_AGGREGATORS = AGGREGATORS + ("countnan", "countall")
 
 # Four samples inside one bucket, valued so that all eight plain aggregators
@@ -539,15 +537,9 @@ class TestDivergences:
             "AGGREGATION", "avg,max", 1000,
         )
 
-    def test_twa_inside_a_list_is_rejected(self, diff, range_cmd):
-        """DIV-0012 on the list surface: `twa` is unimplemented here, so a list
-        containing it fails even though every other element is supported.
-        Delete this test when twa lands."""
+    def test_twa_inside_a_list_agrees(self, diff, range_cmd):
         mk_populated(diff, "ma:twa", MULTI_SAMPLES)
-        args = (range_cmd, "ma:twa", "-", "+", "AGGREGATION", "avg,twa", 1000)
-        diff.reference.execute_command(*args)
-        with pytest.raises(ResponseError):
-            diff.subject.execute_command(*args)
+        diff(range_cmd, "ma:twa", "-", "+", "AGGREGATION", "avg,twa", 1000)
 
     @pytest.mark.parametrize("aggregators", ["countif>15,avg", "avg,rate"])
     def test_extension_list_elements_are_a_superset(self, diff, range_cmd, aggregators):

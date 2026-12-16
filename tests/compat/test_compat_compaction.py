@@ -7,12 +7,9 @@ own module. Scenarios here are the ones it enumerates:
   - out-of-order writes into an already-finalized bucket
   - TS.DEL on source ranges covered by a finalized bucket
   - retention expiring source data under an active rule
-  - twa edge cases (single sample, bucket edges) — DIV-0012, see below
+  - TWA streaming boundaries and NaNs — test_compat_twa_compaction.py
   - restart persistence of partial-bucket state (DEBUG RELOAD on both engines
     mid-bucket, compare downstream after the next write)
-
-`twa` is unimplemented (DIV-0012), so its edge cases are not covered here; the
-gap is pinned once in test_compat_range.py rather than repeated per scenario.
 
 Every command issued through the `diff` fixture is sent to both engines and its
 reply diffed automatically. Downstream state is probed with TS.RANGE/TS.INFO

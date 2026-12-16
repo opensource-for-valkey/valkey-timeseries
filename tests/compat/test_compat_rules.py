@@ -7,9 +7,6 @@ command surface those tests take for granted: every aggregator accepted as a
 rule, bucket-duration and alignTimestamp validation, duplicate and conflicting
 rule creation, what TS.INFO reports on both ends of a rule, and the error paths.
 
-`twa` is excluded from the aggregator parametrization for the reason given in
-compat_helpers.UNSUPPORTED_AGGREGATORS (DIV-0012) and pinned separately.
-
 Written clean-room from public RedisTimeSeries documentation and black-box
 observation of the reference server. Do NOT consult RedisTimeSeries source or
 test code (see tests/compat/README.md).
@@ -20,7 +17,7 @@ from __future__ import annotations
 import pytest
 from valkey.exceptions import ResponseError
 
-from compat_helpers import AGGREGATORS, UNSUPPORTED_AGGREGATORS, mk_populated, mk_series
+from compat_helpers import AGGREGATORS, mk_populated, mk_series
 from test_compat_create import _errors
 
 SOURCE_SAMPLES = [(100, 1.0), (150, 2.0), (250, 4.0), (275, 5.0), (350, 8.0)]
@@ -48,16 +45,6 @@ class TestAggregators:
         src, dst = _pair(diff, "case")
         diff("TS.CREATERULE", src, dst, "AGGREGATION", agg.upper(), 100)
         diff("TS.INFO", src)
-
-    @pytest.mark.parametrize("agg", UNSUPPORTED_AGGREGATORS)
-    def test_unsupported_aggregator_is_rejected_not_wrong(self, diff, agg):
-        """DIV-0012: `twa` is not implemented. It must be an error, never a rule
-        that silently computes something else."""
-        src, dst = _pair(diff, "unsup")
-        assert diff.reference.execute_command(
-            "TS.CREATERULE", src, dst, "AGGREGATION", agg, 100
-        ) == b"OK"
-        assert _errors(diff.subject, "TS.CREATERULE", src, dst, "AGGREGATION", agg, 100)
 
     @pytest.mark.parametrize("agg", ["median", "", "average", "p99"])
     def test_unknown_aggregator_rejected(self, diff, agg):

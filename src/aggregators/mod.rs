@@ -5,17 +5,25 @@ use std::fmt::Display;
 use valkey_module::{ValkeyError, ValkeyString};
 
 mod aggregate_iterator;
+mod bucket;
 mod filtered;
 mod handlers;
 #[cfg(test)]
 mod handlers_tests;
 mod kahan;
 mod partial_reducer;
+mod twa;
+mod twa_handler;
+#[cfg(test)]
+mod twa_tests;
 
 pub use aggregate_iterator::*;
+pub use bucket::*;
 pub use filtered::*;
 pub use handlers::*;
 pub use partial_reducer::*;
+pub use twa::*;
+pub use twa_handler::TwaAggregator;
 
 #[derive(Debug, Default, PartialEq, Clone, Copy, Eq)]
 pub enum BucketTimestamp {
@@ -164,6 +172,10 @@ pub enum AggregationType {
     SumIf = 20,
     VarP = 21,
     VarS = 22,
+    /// RDB code 23, the next free one. The fanout wire format numbers the aggregators on its
+    /// own (`AGGREGATION_TYPE_TWA = 24` in `proto/v1/common.proto`, where 0 is unspecified), and
+    /// `fanout_codec/conversions.rs` maps the two by name, so the numbers need not match.
+    Twa = 23,
 }
 
 impl AggregationType {
@@ -192,6 +204,7 @@ impl AggregationType {
             AggregationType::Rate => "rate",
             AggregationType::VarS => "var.s",
             AggregationType::VarP => "var.p",
+            AggregationType::Twa => "twa",
         }
     }
 
@@ -219,6 +232,13 @@ impl AggregationType {
             self,
             AggregationType::Increase | AggregationType::Rate | AggregationType::IRate
         )
+    }
+
+    /// Whether a bucket's value depends on the nearest samples outside it: `twa` draws lines to
+    /// them across the bucket's edges. Reading such a bucket needs those samples, and changing a
+    /// sample can change the buckets on either side.
+    pub fn reads_neighbors(&self) -> bool {
+        matches!(self, AggregationType::Twa)
     }
 
     /// What this aggregator reports for a group it accepted nothing from — `true` for 0,
@@ -268,7 +288,8 @@ impl AggregationType {
             | AggregationType::Last
             | AggregationType::Rate
             | AggregationType::IRate
-            | AggregationType::Increase => ReducerSupport::Invalid,
+            | AggregationType::Increase
+            | AggregationType::Twa => ReducerSupport::Invalid,
         }
     }
 }
@@ -308,6 +329,7 @@ impl TryFrom<&str> for AggregationType {
             "sumif" => AggregationType::SumIf,
             "var.s" => AggregationType::VarS,
             "var.p" => AggregationType::VarP,
+            "twa" => AggregationType::Twa,
         )
         .copied();
 
@@ -354,6 +376,7 @@ impl TryFrom<u8> for AggregationType {
             20 => Ok(AggregationType::SumIf),
             21 => Ok(AggregationType::VarP),
             22 => Ok(AggregationType::VarS),
+            23 => Ok(AggregationType::Twa),
             _ => Err(ValkeyError::Str("TSDB: invalid AGGREGATION value")),
         }
     }
