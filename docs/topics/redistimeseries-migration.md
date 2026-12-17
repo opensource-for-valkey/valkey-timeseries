@@ -318,7 +318,10 @@ compaction destination whose *older* bucket was back-filled (DIV-0023). Without 
 `TS.GET`, `TS.MGET`, and `TS.INFO lastTimestamp` report the last sample the destination
 holds in both modes, whereas RedisTimeSeries reports a cached last-sample that
 back-filling does not refresh, so its reply contradicts its own `TS.RANGE`; `TS.RANGE`
-and `TS.GET … LATEST` agree on both engines. Also not gated: anything where
+and `TS.GET … LATEST` agree on both engines, unless the destination has `IGNORE` or
+`RETENTION`. Each engine applies both against the last sample it reports: with `IGNORE`, one
+may store a bucket the other drops; with `RETENTION`, RedisTimeSeries may still return
+buckets that have expired here, until the next bucket closes. Also not gated: anything where
 valkey-timeseries accepts input RedisTimeSeries rejects (relative range bounds like `-1h`
 and `*`, cascading compaction rules, complement filters, bare metric-name selectors, and
 the valkey-timeseries-only commands all stay available in both modes); anything where
