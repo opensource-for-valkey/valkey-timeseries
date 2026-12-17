@@ -746,8 +746,8 @@ pub fn bulk_insert_samples(
 
     // In write order only when sorted, the order TS.ADDBULK writes, where a repeat is the
     // previous sample's timestamp.
-    let in_write_order = series.needs_write_order(samples.iter().copied())
-        && samples.is_sorted_by_key(|s| s.timestamp);
+    let in_write_order =
+        series.needs_write_order(ctx, samples) && samples.is_sorted_by_key(|s| s.timestamp);
     let results = if in_write_order {
         insert_in_write_order(ctx, series, samples, policy)
     } else {
@@ -822,8 +822,8 @@ fn insert_merged(
     results
 }
 
-/// [`insert_merged`] for a sorted batch that back-fills a series whose rules need each write
-/// applied in order ([`TimeSeries::needs_write_order`]): each sample is merged and
+/// [`insert_merged`] for a sorted batch whose writes must reach the series' rules in order
+/// ([`TimeSeries::needs_write_order`]): each sample is merged and
 /// propagated alone, as consecutive `TS.ADD`s would be. The replies and events are those of
 /// the merge: a repeat of the previous timestamp is refused as a duplicate, and `ts.add`
 /// precedes the rules' events.

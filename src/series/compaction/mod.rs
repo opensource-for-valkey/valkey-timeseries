@@ -6,6 +6,7 @@
 //! - `cascade`: every rule of a source, then each destination's own rules, with destination
 //!   resolution and keyspace notifications;
 //! - `links`: `LATEST`, relinking after `RENAME`, and rule-cycle checks;
+//! - `write_order`: whether a batch must be applied one write at a time;
 //! - `compaction_policy`: `ts-compaction-policy`, the rules created for a new series.
 
 use crate::aggregators::{AggregationHandler, Aggregator, TwaAggregator, calc_bucket_start};
@@ -25,6 +26,7 @@ mod compaction_policy;
 mod engine;
 mod links;
 mod twa;
+mod write_order;
 
 pub use cascade::apply_compaction;
 pub(crate) use cascade::fail_next_compaction;

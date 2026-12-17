@@ -1,10 +1,10 @@
 //! What a `twa` rule changes in compaction. A `twa` bucket draws lines to the nearest samples
 //! outside it, so a write changes the buckets beside it too, and a bucket that retention has
-//! partly dropped cannot be rebuilt. In the order a write meets them:
+//! partly dropped cannot be rebuilt. [`TimeSeries::needs_write_order`] applies a batch that
+//! back-fills one write at a time. Then, in the order a write meets them:
 //!
-//! 1. [`TimeSeries::needs_write_order`]: whether a batch must be applied one write at a time.
-//! 2. [`open`], [`carried_in`] and [`closing`]: the samples a bucket opens and closes with.
-//! 3. [`refresh_neighbors`], [`refresh_after_backfill`] and [`rebuild_span`]: which published
+//! 1. [`open`], [`carried_in`] and [`closing`]: the samples a bucket opens and closes with.
+//! 2. [`refresh_neighbors`], [`refresh_after_backfill`] and [`rebuild_span`]: which published
 //!    buckets a change recalculates.
 //!
 //! The arithmetic of one bucket is `crate::aggregators::twa`'s.
@@ -19,34 +19,7 @@ use crate::error::TsdbResult;
 use crate::series::{SeriesSampleIterator, TimeSeries};
 use smallvec::SmallVec;
 
-// 1. Write order.
-
-impl TimeSeries {
-    /// Whether a batch writing `batch`, in write order, must be applied item by item: a `twa`
-    /// rule reads the series, and a sample back-fills or repeats a stored timestamp or an earlier
-    /// one in the batch. A back-fill refreshes the buckets beside it as they are at that moment:
-    /// the retention floor then in force, whether the rule has seen the sample before its
-    /// bucket, and which buckets the destination's IGNORE dropped. Only the single writes' order
-    /// gives the single writes' result, so such a batch costs what its single writes do.
-    /// Appends still merge.
-    pub(crate) fn needs_write_order(&self, batch: impl Iterator<Item = Sample>) -> bool {
-        if !self
-            .rules
-            .iter()
-            .any(|rule| rule.aggregator.reads_neighbors())
-        {
-            return false;
-        }
-        let mut high_water = self.last_sample.map(|last| last.timestamp);
-        batch.into_iter().any(|sample| {
-            let back_fill = high_water.is_some_and(|max| sample.timestamp <= max);
-            high_water = high_water.max(Some(sample.timestamp));
-            back_fill
-        })
-    }
-}
-
-// 2. Opening and closing a bucket.
+// 1. Opening and closing a bucket.
 
 /// Opens `twa` on the bucket `[bucket_start, end)`, carrying `incoming` in.
 pub(super) fn open(
@@ -106,7 +79,7 @@ pub(super) fn closing(
         .flatten()
 }
 
-// 3. Recalculating the buckets beside a change.
+// 2. Recalculating the buckets beside a change.
 
 /// What changed the source, which sets how a rewritten neighbor reaches the next rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,66 +228,4 @@ pub(super) fn rebuild_span(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::series::SeriesLink;
-    use std::time::Duration;
-
-    /// A series with RETENTION 30 and a `twa` rule of 10, holding `stored`.
-    fn twa_series(stored: &[(Timestamp, f64)]) -> TimeSeries {
-        let mut series = TimeSeries::new();
-        series.retention = Duration::from_millis(30);
-        series.rules.push(CompactionRule {
-            dest: SeriesLink::from("dst"),
-            aggregator: crate::aggregators::Aggregator::try_from(
-                crate::aggregators::AggregationType::Twa,
-            )
-            .unwrap(),
-            bucket_duration: 10,
-            align_timestamp: 0,
-            bucket_start: None,
-            has_samples: false,
-            dirty: false,
-        });
-        for &(ts, value) in stored {
-            assert!(series.add(ts, value, None).is_ok(), "fixture add {ts}");
-        }
-        series
-    }
-
-    fn batch(writes: &[(Timestamp, f64)]) -> std::vec::IntoIter<Sample> {
-        writes
-            .iter()
-            .map(|&(t, v)| Sample::new(t, v))
-            .collect::<Vec<_>>()
-            .into_iter()
-    }
-
-    #[test]
-    fn a_back_fill_or_a_repeat_needs_write_order_with_or_without_retention() {
-        for retention in [Duration::ZERO, Duration::from_millis(30)] {
-            let mut series = twa_series(&[(30, 0.0)]);
-            series.retention = retention;
-            assert!(series.needs_write_order(batch(&[(31, f64::NAN), (0, f64::NAN), (40, 1.0)])));
-            // A repeat of a stored timestamp, or of one earlier in the batch, is a back-fill.
-            assert!(series.needs_write_order(batch(&[(30, 1.0)])));
-            assert!(series.needs_write_order(batch(&[(35, 1.0), (35, 2.0)])));
-            // Appends alone merge.
-            assert!(!series.needs_write_order(batch(&[(35, 1.0), (40, 2.0)])));
-            let mut series = twa_series(&[]);
-            series.retention = retention;
-            assert!(series.needs_write_order(batch(&[(50, 1.0), (20, 2.0)])));
-            assert!(!series.needs_write_order(batch(&[(20, 1.0), (50, 2.0)])));
-        }
-    }
-
-    #[test]
-    fn a_series_without_a_twa_rule_always_merges() {
-        let mut series = twa_series(&[(30, 0.0)]);
-        series.rules.clear();
-        assert!(!series.needs_write_order(batch(&[(0, 1.0), (30, 2.0), (30, 3.0)])));
-    }
 }

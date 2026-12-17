@@ -232,8 +232,10 @@ fn handle_update(
     let mut results: Vec<SampleAddResult> = all_inputs.iter().map(|i| i.res).collect();
 
     // A batch that writes a rule's source and, further down, its destination is applied item by
-    // item (see `handle_update_sequentially`). Every other batch merges per series, which is
-    // equivalent there: each compaction cascade then writes only series outside the batch.
+    // item (see `handle_update_sequentially`). Every other batch is applied per series: each
+    // compaction cascade then writes only series outside the batch, so the order across series
+    // does not matter. The order within one series still can (see
+    // `TimeSeries::needs_write_order`).
     //
     // A series whose every item was rejected is not written and is left out of the replicated
     // TS.MADD, so it is outside the batch here too: counting it would send the replica down the
@@ -294,10 +296,10 @@ fn handle_update(
         // Read here because the mutable borrow `PerSeriesSamples` takes below runs until the
         // merge returns.
         group.count_before = series.total_samples;
-        // A `twa` back-fill or repeat (see `TimeSeries::needs_write_order`): its
-        // cascades write only series outside the batch, so applying this series' items one at
-        // a time, before the other series merge, gives what single writes would.
-        if series.needs_write_order(group_samples.iter().copied()) {
+        // The series' rules depend on the order of its items. Its cascades write only series
+        // outside the batch, so applying its items one at a time, before the other series
+        // merge, gives what single writes would.
+        if series.needs_write_order(ctx, group_samples) {
             for (sample, index) in group_samples.chunks(1).zip(group_indices.chunks(1)) {
                 let one = PerSeriesSamples::new(series.deref_mut(), sample, index);
                 multi_series_merge_samples(vec![one], Some(ctx), &mut results);
