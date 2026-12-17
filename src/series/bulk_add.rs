@@ -19,12 +19,12 @@ use crate::common::{Sample, Timestamp};
 use crate::error_consts;
 use crate::series::chunks::{ChunkEncoding, ChunkOps, TimeSeriesChunk};
 use crate::series::ingest_normalize::{NormalizedBatch, normalize_batch};
-use crate::series::{DuplicatePolicy, SampleAddResult, TimeSeries, seal_chunk};
+use crate::series::{BatchOrder, DuplicatePolicy, SampleAddResult, TimeSeries, seal_chunk};
 use orx_parallel::Par;
 use simd_json::base::{ValueAsArray, ValueAsScalar};
 use simd_json::borrowed::Value;
 use simd_json::prelude::ValueObjectAccess;
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 use valkey_module::{Context, ValkeyError, ValkeyResult};
 
 /// Most samples one `TS.ADDBULK` payload may carry.
@@ -740,19 +740,11 @@ pub fn bulk_insert_samples(
 
     #[cfg_attr(test, allow(unused_variables))]
     let count_before = series.total_samples;
-    // Last timestamp before the merge: batch compaction uses it to tell guaranteed-fresh
-    // appends apart from samples that may have replaced existing values.
-    let prev_last = series.last_sample.map(|s| s.timestamp);
-
-    // In write order only when sorted, the order TS.ADDBULK writes, where a repeat is the
-    // previous sample's timestamp.
-    let in_write_order =
-        series.needs_write_order(ctx, samples) && samples.is_sorted_by_key(|s| s.timestamp);
-    let results = if in_write_order {
-        insert_in_write_order(ctx, series, samples, policy)
-    } else {
-        insert_merged(ctx, series, samples, prev_last, policy)
-    };
+    let mut results = Vec::with_capacity(samples.len());
+    let mut notified = false;
+    for part in parts_in_order(ctx, series, samples) {
+        results.append(&mut insert_merged(ctx, series, part, policy, &mut notified));
+    }
 
     series.split_chunks_if_needed().unwrap_or_else(|e| {
         ctx.log_warning(&format!(
@@ -775,19 +767,54 @@ pub fn bulk_insert_samples(
     results
 }
 
-/// Merges the batch, emits `ts.add`, and propagates the accepted samples to compaction
-/// destinations in one batch.
+/// The parts of `samples` to merge and propagate one after the other, so that the series' rules
+/// leave what single writes would ([`TimeSeries::batch_order`]): usually just the batch.
+///
+/// Only a sorted batch is divided. That is the order TS.ADDBULK writes, and there a repeated
+/// timestamp follows its first sample: both go to the same part, whose merge refuses the repeat
+/// as it would in the whole batch.
+fn parts_in_order<'a>(
+    ctx: &Context,
+    series: &TimeSeries,
+    samples: &'a [Sample],
+) -> SmallVec<[&'a [Sample]; 2]> {
+    let order = series.batch_order(ctx, samples);
+    if order == BatchOrder::Merge || !samples.is_sorted_by_key(|s| s.timestamp) {
+        return smallvec![samples];
+    }
+    if order == BatchOrder::Items {
+        return samples
+            .chunk_by(|a, b| a.timestamp == b.timestamp)
+            .collect();
+    }
+    // Sorted, the back-fills all come before the appends.
+    let newest = series.last_sample.map(|s| s.timestamp);
+    let (back_fills, appends) =
+        samples.split_at(samples.partition_point(|s| Some(s.timestamp) <= newest));
+    [back_fills, appends]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// Merges `samples`, emits `ts.add` unless `notified` says this command already has, and
+/// propagates the accepted samples to compaction destinations in one batch.
+#[cfg_attr(test, allow(unused_variables))]
 fn insert_merged(
     ctx: &Context,
     series: &mut TimeSeries,
     samples: &[Sample],
-    prev_last: Option<Timestamp>,
     policy: Option<DuplicatePolicy>,
+    notified: &mut bool,
 ) -> Vec<SampleAddResult> {
+    // Last timestamp before the merge: batch compaction uses it to tell guaranteed-fresh
+    // appends apart from samples that may have replaced existing values.
+    let prev_last = series.last_sample.map(|s| s.timestamp);
     let results = merge_samples_into_series(series, samples, policy);
 
     #[cfg(not(test))]
-    if results.iter().any(SampleAddResult::is_ok) {
+    if !*notified && results.iter().any(SampleAddResult::is_ok) {
+        *notified = true;
         notify_added(ctx, &series.key);
     }
 
@@ -819,46 +846,6 @@ fn insert_merged(
         }
     }
 
-    results
-}
-
-/// [`insert_merged`] for a sorted batch whose writes must reach the series' rules in order
-/// ([`TimeSeries::needs_write_order`]): each sample is merged and
-/// propagated alone, as consecutive `TS.ADD`s would be. The replies and events are those of
-/// the merge: a repeat of the previous timestamp is refused as a duplicate, and `ts.add`
-/// precedes the rules' events.
-fn insert_in_write_order(
-    ctx: &Context,
-    series: &mut TimeSeries,
-    samples: &[Sample],
-    policy: Option<DuplicatePolicy>,
-) -> Vec<SampleAddResult> {
-    let mut results = Vec::with_capacity(samples.len());
-    #[cfg_attr(test, allow(unused_mut, unused_variables))]
-    let mut notified = false;
-    for (index, sample) in samples.iter().enumerate() {
-        if index > 0 && samples[index - 1].timestamp == sample.timestamp {
-            results.push(SampleAddResult::Duplicate);
-            continue;
-        }
-        let prev_last = series.last_sample.map(|s| s.timestamp);
-        let result = merge_samples_into_series(series, std::slice::from_ref(sample), policy)[0];
-        if let SampleAddResult::Ok(added) = result {
-            #[cfg(not(test))]
-            if !std::mem::replace(&mut notified, true) {
-                notify_added(ctx, &series.key);
-            }
-            if !series.rules.is_empty()
-                && let Err(e) =
-                    series.batch_compaction(ctx, &[added], prev_last, &[added.timestamp])
-            {
-                ctx.log_warning(&format!(
-                    "Failed to run compactions after bulk insert samples: {e:?}"
-                ))
-            }
-        }
-        results.push(result);
-    }
     results
 }
 

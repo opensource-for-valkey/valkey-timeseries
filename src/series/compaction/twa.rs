@@ -1,7 +1,7 @@
 //! What a `twa` rule changes in compaction. A `twa` bucket draws lines to the nearest samples
 //! outside it, so a write changes the buckets beside it too, and a bucket that retention has
-//! partly dropped cannot be rebuilt. [`TimeSeries::needs_write_order`] applies a batch that
-//! back-fills one write at a time. Then, in the order a write meets them:
+//! partly dropped cannot be rebuilt. [`TimeSeries::batch_order`] has a batch that
+//! back-fills applied one write at a time. Then, in the order a write meets them:
 //!
 //! 1. [`open`], [`carried_in`] and [`closing`]: the samples a bucket opens and closes with.
 //! 2. [`refresh_neighbors`], [`refresh_after_backfill`] and [`rebuild_span`]: which published

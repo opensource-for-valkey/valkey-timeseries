@@ -7,7 +7,7 @@ use crate::common::time::current_time_millis;
 use crate::common::{Sample, Timestamp};
 use crate::error_consts;
 use crate::series::{
-    PerSeriesSamples, SampleAddResult, SeriesGuardMut, batch_feeds_itself,
+    BatchOrder, PerSeriesSamples, SampleAddResult, SeriesGuardMut, batch_feeds_itself,
     multi_series_merge_samples, try_get_timeseries_mut,
 };
 use ahash::{AHashMap, AHashSet};
@@ -235,7 +235,7 @@ fn handle_update(
     // item (see `handle_update_sequentially`). Every other batch is applied per series: each
     // compaction cascade then writes only series outside the batch, so the order across series
     // does not matter. The order within one series still can (see
-    // `TimeSeries::needs_write_order`).
+    // `TimeSeries::batch_order`).
     //
     // A series whose every item was rejected is not written and is left out of the replicated
     // TS.MADD, so it is outside the batch here too: counting it would send the replica down the
@@ -296,13 +296,22 @@ fn handle_update(
         // Read here because the mutable borrow `PerSeriesSamples` takes below runs until the
         // merge returns.
         group.count_before = series.total_samples;
-        // The series' rules depend on the order of its items. Its cascades write only series
-        // outside the batch, so applying its items one at a time, before the other series
-        // merge, gives what single writes would.
-        if series.needs_write_order(ctx, group_samples) {
-            for (sample, index) in group_samples.chunks(1).zip(group_indices.chunks(1)) {
-                let one = PerSeriesSamples::new(series.deref_mut(), sample, index);
-                multi_series_merge_samples(vec![one], Some(ctx), &mut results);
+        // The series' rules can depend on the order of its items. Its cascades write only series
+        // outside the batch, so applying its items in parts, before the other series merge,
+        // gives what single writes would.
+        let order = series.batch_order(ctx, group_samples);
+        if order != BatchOrder::Merge {
+            let (mut samples, mut indices) = (group_samples, group_indices);
+            while !samples.is_empty() {
+                let len = match order {
+                    BatchOrder::Runs => series.leading_run(samples),
+                    _ => 1,
+                };
+                let (part, part_indices);
+                (part, samples) = samples.split_at(len);
+                (part_indices, indices) = indices.split_at(len);
+                let part = PerSeriesSamples::new(series.deref_mut(), part, part_indices);
+                multi_series_merge_samples(vec![part], Some(ctx), &mut results);
             }
             continue;
         }

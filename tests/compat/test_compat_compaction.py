@@ -218,6 +218,35 @@ class TestOutOfOrderWrites:
             diff("TS.MADD", "c:igb:src", 1500, value, "c:igb:src", 1600, 0)
         diff("TS.RANGE", "c:igb:dst", "-", "+")
 
+    @pytest.mark.parametrize("write", ["TS.ADD", "TS.MADD"])
+    @pytest.mark.parametrize("ignore, earlier, writes, rollup", [
+        # A back-fill writes bucket 0 before bucket 10 closes.
+        ((1000, 0), [], [(12, 1), (5, 1), (20, 9)], [0]),
+        # A back-fill into the open bucket, which then closes.
+        ((1000, 3), [(0, 1), (12, 1)], [(11, 1), (20, 1)], [0]),
+        # A repeat of a timestamp whose bucket has closed since.
+        ((1000, 3), [], [(0, 1), (10, 9), (0, 9), (20, 1)], [0]),
+        # Bucket 10 is dropped, and so bucket 20 is not.
+        ((15, 3), [(16, 1)], [(7, 2), (27, 1), (60, 2)], [0, 20]),
+    ])
+    def test_batch_meets_the_destinations_ignore_in_argument_order(
+        self, diff, write, ignore, earlier, writes, rollup
+    ):
+        """TS.MADD keeps the buckets its items would keep one TS.ADD at a time."""
+        diff("TS.CREATE", "c:igm:src", "DUPLICATE_POLICY", "LAST")
+        diff("TS.CREATE", "c:igm:dst", "DUPLICATE_POLICY", "LAST", "IGNORE", *ignore)
+        diff("TS.CREATERULE", "c:igm:src", "c:igm:dst", "AGGREGATION", "sum", 10)
+        # Replies differ when the destination ignores a bucket (DIV-0070).
+        for ts, value in earlier:
+            diff.both("TS.ADD", "c:igm:src", ts, value)
+        if write == "TS.ADD":
+            for ts, value in writes:
+                diff.both("TS.ADD", "c:igm:src", ts, value)
+        else:
+            diff.both("TS.MADD", *(arg for item in writes for arg in ("c:igm:src", *item)))
+        stored = diff("TS.RANGE", "c:igm:dst", "-", "+")
+        assert [int(ts) for ts, _ in stored] == rollup
+
     def test_write_into_bucket_two_back(self, diff):
         _rule(diff, "c:ooo2:src", "c:ooo2:dst")
         for ts, value in [(0, 1.0), (1000, 2.0), (2000, 4.0)]:
@@ -719,7 +748,8 @@ def strict_subject(diff):
 
 
 class TestOutOfOrderBackfill:
-    """DIV-0023 (ungated): TS.GET on a destination whose *older* bucket was back-filled.
+    """DIV-0023 (ungated): TS.GET on a destination whose *older* bucket was back-filled, and what
+    the destination's IGNORE and RETENTION go by afterwards.
 
     Pinned per-engine rather than via `diff`: the only registry regex able to match it
     would cover "reference=<ts> subject=<ts>" on TS.GET/TS.MGET and absorb any real
@@ -738,7 +768,8 @@ class TestOutOfOrderBackfill:
         client.execute_command("TS.ADD", "c:bsrc", 500, 0)    # back-fills [500,1000)
 
     def test_backfilled_bucket_is_stored_identically(self, diff):
-        """The stored downstream data agrees — the divergence is only in TS.GET."""
+        """The stored downstream data agrees — without IGNORE or RETENTION on the destination, the
+        divergence is only in the last sample reported."""
         diff("TS.CREATE", "c:b2src")
         diff("TS.CREATE", "c:b2dst")
         diff("TS.CREATERULE", "c:b2src", "c:b2dst", "AGGREGATION", "avg", 500)
@@ -770,6 +801,57 @@ class TestOutOfOrderBackfill:
             diff.reference.execute_command("TS.GET", "c:bdst", "LATEST")
             == diff.subject.execute_command("TS.GET", "c:bdst", "LATEST")
         )
+
+    @pytest.mark.parametrize("write", ["TS.ADD", "TS.MADD"])
+    def test_ignore_compares_with_the_last_sample_stored(self, diff, write):
+        """DIV-0023 seen through IGNORE. 78 back-fills bucket 70, the destination's newest. The
+        bucket that closes next, 80 (4), is within `IGNORE 15 3` of bucket 70 (6) but not of
+        bucket 10, the last sample RTS still reports, so only RTS stores it."""
+        writes = ((88, 4), (17, 4), (78, 6), (258, 4))
+        rollups = []
+        for client in (diff.reference, diff.subject):
+            client.execute_command("TS.CREATE", "c:bisrc")
+            client.execute_command(
+                "TS.CREATE", "c:bidst", "DUPLICATE_POLICY", "LAST", "IGNORE", 15, 3)
+            client.execute_command(
+                "TS.CREATERULE", "c:bisrc", "c:bidst", "AGGREGATION", "last", 10)
+            if write == "TS.ADD":
+                for ts, value in writes:
+                    client.execute_command("TS.ADD", "c:bisrc", ts, value)
+            else:
+                client.execute_command(
+                    "TS.MADD", *(arg for item in writes for arg in ("c:bisrc", *item)))
+            rollups.append(_float_samples(client.execute_command("TS.RANGE", "c:bidst", "-", "+")))
+        reference, subject = rollups
+        assert reference == [(10, 4), (70, 6), (80, 4)]
+        assert subject == [(10, 4), (70, 6)]
+
+    @pytest.mark.parametrize("write", ["TS.ADD", "TS.MADD"])
+    def test_retention_window_ends_at_the_last_sample_stored(self, diff, write):
+        """DIV-0023 seen through RETENTION. 55 back-fills bucket 50, the destination's newest, so
+        bucket 0 is out of its 40 ms window. RTS still reports bucket 0 as the last sample and
+        ends the window there. The next bucket to close moves both windows to the same place."""
+        writes = ((1, 1), (100, 2), (55, 3))
+        rollups = []
+        for client in (diff.reference, diff.subject):
+            client.execute_command("TS.CREATE", "c:brsrc")
+            client.execute_command("TS.CREATE", "c:brdst", "RETENTION", 40)
+            client.execute_command(
+                "TS.CREATERULE", "c:brsrc", "c:brdst", "AGGREGATION", "last", 10)
+            if write == "TS.ADD":
+                for ts, value in writes:
+                    client.execute_command("TS.ADD", "c:brsrc", ts, value)
+            else:
+                client.execute_command(
+                    "TS.MADD", *(arg for item in writes for arg in ("c:brsrc", *item)))
+            rollups.append(_float_samples(client.execute_command("TS.RANGE", "c:brdst", "-", "+")))
+        reference, subject = rollups
+        assert reference == [(0, 1), (50, 3)]
+        assert subject == [(50, 3)]
+
+        diff("TS.ADD", "c:brsrc", 200, 5)
+        diff("TS.RANGE", "c:brdst", "-", "+")
+        diff("TS.GET", "c:brdst")
 
     def test_strict_mode_reports_the_stored_bucket_too(self, strict_subject):
         """DIV-0023 is not gated: even in `ts-compatibility-mode strict` we report the last sample

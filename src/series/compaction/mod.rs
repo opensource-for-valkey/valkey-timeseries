@@ -6,7 +6,7 @@
 //! - `cascade`: every rule of a source, then each destination's own rules, with destination
 //!   resolution and keyspace notifications;
 //! - `links`: `LATEST`, relinking after `RENAME`, and rule-cycle checks;
-//! - `write_order`: whether a batch must be applied one write at a time;
+//! - `write_order`: whether a batch merges or must be applied in parts;
 //! - `compaction_policy`: `ts-compaction-policy`, the rules created for a new series.
 
 use crate::aggregators::{AggregationHandler, Aggregator, TwaAggregator, calc_bucket_start};
@@ -38,6 +38,7 @@ pub use links::{MAX_COMPACTION_CHAIN_LENGTH, check_new_rule_links};
 pub(crate) use links::{
     batch_feeds_itself, get_latest_compaction_sample, live_source_key, relink_renamed_series,
 };
+pub(crate) use write_order::BatchOrder;
 
 const TEMP_VEC_LEN: usize = 6;
 

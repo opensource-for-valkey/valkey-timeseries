@@ -1,5 +1,6 @@
 import itertools
 import json
+import random
 import time
 from typing import List, Tuple, Optional
 
@@ -695,6 +696,37 @@ def _keys(levels):
     return ["chain:src", *(f"chain:{level}" for level in range(1, levels + 1))]
 
 
+def _chain_levels(client, command, options, earlier, writes):
+    """Every destination's rows after `earlier` and then `writes`, sent with `command`.
+
+    Sum rules of 10, 20, ... feed `chain:1`, `chain:2`, ..., which are created with `options`
+    (the TS.CREATE arguments of each). `earlier` is `(level, timestamp, value)` writes and
+    `writes` is `(timestamp, value)` writes to the source."""
+    client.flushall()
+    keys = _keys(len(options))
+    client.execute_command("TS.CREATE", keys[0], "DUPLICATE_POLICY", "LAST")
+    for key, option in zip(keys[1:], options):
+        client.execute_command("TS.CREATE", key, *option)
+    for level, (source, destination) in enumerate(itertools.pairwise(keys)):
+        client.execute_command(
+            "TS.CREATERULE", source, destination, "AGGREGATION", "sum", 10 * 2 ** level)
+    for level, timestamp, value in earlier:
+        client.execute_command("TS.ADD", keys[level], timestamp, value)
+
+    if command == "TS.MADD":
+        client.execute_command(command, *itertools.chain.from_iterable(
+            (keys[0], timestamp, value) for timestamp, value in writes))
+    elif command == "TS.ADDBULK":
+        timestamps, values = zip(*writes)
+        client.execute_command(
+            command, keys[0], json.dumps({"timestamps": timestamps, "values": values}))
+    else:
+        for timestamp, value in writes:
+            client.execute_command(command, keys[0], timestamp, value)
+    return [[[int(t), float(v)] for t, v in client.execute_command("TS.RANGE", key, "-", "+")]
+            for key in keys[1:]]
+
+
 class TestChainRetentionBatchEqualsSingleWrites(ValkeyTimeSeriesTestCaseBase):
     """A batch into the source of a rule chain leaves every level as the same writes do one
     TS.ADD at a time, when a destination that has rules of its own has retention.
@@ -741,31 +773,8 @@ class TestChainRetentionBatchEqualsSingleWrites(ValkeyTimeSeriesTestCaseBase):
     ]
 
     def _levels(self, command, retentions, earlier, writes):
-        """Every destination's rows after `earlier` and then `writes`, sent with `command`."""
-        c = self.client
-        c.flushall()
-        keys = _keys(len(retentions))
-        c.execute_command("TS.CREATE", keys[0], "DUPLICATE_POLICY", "LAST")
-        for key, retention in zip(keys[1:], retentions):
-            c.execute_command("TS.CREATE", key, "RETENTION", retention)
-        for level, (source, destination) in enumerate(itertools.pairwise(keys)):
-            c.execute_command(
-                "TS.CREATERULE", source, destination, "AGGREGATION", "sum", 10 * 2 ** level)
-        for level, timestamp, value in earlier:
-            c.execute_command("TS.ADD", keys[level], timestamp, value)
-
-        if command == "TS.MADD":
-            c.execute_command(command, *itertools.chain.from_iterable(
-                (keys[0], timestamp, value) for timestamp, value in writes))
-        elif command == "TS.ADDBULK":
-            timestamps, values = zip(*writes)
-            c.execute_command(
-                command, keys[0], json.dumps({"timestamps": timestamps, "values": values}))
-        else:
-            for timestamp, value in writes:
-                c.execute_command(command, keys[0], timestamp, value)
-        return [[[int(t), float(v)] for t, v in c.execute_command("TS.RANGE", key, "-", "+")]
-                for key in keys[1:]]
+        options = [("RETENTION", retention) for retention in retentions]
+        return _chain_levels(self.client, command, options, earlier, writes)
 
     @pytest.mark.parametrize("command, retentions, earlier, writes, last_level", CASES)
     def test_single_writes(self, command, retentions, earlier, writes, last_level):
@@ -816,3 +825,114 @@ class TestChainRetentionBatchEqualsSingleWrites(ValkeyTimeSeriesTestCaseBase):
         assert all(single)
         for command in ("TS.MADD", "TS.ADDBULK"):
             assert self._levels(command, (30, 60, 0), [], writes) == single
+
+
+def _ignore(time, value):
+    return "DUPLICATE_POLICY", "LAST", "IGNORE", time, value
+
+
+class TestIgnoringDestinationBatchEqualsSingleWrites(ValkeyTimeSeriesTestCaseBase):
+    """A batch leaves a destination with IGNORE as the same writes do one TS.ADD at a time.
+
+    A closing bucket goes through the destination's IGNORE and a recalculated one does not, so
+    which buckets are kept depends on the order of the two. Each case is `(TS.CREATE options per
+    destination, earlier writes as (level, timestamp, value), batch, last level)`, run through
+    the rules of `_chain_levels`.
+    """
+
+    MADD_CASES = {
+        # 5 writes bucket 0 before 20 closes bucket 10, which is then within IGNORE of it. The
+        # batch closed bucket 10 first, into an empty destination.
+        "back_fill_before_a_close": (
+            [_ignore(1000, 0)], [], [(12, 1), (5, 1), (20, 9)], [[0, 1]]),
+        # 0 is written twice, the second time after 10 closed its bucket. The batch left 0 out of
+        # the closes altogether, so bucket 10 was compared with nothing.
+        "repeat_of_a_closed_bucket": (
+            [_ignore(1000, 3)], [], [(0, 1), (10, 9), (0, 9), (20, 1)], [[0, 9]]),
+        # The last level filters. Both writes back-fill the source, but bucket 50 is an append to
+        # chain:1, which closes chain:2's bucket 0 before bucket 20 is recalculated. The batch
+        # passed them down in time order, so bucket 20 was closed, and dropped, instead.
+        "append_within_a_back_fill_run": (
+            [(), _ignore(1000, 3)], [(0, 0, 5), (0, 96, 3)], [(52, 9), (28, 2)],
+            [[0, 5], [20, 2]]),
+    }
+    # In timestamp order, as TS.ADDBULK writes.
+    SORTED_CASES = {
+        # 11 reaches bucket 10 while it is open, so closing it is its first write to the
+        # destination. The batch recalculated it instead, which IGNORE does not filter.
+        "back_fill_into_the_open_bucket": (
+            [_ignore(1000, 3)], [(0, 0, 1), (0, 12, 1)], [(11, 1), (20, 1)], [[0, 1]]),
+        # Bucket 10 is within IGNORE of bucket 0, and bucket 20 is then too far from bucket 0 to
+        # be. The batch kept bucket 10, and lost bucket 20 to it.
+        "bucket_kept_after_an_ignored_one": (
+            [_ignore(15, 3)], [(0, 16, 1)], [(7, 2), (27, 1), (60, 2)], [[0, 2], [20, 1]]),
+        # With no time window, IGNORE still matches a direct write at the closing bucket.
+        "direct_write_at_the_closing_bucket": (
+            [_ignore(0, 3)], [(0, 31, 5), (1, 30, 7)], [(30, 1), (45, 1)], [[30, 7]]),
+        # chain:1 filters, and chain:2 sums what it kept.
+        "chain_below_an_ignoring_destination": (
+            [_ignore(1000, 3), ()], [(0, 0, 1), (0, 12, 1)], [(11, 1), (20, 9), (45, 1), (70, 1)],
+            [[0, 1], [20, 9]]),
+        # Appends only, but a direct write put chain:1 ahead of its source, so bucket 0 is a
+        # back-fill there and bucket 50 is not.
+        "appends_into_a_destination_ahead_of_its_source": (
+            [(), _ignore(1000, 3)], [(0, 5, 8), (1, 30, 8)], [(56, 2), (95, 6)], [[0, 8]]),
+    }
+    MADD_CASES |= SORTED_CASES
+    CASES = [
+        *(pytest.param("TS.MADD", *case, id=f"madd-{name}") for name, case in MADD_CASES.items()),
+        *(pytest.param("TS.ADDBULK", *case, id=f"addbulk-{name}")
+          for name, case in SORTED_CASES.items()),
+    ]
+
+    def _levels(self, command, options, earlier, writes):
+        return _chain_levels(self.client, command, options, earlier, writes)
+
+    @pytest.mark.parametrize("command, options, earlier, writes, last_level", CASES)
+    def test_single_writes(self, command, options, earlier, writes, last_level):
+        """The expected result the batch is held to below."""
+        assert self._levels("TS.ADD", options, earlier, writes)[-1] == last_level
+
+    @pytest.mark.parametrize("command, options, earlier, writes, last_level", CASES)
+    def test_batch_equals_single_writes(self, command, options, earlier, writes, last_level):
+        single = self._levels("TS.ADD", options, earlier, writes)
+        assert self._levels(command, options, earlier, writes) == single
+
+    def test_item_the_source_ignores_does_not_hide_a_later_append(self):
+        """The source drops 109, so 105 appends after it and closes bucket 100. Taken for a
+        back-fill like 95, it would be applied along with it, and close the bucket first."""
+        c = self.client
+        writes = [(100, 1), (109, 1), (95, 1), (105, 9), (120, 1)]
+        results = []
+        for batch in (False, True):
+            c.flushall()
+            c.execute_command("TS.CREATE", "src", *_ignore(10, 2))
+            c.execute_command("TS.CREATE", "dst", *_ignore(1000, 3))
+            c.execute_command("TS.CREATERULE", "src", "dst", "AGGREGATION", "sum", 5)
+            if batch:
+                replies = c.execute_command(
+                    "TS.MADD", *itertools.chain.from_iterable(("src", *w) for w in writes))
+            else:
+                replies = [c.execute_command("TS.ADD", "src", *w) for w in writes]
+            assert replies == [100, 100, 95, 105, 120]
+            results.append(c.execute_command("TS.RANGE", "dst", "-", "+"))
+        single, batched = results
+        assert single == [[95, b"1"], [105, b"9"]]
+        assert batched == single
+
+    def test_random_batches_equal_single_writes(self):
+        """One rule and a chain of two, with IGNORE at either level and direct writes between."""
+        rng = random.Random(20261217)
+        options = [[_ignore(15, 3)], [_ignore(0, 4)], [_ignore(15, 3), ()],
+                   [(), _ignore(25, 3)], [_ignore(15, 3), _ignore(25, 3)]]
+        for case in range(400):
+            option = options[case % len(options)]
+            earlier = [(0, t, rng.randint(1, 9)) for t in rng.sample(range(200), rng.randint(0, 6))]
+            if case % 2:
+                # First, so that they never repeat a bucket chain:1 already holds.
+                earlier = [(1, 10 * t, rng.randint(1, 9)) for t in rng.sample(range(25), 2)] + earlier
+            writes = [(rng.randint(0, 260), rng.randint(1, 9)) for _ in range(rng.randint(2, 9))]
+            for command, batch in (("TS.MADD", writes), ("TS.ADDBULK", sorted(dict(writes).items()))):
+                single = self._levels("TS.ADD", option, earlier, batch)
+                assert self._levels(command, option, earlier, batch) == single, (
+                    command, option, earlier, batch)
