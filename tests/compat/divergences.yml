@@ -466,10 +466,10 @@
     `TS.ADD src` 88 4, 17 4, 78 6, 258 4 — bucket 80 (4) is within IGNORE of bucket 70 (6), so we
     drop it; RTS compares it with bucket 10 and keeps it.
     RETENTION: the window ends at that sample, so RTS still returns, and still accepts, buckets
-    that have expired for us, until the next bucket closes. Reproducer: `RETENTION 40` on dst,
-    rule `last 10`, `TS.ADD src` 1 1, 100 2, 55 3 — bucket 0 is out of the window that ends at
-    bucket 50, so our TS.RANGE is `[[50,3]]`; RTS's window ends at bucket 0, and its reply is
-    `[[0,1],[50,3]]`.
+    that have expired for us, until dst stores the next bucket that closes (its IGNORE may drop
+    that one). Reproducer: `RETENTION 40` on dst, rule `last 10`, `TS.ADD src` 1 1, 100 2, 55 3 —
+    bucket 0 is out of the window that ends at bucket 50, so our TS.RANGE is `[[50,3]]`; RTS's
+    window ends at bucket 0, and its reply is `[[0,1],[50,3]]`.
   rationale: >
     Not reproduced in either mode (ungated 2026-10-14, owner sign-off). RTS's reply
     contradicts its own TS.RANGE, and reproducing it needs per-destination history that no
