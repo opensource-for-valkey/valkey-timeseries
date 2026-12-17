@@ -354,8 +354,16 @@ jobs:
       # output is ordered; xdist interleaves workers and prefixes lines with [gwN].
       # Routing sanitizer output to per-server files would lift this restriction.
       - name: Run integration tests
+        env:
+          # The server handles a failed try-malloc, e.g. for a corrupt length in a RESTORE
+          # payload. ASAN aborts on an oversized request unless told to return NULL.
+          # Keep in step with build.sh.
+          ASAN_OPTIONS: allocator_may_return_null=1
         run: |
+          # The step shell has no pipefail, so the pipeline reports tee's status. Keep
+          # pytest's, and exit with it after the leak check.
           python3 -m pytest --capture=sys --cache-clear -v "tests/" --ignore=tests/compat -m "not skip_for_asan" 2>&1 | tee test_output.tmp
+          status=${PIPESTATUS[0]}
           if grep -q "LeakSanitizer: detected memory leaks" test_output.tmp; then
             RED='\033[0;31m'
             echo -e "${RED}Memory leaks detected in the following tests:"
@@ -371,3 +379,4 @@ jobs:
             exit 1
           fi
           rm test_output.tmp
+          exit "$status"

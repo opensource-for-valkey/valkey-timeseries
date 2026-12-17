@@ -255,6 +255,9 @@ if [ -n "$ASAN_BUILD" ]; then
         echo "Run the ASAN gate on Linux — CI's asan-build job, or a Linux container." >&2
         exit 2
     fi
+    # Return NULL for an oversized request, as malloc does, instead of aborting. Keep in
+    # step with the asan-build job.
+    export ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}allocator_may_return_null=1"
 fi
 
 TEST_FRAMEWORK_REPO="https://github.com/valkey-io/valkey-test-framework"
