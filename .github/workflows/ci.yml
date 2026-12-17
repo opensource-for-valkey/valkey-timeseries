@@ -74,6 +74,7 @@ jobs:
       matrix:
         include:
           - { runner: ubuntu-latest, server_version: unstable }
+          - { runner: ubuntu-latest, server_version: "9.1" }
           - { runner: ubuntu-latest, server_version: "8.1" }
           - { runner: ubuntu-24.04-arm, server_version: unstable }
     steps:

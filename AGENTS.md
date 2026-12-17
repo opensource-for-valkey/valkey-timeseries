@@ -53,7 +53,7 @@ tools/server_bench.sh --profile smoke --dry-run   # counts and budget, no server
 tools/server_bench.sh --profile smoke --self-check # two subject builds: harness check only
 ```
 
-Key `./build.sh` env vars: `SERVER_VERSION` (`unstable` (default) or `8.1`, the versions CI tests), `ASAN_BUILD`,
+Key `./build.sh` env vars: `SERVER_VERSION` (`unstable` (default), `9.1` or `8.1`, the versions CI tests), `ASAN_BUILD`,
 `TEST_PATTERN` (pytest `-k`), `PARALLEL_WORKERS`/`--parallel[=N]` (integration phase only — the
 compat suite and ASAN job always run serially), `CLUSTER_MEET_TIMEOUT`, `RTS_COMPAT=1` (adds the
 compat phase; mutually exclusive with `ASAN_BUILD`). `MODULE_PATH` is exported after build.
