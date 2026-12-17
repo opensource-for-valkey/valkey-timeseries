@@ -1,3 +1,5 @@
+import itertools
+import json
 import time
 from typing import List, Tuple, Optional
 
@@ -687,3 +689,98 @@ class TestCompactionAdd(ValkeyTimeSeriesTestCaseBase):
         c.execute_command("TS.ADD", "ign:src", 5, 1.2)   # within both thresholds: ignored
         c.execute_command("TS.ADD", "ign:src", 1000, 2)
         assert c.execute_command("TS.RANGE", "ign:dst", "-", "+") == [[0, b"1"]]
+
+
+def _keys(levels):
+    return ["chain:src", *(f"chain:{level}" for level in range(1, levels + 1))]
+
+
+class TestChainRetentionBatchEqualsSingleWrites(ValkeyTimeSeriesTestCaseBase):
+    """A batch into the source of a rule chain leaves every level as the same writes do one
+    TS.ADD at a time, when a destination that has rules of its own has retention.
+
+    The reference refuses chains, so the module's own single writes are the expected result.
+    Sum rules of 10, 20, ... feed `chain:1`, `chain:2`, ...; each case is
+    `(retention per destination, earlier writes as (level, timestamp, value), batch, last level)`.
+    """
+
+    MADD_CASES = {
+        # 55 writes chain:1's bucket 50 while its floor is 0. The batch path streamed 100 and 120
+        # first, which raised the floor to 70, so bucket 50 was refused and never reached chain:2.
+        "back_fill_before_the_floor_rises": (
+            (30, 0), [(0, 0, 5)], [(100, 1), (55, 2), (120, 3), (40, 4)], [[0, 5], [40, 2]]),
+        # 56 changes bucket 50's sum to 9, but after 120 chain:1 refuses it: chain:2 keeps the 2
+        # it was given. Reordering the batch's bucket writes is not enough to get this right,
+        # since the source already holds 56 when they are recalculated.
+        "rewrite_after_the_floor_rises": (
+            (30, 0), [(0, 0, 5)], [(100, 1), (55, 2), (120, 3), (56, 7)], [[0, 5], [40, 2]]),
+        # Appends only, but direct writes put chain:1 ahead of its source. chain:2 has already
+        # published bucket 160 (7). The batch path recalculated it after chain:1 trimmed its
+        # samples, found none, and deleted it.
+        "appends_into_a_destination_ahead_of_its_source": (
+            (30, 0), [(0, 162, 9), (1, 190, 8), (1, 170, 7)], [(343, 8), (361, 8)],
+            [[160, 16], [180, 8]]),
+        # The level with retention is not the source's own destination. 55 reaches chain:2's
+        # bucket 40 after chain:2 moved on to bucket 100, which 160 then closes.
+        "retention_further_down_the_chain": (
+            (0, 30, 0), [(0, 0, 5), (0, 100, 1), (0, 130, 1)], [(55, 2), (160, 3)],
+            [[0, 5], [40, 2]]),
+    }
+    # TS.ADDBULK writes in timestamp order, so its back-fill has to precede the append.
+    ADDBULK_CASES = {
+        "back_fill_before_the_floor_rises": (
+            (30, 0), [(0, 0, 5), (0, 80, 1)], [(55, 2), (130, 3), (140, 4)],
+            [[0, 5], [40, 2], [80, 1]]),
+        "appends_into_a_destination_ahead_of_its_source":
+            MADD_CASES["appends_into_a_destination_ahead_of_its_source"],
+    }
+    CASES = [
+        *(pytest.param("TS.MADD", *case, id=f"madd-{name}") for name, case in MADD_CASES.items()),
+        *(pytest.param("TS.ADDBULK", *case, id=f"addbulk-{name}")
+          for name, case in ADDBULK_CASES.items()),
+    ]
+
+    def _levels(self, command, retentions, earlier, writes):
+        """Every destination's rows after `earlier` and then `writes`, sent with `command`."""
+        c = self.client
+        c.flushall()
+        keys = _keys(len(retentions))
+        c.execute_command("TS.CREATE", keys[0], "DUPLICATE_POLICY", "LAST")
+        for key, retention in zip(keys[1:], retentions):
+            c.execute_command("TS.CREATE", key, "RETENTION", retention)
+        for level, (source, destination) in enumerate(itertools.pairwise(keys)):
+            c.execute_command(
+                "TS.CREATERULE", source, destination, "AGGREGATION", "sum", 10 * 2 ** level)
+        for level, timestamp, value in earlier:
+            c.execute_command("TS.ADD", keys[level], timestamp, value)
+
+        if command == "TS.MADD":
+            c.execute_command(command, *itertools.chain.from_iterable(
+                (keys[0], timestamp, value) for timestamp, value in writes))
+        elif command == "TS.ADDBULK":
+            timestamps, values = zip(*writes)
+            c.execute_command(
+                command, keys[0], json.dumps({"timestamps": timestamps, "values": values}))
+        else:
+            for timestamp, value in writes:
+                c.execute_command(command, keys[0], timestamp, value)
+        return [[[int(t), float(v)] for t, v in c.execute_command("TS.RANGE", key, "-", "+")]
+                for key in keys[1:]]
+
+    @pytest.mark.parametrize("command, retentions, earlier, writes, last_level", CASES)
+    def test_single_writes(self, command, retentions, earlier, writes, last_level):
+        """The expected result the batch is held to below."""
+        assert self._levels("TS.ADD", retentions, earlier, writes)[-1] == last_level
+
+    @pytest.mark.parametrize("command, retentions, earlier, writes, last_level", CASES)
+    def test_batch_equals_single_writes(self, command, retentions, earlier, writes, last_level):
+        single = self._levels("TS.ADD", retentions, earlier, writes)
+        assert self._levels(command, retentions, earlier, writes) == single
+
+    def test_in_order_batch_equals_single_writes(self):
+        """The common case: appends to a chain no one else writes to agree already."""
+        writes = [(t, t % 7) for t in range(0, 400, 3)]
+        single = self._levels("TS.ADD", (30, 60, 0), [], writes)
+        assert all(single)
+        for command in ("TS.MADD", "TS.ADDBULK"):
+            assert self._levels(command, (30, 60, 0), [], writes) == single
