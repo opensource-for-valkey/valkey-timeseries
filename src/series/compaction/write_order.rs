@@ -7,6 +7,7 @@
 use super::TEMP_VEC_LEN;
 use crate::common::{Sample, Timestamp};
 use crate::series::{TimeSeries, try_get_timeseries};
+use ahash::AHashSet;
 use smallvec::{SmallVec, smallvec};
 use valkey_module::{Context, ValkeyError, ValkeyResult};
 
@@ -60,6 +61,8 @@ impl TimeSeries {
 /// One series of a rule chain, as [`chain_needs_write_order`] sees it.
 #[derive(Clone, Debug, Default)]
 struct ChainLevel {
+    /// The source its back-link names, if any.
+    source: Option<Box<[u8]>>,
     has_retention: bool,
     last: Option<Timestamp>,
     rules: SmallVec<[ChainRule; 2]>,
@@ -77,6 +80,7 @@ struct ChainRule {
 impl ChainLevel {
     fn of(series: &TimeSeries) -> Self {
         Self {
+            source: series.src_series.as_ref().map(|link| link.key().into()),
             has_retention: !series.retention.is_zero(),
             last: series.last_sample.map(|last| last.timestamp),
             rules: series
@@ -90,6 +94,14 @@ impl ChainLevel {
                 .collect(),
         }
     }
+}
+
+/// A series whose rules [`chain_needs_write_order`] has still to follow.
+struct PendingLevel {
+    key: Box<[u8]>,
+    rules: SmallVec<[ChainRule; 2]>,
+    /// Whether the batch can write it a bucket at or before its newest sample.
+    back_fills: bool,
 }
 
 /// The level stored under `key`. A key that holds no series is none, as for the cascade.
@@ -117,42 +129,59 @@ fn chain_level(ctx: &Context, key: &[u8]) -> ValkeyResult<Option<ChainLevel>> {
 /// the bucket its rule writes next: a direct write can put it there. A `dirty` rule's open bucket
 /// is not to be relied on, so it counts as reached.
 ///
-/// A level that cannot be read asks for write order, which is right for any batch. A stale rule,
-/// whose destination no longer names its source, is followed like a live one: the cascade skips
-/// it, so this can only cost time. `source_key` is never looked up, since the caller holds it.
-/// Iterative and visiting each key once, like the walks in `links`.
+/// Only live rules count, as in the cascade: one whose destination no longer names its source is
+/// skipped. The destination may since have been recreated and given to another series of this
+/// chain, and its own path is then the one that says whether a write there back-fills.
+///
+/// A level that cannot be read asks for write order, which is right for any batch. `source_key`
+/// is never looked up, since the caller holds it. Iterative, like the walks in `links`.
 fn chain_needs_write_order(
     source_key: &[u8],
     source: ChainLevel,
     back_fills: bool,
     level: impl Fn(&[u8]) -> ValkeyResult<Option<ChainLevel>>,
 ) -> bool {
-    let mut visited: SmallVec<[Box<[u8]>; TEMP_VEC_LEN]> = smallvec![source_key.into()];
-    // Rules left to follow, each with whether a write can reach its source as a back-fill.
-    let mut pending: SmallVec<[(ChainRule, bool); TEMP_VEC_LEN]> = SmallVec::new();
-    pending.extend(source.rules.into_iter().map(|rule| (rule, back_fills)));
+    // Destinations with rules of their own whose rules were followed. Each has one live source,
+    // so only a corrupt topology, such as two rules for one destination, comes back to one.
+    let mut visited: AHashSet<Box<[u8]>> = AHashSet::new();
+    let mut pending: SmallVec<[PendingLevel; TEMP_VEC_LEN]> = smallvec![PendingLevel {
+        key: source_key.into(),
+        rules: source.rules,
+        back_fills,
+    }];
 
-    while let Some((rule, back_fills)) = pending.pop() {
-        if visited.contains(&rule.dest) {
-            continue;
+    while let Some(PendingLevel {
+        key,
+        rules,
+        back_fills,
+    }) = pending.pop()
+    {
+        for rule in rules {
+            if *rule.dest == *source_key || visited.contains(&rule.dest) {
+                continue;
+            }
+            let dest = match level(&rule.dest) {
+                Ok(Some(dest)) => dest,
+                Ok(None) => continue,
+                Err(_) => return true,
+            };
+            if dest.rules.is_empty() || dest.source.as_ref() != Some(&key) {
+                continue;
+            }
+            let reached = dest
+                .last
+                .is_some_and(|last| rule.open.is_none_or(|open| last >= open));
+            let back_fills = back_fills || rule.dirty || reached;
+            if back_fills && dest.has_retention {
+                return true;
+            }
+            visited.insert(rule.dest.clone());
+            pending.push(PendingLevel {
+                key: rule.dest,
+                rules: dest.rules,
+                back_fills,
+            });
         }
-        let dest = match level(&rule.dest) {
-            Ok(Some(dest)) => dest,
-            Ok(None) => continue,
-            Err(_) => return true,
-        };
-        visited.push(rule.dest);
-        if dest.rules.is_empty() {
-            continue;
-        }
-        let reached = dest
-            .last
-            .is_some_and(|last| rule.open.is_none_or(|open| last >= open));
-        let back_fills = back_fills || rule.dirty || reached;
-        if back_fills && dest.has_retention {
-            return true;
-        }
-        pending.extend(dest.rules.into_iter().map(|rule| (rule, back_fills)));
     }
     false
 }
@@ -220,12 +249,13 @@ mod tests {
         &'a [(&'a str, Option<Timestamp>)],
     );
 
-    /// The chain's levels by key; the first is the source.
+    /// The chain's levels by key; the first is the source. Each destination links back to the
+    /// first level with a rule for it.
     struct Levels(Vec<u8>, HashMap<Vec<u8>, ChainLevel>);
 
     impl Levels {
         fn new(levels: &[Level]) -> Self {
-            let by_key = levels
+            let mut by_key: HashMap<Vec<u8>, ChainLevel> = levels
                 .iter()
                 .map(|&(key, has_retention, last, rules)| {
                     let rules = rules
@@ -237,6 +267,7 @@ mod tests {
                         })
                         .collect();
                     let level = ChainLevel {
+                        source: None,
                         has_retention,
                         last,
                         rules,
@@ -244,7 +275,20 @@ mod tests {
                     (key.as_bytes().to_vec(), level)
                 })
                 .collect();
+            for &(key, _, _, rules) in levels {
+                for (dest, _) in rules {
+                    if let Some(dest) = by_key.get_mut(dest.as_bytes()) {
+                        dest.source.get_or_insert_with(|| key.as_bytes().into());
+                    }
+                }
+            }
             Self(levels[0].0.as_bytes().to_vec(), by_key)
+        }
+
+        /// Makes `dest`, recreated since, name `source` as its source.
+        fn relink(mut self, dest: &str, source: &str) -> Self {
+            self.1.get_mut(dest.as_bytes()).unwrap().source = Some(source.as_bytes().into());
+            self
         }
 
         fn need_write_order(&self, back_fills: bool) -> bool {
@@ -327,6 +371,69 @@ mod tests {
             ("b2", false, None, &[]),
         ]);
         assert!(!chain.need_write_order(false));
+        assert!(chain.need_write_order(true));
+    }
+
+    /// `dst` was deleted, recreated and given to `mid`, so the rule `src` still has for it is
+    /// stale until the next write prunes it. Whichever rule comes first, only the live path
+    /// counts: `mid` is ahead of `src`, while the stale rule has `dst` behind it.
+    #[test]
+    fn a_stale_rule_does_not_hide_the_live_path_to_its_destination() {
+        let rules = [("mid", Some(160)), ("dst", Some(160))];
+        for rules in [[rules[0], rules[1]], [rules[1], rules[0]]] {
+            let chain = Levels::new(&[
+                ("src", false, Some(162), &rules),
+                ("mid", false, Some(230), &[("dst", Some(230))]),
+                ("dst", true, None, &[("end", None)]),
+                ("end", false, None, &[]),
+            ])
+            .relink("dst", "mid");
+            assert!(chain.need_write_order(false), "{rules:?}");
+        }
+    }
+
+    /// The cascade never follows a stale rule, so what lies below one cannot need write order.
+    #[test]
+    fn nothing_below_a_stale_rule_counts() {
+        let chain = Levels::new(&[
+            ("src", false, Some(162), &[("dst", Some(160))]),
+            ("dst", true, Some(200), &[("end", Some(200))]),
+            ("end", false, None, &[]),
+        ])
+        .relink("dst", "other");
+        assert!(!chain.need_write_order(true));
+    }
+
+    /// Nothing caps how many rules a source has, so the walk opens each series once however many
+    /// there are.
+    #[test]
+    fn a_wide_chain_opens_each_series_once() {
+        const WIDTH: usize = 5_000;
+        let names: Vec<(String, String)> = (0..WIDTH)
+            .map(|i| (format!("mid:{i}"), format!("dst:{i}")))
+            .collect();
+        let from_source: Vec<(&str, Option<Timestamp>)> = names
+            .iter()
+            .map(|(mid, _)| (mid.as_str(), Some(30)))
+            .collect();
+        let below: Vec<[(&str, Option<Timestamp>); 1]> = names
+            .iter()
+            .map(|(_, dst)| [(dst.as_str(), Some(20))])
+            .collect();
+        let mut levels: Vec<Level> = vec![("src", false, Some(35), &from_source)];
+        for ((mid, dst), rules) in names.iter().zip(&below) {
+            levels.push((mid, true, Some(20), rules));
+            levels.push((dst, false, None, &[]));
+        }
+        let chain = Levels::new(&levels);
+
+        let opened = std::cell::Cell::new(0);
+        let source = chain.1[&chain.0].clone();
+        assert!(!chain_needs_write_order(&chain.0, source, false, |key| {
+            opened.set(opened.get() + 1);
+            Ok(chain.1.get(key).cloned())
+        }));
+        assert_eq!(opened.get(), 2 * WIDTH);
         assert!(chain.need_write_order(true));
     }
 

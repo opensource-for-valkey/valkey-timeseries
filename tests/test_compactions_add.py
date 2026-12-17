@@ -777,6 +777,38 @@ class TestChainRetentionBatchEqualsSingleWrites(ValkeyTimeSeriesTestCaseBase):
         single = self._levels("TS.ADD", retentions, earlier, writes)
         assert self._levels(command, retentions, earlier, writes) == single
 
+    def test_batch_follows_a_recreated_destination_to_its_new_source(self):
+        """`src` keeps its rule for `dst` until its next write, though `dst` was deleted,
+        recreated and given to `mid`. That rule says `dst` is behind its source; the live path
+        runs through `mid`, which a direct write put ahead of `src`."""
+        c = self.client
+        results = []
+        for batch in (False, True):
+            c.flushall()
+            for key in ("src", "mid", "dst", "end"):
+                c.execute_command("TS.CREATE", key)
+            c.execute_command("TS.CREATERULE", "src", "mid", "AGGREGATION", "sum", 10)
+            c.execute_command("TS.CREATERULE", "src", "dst", "AGGREGATION", "sum", 10)
+            c.execute_command("TS.ADD", "src", 162, 9)
+            c.execute_command("DEL", "dst")
+            c.execute_command("TS.CREATE", "dst", "RETENTION", 30)
+            c.execute_command("TS.CREATERULE", "mid", "dst", "AGGREGATION", "sum", 10)
+            c.execute_command("TS.CREATERULE", "dst", "end", "AGGREGATION", "sum", 20)
+            c.execute_command("TS.ADD", "mid", 230, 9)
+            assert [rule[0] for rule in TestCompactionAdd.info_debug(c, "src")[b"rulesState"]] == [
+                b"mid", b"dst"]
+
+            if batch:
+                c.execute_command("TS.MADD", "src", 204, 9, "src", 362, 7)
+            else:
+                c.execute_command("TS.ADD", "src", 204, 9)
+                c.execute_command("TS.ADD", "src", 362, 7)
+            results.append([c.execute_command("TS.RANGE", key, "-", "+")
+                            for key in ("mid", "dst", "end")])
+        single, batched = results
+        assert single[-1] == [[160, b"9"]]
+        assert batched == single
+
     def test_in_order_batch_equals_single_writes(self):
         """The common case: appends to a chain no one else writes to agree already."""
         writes = [(t, t % 7) for t in range(0, 400, 3)]
