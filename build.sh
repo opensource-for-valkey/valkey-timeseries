@@ -18,7 +18,7 @@
 #                  fixed port.
 #
 #   SERVER_VERSION selects the valkey-server to test against: "unstable" (the
-#   default) or "8.1" — the versions CI tests.
+#   default), "9.1" or "8.1" — the versions CI tests.
 #
 # See tests/compat/README.md for the compatibility suite.
 
@@ -191,8 +191,8 @@ if [ -z "${SERVER_VERSION:-}" ]; then
 fi
 
 # Keep in step with the server_version matrix in .github/workflows/ci.yml.
-if [ "$SERVER_VERSION" != "unstable" ] && [ "$SERVER_VERSION" != "8.1" ]; then
-  echo "ERROR: Unsupported version - $SERVER_VERSION (supported: unstable, 8.1)"
+if [ "$SERVER_VERSION" != "unstable" ] && [ "$SERVER_VERSION" != "9.1" ] && [ "$SERVER_VERSION" != "8.1" ]; then
+  echo "ERROR: Unsupported version - $SERVER_VERSION (supported: unstable, 9.1, 8.1)"
   exit 1
 fi
 
