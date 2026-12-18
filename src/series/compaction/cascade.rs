@@ -1,4 +1,4 @@
-use super::engine::{CompactionContext, CompactionOp, apply_op};
+use super::engine::{CompactionContext, CompactionOp, apply_op, feed_open_bucket, is_all_appends};
 use super::{
     COMPACTION_FAILURES, COMPACTION_STATE_REBUILDS, CompactionRule, TEMP_VEC_LEN,
     rebuild_open_bucket_as_of,
@@ -32,6 +32,12 @@ pub(crate) fn fail_next_compaction() {
 fn take_injected_failure() -> bool {
     FAIL_NEXT_COMPACTION.load(AtomicOrdering::Relaxed)
         && FAIL_NEXT_COMPACTION.swap(false, AtomicOrdering::Relaxed)
+}
+
+/// Whether [`fail_next_compaction`] is armed. The in-place open-bucket path
+/// ([`feed_open_buckets`]) steps aside while it is, so the failure lands on a rule application.
+fn injected_failure_pending() -> bool {
+    FAIL_NEXT_COMPACTION.load(AtomicOrdering::Relaxed)
 }
 
 pub fn apply_compaction(
@@ -163,7 +169,8 @@ fn process_series_with_compaction(
     let mut written: SmallVec<[WrittenDestination; TEMP_VEC_LEN]> = SmallVec::new();
     let mut visited = Visited::default();
 
-    let destinations = get_compaction_series(ctx, series, &visited);
+    let applied = feed_open_buckets(series, op);
+    let destinations = get_compaction_series(ctx, series, &visited, &applied);
     if destinations.is_empty() {
         return Ok(());
     }
@@ -213,15 +220,6 @@ fn process_series_with_compaction(
                 }
                 visited.insert(child_key.as_slice());
 
-                let child_destinations = get_compaction_series(ctx, &mut child, &visited);
-                if child_destinations.is_empty() {
-                    continue;
-                }
-                let Destinations {
-                    keys: mut child_keys,
-                    series: child_guards,
-                } = child_destinations;
-
                 // A cascaded batch is this level's own committed buckets, which are published
                 // in bucket order — so input order and sorted order coincide.
                 let cascade_order: SmallVec<[Timestamp; TEMP_VEC_LEN]> =
@@ -231,6 +229,15 @@ fn process_series_with_compaction(
                     prev_last,
                     input_order: &cascade_order,
                 };
+                let applied = feed_open_buckets(&mut child, batch_op);
+                let child_destinations = get_compaction_series(ctx, &mut child, &visited, &applied);
+                if child_destinations.is_empty() {
+                    continue;
+                }
+                let Destinations {
+                    keys: mut child_keys,
+                    series: child_guards,
+                } = child_destinations;
                 let AppliedRules { outcomes, error } =
                     apply_rules_on_destinations(&mut child, child_guards, batch_op);
                 first_error = first_error.or(error);
@@ -352,7 +359,7 @@ fn cascade_removals(
             }
             visited.insert(child_key.as_slice());
 
-            let child_destinations = get_compaction_series(ctx, &mut child, &visited);
+            let child_destinations = get_compaction_series(ctx, &mut child, &visited, &[]);
             if child_destinations.is_empty() {
                 continue;
             }
@@ -577,7 +584,39 @@ enum Resolved<'a> {
     Stale,
 }
 
-/// Opens the destination of each of `series`' rules for writing.
+/// Applies an `Ingest` in place to each of `series`' rules whose open bucket takes the whole
+/// batch (see [`feed_open_bucket`]), and returns one flag per rule saying which it applied.
+/// Those rules need not open their destinations: most appends into a rule with a bucket longer
+/// than the sample interval change only the open bucket, and opening every destination of every
+/// rule was most of the cost of such a write.
+///
+/// A rule handled here is not checked for staleness until a write next opens its destination.
+/// Nothing is written to a destination meanwhile, but a stale rule stays in `rules` longer, so
+/// code that acts on a stored rule must ask whether it is live (`rule_may_be_live`).
+///
+/// Other operations, and every rule while [`fail_next_compaction`] is armed, take the general
+/// path.
+fn feed_open_buckets(series: &mut TimeSeries, op: CompactionOp) -> SmallVec<[bool; TEMP_VEC_LEN]> {
+    let CompactionOp::Ingest {
+        samples,
+        prev_last,
+        input_order,
+    } = op
+    else {
+        return SmallVec::new();
+    };
+    if !is_all_appends(prev_last, input_order) || injected_failure_pending() {
+        return SmallVec::new();
+    }
+    series
+        .rules
+        .iter_mut()
+        .map(|rule| feed_open_bucket(rule, samples))
+        .collect()
+}
+
+/// Opens the destination of each of `series`' rules for writing, except the rules `applied`
+/// flags (already handled by [`feed_open_buckets`]; missing entries count as unflagged).
 ///
 /// A destination is found by key, and is accepted only while it still
 /// names `series` as its source (the back-link). A rule whose destination key is gone, holds a
@@ -588,10 +627,14 @@ enum Resolved<'a> {
 /// A destination the server refused to open is not known to be any of those, so its rule is
 /// kept, marked `dirty` and counted as a failed application (`ts_compaction_failures_total`),
 /// as if the application had returned an error before writing anything.
+///
+/// Of two rules for one destination, which only a restored or loaded series can hold, the first
+/// counts and the other is removed, whether or not the first needed its destination this time.
 fn get_compaction_series<'a>(
     ctx: &'a Context,
     series: &mut TimeSeries,
     visited: &Visited,
+    applied: &[bool],
 ) -> Destinations<'a> {
     let mut destinations = Destinations {
         keys: SmallVec::new(),
@@ -604,7 +647,15 @@ fn get_compaction_series<'a>(
     let mut stale: SmallVec<[usize; TEMP_VEC_LEN]> = SmallVec::new();
     let mut busy: SmallVec<[usize; TEMP_VEC_LEN]> = SmallVec::new();
     for (index, rule) in series.rules.iter().enumerate() {
-        let resolved = resolve_destination(ctx, &series.key, rule, visited, &destinations);
+        let resolved = if applied.get(index).copied().unwrap_or(false) {
+            Resolved::Skip
+        } else if (series.rules.iter().zip(applied).take(index))
+            .any(|(earlier, &fed)| fed && earlier.dest.points_to(rule.dest.key()))
+        {
+            Resolved::Stale
+        } else {
+            resolve_destination(ctx, &series.key, rule, visited, &destinations)
+        };
         let (dest_key, dest) = match resolved {
             Resolved::Open(dest_key, dest) => (Some(dest_key), Some(dest)),
             Resolved::Skip => (None, None),

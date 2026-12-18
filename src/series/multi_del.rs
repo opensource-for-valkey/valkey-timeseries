@@ -154,37 +154,40 @@ fn delete_range_batch(
             let Ok(Some(mut guard)) = try_get_timeseries_mut(ctx, key, None) else {
                 continue;
             };
-            let removed = remove_checked_range(&mut guard, start_ts, end_ts);
+            let removed = guard
+                .check_delete_start(ctx, start_ts)
+                .and_then(|()| guard.remove_range(start_ts, end_ts));
             total_deleted += finish_removal(ctx, key, &mut guard, removed, &range, refused);
         }
         return Ok(total_deleted);
     }
 
     // Otherwise each series' resync writes only series outside the batch, so the removals can
-    // run in parallel ahead of it.
-    let mut series = series;
-    let threads = request_par_threads(series.len(), series.iter().map(|g| g.total_samples).sum());
-    let res = series
+    // run in parallel ahead of it. Which series `TS.DEL` would refuse is settled first, on this
+    // thread, because it may look up destinations; none is in the batch, so none is open.
+    let mut checked: Vec<(SeriesGuardMut, TsdbResult<()>)> = series
+        .into_iter()
+        .map(|guard| {
+            let allowed = guard.check_delete_start(ctx, start_ts);
+            (guard, allowed)
+        })
+        .collect();
+    let samples = checked.iter().map(|(guard, _)| guard.total_samples).sum();
+    let threads = request_par_threads(checked.len(), samples);
+    let res = checked
         .par_mut_rayon()
         .num_threads(threads)
-        .map(|guard| remove_checked_range(guard, start_ts, end_ts))
+        .map(|(guard, allowed)| {
+            std::mem::replace(allowed, Ok(()))?;
+            guard.remove_range(start_ts, end_ts)
+        })
         .collect::<Vec<_>>();
 
     let mut total_deleted = 0;
-    for ((removed, ts), key) in res.into_iter().zip(series.iter_mut()).zip(keys) {
+    for ((removed, (ts, _)), key) in res.into_iter().zip(checked.iter_mut()).zip(keys) {
         total_deleted += finish_removal(ctx, key, ts, removed, &range, refused);
     }
     Ok(total_deleted)
-}
-
-/// Removes the range unless `TS.DEL` would refuse it on this series.
-fn remove_checked_range(
-    series: &mut TimeSeries,
-    start_ts: Timestamp,
-    end_ts: Timestamp,
-) -> TsdbResult<usize> {
-    series.check_delete_start(start_ts)?;
-    series.remove_range(start_ts, end_ts)
 }
 
 /// The range a `TS.MDEL` removes, with its replicated arguments.

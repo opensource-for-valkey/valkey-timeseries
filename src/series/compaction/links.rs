@@ -1,10 +1,12 @@
-use super::rebuild_open_bucket_as_of;
+use super::{CompactionRule, rebuild_open_bucket_as_of};
 use crate::aggregators::AggregationHandler;
 use crate::common::Sample;
 use crate::common::context::create_key_string;
 use crate::error_consts;
 use crate::series::index::persistence::is_loading_active;
-use crate::series::{SeriesLink, TimeSeries, try_get_timeseries, try_get_timeseries_mut};
+use crate::series::{
+    SeriesLink, TimeSeries, is_key_in_use, try_get_timeseries, try_get_timeseries_mut,
+};
 use std::collections::HashSet;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString};
 
@@ -24,6 +26,29 @@ pub(crate) fn live_source_key(ctx: &Context, series: &TimeSeries) -> Option<Valk
             .any(|rule| rule.dest.points_to(&series.key))
     );
     feeds_series.then_some(source_key)
+}
+
+/// Whether `rule`, held by the series stored under `source_key`, may still have a destination:
+/// false only when its key is known to be gone, to hold another kind of value, or to name another
+/// source, the test the cascade applies before writing. Anything that cannot be told counts as
+/// live: a destination in use, and a rule whose destination is the source itself, which the
+/// caller has open.
+///
+/// A rule outlives its destination until a write next tries to open it, which an append inside
+/// the open bucket does not do. Anything that acts on a stored rule without opening its
+/// destination must ask.
+pub(super) fn rule_may_be_live(ctx: &Context, source_key: &[u8], rule: &CompactionRule) -> bool {
+    if rule.dest.points_to(source_key) {
+        return true;
+    }
+    match try_get_timeseries(ctx, &rule.dest.to_key_string(ctx), None) {
+        Ok(Some(dest)) => dest
+            .src_series
+            .as_ref()
+            .is_some_and(|src| src.points_to(source_key)),
+        Ok(None) => false,
+        Err(err) => is_key_in_use(&err),
+    }
 }
 
 /// The still-open bucket of the rule that feeds `series`, a compaction destination (`LATEST`).
@@ -77,6 +102,10 @@ pub(crate) fn get_latest_compaction_sample(ctx: &Context, series: &TimeSeries) -
 /// (compaction skips it as a cycle, so it is never pruned as stale), `TS.DELETERULE` refuses a
 /// self-rule, and a self source link would make the series look like a compaction destination
 /// forever, so `TS.CREATERULE` could never target it.
+///
+/// The source may also still hold a stale rule for the current key, whose series was deleted or
+/// overwritten by this `RENAME`. It is dropped: re-pointing the live rule beside it would leave two
+/// rules for one destination, both matching its back-link, and the stale one could write to it.
 pub(crate) fn relink_renamed_series(ctx: &Context, series: &mut TimeSeries, old_key: &[u8]) {
     let new_key: &[u8] = &series.key;
     series.rules.retain(|rule| !rule.dest.points_to(new_key));
@@ -93,7 +122,9 @@ pub(crate) fn relink_renamed_series(ctx: &Context, series: &mut TimeSeries, old_
     if let Some(source_link) = series.src_series.as_ref()
         && let Ok(Some(mut source)) =
             try_get_timeseries_mut(ctx, &source_link.to_key_string(ctx), None)
+        && source.rules.iter().any(|rule| rule.dest.points_to(old_key))
     {
+        source.rules.retain(|rule| !rule.dest.points_to(new_key));
         for rule in source.rules.iter_mut() {
             if rule.dest.points_to(old_key) {
                 rule.dest = SeriesLink::from_key(new_key);
@@ -188,10 +219,10 @@ pub const MAX_COMPACTION_TREE_RULES: usize = 64;
 
 /// How many live rules `source` has for keys other than `dest`.
 ///
-/// Stale rules do not count: no write applies one, and the next write to `source` drops them
-/// (see `get_compaction_series`). Neither does a rule for `dest`, which `TS.CREATERULE` replaces.
-/// A rule counts while its destination still names `source` as its source, the test the
-/// compaction cascade itself applies.
+/// Stale rules do not count: none reaches a destination, and a write to `source` drops them once
+/// it needs to open theirs (see `get_compaction_series`). Neither does a rule for `dest`, which
+/// `TS.CREATERULE` replaces. A rule counts while its destination still names `source` as its
+/// source, the test the compaction cascade itself applies.
 fn live_rules_besides(
     source: &[u8],
     dest: &[u8],

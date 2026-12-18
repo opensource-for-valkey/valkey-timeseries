@@ -6,6 +6,8 @@ is deleted and re-created, overwritten by RENAME, or re-pointed at another sourc
 compaction output meant for another series. RENAME re-points the partners of the renamed key.
 """
 
+import pytest
+from series_payload import Payload, set_token
 from valkey.exceptions import ResponseError
 from valkeytestframework.conftest import resource_port_tracker
 
@@ -348,3 +350,81 @@ class TestCompactionLinks(ValkeyTimeSeriesTestCaseBase):
         except ResponseError as e:
             assert 'already has a src rule' in str(e)
         assert self.rule_dests('src') == ['dst']
+
+    def test_in_bucket_writes_leave_a_stale_destination_alone(self):
+        """Appends that stay in a rule's open bucket update it without opening the destination,
+        so a destination deleted, or re-created for another source, meanwhile is found stale only
+        at the next bucket close. Nothing is written to it or re-created before or then, and the
+        close drops the rule."""
+        for key in ('a', 'b', 'gone', 'claimed'):
+            self.client.execute_command('TS.CREATE', key)
+        self.create_rule('a', 'gone')
+        self.create_rule('a', 'claimed')
+        self.add('a', (0, 1))
+
+        self.client.delete('gone')
+        self.client.delete('claimed')
+        self.client.execute_command('TS.CREATE', 'claimed')
+        self.create_rule('b', 'claimed')
+
+        self.add('a', (300, 2), (600, 3))     # inside bucket 0
+        self.client.execute_command('TS.MADD', 'a', 700, 4, 'a', 800, 5)
+        assert self.client.exists('gone') == 0
+        assert self.dest_samples('claimed') == []
+        assert self.rule_dests('a') == []
+        assert sorted(self.raw_rule_dests('a')) == ['claimed', 'gone']   # not opened yet
+
+        self.add('a', (1000, 6))              # closes bucket 0
+        assert self.client.exists('gone') == 0
+        assert self.dest_samples('claimed') == []
+        assert self.raw_rule_dests('a') == []
+        assert self.source_key('claimed') == 'b'
+
+    @pytest.mark.parametrize('live_first', [True, False])
+    @pytest.mark.parametrize('delete_first', [True, False])
+    def test_rename_onto_a_key_the_source_has_a_dead_rule_for(self, live_first, delete_first):
+        """`src` feeds `a` and `b`, and `a` is renamed to `b`. The rule for the old `b` is dropped:
+        both rules would otherwise name `b`, and the dead one would write its counts there."""
+        for key in ('src', 'a', 'b'):
+            self.client.execute_command('TS.CREATE', key)
+        rules = [('a', 'sum', 10 * BUCKET), ('b', 'count', BUCKET)]
+        for dest, aggregation, bucket in rules if live_first else reversed(rules):
+            self.create_rule('src', dest, aggregation, bucket)
+        self.add('src', (0, 5), (100, 5))
+
+        if delete_first:
+            self.client.delete('b')
+        self.client.rename('a', 'b')
+
+        assert self.raw_rule_dests('src') == ['b']
+        assert self.source_key('b') == 'src'
+        self.add('src', (BUCKET, 5))          # would close the count bucket only
+        assert self.dest_samples('b') == []
+        self.add('src', (10 * BUCKET, 5))     # closes the sum bucket
+        assert self.dest_samples('b') == [(0, 15.0)]
+        assert self.raw_rule_dests('src') == ['b']
+
+    @pytest.mark.parametrize('first', ['sum', 'count'])
+    def test_restored_duplicate_rules_write_only_the_first(self, first):
+        """No command leaves two rules for one destination, but a restored payload can hold them.
+        The first wins even while an append stays in its open bucket and closes the other's."""
+        self.client.config_set('rdbcompression', 'no')
+        for key in ('src', 'd1', 'd2'):
+            self.client.execute_command('TS.CREATE', key)
+        buckets = {'sum': 10 * BUCKET, 'count': BUCKET}
+        second = 'count' if first == 'sum' else 'sum'
+        self.create_rule('src', 'd1', first, buckets[first])
+        self.create_rule('src', 'd2', second, buckets[second])
+        self.add('src', (0, 5), (100, 5))
+
+        payload = Payload(self.client.dump('src'))
+        [link] = [i for i, (_, value) in enumerate(payload.tokens) if value == b'd2']
+        self.client.restore('src', 0, set_token(payload, {link: b'd1'}), replace=True)
+        assert self.raw_rule_dests('src') == ['d1', 'd1']
+
+        self.add('src', (BUCKET, 5))
+        assert self.dest_samples('d1') == ([] if first == 'sum' else [(0, 2.0)])
+        self.add('src', (10 * BUCKET, 5))
+        assert self.dest_samples('d1') == \
+            ([(0, 15.0)] if first == 'sum' else [(0, 2.0), (BUCKET, 1.0)])
+        assert self.raw_rule_dests('src') == ['d1']
