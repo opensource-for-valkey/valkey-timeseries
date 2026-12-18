@@ -6,11 +6,12 @@ use crate::common::context::{
 use crate::common::rounding::{NO_ROUNDING_KEYWORD, RoundingStrategy};
 use crate::error_consts;
 use crate::fanout::{calculate_hash_slot, is_clustered};
-use crate::labels::{InternedLabel, Label, MetricName};
+use crate::labels::{InternedLabel, Label, MAX_LABELS_PER_SERIES, MetricName};
 use crate::parser::metric_name::parse_metric_name;
 use crate::series::chunks::ChunkEncoding;
 use crate::series::compaction::{
-    MAX_COMPACTION_RULES_PER_SOURCE, note_cross_slot_destination, note_policy_rule_cap,
+    MAX_COMPACTION_RULES_PER_SOURCE, note_cross_slot_destination, note_policy_label_cap,
+    note_policy_rule_cap,
 };
 use crate::series::index::{TimeSeriesIndex, get_db_index, next_timeseries_id};
 use crate::series::series_data_type::VK_TIME_SERIES_TYPE;
@@ -379,14 +380,27 @@ fn add_default_compactions(
         let bucket_duration = rule.bucket_duration;
         let agg_type = rule.aggregator.aggregation_type();
 
-        let mut labels = series.labels.to_label_vec();
-
-        labels.push(Label::new("aggregation", agg_type.name()));
+        let mut policy_labels = vec![Label::new("aggregation", agg_type.name())];
         if let Some(condition) = rule.aggregator.condition() {
-            labels.push(Label::new("condition", &condition.to_string()));
+            policy_labels.push(Label::new("condition", &condition.to_string()));
         }
         let duration_str = bucket_duration.to_string();
-        labels.push(Label::new("time_bucket", &duration_str));
+        policy_labels.push(Label::new("time_bucket", &duration_str));
+
+        // The destination is replicated as a `TS.CREATE`, which refuses more labels than a series
+        // may hold: a replica would be left without the destination and its rule. A policy label
+        // the source already has replaces its value rather than adding one.
+        let label_count = series.labels.len()
+            + policy_labels
+                .iter()
+                .filter(|label| series.labels.get_value(&label.name).is_none())
+                .count();
+        if label_count > MAX_LABELS_PER_SERIES {
+            note_policy_label_cap(key, &dest_key, label_count);
+            continue;
+        }
+        let mut labels = series.labels.to_label_vec();
+        labels.extend(policy_labels);
 
         // In cluster mode a destination must live in its source's slot: the source's node owns
         // that slot and no other, so a destination named into another slot would be created

@@ -3,6 +3,7 @@ use crate::commands::command_parser::{parse_inline_condition, split_aggregator_c
 use crate::common::Timestamp;
 use crate::common::logging::log_warning;
 use crate::common::metrics::WarningLimit;
+use crate::labels::MAX_LABELS_PER_SERIES;
 use crate::parser::parse_policy_duration_ms;
 use crate::series::compaction::MAX_COMPACTION_RULES_PER_SOURCE;
 use crate::series::request_types::AggregatorConfig;
@@ -285,6 +286,26 @@ pub(crate) fn note_policy_rule_cap(source: &[u8], dest: &[u8]) {
         log_warning(format!(
             "TSDB: ts-compaction-policy destination '{}' of '{}' was not created: a series may \
              hold at most {MAX_COMPACTION_RULES_PER_SOURCE} compaction rules. {total} policy \
+             destinations skipped since start (compaction_policy_skipped_total)",
+            String::from_utf8_lossy(dest),
+            String::from_utf8_lossy(source)
+        ));
+    }
+}
+
+/// Rate limit for [`note_policy_label_cap`]'s warning.
+static LABEL_CAP_WARNING: WarningLimit = WarningLimit::new();
+
+/// Counts a policy destination skipped because it would hold `count` labels, more than
+/// [`MAX_LABELS_PER_SERIES`], and logs at most one warning per [`WarningLimit`] interval. No
+/// `TS.CREATE` creates such a series, so a replica could not apply the destination's replicated
+/// one, nor the rule after it.
+pub(crate) fn note_policy_label_cap(source: &[u8], dest: &[u8], count: usize) {
+    let total = COMPACTION_POLICY_SKIPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if LABEL_CAP_WARNING.due() {
+        log_warning(format!(
+            "TSDB: ts-compaction-policy destination '{}' of '{}' was not created: it would hold \
+             {count} labels, and a series may hold at most {MAX_LABELS_PER_SERIES}. {total} policy \
              destinations skipped since start (compaction_policy_skipped_total)",
             String::from_utf8_lossy(dest),
             String::from_utf8_lossy(source)

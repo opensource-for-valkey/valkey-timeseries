@@ -270,7 +270,7 @@ its open bucket from the source, but a closed bucket lost to the failure is not 
 | Name | Kind | Description |
 |------|------|-------------|
 | `compaction_failures_total` | counter | Rule applications that returned an error, and rules skipped because their destination was in use; the destination may be missing a bucket its source should have produced |
-| `compaction_policy_skipped_total` | counter | `ts-compaction-policy` destinations not created because, in cluster mode, they would hash to another slot than their source |
+| `compaction_policy_skipped_total` | counter | `ts-compaction-policy` destinations not created because, in cluster mode, they would hash to another slot than their source, because the source already held 8 rules, or because they would hold more than 128 labels |
 | `compaction_state_rebuilds_total` | counter | Writes that found a rule `dirty` and began rebuilding its open bucket from the source; counted whether or not the rebuild then succeeds |
 
 The same metrics are in `INFO ts_compaction`, each prefixed `ts_`

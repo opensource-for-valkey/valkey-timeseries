@@ -389,6 +389,41 @@ class TestTimeseriesConfig(ValkeyTimeSeriesTestCaseBase):
         self.client.execute_command("TS.ADD", "other", 0, 1)
         assert len(self.ts_info("other")["rules"]) == 6
 
+    def test_policy_destinations_over_the_label_cap_are_skipped(self):
+        """A policy destination holds its source's labels plus `aggregation`, `time_bucket` and,
+        for a filtered aggregator, `condition`. One that would hold more than 128 labels is not
+        created and counted as skipped, as no TS.CREATE could create it; the source keeps its
+        other rules. A label the source already has is replaced, not added."""
+        self.set_compaction_policy("avg:1M:1h;countif>5:2M:1h")
+
+        def labels(count, *extra):
+            pairs = [f"l{i:03}" for i in range(count - len(extra)) for _ in range(2)]
+            return pairs + [part for name in extra for part in (name, "x")]
+
+        def skipped():
+            return self.client.info("ts_compaction")["ts_compaction_policy_skipped_total"]
+
+        before = skipped()
+        cases = {
+            # 126 + 2 = 128 for avg; countif's `condition` makes 129.
+            "src:126": (labels(126), {"avg"}),
+            "src:127": (labels(127), set()),
+            # The source's own `aggregation` and `time_bucket` are overwritten: 127 + 1 = 128,
+            # and countif adds `condition` past it.
+            "src:dup": (labels(127, "aggregation"), {"avg"}),
+            "src:both": (labels(128, "aggregation", "time_bucket"), {"avg"}),
+        }
+        for key, (pairs, created) in cases.items():
+            self.client.execute_command("TS.ADD", key, 0, 1, "LABELS", *pairs)
+            rules = {r.aggregation.lower() for r in self.ts_info(key)["rules"]}
+            assert rules == created, key
+            assert self.client.exists(f"{key}_AVG_60000") == ("avg" in created), key
+            assert self.client.exists(f"{key}_COUNTIF_GT_5_120000") == 0, key
+            if created:
+                assert len(self.ts_info(f"{key}_AVG_60000")["labels"]) == 128, key
+
+        assert skipped() - before == 5
+
     def test_policy_filtered_aggregations_need_a_condition(self):
         """A filtered aggregation without its inline condition (or a condition on an aggregator
         that takes none) is refused at CONFIG SET, alone or within a mixed policy, and the

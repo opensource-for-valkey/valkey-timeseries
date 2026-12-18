@@ -28,8 +28,9 @@ pub(super) fn register(registry: &mut Registry<'static>) {
             .source(&COMPACTION_POLICY_SKIPS)
             .help(
                 "ts-compaction-policy destinations not created because, in cluster mode, they \
-                 would hash to another slot than their source, or because the source already \
-                 held the most compaction rules a series may",
+                 would hash to another slot than their source, because the source already held \
+                 the most compaction rules a series may, or because they would hold more labels \
+                 than a series may",
             ),
     );
 }

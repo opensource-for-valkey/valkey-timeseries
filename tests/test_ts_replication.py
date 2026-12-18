@@ -909,6 +909,27 @@ class TestTimeSeriesReplication(ReplicationTestCase):
         for field in ("firstTimestamp", "lastTimestamp", "totalSamples"):
             assert replica_info[field] == primary_info[field], field
 
+    def test_replication_policy_destinations_at_the_label_cap(self):
+        """A policy destination is created on the primary only if a replica can apply its
+        TS.CREATE, which refuses more than 128 labels: at the cap both nodes hold it and its rule,
+        past it neither does."""
+        replica = self.replicas[0].client
+        self.client.execute_command("CONFIG", "SET", "ts.ts-compaction-policy", "avg:1M:1h")
+        for count in (126, 127, 128):
+            pairs = [f"l{i:03}" for i in range(count) for _ in range(2)]
+            self.client.execute_command("TS.ADD", f"src:{count}", 0, 1, "LABELS", *pairs)
+            self.client.execute_command("TS.ADD", f"src:{count}", 120_000, 2)
+        self.wait_for_replication()
+
+        assert replica.info("errorstats") == {}
+        for count in (126, 127, 128):
+            dest = f"src:{count}_AVG_60000"
+            assert self.client.exists(dest) == replica.exists(dest) == (count == 126), count
+            primary_rules = parse_info_response(self.client.execute_command("TS.INFO", f"src:{count}"))["rules"]
+            replica_rules = parse_info_response(replica.execute_command("TS.INFO", f"src:{count}"))["rules"]
+            assert replica_rules == primary_rules, count
+        self.assert_series_matches_replica("src:126_AVG_60000")
+
     def test_replication_autocreate_pins_primary_defaults(self):
         """An auto-created series is replicated with the primary's resolved defaults ahead of the
         write, so a replica whose ts-retention-policy differs still builds the same series — and
