@@ -43,7 +43,10 @@ pub(crate) use links::{
 };
 pub(crate) use write_order::BatchOrder;
 
-const TEMP_VEC_LEN: usize = 6;
+/// Inline capacity of the per-pass buffers that hold one entry per rule: a source may have
+/// [`MAX_COMPACTION_RULES_PER_SOURCE`] rules, and with this many they do not spill to the heap
+/// on every write.
+const TEMP_VEC_LEN: usize = 8;
 
 #[derive(Debug, Clone, Hash, PartialEq)]
 pub struct CompactionRule {

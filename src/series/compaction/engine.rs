@@ -140,21 +140,52 @@ fn handle_batch_compaction(
         "batch compaction requires samples sorted by timestamp"
     );
 
-    // Fast path: an input that is strictly increasing and starts above `prev_last` is all
-    // appends — the general path's classification would put every sample in `appends` and none
-    // in `upserts` — so stream it directly. This is every in-order `TS.ADD`/`TS.INCRBY`, and
-    // in-order `TS.MADD`/`TS.ADDBULK`, and skips the replay's bookkeeping.
-    let all_appends = input_order
-        .first()
-        .is_some_and(|&first| prev_last.is_none_or(|last| first > last))
-        && input_order.windows(2).all(|w| w[0] < w[1]);
-    if all_appends {
+    // Fast path: an all-append input streams directly, skipping the replay's bookkeeping.
+    if is_all_appends(prev_last, input_order) {
         for sample in samples {
             handle_sample_compaction(ctx, *sample)?;
         }
         return Ok(());
     }
     handle_mixed_batch_compaction(ctx, samples, prev_last, input_order)
+}
+
+/// Whether an `Ingest` batch is all appends: strictly increasing in the caller's order and
+/// starting above `prev_last`. The general path's classification would put every sample in
+/// `appends` and none in `upserts`. This is every in-order `TS.ADD`/`TS.INCRBY`, and in-order
+/// `TS.MADD`/`TS.ADDBULK`.
+pub(super) fn is_all_appends(prev_last: Option<Timestamp>, input_order: &[Timestamp]) -> bool {
+    input_order
+        .first()
+        .is_some_and(|&first| prev_last.is_none_or(|last| first > last))
+        && input_order.windows(2).all(|w| w[0] < w[1])
+}
+
+/// Applies an all-append batch (see [`is_all_appends`]) to `rule` when every sample falls in
+/// its open bucket, and says whether it did. That is all such a batch does to the rule: the
+/// `Equal` arm of [`handle_sample_compaction`], which reads neither the source nor the
+/// destination, so the caller need not open the destination at all.
+///
+/// Declines, changing nothing, for a `dirty` rule (its open bucket needs a rebuild first), a
+/// rule with no open bucket, or a batch that reaches past it.
+pub(super) fn feed_open_bucket(rule: &mut CompactionRule, samples: &[Sample]) -> bool {
+    debug_assert!(samples.is_sorted_by_key(|s| s.timestamp));
+    let (Some(open), Some(first), Some(last)) =
+        (rule.bucket_start, samples.first(), samples.last())
+    else {
+        return false;
+    };
+    // Bucket starts never decrease with the timestamp, so the ends of a sorted batch bound it.
+    if rule.dirty
+        || rule.calc_bucket_start(first.timestamp) != open
+        || rule.calc_bucket_start(last.timestamp) != open
+    {
+        return false;
+    }
+    for sample in samples {
+        rule.update(sample.timestamp, sample.value);
+    }
+    true
 }
 
 /// The general case of [`handle_batch_compaction`]: back-fills, repeats or out-of-order items
@@ -1029,6 +1060,67 @@ mod tests {
             rule.clear();
             assert_eq!(rule.repair_open_bucket(), None, "{agg:?}: cleared");
         }
+    }
+
+    /// `feed_open_bucket` must leave a rule exactly as an `Ingest` would for an all-append batch
+    /// inside its open bucket, write nothing, and decline whatever the general path must handle.
+    #[test]
+    fn feeding_the_open_bucket_matches_an_ingest_that_stays_in_it() {
+        let opening = Sample::new(100, 1.0);
+        let inside: Vec<Sample> = [(200, 4.0), (350, f64::NAN), (499, -2.5)]
+            .into_iter()
+            .map(|(ts, value)| Sample::new(ts, value))
+            .collect();
+        let order: Vec<Timestamp> = inside.iter().map(|s| s.timestamp).collect();
+        let parent = TimeSeries::new();
+        let types = RULE_TYPES.iter().chain([&AggregationType::Twa]);
+
+        for &agg in types {
+            let open_rule = || {
+                let mut rule = fresh_rule(agg, 500);
+                ingest_batch_of_one(&parent, &mut TimeSeries::new(), &mut rule, opening, None);
+                rule
+            };
+
+            let mut general = open_rule();
+            let mut dest = TimeSeries::new();
+            let mut cctx = CompactionContext::new(&parent, &mut dest, &mut general);
+            let op = CompactionOp::Ingest {
+                samples: &inside,
+                prev_last: Some(opening.timestamp),
+                input_order: &order,
+            };
+            apply_op(&mut cctx, op).unwrap();
+            assert!(cctx.written.is_empty() && !cctx.closed_bucket, "{agg:?}");
+            assert!(dest_samples(&dest).is_empty(), "{agg:?}");
+
+            let mut fed = open_rule();
+            assert!(feed_open_bucket(&mut fed, &inside), "{agg:?}");
+            assert_eq!(open_state(&fed), open_state(&general), "{agg:?}");
+            assert_eq!(fed.aggregator, general.aggregator, "{agg:?}");
+
+            // Declined, and left untouched: a batch reaching the next bucket, a dirty rule,
+            // and a rule with no open bucket yet.
+            let mut rule = open_rule();
+            let past = [Sample::new(200, 1.0), Sample::new(500, 1.0)];
+            assert!(!feed_open_bucket(&mut rule, &past), "{agg:?}");
+            assert_eq!(rule, open_rule(), "{agg:?}");
+            rule.dirty = true;
+            assert!(!feed_open_bucket(&mut rule, &inside), "{agg:?}");
+            let mut fresh = fresh_rule(agg, 500);
+            assert!(!feed_open_bucket(&mut fresh, &inside), "{agg:?}");
+            assert_eq!(fresh, fresh_rule(agg, 500), "{agg:?}");
+        }
+    }
+
+    #[test]
+    fn is_all_appends_requires_increasing_items_above_the_last() {
+        assert!(is_all_appends(None, &[5]));
+        assert!(is_all_appends(Some(4), &[5, 6]));
+        assert!(!is_all_appends(Some(5), &[5]));
+        assert!(!is_all_appends(None, &[6, 5]));
+        assert!(!is_all_appends(None, &[5, 5]));
+        assert!(!is_all_appends(None, &[]));
     }
 
     /// The all-appends fast path must leave exactly what the general path leaves. A trailing

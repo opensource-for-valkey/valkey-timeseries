@@ -348,3 +348,32 @@ class TestCompactionLinks(ValkeyTimeSeriesTestCaseBase):
         except ResponseError as e:
             assert 'already has a src rule' in str(e)
         assert self.rule_dests('src') == ['dst']
+
+    def test_in_bucket_writes_leave_a_stale_destination_alone(self):
+        """Appends that stay in a rule's open bucket update it without opening the destination,
+        so a destination deleted, or re-created for another source, meanwhile is found stale only
+        at the next bucket close. Nothing is written to it or re-created before or then, and the
+        close drops the rule."""
+        for key in ('a', 'b', 'gone', 'claimed'):
+            self.client.execute_command('TS.CREATE', key)
+        self.create_rule('a', 'gone')
+        self.create_rule('a', 'claimed')
+        self.add('a', (0, 1))
+
+        self.client.delete('gone')
+        self.client.delete('claimed')
+        self.client.execute_command('TS.CREATE', 'claimed')
+        self.create_rule('b', 'claimed')
+
+        self.add('a', (300, 2), (600, 3))     # inside bucket 0
+        self.client.execute_command('TS.MADD', 'a', 700, 4, 'a', 800, 5)
+        assert self.client.exists('gone') == 0
+        assert self.dest_samples('claimed') == []
+        assert self.rule_dests('a') == []
+        assert sorted(self.raw_rule_dests('a')) == ['claimed', 'gone']   # not opened yet
+
+        self.add('a', (1000, 6))              # closes bucket 0
+        assert self.client.exists('gone') == 0
+        assert self.dest_samples('claimed') == []
+        assert self.raw_rule_dests('a') == []
+        assert self.source_key('claimed') == 'b'
