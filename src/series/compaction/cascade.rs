@@ -627,6 +627,9 @@ fn feed_open_buckets(series: &mut TimeSeries, op: CompactionOp) -> SmallVec<[boo
 /// A destination the server refused to open is not known to be any of those, so its rule is
 /// kept, marked `dirty` and counted as a failed application (`ts_compaction_failures_total`),
 /// as if the application had returned an error before writing anything.
+///
+/// Of two rules for one destination, which only a restored or loaded series can hold, the first
+/// counts and the other is removed, whether or not the first needed its destination this time.
 fn get_compaction_series<'a>(
     ctx: &'a Context,
     series: &mut TimeSeries,
@@ -646,6 +649,10 @@ fn get_compaction_series<'a>(
     for (index, rule) in series.rules.iter().enumerate() {
         let resolved = if applied.get(index).copied().unwrap_or(false) {
             Resolved::Skip
+        } else if (series.rules.iter().zip(applied).take(index))
+            .any(|(earlier, &fed)| fed && earlier.dest.points_to(rule.dest.key()))
+        {
+            Resolved::Stale
         } else {
             resolve_destination(ctx, &series.key, rule, visited, &destinations)
         };

@@ -102,6 +102,10 @@ pub(crate) fn get_latest_compaction_sample(ctx: &Context, series: &TimeSeries) -
 /// (compaction skips it as a cycle, so it is never pruned as stale), `TS.DELETERULE` refuses a
 /// self-rule, and a self source link would make the series look like a compaction destination
 /// forever, so `TS.CREATERULE` could never target it.
+///
+/// The source may also still hold a stale rule for the current key, whose series was deleted or
+/// overwritten by this `RENAME`. It is dropped: re-pointing the live rule beside it would leave two
+/// rules for one destination, both matching its back-link, and the stale one could write to it.
 pub(crate) fn relink_renamed_series(ctx: &Context, series: &mut TimeSeries, old_key: &[u8]) {
     let new_key: &[u8] = &series.key;
     series.rules.retain(|rule| !rule.dest.points_to(new_key));
@@ -118,7 +122,9 @@ pub(crate) fn relink_renamed_series(ctx: &Context, series: &mut TimeSeries, old_
     if let Some(source_link) = series.src_series.as_ref()
         && let Ok(Some(mut source)) =
             try_get_timeseries_mut(ctx, &source_link.to_key_string(ctx), None)
+        && source.rules.iter().any(|rule| rule.dest.points_to(old_key))
     {
+        source.rules.retain(|rule| !rule.dest.points_to(new_key));
         for rule in source.rules.iter_mut() {
             if rule.dest.points_to(old_key) {
                 rule.dest = SeriesLink::from_key(new_key);
