@@ -133,6 +133,9 @@ RedisTimeSeries. A series holds at most 8 compaction rules, so a policy with mor
 unfiltered entries (distinct destinations) is rejected at `CONFIG SET` and at module load; when
 filtered policies overlap on one key past that, the series gets the first 8 that apply and the
 rest are skipped with a warning and counted in `compaction_policy_skipped_total`. A destination
+holds its source's labels plus `aggregation`, `time_bucket` and, for a filtered aggregation,
+`condition`; one that would hold more than 128 labels is skipped and counted the same way, since
+no `TS.CREATE`, and so no replica, could create it. A destination
 is the source key's own bytes plus the suffix, so binary keys keep distinct destinations. A `|regex` filter (a Valkey TimeSeries extension) matches the raw key
 bytes in Unicode mode: `.` and `\w` match whole UTF-8 characters and never a byte that is not
 valid UTF-8, so use a `(?-u:…)` class for those (`^a(?-u:.)*$`, `(?-u:\xff)`). In cluster mode a
