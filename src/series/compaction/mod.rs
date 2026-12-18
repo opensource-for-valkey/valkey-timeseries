@@ -34,7 +34,10 @@ pub use compaction_policy::*;
 pub use engine::CompactionOp;
 #[cfg(feature = "test-utils")]
 pub use engine::{bench_ingest_one, bench_rule};
-pub use links::{MAX_COMPACTION_CHAIN_LENGTH, check_new_rule_links};
+pub use links::{
+    MAX_COMPACTION_CHAIN_LENGTH, MAX_COMPACTION_RULES_PER_SOURCE, MAX_COMPACTION_TREE_RULES,
+    check_new_rule_links,
+};
 pub(crate) use links::{
     batch_feeds_itself, get_latest_compaction_sample, live_source_key, relink_renamed_series,
 };
@@ -335,7 +338,8 @@ pub static COMPACTION_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// Open-bucket rebuilds of `dirty` rules (`ts_compaction_state_rebuilds_total`).
 pub static COMPACTION_STATE_REBUILDS: AtomicU64 = AtomicU64::new(0);
 /// `ts-compaction-policy` destinations not created because, in cluster mode, they would hash to
-/// another slot than their source (`ts_compaction_policy_skipped_total`).
+/// another slot than their source, or because the source already held
+/// `MAX_COMPACTION_RULES_PER_SOURCE` rules (`ts_compaction_policy_skipped_total`).
 pub static COMPACTION_POLICY_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 /// Resync `series`' rules after `[start, end]` was removed from it (stored under `key`). The

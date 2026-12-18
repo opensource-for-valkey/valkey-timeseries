@@ -173,23 +173,25 @@ class TestTimeseriesInfo(ValkeyTimeSeriesTestCaseBase):
             ('var.s', 'ts_vars')
         ]
 
-        # Create a source series
-        self.client.execute_command('TS.CREATE', source_key)
-
-        # Create destination series and rules
-        for agg_type, dest_key in aggregations:
-            self.client.execute_command('TS.CREATE', dest_key)
-            self.client.execute_command(
-                'TS.CREATERULE', source_key, dest_key,
-                'AGGREGATION', agg_type, '60000', align_ts
-            )
+        # A source holds at most 8 rules, so the aggregations are spread over two sources.
+        sources = {source_key: aggregations[:6], source_key + '_2': aggregations[6:]}
+        for source, source_aggregations in sources.items():
+            self.client.execute_command('TS.CREATE', source)
+            for agg_type, dest_key in source_aggregations:
+                self.client.execute_command('TS.CREATE', dest_key)
+                self.client.execute_command(
+                    'TS.CREATERULE', source, dest_key,
+                    'AGGREGATION', agg_type, '60000', align_ts
+                )
 
         # Verify all aggregation types appear correctly
-        source_info = self.ts_info(source_key, True)
-        assert 'rules' in source_info
-        rules = source_info['rules']
+        rules = []
+        for source, source_aggregations in sources.items():
+            source_info = self.ts_info(source, True)
+            assert 'rules' in source_info
+            assert len(source_info['rules']) == len(source_aggregations)
+            rules += source_info['rules']
         assert len(rules) == len(aggregations)
-        print(rules)
 
         for rule in rules:
             # TS.INFO reports the aggregator uppercase (matching RedisTimeSeries),

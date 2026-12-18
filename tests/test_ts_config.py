@@ -364,6 +364,31 @@ class TestTimeseriesConfig(ValkeyTimeSeriesTestCaseBase):
         for key in post_policy_non_matching:
             self.assert_no_compaction_rules(key)
 
+    def test_policy_rules_per_series_are_capped(self):
+        """A series may hold at most 8 compaction rules. More unfiltered policies than that are
+        refused at CONFIG SET, keeping the policy in force. Filtered ones may outnumber it, but a
+        key they overlap on gets only the first 8 that apply, in configured order; the rest are
+        skipped and their destinations not created."""
+        self.set_compaction_policy("max:1M:1h")
+        nine = ";".join(f"avg:{m}M:1h" for m in range(1, 10))
+        with pytest.raises(ResponseError, match="gives every series 9 rules; at most 8"):
+            self.set_compaction_policy(nine)
+        assert self.get_config("ts-compaction-policy") == b"max:1M:1h"
+
+        unfiltered = [f"avg:{m}M:1h" for m in range(1, 7)]
+        filtered = [f"max:{m}M:1h|^cap" for m in range(1, 7)]
+        self.set_compaction_policy(";".join(unfiltered + filtered))
+
+        self.client.execute_command("TS.ADD", "cap:1", 0, 1)
+        rules = self.ts_info("cap:1")["rules"]
+        assert [(r.aggregation.lower(), r.bucket_duration) for r in rules] == (
+            [("avg", m * 60_000) for m in range(1, 7)] + [("max", 60_000), ("max", 120_000)])
+        for m in range(3, 7):
+            assert self.client.exists(f"cap:1_MAX_{m * 60_000}") == 0
+
+        self.client.execute_command("TS.ADD", "other", 0, 1)
+        assert len(self.ts_info("other")["rules"]) == 6
+
     def test_policy_filtered_aggregations_need_a_condition(self):
         """A filtered aggregation without its inline condition (or a condition on an aggregator
         that takes none) is refused at CONFIG SET, alone or within a mixed policy, and the

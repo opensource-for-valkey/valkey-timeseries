@@ -238,9 +238,9 @@ impl MetricName {
     }
 
     pub fn from_rdb(rdb: *mut raw::RedisModuleIO) -> ValkeyResult<Self> {
-        // Not `MAX_LABELS_PER_SERIES`: `TS.CREATE … LABELS` does not enforce it,
+        // Not `MAX_LABELS_PER_SERIES`: writes enforce it, but older builds did not,
         // and a series `rdb_load` error aborts the whole load, so a tighter
-        // bound here turns an accepted write into a server that cannot start.
+        // bound here turns data an older build wrote into a server that cannot start.
         // The generic guard still rejects a corrupt count, and the allocation
         // is capped up front: each label is a read that fails on a short payload.
         let count = rdb_load_len(rdb, MAX_RDB_COLLECTION_LEN)?;

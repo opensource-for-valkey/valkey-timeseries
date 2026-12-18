@@ -459,6 +459,69 @@ class TestTSCreateRule(ValkeyTimeSeriesTestCaseBase):
         assert self.client.execute_command(
             "TS.CREATERULE", upper[-2], lower[0], "AGGREGATION", "sum", 1000) == b"OK"
 
+    MAX_RULES_PER_SOURCE = 8
+    MAX_TREE_RULES = 64
+
+    def test_rules_per_source_are_capped(self):
+        """A source may hold 8 live rules; a 9th is refused and leaves both series untouched.
+        Stale rules (the destination was deleted) do not count, and a destination's own rules
+        are not its source's."""
+        self.create_test_series("fan:src")
+        dests = [f"fan:d{i}" for i in range(self.MAX_RULES_PER_SOURCE)]
+        for dest in dests:
+            self.create_test_series(dest)
+            assert self.client.execute_command(
+                "TS.CREATERULE", "fan:src", dest, "AGGREGATION", "sum", 1000) == b"OK"
+
+        self.create_test_series("fan:over")
+        with pytest.raises(ResponseError, match="already has 8 compaction rules; at most 8"):
+            self.client.execute_command("TS.CREATERULE", "fan:src", "fan:over", "AGGREGATION", "sum", 1000)
+        assert len(self.ts_info("fan:src")["rules"]) == self.MAX_RULES_PER_SOURCE
+        assert self.ts_info("fan:over").get("sourceKey") is None
+
+        # A destination may still hold rules of its own.
+        assert self.client.execute_command(
+            "TS.CREATERULE", dests[0], "fan:over", "AGGREGATION", "sum", 1000) == b"OK"
+
+        # Deleting a destination frees its slot, before any write prunes the stale rule.
+        self.client.execute_command("DEL", dests[1])
+        self.create_test_series("fan:next")
+        assert self.client.execute_command(
+            "TS.CREATERULE", "fan:src", "fan:next", "AGGREGATION", "sum", 1000) == b"OK"
+
+    def test_rules_per_tree_are_capped(self):
+        """Every rule fed by one top series, at any depth, counts toward 64: 8 under the top and
+        7 under each of those fill it. A 65th is refused anywhere in the tree, including by a
+        rule that joins another tree to it, whose rules count too."""
+        self.create_test_series("tree:top")
+        mids = [f"tree:m{i}" for i in range(self.MAX_RULES_PER_SOURCE)]
+        for mid in mids:
+            self.create_test_series(mid)
+            self.client.execute_command("TS.CREATERULE", "tree:top", mid, "AGGREGATION", "sum", 1000)
+        leaves = []
+        for i, mid in enumerate(mids):
+            for j in range(self.MAX_TREE_RULES // self.MAX_RULES_PER_SOURCE - 1):
+                leaf = f"tree:l{i}:{j}"
+                self.create_test_series(leaf)
+                assert self.client.execute_command(
+                    "TS.CREATERULE", mid, leaf, "AGGREGATION", "sum", 1000) == b"OK"
+                leaves.append(leaf)
+
+        self.create_test_series("tree:over")
+        with pytest.raises(ResponseError, match="tree of 65 rules; at most 64"):
+            self.client.execute_command("TS.CREATERULE", leaves[-1], "tree:over", "AGGREGATION", "sum", 1000)
+        assert self.ts_info(leaves[-1])["rules"] == []
+
+        other = self.chain("tree:other", 2)
+        with pytest.raises(ResponseError, match="tree of 67 rules"):
+            self.client.execute_command("TS.CREATERULE", leaves[0], other[0], "AGGREGATION", "sum", 1000)
+        assert self.ts_info(other[0]).get("sourceKey") is None
+
+        # Deleting a leaf frees its rule for use elsewhere in the tree.
+        self.client.execute_command("DEL", leaves[0])
+        assert self.client.execute_command(
+            "TS.CREATERULE", leaves[-1], "tree:over", "AGGREGATION", "sum", 1000) == b"OK"
+
     def test_chain_cap_counts_the_longest_branch_below(self):
         """A fan-out below the destination counts its longest branch, not its width."""
         lower = self.chain("fan:low", 6)

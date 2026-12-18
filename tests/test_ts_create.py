@@ -427,6 +427,40 @@ class TestTimeSeriesBasic(ValkeyTimeSeriesTestCaseBase):
                 self.client.execute_command("TS.CREATE", key, "METRIC", operand)
             assert self.client.exists(key) == 0
 
+    def test_labels_list_limit(self):
+        """LABELS takes at most 128 pairs, like METRIC. Every write command that applies LABELS
+        refuses more, creates nothing, and leaves an existing series' labels alone. TS.ADD,
+        TS.INCRBY and TS.DECRBY on an existing series ignore LABELS unchecked (RTS parity)."""
+        def labels(n):
+            return [arg for i in range(n) for arg in (f"l{i}", "v")]
+
+        bulk = '{"values":[1.0],"timestamps":[100]}'
+        writes = [
+            ("TS.CREATE", "lim:create"),
+            ("TS.ADD", "lim:add", 100, 1),
+            ("TS.INCRBY", "lim:incr", 1),
+            ("TS.DECRBY", "lim:decr", 1),
+            ("TS.ADDBULK", "lim:bulk", bulk),
+        ]
+        for count in (129, 20_000):
+            for command in writes:
+                with pytest.raises(ResponseError, match="too many labels"):
+                    self.client.execute_command(*command, "LABELS", *labels(count))
+                assert self.client.exists(command[1]) == 0, (command, count)
+
+        self.client.execute_command("TS.CREATE", "lim:max", "LABELS", *labels(128))
+        assert len(self.ts_info("lim:max")["labels"]) == 128
+
+        with pytest.raises(ResponseError, match="too many labels"):
+            self.client.execute_command("TS.ALTER", "lim:max", "LABELS", *labels(129))
+        assert len(self.ts_info("lim:max")["labels"]) == 128
+
+        self.client.execute_command("TS.CREATE", "lim:existing", "LABELS", "a", "1")
+        for command in (("TS.ADD", "lim:existing", 200, 1), ("TS.INCRBY", "lim:existing", 1),
+                        ("TS.DECRBY", "lim:existing", 1)):
+            self.client.execute_command(*command, "LABELS", *labels(129))
+        assert self.ts_info("lim:existing")["labels"] == {"a": "1"}
+
     def test_create_metric_named_or(self):
         """`or` is a keyword only between selectors; a metric can be called that, as a filter
         on it already allowed."""
