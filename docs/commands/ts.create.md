@@ -60,7 +60,7 @@ contain a NUL byte`, DIV-0068), whether it comes from `LABELS` or from an escape
 
 A series holds at most **128 labels**: a longer `LABELS` list, or a `METRIC` with more than 128
 labels counting `__name__`, is refused with `TSDB: too many labels` and nothing is created.
-RedisTimeSeries has no such limit.
+RedisTimeSeries 8.12 refused none of up to 100,000 labels.
 
 When the labels include `__name__` (including via `METRIC`), the series is identified by its
 full label set, as in Prometheus: creating a second series with exactly the same labels fails
