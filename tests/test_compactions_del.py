@@ -249,6 +249,47 @@ class TestTsDelCompaction(ValkeyTimeSeriesTestCaseBase):
         self.client.execute_command('TS.ALTER', 'source:noret', 'RETENTION', 0)
         assert self.client.execute_command('TS.DEL', 'source:noret', 9, 11) == 1
 
+    @pytest.mark.parametrize('lost', ['deleted', 'overwritten', 'reassigned'])
+    @pytest.mark.parametrize('append', [False, True])
+    def test_del_is_not_refused_by_a_rule_that_lost_its_destination(self, lost, append):
+        """Such a rule has no rollup history to protect. An append inside its open bucket does not
+        drop it, so the delete must look past it, and drops it once the removal resyncs the rules."""
+        c = self.client
+        self.setup_source_and_dest_series('src', 'dst', retention=100)
+        self.add_compaction_rule('src', 'dst', 'sum', 1000)
+        c.execute_command('TS.ADD', 'src', 0, 1)
+        c.execute_command('TS.ADD', 'src', 450, 2)   # floor 350, in bucket 0
+        with pytest.raises(ResponseError, match='beyond the series retention period'):
+            c.execute_command('TS.DEL', 'src', 450, 450)
+
+        c.delete('dst')
+        if lost == 'overwritten':
+            c.set('dst', 'not a series')
+        elif lost == 'reassigned':
+            c.execute_command('TS.CREATE', 'dst')
+            c.execute_command('TS.CREATE', 'other')
+            self.add_compaction_rule('other', 'dst', 'sum', 1000)
+        if append:
+            c.execute_command('TS.ADD', 'src', 500, 3)
+
+        assert c.execute_command('TS.DEL', 'src', 450, 450) == 1
+        assert c.execute_command('TS.RANGE', 'src', '-', '+') == ([[500, b'3']] if append else [])
+        info = c.execute_command('TS.INFO', 'src', 'DEBUG')
+        assert info[info.index(b'rulesState') + 1] == []
+
+    def test_del_is_still_refused_by_a_live_rule_beside_a_stale_one(self):
+        c = self.client
+        c.execute_command('TS.CREATE', 'src', 'RETENTION', 100)
+        for dst in ('gone', 'live'):
+            c.execute_command('TS.CREATE', dst)
+            self.add_compaction_rule('src', dst, 'sum', 1000)
+        c.execute_command('TS.ADD', 'src', 0, 1)
+        c.delete('gone')
+        c.execute_command('TS.ADD', 'src', 500, 2)
+        with pytest.raises(ResponseError, match='beyond the series retention period'):
+            c.execute_command('TS.DEL', 'src', 500, 500)
+        assert c.execute_command('TS.RANGE', 'src', '-', '+') == [[500, b'2']]
+
     def test_del_bucket_boundary_handling(self):
         """Test deletion at exact bucket boundaries"""
         source_key = 'source:boundary'

@@ -46,7 +46,7 @@ pub fn ts_del_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
                 _ => start_ts,
             };
             series
-                .check_delete_start(requested_start)
+                .check_delete_start(ctx, requested_start)
                 .map_err(|err| ValkeyError::String(err.to_string()))?;
         }
 

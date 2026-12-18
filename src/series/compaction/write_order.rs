@@ -444,7 +444,7 @@ mod tests {
     }
 
     /// `dst` was deleted, recreated and given to `mid`, so the rule `src` still has for it is
-    /// stale until the next write prunes it. Whichever rule comes first, only the live path
+    /// stale until a write prunes it. Whichever rule comes first, only the live path
     /// counts: `mid` is ahead of `src`, while the stale rule has `dst` behind it.
     #[test]
     fn a_stale_rule_does_not_hide_the_live_path_to_its_destination() {

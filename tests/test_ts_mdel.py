@@ -121,3 +121,25 @@ class TestTimeSeriesMdel(ValkeyTimeSeriesTestCaseBase):
         # A range that starts in a bucket `src` still holds in full reaches every series.
         assert c.execute_command('TS.MDEL', 10, 11, 'FILTER', 'name=cpu') == 1
         assert c.execute_command('TS.RANGE', 'dst', '-', '+') == [[0, b'2']]
+
+    @pytest.mark.parametrize('batch_feeds_itself', [False, True])
+    def test_mdel_range_is_not_stopped_by_a_rule_that_lost_its_destination(self, batch_feeds_itself):
+        """TS.MDEL deletes from a series whose only expired rule is stale, as TS.DEL does, and
+        still skips one whose rule is live. `gone` re-created as a match for the filter takes the
+        one-series-at-a-time path."""
+        c = self.client
+        for src, dst in (('src:stale', 'gone'), ('src:live', 'live')):
+            c.execute_command('TS.CREATE', src, 'RETENTION', 100, 'LABELS', 'name', 'cpu')
+            c.execute_command('TS.CREATE', dst)
+            c.execute_command('TS.CREATERULE', src, dst, 'AGGREGATION', 'sum', 1000)
+            c.execute_command('TS.ADD', src, 0, 1)
+        c.delete('gone')
+        if batch_feeds_itself:
+            c.execute_command('TS.CREATE', 'gone', 'LABELS', 'name', 'cpu')
+        for src in ('src:stale', 'src:live'):
+            c.execute_command('TS.ADD', src, 450, 2)
+            c.execute_command('TS.ADD', src, 500, 3)
+
+        assert c.execute_command('TS.MDEL', 450, 450, 'FILTER', 'name=cpu') == 1
+        assert c.execute_command('TS.RANGE', 'src:stale', '-', '+') == [[500, b'3']]
+        assert c.execute_command('TS.RANGE', 'src:live', '-', '+') == [[450, b'2'], [500, b'3']]

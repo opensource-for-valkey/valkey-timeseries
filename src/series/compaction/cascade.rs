@@ -591,9 +591,11 @@ enum Resolved<'a> {
 /// rule was most of the cost of such a write.
 ///
 /// A rule handled here is not checked for staleness until a write next opens its destination.
-/// That is safe: nothing was written to the destination, and the open bucket is not persisted
-/// anywhere but the rule. Other operations, and every rule while [`fail_next_compaction`] is
-/// armed, take the general path.
+/// Nothing is written to a destination meanwhile, but a stale rule stays in `rules` longer, so
+/// code that acts on a stored rule must ask whether it is live (`rule_may_be_live`).
+///
+/// Other operations, and every rule while [`fail_next_compaction`] is armed, take the general
+/// path.
 fn feed_open_buckets(series: &mut TimeSeries, op: CompactionOp) -> SmallVec<[bool; TEMP_VEC_LEN]> {
     let CompactionOp::Ingest {
         samples,

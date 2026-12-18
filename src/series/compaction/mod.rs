@@ -34,6 +34,7 @@ pub use compaction_policy::*;
 pub use engine::CompactionOp;
 #[cfg(feature = "test-utils")]
 pub use engine::{bench_ingest_one, bench_rule};
+use links::rule_may_be_live;
 pub use links::{
     MAX_COMPACTION_CHAIN_LENGTH, MAX_COMPACTION_RULES_PER_SOURCE, MAX_COMPACTION_TREE_RULES,
     check_new_rule_links,
@@ -419,9 +420,22 @@ impl TimeSeries {
     /// counter's baseline also reads, may have expired: the delete is accepted, as on the
     /// reference, and the bucket is rebuilt to what a range query over the source reports.
     ///
+    /// Only live rules count: a stale one (its destination was deleted, overwritten or given to
+    /// another source) has no rollup to protect, and stays in `rules` until a write next opens
+    /// its destination. Destinations are looked up only for a rule that would refuse the delete.
+    /// The caller must not hold a guard on any of them.
+    ///
     /// Not part of [`Self::remove_range_with_compaction`]: a replica or an AOF replay must apply
     /// the delete its primary already accepted.
-    pub(crate) fn check_delete_start(&self, start_ts: Timestamp) -> TsdbResult<()> {
+    pub(crate) fn check_delete_start(&self, ctx: &Context, start_ts: Timestamp) -> TsdbResult<()> {
+        self.check_delete_start_with(start_ts, |rule| rule_may_be_live(ctx, &self.key, rule))
+    }
+
+    fn check_delete_start_with(
+        &self,
+        start_ts: Timestamp,
+        may_be_live: impl Fn(&CompactionRule) -> bool,
+    ) -> TsdbResult<()> {
         if self.retention.is_zero() || self.rules.is_empty() {
             return Ok(());
         }
@@ -429,7 +443,7 @@ impl TimeSeries {
         if self
             .rules
             .iter()
-            .any(|rule| rule.calc_bucket_start(start_ts) < floor)
+            .any(|rule| rule.calc_bucket_start(start_ts) < floor && may_be_live(rule))
         {
             return Err(TsdbError::DeleteBeyondRetention);
         }
@@ -589,24 +603,48 @@ mod tests {
     /// The bucket holding the start of the range decides, on every rule's own grid.
     #[test]
     fn delete_start_must_be_in_a_bucket_retention_still_covers() {
+        let live = |_: &CompactionRule| true;
         let mut series = series_with(&[(40, 1.0), (57, 2.0)]);
         series.add_compaction_rule(rule(AggregationType::Sum, 10));
-        assert!(series.check_delete_start(0).is_ok(), "no retention");
+        assert!(
+            series.check_delete_start_with(0, live).is_ok(),
+            "no retention"
+        );
 
         series.retention = std::time::Duration::from_millis(20); // floor 37
-        assert!(series.check_delete_start(39).is_err());
-        assert!(series.check_delete_start(40).is_ok());
+        assert!(series.check_delete_start_with(39, live).is_err());
+        assert!(series.check_delete_start_with(40, live).is_ok());
 
         series.rules[0].align_timestamp = 5; // buckets 35, 45
-        assert!(series.check_delete_start(44).is_err());
-        assert!(series.check_delete_start(45).is_ok());
+        assert!(series.check_delete_start_with(44, live).is_err());
+        assert!(series.check_delete_start_with(45, live).is_ok());
 
         series.add_compaction_rule(rule(AggregationType::Sum, 30)); // bucket 30..59
-        assert!(series.check_delete_start(45).is_err());
-        assert!(series.check_delete_start(60).is_ok());
+        assert!(series.check_delete_start_with(45, live).is_err());
+        assert!(series.check_delete_start_with(60, live).is_ok());
 
         series.rules.clear();
-        assert!(series.check_delete_start(0).is_ok(), "no rule");
+        assert!(series.check_delete_start_with(0, live).is_ok(), "no rule");
+    }
+
+    /// A stale rule protects nothing, but does not hide a live one behind it. A rule whose bucket
+    /// retention still covers is not looked up.
+    #[test]
+    fn delete_start_is_not_refused_by_a_stale_rule() {
+        let mut series = series_with(&[(40, 1.0), (57, 2.0)]);
+        series.retention = std::time::Duration::from_millis(20); // floor 37
+        series.add_compaction_rule(rule(AggregationType::Sum, 30)); // bucket 30..59
+        assert!(series.check_delete_start_with(45, |_| false).is_ok());
+
+        series.add_compaction_rule(rule(AggregationType::Sum, 50)); // bucket 0..49
+        let only_the_second = |rule: &CompactionRule| rule.bucket_duration == 50;
+        assert!(series.check_delete_start_with(45, only_the_second).is_err());
+        assert!(series.check_delete_start_with(50, only_the_second).is_ok());
+        assert!(
+            series
+                .check_delete_start_with(60, |_| panic!("looked up a covered rule"))
+                .is_ok()
+        );
     }
 
     /// While nothing can have expired the floor is 0, which no bucket starts below, the clamped
@@ -618,7 +656,7 @@ mod tests {
         let mut aligned = rule(AggregationType::Sum, 10);
         aligned.align_timestamp = 5;
         series.add_compaction_rule(aligned);
-        assert!(series.check_delete_start(2).is_ok());
+        assert!(series.check_delete_start_with(2, |_| true).is_ok());
     }
 
     #[test]
