@@ -129,8 +129,11 @@ with the rule.
 
 A new series gets its rules in the order the policies are configured. Two policies that name the
 same destination (they differ only in retention) give one rule, from the first configured, as on
-RedisTimeSeries. A destination is the source key's own bytes plus the suffix, so binary keys keep
-distinct destinations. A `|regex` filter (a Valkey TimeSeries extension) matches the raw key
+RedisTimeSeries. A series holds at most 8 compaction rules, so a policy with more than 8
+unfiltered entries (distinct destinations) is rejected at `CONFIG SET` and at module load; when
+filtered policies overlap on one key past that, the series gets the first 8 that apply and the
+rest are skipped with a warning and counted in `compaction_policy_skipped_total`. A destination
+is the source key's own bytes plus the suffix, so binary keys keep distinct destinations. A `|regex` filter (a Valkey TimeSeries extension) matches the raw key
 bytes in Unicode mode: `.` and `\w` match whole UTF-8 characters and never a byte that is not
 valid UTF-8, so use a `(?-u:…)` class for those (`^a(?-u:.)*$`, `(?-u:\xff)`). In cluster mode a
 destination must share its source's hash slot: give the source a hash tag (`{cpu}.load` gets

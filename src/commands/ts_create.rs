@@ -6,7 +6,7 @@ use crate::commands::command_parser::{
 use crate::common::metrics::rdb::note_series_repairs;
 use crate::common::rounding::{NO_ROUNDING_KEYWORD, RoundingStrategy};
 use crate::error_consts;
-use crate::labels::{Label, check_label_name, check_label_nul};
+use crate::labels::{Label, MAX_LABELS_PER_SERIES, check_label_name, check_label_nul};
 use crate::series::chunks::ChunkEncoding;
 use crate::series::index::persistence::is_loading_active;
 use crate::series::serialization::LABEL_NUL_KEPT;
@@ -354,6 +354,20 @@ fn check_label_nul_unless_own_load(name: &[u8], value: &[u8]) -> ValkeyResult<()
     }
 }
 
+/// Refuses a `LABELS` list of more than [`MAX_LABELS_PER_SERIES`] pairs before any of it is
+/// parsed: every label is interned, indexed, and copied into each reply that lists the series'
+/// labels, so an unbounded list is unbounded work and memory for one command. `METRIC` has the
+/// same cap (`parse_metric_name`). The count is of pairs as given, duplicates included.
+///
+/// A replay of the server's own AOF or full sync is exempt, as for a NUL in a label: an older
+/// build accepted any count, and a refused command there stops the server from starting.
+fn check_label_count_unless_own_load(count: usize) -> ValkeyResult<()> {
+    if count > MAX_LABELS_PER_SERIES && !is_loading_active() {
+        return Err(ValkeyError::Str(error_consts::TOO_MANY_LABELS));
+    }
+    Ok(())
+}
+
 /// Parse labels from the command arguments. It's variadic, so it should be the last argument
 /// in the command, otherwise we end in ambiguity
 fn parse_labels(args: &[ValkeyString]) -> ValkeyResult<Vec<Label>> {
@@ -363,6 +377,7 @@ fn parse_labels(args: &[ValkeyString]) -> ValkeyResult<Vec<Label>> {
     if !args.len().is_multiple_of(2) {
         return Err(ValkeyError::Str(error_consts::CANNOT_PARSE_LABELS));
     }
+    check_label_count_unless_own_load(args.len() / 2)?;
 
     let mut labels = Vec::with_capacity(args.len() / 2);
 

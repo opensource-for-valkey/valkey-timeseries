@@ -4,6 +4,7 @@ use crate::common::Timestamp;
 use crate::common::logging::log_warning;
 use crate::common::metrics::WarningLimit;
 use crate::parser::parse_policy_duration_ms;
+use crate::series::compaction::MAX_COMPACTION_RULES_PER_SOURCE;
 use crate::series::request_types::AggregatorConfig;
 use crate::series::{COMPACTION_POLICY_SKIPS, CompactionRule, SeriesLink};
 use regex::bytes::RegexSet;
@@ -155,7 +156,26 @@ impl PolicyConfig {
 
     /// A configuration holding `entries` in order. Fails, leaving nothing changed, when the
     /// filters do not compile together (each one was already checked alone by the parser).
+    ///
+    /// Also fails when more than [`MAX_COMPACTION_RULES_PER_SOURCE`] unfiltered policies name
+    /// distinct destinations: every new series would get more rules than one may hold.
+    /// Filtered ones are only known to overlap per key, so the cap is applied there too (see
+    /// [`note_policy_rule_cap`]).
     fn build(entries: Vec<(CompactionPolicy, Option<String>)>) -> ValkeyResult<Self> {
+        let mut unfiltered: Vec<Vec<u8>> = Vec::new();
+        for (policy, _) in entries.iter().filter(|(_, filter)| filter.is_none()) {
+            let suffix = policy.format_key(b"");
+            if !unfiltered.contains(&suffix) {
+                unfiltered.push(suffix);
+            }
+        }
+        if unfiltered.len() > MAX_COMPACTION_RULES_PER_SOURCE {
+            return Err(ValkeyError::String(format!(
+                "TSDB: compaction policy gives every series {} rules; at most \
+                 {MAX_COMPACTION_RULES_PER_SOURCE} are allowed",
+                unfiltered.len()
+            )));
+        }
         let mut patterns: Vec<String> = Vec::new();
         let mut policies = Vec::with_capacity(entries.len());
         for (policy, filter) in entries {
@@ -247,6 +267,25 @@ pub(crate) fn note_cross_slot_destination(source: &[u8], dest: &[u8]) {
             "TSDB: ts-compaction-policy destination '{}' of '{}' hashes to another slot, so it was \
              not created; give the source a hash tag (e.g. '{{cpu}}.load') to keep them together. \
              {total} such destinations skipped since start (compaction_policy_skipped_total)",
+            String::from_utf8_lossy(dest),
+            String::from_utf8_lossy(source)
+        ));
+    }
+}
+
+/// Rate limit for [`note_policy_rule_cap`]'s warning.
+static RULE_CAP_WARNING: WarningLimit = WarningLimit::new();
+
+/// Counts a policy destination skipped because its source already holds
+/// [`MAX_COMPACTION_RULES_PER_SOURCE`] rules (filtered policies that overlap on one key), and logs
+/// at most one warning per [`WarningLimit`] interval.
+pub(crate) fn note_policy_rule_cap(source: &[u8], dest: &[u8]) {
+    let total = COMPACTION_POLICY_SKIPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if RULE_CAP_WARNING.due() {
+        log_warning(format!(
+            "TSDB: ts-compaction-policy destination '{}' of '{}' was not created: a series may \
+             hold at most {MAX_COMPACTION_RULES_PER_SOURCE} compaction rules. {total} policy \
+             destinations skipped since start (compaction_policy_skipped_total)",
             String::from_utf8_lossy(dest),
             String::from_utf8_lossy(source)
         ));
@@ -1116,6 +1155,41 @@ mod tests {
                 .is_err()
         );
         assert_eq!(dest_keys(&config, "k"), ["k_MAX_60000", "k_MIN_60000"]);
+    }
+
+    /// Unfiltered policies apply to every series, so more than a series may hold is refused
+    /// up front, appended or not, and the policy in force is kept. Repeats of one destination
+    /// count once, and filtered policies are capped where they are applied instead.
+    #[test]
+    fn more_unfiltered_policies_than_a_series_may_hold_are_refused() {
+        let policy = |count: usize| {
+            (1..=count)
+                .map(|minutes| format!("avg:{minutes}M:1h"))
+                .collect::<Vec<_>>()
+                .join(";")
+        };
+        let mut config = PolicyConfig::new();
+        config
+            .add_policies_from_config(&policy(MAX_COMPACTION_RULES_PER_SOURCE), true)
+            .unwrap();
+        assert!(
+            config
+                .add_policies_from_config(&policy(MAX_COMPACTION_RULES_PER_SOURCE + 1), true)
+                .is_err()
+        );
+        assert!(config.add_policies_from_config("max:1M:1h", false).is_err());
+        assert_eq!(config.policies.len(), MAX_COMPACTION_RULES_PER_SOURCE);
+
+        // The same destination again is not another rule.
+        config
+            .add_policies_from_config("avg:1M:1h;avg:1M:1h", false)
+            .unwrap();
+        // Filtered policies may outnumber the cap: they need not overlap on any one key.
+        let filtered = (0..MAX_COMPACTION_RULES_PER_SOURCE * 2)
+            .map(|i| format!("max:{}M:1h|^m{i}$", i + 1))
+            .collect::<Vec<_>>()
+            .join(";");
+        config.add_policies_from_config(&filtered, false).unwrap();
     }
 }
 

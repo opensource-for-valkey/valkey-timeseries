@@ -14,7 +14,9 @@ from valkey_timeseries_test_case import ValkeyTimeSeriesTestCaseBase
 PRELOADED_LOG = "Preloaded postings index"
 DISCARDED_LOG = "Discarding persisted postings index"
 
-# More than MAX_LABELS_PER_SERIES (128): `TS.CREATE ... LABELS` does not cap the count.
+# More than MAX_LABELS_PER_SERIES (128). Writes refuse that many, but older builds did not, so
+# such a series is built by splicing labels into a DUMP payload (see `restore_over_cap_series`).
+MAX_LABELS = 128
 MANY_LABELS = 200
 # Past the index body's former 64 KiB per-key ceiling.
 LONG = 100 * 1024
@@ -30,6 +32,56 @@ def labels_of(client, key):
     }
 
 
+def crc64(data):
+    """The CRC-64 (Jones, reflected) that ends a DUMP payload."""
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x95AC9329AC4BC9B5 if crc & 1 else 0)
+    return crc
+
+
+def module_string(text):
+    """A short string as module RDB writes it: the string opcode, a 6-bit length, the bytes."""
+    data = text.encode()
+    assert len(data) < 64
+    return b"\x05" + bytes([len(data)]) + data
+
+
+def module_uint(value):
+    """An unsigned as module RDB writes it: the uint opcode, then a 14-bit length."""
+    assert 64 <= value < 16384
+    return b"\x02" + bytes([0x40 | (value >> 8), value & 0xFF])
+
+
+def restore_over_cap_series(client, key):
+    """Create `key` with MANY_LABELS labels `lN=vN` and one sample, as an older build could.
+
+    Writes refuse more than MAX_LABELS labels, so this DUMPs a series at the cap, appends the
+    rest to its label list, raises the count and re-signs the payload, then RESTOREs it."""
+    pairs = []
+    for i in range(MAX_LABELS):
+        pairs += [f"l{i:03}", f"v{i:03}"]
+    client.execute_command("TS.CREATE", key, "LABELS", *pairs)
+    client.execute_command("TS.ADD", key, 1000, 1.0)
+    payload = client.execute_command("DUMP", key)
+    assert crc64(payload[:-8]).to_bytes(8, "little") == payload[-8:]
+
+    head = module_uint(MAX_LABELS) + module_string("l000")
+    assert payload.count(head) == 1
+    last = module_string(f"v{MAX_LABELS - 1:03}")
+    end = payload.index(last) + len(last)
+    extra = b"".join(module_string(f"l{i}") + module_string(f"v{i}")
+                     for i in range(MAX_LABELS, MANY_LABELS))
+    body = payload[:end] + extra + payload[end:-8]
+    body = body.replace(head, module_uint(MANY_LABELS) + module_string("l000"))
+
+    client.execute_command("DEL", key)
+    assert client.execute_command(
+        "RESTORE", key, 0, body + crc64(body).to_bytes(8, "little")) == b"OK"
+
+
 class TestRdbLoadAcceptsWhatWritesAccept(ValkeyTimeSeriesTestCaseBase):
 
     def _restart(self, client):
@@ -42,11 +94,7 @@ class TestRdbLoadAcceptsWhatWritesAccept(ValkeyTimeSeriesTestCaseBase):
 
     def test_series_with_more_labels_than_the_per_series_cap_survives_restart(self):
         client = self.server.get_new_client()
-        pairs = []
-        for i in range(MANY_LABELS):
-            pairs += [f"l{i}", f"v{i}"]
-        client.execute_command("TS.CREATE", "many", "LABELS", *pairs)
-        client.execute_command("TS.ADD", "many", 1000, 1.0)
+        restore_over_cap_series(client, "many")
 
         client = self._restart(client)
 
@@ -58,12 +106,10 @@ class TestRdbLoadAcceptsWhatWritesAccept(ValkeyTimeSeriesTestCaseBase):
 
     def test_series_with_more_labels_than_the_per_series_cap_survives_dump_restore(self):
         client = self.server.get_new_client()
-        pairs = []
-        for i in range(MANY_LABELS):
-            pairs += [f"l{i}", f"v{i}"]
-        client.execute_command("TS.CREATE", "many", "LABELS", *pairs)
-        client.execute_command("TS.ADD", "many", 1000, 1.0)
+        restore_over_cap_series(client, "many")
+        assert len(labels_of(client, "many")) == MANY_LABELS
 
+        # The series the server now holds round-trips as well.
         payload = client.execute_command("DUMP", "many")
         client.execute_command("DEL", "many")
         assert client.execute_command("RESTORE", "many", 0, payload) == b"OK"

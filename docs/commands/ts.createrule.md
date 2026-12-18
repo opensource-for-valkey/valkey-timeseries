@@ -74,6 +74,15 @@ emptying the source clears the unfinished state. See
   that would make a longer chain — at either end, or by joining two chains — is refused with
   `TSDB: compaction rule would make a chain of N rules; at most 8 are allowed`. RedisTimeSeries
   does not allow chaining at all.
+- A source may hold at most **8 rules**. A 9th is refused with `TSDB: the source key already
+  has 8 compaction rules; at most 8 are allowed`.
+- A tree of rules may hold at most **64 rules**. A tree is every rule fed, directly or through
+  other rules, by the same series at the top of its chain. A rule that would make a larger tree,
+  including one that joins two trees, is refused with
+  `TSDB: compaction rule would make a tree of N rules; at most 64 are allowed`. A sample written
+  at the top can close a bucket in every rule of its tree, so this bounds the work one write does.
+- Rules whose destination was deleted, overwritten or re-created with another source count toward
+  none of these limits. RedisTimeSeries has no limit on rules per source.
 - Circular dependencies are not allowed.
 
 ## Return Value

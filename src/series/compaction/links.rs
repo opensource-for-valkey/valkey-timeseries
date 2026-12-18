@@ -3,6 +3,7 @@ use crate::aggregators::AggregationHandler;
 use crate::common::Sample;
 use crate::common::context::create_key_string;
 use crate::error_consts;
+use crate::series::index::persistence::is_loading_active;
 use crate::series::{SeriesLink, TimeSeries, try_get_timeseries, try_get_timeseries_mut};
 use std::collections::HashSet;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString};
@@ -117,8 +118,10 @@ pub(crate) fn relink_renamed_series(ctx: &Context, series: &mut TimeSeries, old_
 /// command walks the chain below the series it touches, so its length bounds that work.
 pub const MAX_COMPACTION_CHAIN_LENGTH: usize = 8;
 
-/// Checks that a new `source -> dest` rule keeps the rules a forest of short chains: it must not
-/// close a cycle, and the chain through it must hold at most [`MAX_COMPACTION_CHAIN_LENGTH`] rules.
+/// Checks that a new `source -> dest` rule keeps the rules a forest of small trees: it must not
+/// close a cycle, the chain through it must hold at most [`MAX_COMPACTION_CHAIN_LENGTH`] rules,
+/// `source` at most [`MAX_COMPACTION_RULES_PER_SOURCE`], and the tree it joins at most
+/// [`MAX_COMPACTION_TREE_RULES`].
 pub fn check_new_rule_links(
     ctx: &Context,
     source_key: &ValkeyString,
@@ -138,14 +141,76 @@ pub fn check_new_rule_links(
 
     // Each series has at most one live source, so the chain through the new rule is the one
     // above `source`, the rule itself, and the longest branch below `dest`.
-    let length = rules_above(source_key.as_slice(), node)? + 1 + below.longest;
+    let above = chain_above(source_key.as_slice(), node)?;
+    let length = above.rules + 1 + below.longest;
     if length > MAX_COMPACTION_CHAIN_LENGTH {
         return Err(ValkeyError::String(format!(
             "TSDB: compaction rule would make a chain of {length} rules; at most \
              {MAX_COMPACTION_CHAIN_LENGTH} are allowed"
         )));
     }
+
+    // A replay of the server's own AOF is exempt: an older build accepted any number of rules,
+    // and a refused command there stops the server from starting.
+    if is_loading_active() {
+        return Ok(());
+    }
+    let rules = live_rules_besides(source_key.as_slice(), dest_key.as_slice(), node)?;
+    if rules >= MAX_COMPACTION_RULES_PER_SOURCE {
+        return Err(ValkeyError::String(format!(
+            "TSDB: the source key already has {rules} compaction rules; at most \
+             {MAX_COMPACTION_RULES_PER_SOURCE} are allowed"
+        )));
+    }
+
+    // `dest` has no live source (the caller refused one), so it tops a tree of its own, and the
+    // new rule joins that tree to the one `source` is in.
+    let tree = rules_below(&above.top, node)? + 1 + below.rules;
+    if tree > MAX_COMPACTION_TREE_RULES {
+        return Err(ValkeyError::String(format!(
+            "TSDB: compaction rule would make a tree of {tree} rules; at most \
+             {MAX_COMPACTION_TREE_RULES} are allowed"
+        )));
+    }
     Ok(())
+}
+
+/// The most live compaction rules one series may hold. A write that closes a bucket applies
+/// every rule of its series in turn, while holding the GIL, so this bounds the work one sample
+/// can cause at each level of a chain.
+pub const MAX_COMPACTION_RULES_PER_SOURCE: usize = 8;
+
+/// The most live compaction rules in one tree: every rule fed, directly or through other rules,
+/// by the same series at the top. A sample written there can close a bucket in every one of them
+/// (with buckets as short as the sample interval, every sample does), so this bounds the work
+/// one write can cause. The per-source and chain caps alone allow 8^8 rules.
+pub const MAX_COMPACTION_TREE_RULES: usize = 64;
+
+/// How many live rules `source` has for keys other than `dest`.
+///
+/// Stale rules do not count: no write applies one, and the next write to `source` drops them
+/// (see `get_compaction_series`). Neither does a rule for `dest`, which `TS.CREATERULE` replaces.
+/// A rule counts while its destination still names `source` as its source, the test the
+/// compaction cascade itself applies.
+fn live_rules_besides(
+    source: &[u8],
+    dest: &[u8],
+    node: impl Fn(&[u8]) -> ValkeyResult<Option<RuleNode>>,
+) -> ValkeyResult<usize> {
+    let Some(series) = node(source)? else {
+        return Ok(0);
+    };
+    let mut seen: HashSet<&[u8]> = HashSet::new();
+    let mut live = 0;
+    for key in series.dests.iter().map(Vec::as_slice) {
+        if key == dest || !seen.insert(key) {
+            continue;
+        }
+        if node(key)?.is_some_and(|d| d.source.as_deref() == Some(source)) {
+            live += 1;
+        }
+    }
+    Ok(live)
 }
 
 /// One series as the rule-graph walks see it.
@@ -182,6 +247,8 @@ struct Downstream {
     reaches_target: bool,
     /// The most rules between the start and any series below it.
     longest: usize,
+    /// How many live rules lie below the start, at any depth. Partial when the target was found.
+    rules: usize,
 }
 
 /// Walks the live rules below `start`, looking for `target`.
@@ -199,6 +266,23 @@ fn walk_downstream(
     target: &[u8],
     node: impl Fn(&[u8]) -> ValkeyResult<Option<RuleNode>>,
 ) -> ValkeyResult<Downstream> {
+    walk_below(start, Some(target), node)
+}
+
+/// How many live rules lie below `start`, at any depth: the size of its tree when nothing feeds
+/// it. Walks like [`walk_downstream`], with no target.
+fn rules_below(
+    start: &[u8],
+    node: impl Fn(&[u8]) -> ValkeyResult<Option<RuleNode>>,
+) -> ValkeyResult<usize> {
+    Ok(walk_below(start, None, node)?.rules)
+}
+
+fn walk_below(
+    start: &[u8],
+    target: Option<&[u8]>,
+    node: impl Fn(&[u8]) -> ValkeyResult<Option<RuleNode>>,
+) -> ValkeyResult<Downstream> {
     let mut visited: HashSet<Vec<u8>> = HashSet::new();
     let mut longest = 0;
     // (series, the source whose rule led to it, rules between `start` and it)
@@ -212,10 +296,11 @@ fn walk_downstream(
         {
             continue;
         }
-        if key == target {
+        if target == Some(key.as_slice()) {
             return Ok(Downstream {
                 reaches_target: true,
                 longest,
+                rules: visited.len().saturating_sub(1),
             });
         }
         if !visited.insert(key.clone()) {
@@ -226,9 +311,11 @@ fn walk_downstream(
             stack.push((dest, Some(key.clone()), depth + 1));
         }
     }
+    // Every series visited but the start was reached through one live rule.
     Ok(Downstream {
         reaches_target: false,
         longest,
+        rules: visited.len().saturating_sub(1),
     })
 }
 
@@ -281,16 +368,37 @@ pub(crate) fn batch_feeds_itself<'a>(
     !dests.is_empty() && rules_reach_a_member(dests, is_member, |key| rule_node(ctx, key))
 }
 
-/// How many rules feed `start` from above: the length of its chain of live sources. A source
-/// is live while it still has a rule for the series below it (see [`live_source_key`]).
+/// What [`chain_above`] found above its start.
+#[derive(Debug, PartialEq)]
+struct Upstream {
+    /// How many rules feed the start from above.
+    rules: usize,
+    /// The series at the top of the chain: the start itself when nothing feeds it.
+    top: Vec<u8>,
+}
+
+/// How many rules feed `start` from above: the length of its chain of live sources.
+#[cfg(test)]
 fn rules_above(
     start: &[u8],
     node: impl Fn(&[u8]) -> ValkeyResult<Option<RuleNode>>,
 ) -> ValkeyResult<usize> {
+    Ok(chain_above(start, node)?.rules)
+}
+
+/// The chain of live sources above `start`. A source is live while it still has a rule for the
+/// series below it (see [`live_source_key`]).
+fn chain_above(
+    start: &[u8],
+    node: impl Fn(&[u8]) -> ValkeyResult<Option<RuleNode>>,
+) -> ValkeyResult<Upstream> {
     let mut visited: HashSet<Vec<u8>> = HashSet::new();
     let mut current = start.to_vec();
     let Some(mut series) = node(&current)? else {
-        return Ok(0);
+        return Ok(Upstream {
+            rules: 0,
+            top: current,
+        });
     };
     let mut count = 0;
     while let Some(source) = series.source.take() {
@@ -307,7 +415,10 @@ fn rules_above(
         count += 1;
         series = parent;
     }
-    Ok(count)
+    Ok(Upstream {
+        rules: count,
+        top: current,
+    })
 }
 
 #[cfg(test)]
@@ -415,7 +526,8 @@ mod tests {
             below,
             Downstream {
                 reaches_target: false,
-                longest: LINKS
+                longest: LINKS,
+                rules: LINKS
             }
         );
         let tail = format!("k{LINKS}");
@@ -460,7 +572,8 @@ mod tests {
             below,
             Downstream {
                 reaches_target: false,
-                longest: 0
+                longest: 0,
+                rules: 0
             }
         );
         // c's source b is live, but b's own source link is not.
@@ -469,6 +582,77 @@ mod tests {
         nodes.get_mut(b"a".as_slice()).unwrap().dests.clear();
         nodes.get_mut(b"b".as_slice()).unwrap().source = Some(b"a".to_vec());
         assert_eq!(rules_above(b"c", lookup(&nodes)).unwrap(), 1);
+    }
+
+    #[test]
+    fn only_live_rules_for_other_destinations_count_toward_the_per_source_cap() {
+        let mut nodes = graph(&edges(&[
+            ("src", "a"),
+            ("src", "b"),
+            ("src", "c"),
+            ("src", "d"),
+            ("a", "a2"),
+        ]));
+        assert_eq!(
+            live_rules_besides(b"src", b"new", lookup(&nodes)).unwrap(),
+            4
+        );
+        // The rule being replaced is not counted.
+        assert_eq!(live_rules_besides(b"src", b"a", lookup(&nodes)).unwrap(), 3);
+        // Re-created with another source: stale.
+        nodes.get_mut(b"b".as_slice()).unwrap().source = Some(b"other".to_vec());
+        // Deleted: stale.
+        nodes.remove(b"c".as_slice());
+        // A duplicate rule for the same destination counts once.
+        nodes
+            .get_mut(b"src".as_slice())
+            .unwrap()
+            .dests
+            .push(b"d".to_vec());
+        assert_eq!(
+            live_rules_besides(b"src", b"new", lookup(&nodes)).unwrap(),
+            2
+        );
+        // Rules below a destination are its own, not the source's.
+        assert_eq!(live_rules_besides(b"a", b"new", lookup(&nodes)).unwrap(), 1);
+        assert_eq!(
+            live_rules_besides(b"gone", b"new", lookup(&nodes)).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_tree_counts_every_live_rule_below_its_top() {
+        let mut nodes = graph(&edges(&[
+            ("top", "a"),
+            ("top", "b"),
+            ("a", "a1"),
+            ("a", "a2"),
+            ("a2", "a2x"),
+            ("b", "b1"),
+            ("lone", "lone1"),
+        ]));
+        for key in ["a2x", "b1", "a", "top"] {
+            let above = chain_above(key.as_bytes(), lookup(&nodes)).unwrap();
+            assert_eq!(above.top, b"top", "{key}");
+        }
+        assert_eq!(chain_above(b"a2x", lookup(&nodes)).unwrap().rules, 3);
+        assert_eq!(rules_below(b"top", lookup(&nodes)).unwrap(), 6);
+        assert_eq!(rules_below(b"a", lookup(&nodes)).unwrap(), 3);
+        assert_eq!(rules_below(b"a2x", lookup(&nodes)).unwrap(), 0);
+        assert_eq!(rules_below(b"missing", lookup(&nodes)).unwrap(), 0);
+        // Another tree is not counted, and a series nothing feeds tops its own.
+        assert_eq!(chain_above(b"lone1", lookup(&nodes)).unwrap().top, b"lone");
+        assert_eq!(
+            chain_above(b"missing", lookup(&nodes)).unwrap().top,
+            b"missing"
+        );
+
+        // A stale rule cuts the tree there: `a` was re-created with another source, so neither
+        // its rule nor anything below it counts toward `top`, and `a` tops a tree of its own.
+        nodes.get_mut(b"a".as_slice()).unwrap().source = Some(b"other".to_vec());
+        assert_eq!(rules_below(b"top", lookup(&nodes)).unwrap(), 2);
+        assert_eq!(chain_above(b"a2x", lookup(&nodes)).unwrap().top, b"a");
     }
 
     #[test]

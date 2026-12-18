@@ -9,7 +9,9 @@ use crate::fanout::{calculate_hash_slot, is_clustered};
 use crate::labels::{InternedLabel, Label, MetricName};
 use crate::parser::metric_name::parse_metric_name;
 use crate::series::chunks::ChunkEncoding;
-use crate::series::compaction::note_cross_slot_destination;
+use crate::series::compaction::{
+    MAX_COMPACTION_RULES_PER_SOURCE, note_cross_slot_destination, note_policy_rule_cap,
+};
 use crate::series::index::{TimeSeriesIndex, get_db_index, next_timeseries_id};
 use crate::series::series_data_type::VK_TIME_SERIES_TYPE;
 use crate::series::{
@@ -367,6 +369,13 @@ fn add_default_compactions(
 
     // create a new series for each compaction rule
     for (dest_key, (rule, retention)) in compaction_rules.into_iter() {
+        // Filtered policies can overlap on one key past what any series may hold; the policy
+        // config already refuses more unfiltered ones (`PolicyConfig::build`).
+        if series.rules.len() >= MAX_COMPACTION_RULES_PER_SOURCE {
+            note_policy_rule_cap(key, &dest_key);
+            continue;
+        }
+
         let bucket_duration = rule.bucket_duration;
         let agg_type = rule.aggregator.aggregation_type();
 
