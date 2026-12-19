@@ -17,7 +17,6 @@ use valkey_module::{AclPermissions, Context, ValkeyResult, ValkeyString};
 use crate::common::hash::BuildNoHashHasher;
 use crate::common::threads::{BoundedExecutor, Capacity};
 use crate::series::index::postings::Postings;
-use crate::series::request_types::MatchFilterOptions;
 use crate::series::{SeriesGuardMut, SeriesRef, TimeSeries, try_get_timeseries_mut};
 pub use batched_querier::*;
 pub use index_key::IndexKey;
@@ -149,23 +148,6 @@ where
     let index = read_db_index(db);
     let mut state = ();
     index.with_postings(&mut state, |postings, _| f(postings))
-}
-
-pub fn with_matched_series<F, STATE>(
-    ctx: &Context,
-    acc: &mut STATE,
-    filter: &MatchFilterOptions,
-    mut f: F,
-) -> ValkeyResult<()>
-where
-    F: FnMut(&mut STATE, &TimeSeries, ValkeyString),
-{
-    let matched_series = series_by_selectors(ctx, &filter.matchers, filter.date_range)?;
-    for (guard, key) in matched_series.into_iter() {
-        let series = guard.as_ref();
-        f(acc, series, key);
-    }
-    Ok(())
 }
 
 /// Resolves a series id through the index and opens its key for writing. `Ok(None)` when

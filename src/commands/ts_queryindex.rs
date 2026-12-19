@@ -7,7 +7,8 @@ use crate::common::replies::{IntoRawCtx, reply_with_array, reply_with_slice};
 use crate::common::threads::GilSource;
 use crate::fanout::{FanoutClientCommand, is_clustered};
 use crate::series::index::{
-    KeyList, SeriesCursor, SeriesSelection, series_keys_by_selectors_planned,
+    INLINE_SERIES_READ_LIMIT, KeyList, SeriesCursor, SeriesSelection,
+    series_keys_by_selectors_planned,
 };
 use crate::series::request_types::MatchFilterOptions;
 use valkey_module::ValkeyError::WrongArity;
@@ -51,7 +52,7 @@ pub fn ts_queryindex_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
     // thread entirely. Keys are replied in index order: the contract leaves order undefined,
     // and sorting cost a large read about 40%.
     let selection = SeriesSelection::Matching(&options.matchers);
-    match schedule_series_read(ctx, selection, options.date_range)? {
+    match schedule_series_read(ctx, selection, options.date_range, INLINE_SERIES_READ_LIMIT)? {
         SeriesReadPlacement::Background(plan) => run_read_on_analysis_lane(
             ctx,
             "series query",

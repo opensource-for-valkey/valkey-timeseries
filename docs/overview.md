@@ -187,13 +187,15 @@ On standalone servers, `TS.LABELNAMES`, `TS.LABELVALUES`, `TS.METRICNAMES` and
 options suggest substantial work, and give the server back to other clients between batches.
 `TS.CARD FILTER_BY_RANGE` shares these workers when estimated to read more than 512 series;
 cheap filters use their exact match count, while expensive selectors use the database size.
+`TS.MGET` does the same above 512 series, or fewer when it replies labels: 256 with two
+`SELECTED_LABELS`, 85 with `WITHLABELS`.
 The pool and its queue (256 jobs) are shared with `TS.OUTLIERS`, so long outlier jobs can delay
 large reads and the reverse. Small reads, transactions and scripts run inline, as do standalone
 `TS.CARD` counts without a range filter. Background reads can observe changes between batches
 rather than a database snapshot. A read of series fixes which series it visits when it is
 planned, on arrival for cheap filters, so one that waits in the queue misses series created in
 the meantime. If the queue is full, a large read returns an error so queued
-requests stay bounded.
+requests stay bounded, except `TS.MGET`, which then runs on the main thread.
 
 ### Anomaly Detection
 
