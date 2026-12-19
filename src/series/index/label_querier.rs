@@ -550,12 +550,14 @@ fn can_use_unscoped_scan(select_hints: Option<&SelectHints>) -> bool {
 }
 
 /// The most series a read that opens them may cover on the main thread. Applies to a
-/// scoped label search, `TS.QUERYLABELS`, `TS.QUERYINDEX`, and range-filtered `TS.CARD`. Equal
+/// scoped label search, `TS.QUERYLABELS`, `TS.QUERYINDEX`, and range-filtered `TS.CARD`;
+/// `TS.MGET` copies more per series and sets a limit of its own. Equal
 /// to one batch of the batched reader today, but a constant of its own so that retuning the
 /// batch size does not silently move this policy.
-const INLINE_SERIES_READ_LIMIT: usize = 512;
+pub(crate) const INLINE_SERIES_READ_LIMIT: usize = 512;
 
-/// Whether a read that opens every series it matches should leave the main thread.
+/// Whether a read that opens every series it matches should leave the main thread: it covers
+/// more than `limit` series.
 ///
 /// With `plan`, made by [`plan_if_cheap`](super::plan_if_cheap), the match count is exact.
 /// Without one the selectors were too costly to plan here, so the read is judged by how many
@@ -564,12 +566,13 @@ const INLINE_SERIES_READ_LIMIT: usize = 512;
 pub(crate) fn series_read_exceeds_inline_budget(
     index: &TimeSeriesIndex,
     plan: Option<&SeriesCursor>,
+    limit: usize,
 ) -> bool {
     let series = match plan {
         Some(plan) => plan.remaining(),
         None => index.count(),
     };
-    series > INLINE_SERIES_READ_LIMIT
+    series > limit
 }
 
 /// A cheap, conservative estimate of whether a standalone search should leave the main
@@ -3200,19 +3203,15 @@ mod tests {
     #[test]
     fn a_planned_read_is_sized_by_its_matches() {
         let index = index_with_series(600);
-        assert!(super::series_read_exceeds_inline_budget(&index, None));
-        assert!(!super::series_read_exceeds_inline_budget(
-            &index,
-            Some(&plan_of([7]))
-        ));
-        assert!(!super::series_read_exceeds_inline_budget(
-            &index,
-            Some(&plan_of(1..=512))
-        ));
-        assert!(super::series_read_exceeds_inline_budget(
-            &index,
-            Some(&plan_of(1..=513))
-        ));
+        let exceeds = |plan: Option<super::SeriesCursor>, limit| {
+            super::series_read_exceeds_inline_budget(&index, plan.as_ref(), limit)
+        };
+        assert!(exceeds(None, 512));
+        assert!(!exceeds(None, 600));
+        assert!(!exceeds(Some(plan_of([7])), 512));
+        assert!(!exceeds(Some(plan_of(1..=512)), 512));
+        assert!(exceeds(Some(plan_of(1..=513)), 512));
+        assert!(exceeds(Some(plan_of(1..=86)), 85));
     }
 
     /// A planned scoped search stays inline when it matches few series, whatever it reports:

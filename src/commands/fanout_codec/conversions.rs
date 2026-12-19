@@ -19,8 +19,8 @@ use crate::series::chunks::ChunkEncoding;
 use crate::series::mrange::GroupPartialsResult;
 use crate::series::request_types::{
     AggregationOptions, AggregationType, AggregatorConfig, BucketAlignment, MAX_AGGREGATIONS,
-    MGetSeriesData, MRangeOptions, MatchFilterOptions, MetaDateRangeFilter, RangeGroupingOptions,
-    RangeOptions, ValueComparisonFilter,
+    MRangeOptions, MatchFilterOptions, MetaDateRangeFilter, RangeGroupingOptions, RangeOptions,
+    ValueComparisonFilter,
 };
 use crate::series::{TimestampRange, ValueFilter};
 use crate::{aggregators::BucketTimestamp, error_consts};
@@ -274,12 +274,6 @@ pub(crate) fn mget_value(
             .map(|l| l.map_or_else(FanoutLabel::default, |l| l.into()))
             .collect(),
         sample: sample.map(Into::into),
-    }
-}
-
-impl From<MGetSeriesData> for MGetValue {
-    fn from(value: MGetSeriesData) -> Self {
-        mget_value(value.series_key.as_slice(), value.labels, value.sample)
     }
 }
 

@@ -149,6 +149,13 @@ O(n) where n is the number of time series that match the filter(s).
 - Label names and values are **case-sensitive**; command keywords are case-insensitive
 - Returns only series that exist and match the filters
 - For clustered deployments, the command fans out to all shards automatically, unless `HASHTAG` or `LOCAL` narrows it
+- On a standalone server, a large read runs on a bounded pool of background workers, so other clients are served
+  while it runs. A read is large when its matching series, times two plus the labels it replies per series, exceed
+  1,024: more than 512 series without labels, 256 with two `SELECTED_LABELS`, or 85 with `WITHLABELS` (counted as ten
+  labels). Filters other than `=` and `!=` on non-empty values are sized by the number of series in the database
+- A background read is not a snapshot: it can observe changes made while it runs. The series it visits are fixed when it
+  is planned. Inside `MULTI` or a script the read runs on the main thread and reflects a single instant. A read that finds
+  the workers' queue full also runs on the main thread; it is not refused
 - The `LATEST` option is particularly useful when you have compaction rules and want the most recent aggregated value
   without querying the compacted series directly
 

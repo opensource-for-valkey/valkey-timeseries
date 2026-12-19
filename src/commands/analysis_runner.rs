@@ -1,5 +1,5 @@
 //! The analysis lane: outlier detection, and standalone label searches, `TS.QUERYLABELS`,
-//! `TS.QUERYINDEX` and range-filtered `TS.CARD` reads too large for the main thread.
+//! `TS.QUERYINDEX`, `TS.MGET` and range-filtered `TS.CARD` reads too large for the main thread.
 //!
 //! A [`BoundedExecutor`] rather than the shared pool: an analysis job runs for a long time,
 //! and would hold a shared worker that GIL holders wait on (R2 in `common::threads`). Bounded,
@@ -41,27 +41,13 @@ pub(crate) fn panic_next_analysis_job() {
     PANIC_NEXT_ANALYSIS_JOB.store(true, Ordering::Relaxed);
 }
 
-/// Blocks the client of `ctx` and runs `job` on the analysis lane, which answers it.
-///
-/// The queue place is reserved before the client is blocked, so a busy lane is an ordinary
-/// error reply (`TSDB: <what>: too many queued jobs (limit N)`). A job that panics, or ends
-/// without replying, is answered with an error when its reply context drops; the cause goes
-/// to the server log.
+/// Reserves a queue place on the analysis lane without blocking the client, so a busy lane is
+/// an ordinary error reply (`TSDB: <what>: too many queued jobs (limit N)`), given before any
+/// expensive work is spent on the request. Dropping the reservation gives the place back.
 ///
 /// A client that cannot be blocked (inside `MULTI`, a script, or an `RM_Call` without the K
 /// flag) is refused: the server asserts on blocking one. Callers run such requests inline
 /// instead, and check [`is_blocking_denied`] first.
-pub(crate) fn run_on_analysis_lane<F>(ctx: &Context, what: &str, job: F) -> ValkeyResult
-where
-    F: FnOnce(&ThreadSafeReplyContext) + Send + 'static,
-{
-    let slot = reserve_analysis_slot(ctx, what)?;
-    run_reserved_on_analysis_lane(ctx, slot, job)
-}
-
-/// Reserves a queue place on the analysis lane without blocking the client, for a caller with
-/// expensive work to do first: a busy lane refuses the request before that work is spent.
-/// Dropping the reservation gives the place back. Fails as [`run_on_analysis_lane`] does.
 pub(crate) fn reserve_analysis_slot(ctx: &Context, what: &str) -> ValkeyResult<Reservation> {
     if is_blocking_denied(ctx) {
         return Err(ValkeyError::String(format!(
@@ -73,7 +59,11 @@ pub(crate) fn reserve_analysis_slot(ctx: &Context, what: &str) -> ValkeyResult<R
         .map_err(|rejected| ValkeyError::String(format!("TSDB: {what}: {rejected}")))
 }
 
-/// Blocks the client of `ctx` and runs `job` in a place from [`reserve_analysis_slot`].
+/// Blocks the client of `ctx` and runs `job` on the analysis lane, which answers it, in a
+/// place from [`reserve_analysis_slot`].
+///
+/// A job that panics, or ends without replying, is answered with an error when its reply
+/// context drops; the cause goes to the server log.
 pub(crate) fn run_reserved_on_analysis_lane<F>(
     ctx: &Context,
     slot: Reservation,
@@ -111,13 +101,14 @@ pub(crate) enum SeriesReadPlacement {
     Background(Option<SeriesCursor>),
 }
 
-/// Decides where a standalone read of `selection` in the caller's database runs.
+/// Decides where a standalone read of `selection` in the caller's database runs. The main
+/// thread reads at most `inline_limit` series.
 ///
 /// Selectors that plan cheaply ([`plan_if_cheap`]) are planned here, once: the plan sizes
 /// the read by its exact match count, so a narrow filter on a large database stays inline,
 /// and it is the read's own plan on whichever thread runs it. Other selectors are planned by
-/// the read, and the database's size stands in for the match count. A read over the inline
-/// budget goes to the lane unless [`can_read_on_analysis_lane`] says no, and is then read
+/// the read, and the database's size stands in for the match count. A read over
+/// `inline_limit` goes to the lane unless [`can_read_on_analysis_lane`] says no, and is then read
 /// inline.
 ///
 /// A plan fixes which series the read visits: series created after it are not read, and
@@ -126,10 +117,11 @@ pub(crate) fn schedule_series_read(
     ctx: &Context,
     selection: SeriesSelection<'_>,
     range: Option<MetaDateRangeFilter>,
+    inline_limit: usize,
 ) -> ValkeyResult<SeriesReadPlacement> {
     let db = get_current_db(ctx);
     let plan = plan_if_cheap(db, selection, range)?;
-    if series_read_exceeds_inline_budget(&read_db_index(db), plan.as_ref())
+    if series_read_exceeds_inline_budget(&read_db_index(db), plan.as_ref(), inline_limit)
         && can_read_on_analysis_lane(ctx)
     {
         Ok(SeriesReadPlacement::Background(plan))
@@ -147,7 +139,8 @@ pub(crate) fn can_read_on_analysis_lane(ctx: &Context) -> bool {
     !is_blocking_denied(ctx) && caller_user_name(ctx).is_ok()
 }
 
-/// [`run_on_analysis_lane`] for a read of the caller's database: `read` runs on the lane
+/// [`run_reserved_on_analysis_lane`] for a read of the caller's database, in a place reserved
+/// here (a busy lane refuses the request): `read` runs on the lane
 /// through a [`FanoutContext`] carrying the caller's ACL user and selected database, so each
 /// lock it takes re-selects the one and re-installs the other. `reply` answers the client with
 /// what it read; an error from `read` is answered as an error reply.
@@ -165,9 +158,25 @@ where
     R: FnOnce(&FanoutContext) -> ValkeyResult<T> + Send + 'static,
     P: FnOnce(&ReplyContext, T) + Send + 'static,
 {
+    let slot = reserve_analysis_slot(ctx, what)?;
+    run_reserved_read_on_analysis_lane(ctx, slot, read, reply)
+}
+
+/// [`run_read_on_analysis_lane`] in a place from [`reserve_analysis_slot`], for a caller that
+/// reads inline, rather than refusing the request, when the lane has none.
+pub(crate) fn run_reserved_read_on_analysis_lane<T, R, P>(
+    ctx: &Context,
+    slot: Reservation,
+    read: R,
+    reply: P,
+) -> ValkeyResult
+where
+    R: FnOnce(&FanoutContext) -> ValkeyResult<T> + Send + 'static,
+    P: FnOnce(&ReplyContext, T) + Send + 'static,
+{
     // Read here, on the main thread, where the GIL is held.
     let src = FanoutContext::new(caller_user_name(ctx)?, get_current_db(ctx));
-    run_on_analysis_lane(ctx, what, move |thread_ctx| match read(&src) {
+    run_reserved_on_analysis_lane(ctx, slot, move |thread_ctx| match read(&src) {
         Ok(value) => reply(&thread_ctx.get_reply_context(), value),
         Err(err) => {
             thread_ctx.reply(Err(err));

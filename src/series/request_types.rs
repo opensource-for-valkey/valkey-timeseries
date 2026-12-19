@@ -512,12 +512,6 @@ pub struct MGetRequest {
     pub local: bool,
 }
 
-pub struct MGetSeriesData {
-    pub series_key: ValkeyString,
-    pub labels: Vec<Option<Label>>,
-    pub sample: Option<Sample>,
-}
-
 #[derive(Debug, Default, Clone)]
 pub struct MDelRequest {
     pub range: Option<TimestampRange>,
