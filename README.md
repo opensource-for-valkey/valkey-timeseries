@@ -41,7 +41,7 @@ valkey-timeseries achieves high performance by storing series data in-memory and
 - **Parallelism:** Low-overhead threading model that enables concurrent lock-free reads across series and chunks.
 - **CPU Cache Efficiency:** Modern, cache-friendly algorithms for data and index storage.
 - **Memory Efficiency:** Uses string interning for label-value pairs.
-- **Background Index Reads:** Large standalone label discovery (`TS.LABELNAMES`, `TS.LABELVALUES`, `TS.METRICNAMES`, `TS.QUERYLABELS`) and range-filtered `TS.CARD` reads run on bounded background workers, releasing the module lock between batches so writes and other clients are not stalled. See [Command List](docs/COMMANDS.md) for when a request runs inline.
+- **Background Index Reads:** Large standalone label discovery (`TS.LABELNAMES`, `TS.LABELVALUES`, `TS.METRICNAMES`, `TS.QUERYLABELS`), `TS.QUERYINDEX`, `TS.MGET` and range-filtered `TS.CARD` reads run on bounded background workers, releasing the module lock between batches so writes and other clients are not stalled. See [Command List](docs/COMMANDS.md) for when a request runs inline.
 - **Label Discovery Paging:** `TS.LABELNAMES`, `TS.LABELVALUES` and `TS.METRICNAMES` return a `next_cursor` for each page ordered by value or score, so a client can page through every name or value, also across a cluster. See [Paging with Cursors](docs/topics/label-discovery.md#6-paging-with-cursors).
 - **Monitoring:** `INFO` sections report the label index, compaction, maintenance tasks and cluster fan-out without `debug-mode`, including series and term counts for each database holding an index. See [INFO sections](docs/topics/info.md).
 

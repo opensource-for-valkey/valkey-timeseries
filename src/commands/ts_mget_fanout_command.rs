@@ -56,7 +56,7 @@ impl FanoutClientCommand for MGetFanoutCommand {
         };
 
         Ok(MultiGetResponse {
-            values: read_mget_values(ctx, mreq)?,
+            values: read_mget_values(ctx, &mreq)?,
         })
     }
 

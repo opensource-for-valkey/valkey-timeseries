@@ -8,7 +8,8 @@ use crate::common::threads::GilSource;
 use crate::error_consts;
 use crate::fanout::{FanoutClientCommand, is_clustered};
 use crate::series::index::{
-    SeriesCursor, SeriesSelection, count_matched_series, count_series_by_selectors_planned,
+    INLINE_SERIES_READ_LIMIT, SeriesCursor, SeriesSelection, count_matched_series,
+    count_series_by_selectors_planned,
 };
 use crate::series::request_types::MatchFilterOptions;
 use valkey_module::{
@@ -60,7 +61,7 @@ pub fn ts_card_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }
 
     let selection = SeriesSelection::Matching(&options.matchers);
-    match schedule_series_read(ctx, selection, options.date_range)? {
+    match schedule_series_read(ctx, selection, options.date_range, INLINE_SERIES_READ_LIMIT)? {
         SeriesReadPlacement::Background(plan) => run_read_on_analysis_lane(
             ctx,
             "series count",
