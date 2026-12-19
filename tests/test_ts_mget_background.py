@@ -1,6 +1,7 @@
 import select
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from valkey import ResponseError, Valkey
@@ -80,6 +81,57 @@ class TestTsMgetBackground(ValkeyTimeSeriesTestCaseBase):
         assert rows[b'series:1299'] == [
             [[b'instance', b'host1299'], [b'service', b'api']], [2299, b'1299']]
         assert rows[b'series:4'] == [[[b'instance', b'host0004'], [b'service', b'api']], []]
+
+    @pytest.mark.parametrize('count', [10, 600])
+    def test_selected_labels_follow_the_request(self, count):
+        """In request order, with nil for a label the series lacks."""
+        populate(self.client, count=count)
+        command = ('TS.MGET', 'SELECTED_LABELS', 'service', 'nope', 'instance',
+                   'FILTER', 'service=api')
+        rows = {row[0]: row[1] for row in self.client.execute_command(*command)}
+        assert rows == {
+            f'series:{i}'.encode(): [
+                [b'service', b'api'], [b'nope', None],
+                [b'instance', f'host{i:04}'.encode()]]
+            for i in range(count)}
+        resp3 = Valkey(host=self.server.bind_ip, port=self.server.port, protocol=3,
+                       socket_timeout=10)
+        try:
+            reply = resp3.execute_command(*command)
+            assert {key: row[0] for key, row in reply.items()} == {
+                f'series:{i}'.encode(): {
+                    b'service': b'api', b'nope': None, b'instance': f'host{i:04}'.encode()}
+                for i in range(count)}
+        finally:
+            resp3.close()
+
+    def test_labels_outlive_series_deleted_during_the_read(self):
+        """A background read holds the labels of series that other clients delete meanwhile, and
+        can be the last to let go of them."""
+        count = 600
+        populate(self.client, count=count)
+        writer = Valkey(host=self.server.bind_ip, port=self.server.port, socket_timeout=30)
+
+        def churn():
+            for _ in range(15):
+                pipe = writer.pipeline(transaction=False)
+                for i in range(count):
+                    pipe.execute_command('DEL', f'series:{i}')
+                pipe.execute()
+                populate(writer, count=count)
+
+        command = ('TS.MGET', 'WITHLABELS', 'FILTER', 'service=api')
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                churning = pool.submit(churn)
+                while not churning.done():
+                    for key, labels, _ in self.client.execute_command(*command):
+                        host = f"host{int(key.split(b':')[1]):04}".encode()
+                        assert labels == [[b'instance', host], [b'service', b'api']]
+                churning.result()
+        finally:
+            writer.close()
+        assert reply_keys(self.client.execute_command(*command)) == keys(range(count))
 
     def test_background_latest_reads_the_open_bucket(self):
         count = 600

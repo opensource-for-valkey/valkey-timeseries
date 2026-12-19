@@ -4,19 +4,21 @@ use crate::commands::analysis_runner::{
     schedule_series_read,
 };
 use crate::commands::command_parser::{CommandArgToken, check_local_and_hashtag, parse_hash_tags};
-use crate::commands::fanout_codec::{MGetValue, mget_value};
-use crate::commands::utils::reply_with_mget_values;
+use crate::commands::fanout_codec::MGetValue;
+use crate::commands::fanout_codec::generated::Label as FanoutLabel;
+use crate::commands::utils::reply_with_mget_rows;
 use crate::commands::{parse_command_arg_token, parse_label_list, parse_series_selector_list};
 use crate::common::Sample;
 use crate::common::replies::ReplyContext;
 use crate::common::threads::GilSource;
 use crate::error_consts;
 use crate::fanout::{FanoutClientCommand, is_clustered};
-use crate::labels::Label;
-use crate::series::TimeSeries;
-use crate::series::index::{SeriesCursor, SeriesSelection, for_each_planned_series, read_planned};
+use crate::labels::MetricName;
+use crate::series::get_latest_compaction_sample;
+use crate::series::index::{
+    DEFAULT_SERIES_BATCH_SIZE, SeriesCursor, SeriesSelection, for_each_planned_series, read_planned,
+};
 use crate::series::request_types::MGetRequest;
-use crate::series::{get_latest_compaction_sample, get_series_labels};
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString};
@@ -147,10 +149,9 @@ pub fn parse_mget_options(args: Vec<ValkeyString>) -> ValkeyResult<MGetRequest> 
 }
 
 /// Work a standalone TS.MGET may do on the main thread, in the units of
-/// [`mget_series_work`]. A unit costs about 0.2 us there, so a read holds the server for about
-/// 0.2 ms at most (0.3 ms with cold caches). Handing a read to the lane costs its caller
-/// 15-25 us, under a tenth of a read this size; with four clients the lane was already 1.3x
-/// faster there. Measured on an M2 over 65,536 series.
+/// [`mget_series_work`]. It holds the server for about 0.2 ms at most without labels, and 0.1 ms
+/// with WITHLABELS. Handing a read to the lane costs its caller 15-25 us, but with four clients
+/// the lane already answers more requests from there on. Measured on an M2 over 65,536 series.
 const INLINE_MGET_WORK: usize = 1024;
 
 /// Labels a `WITHLABELS` read is taken to reply per series: the real number is not known
@@ -158,7 +159,8 @@ const INLINE_MGET_WORK: usize = 1024;
 const WITHLABELS_ASSUMED_LABELS: usize = 10;
 
 /// The cost of one series of the reply: opening it and replying its key and sample weigh
-/// about as much as two labels.
+/// two units, and each label one. That overstates labels, which are replied without a copy, so a
+/// read that replies many leaves the main thread sooner than its time alone would ask.
 fn mget_series_work(options: &MGetRequest) -> usize {
     let labels = if options.with_labels {
         WITHLABELS_ASSUMED_LABELS
@@ -190,9 +192,12 @@ fn mget_local(ctx: &Context, options: MGetRequest) -> ValkeyResult {
                 return run_reserved_read_on_analysis_lane(
                     ctx,
                     slot,
-                    move |src| read_mget_values(src, plan, &options, batch_size),
-                    |reply_ctx, values| {
-                        let _ = reply_with_mget_values(reply_ctx, &values);
+                    move |src| {
+                        let rows = read_mget_rows(src, plan, &options, batch_size)?;
+                        Ok((rows, options.selected_labels))
+                    },
+                    |reply_ctx, (rows, selected_labels)| {
+                        let _ = reply_with_rows(reply_ctx, &rows, &selected_labels);
                     },
                 );
             }
@@ -200,72 +205,108 @@ fn mget_local(ctx: &Context, options: MGetRequest) -> ValkeyResult {
         },
     };
 
-    let values = read_mget_values(ctx, plan, &options, batch_size)?;
-    reply_with_mget_values(&ReplyContext::new(ctx.ctx), &values)
+    let rows = read_mget_rows(ctx, plan, &options, batch_size)?;
+    reply_with_rows(&ReplyContext::new(ctx.ctx), &rows, &options.selected_labels)
+}
+
+/// One series of a TS.MGET reply, as read under the module lock.
+pub struct MGetRow {
+    key: Vec<u8>,
+    /// Every label of the series, or none when the reply shows none. Shared with the series,
+    /// not copied: a label set is immutable, so this outlives the lock, and the series.
+    labels: MetricName,
+    sample: Option<Sample>,
+}
+
+impl MGetRow {
+    /// Appends the labels the reply shows, as `(name, value)`. `selected_labels` entries are
+    /// positionally aligned with the request: a label missing from the series keeps its
+    /// requested name with an empty value, so the reply can render [name, nil] like the
+    /// reference.
+    fn push_labels<'a>(&'a self, selected_labels: &'a [String], out: &mut Vec<(&'a str, &'a str)>) {
+        if selected_labels.is_empty() {
+            out.extend(self.labels.iter().map(|label| (label.name, label.value)));
+        } else {
+            out.extend(selected_labels.iter().map(|name| {
+                let value = self.labels.get_value(name).unwrap_or_default();
+                (name.as_str(), value)
+            }));
+        }
+    }
 }
 
 /// Reads what TS.MGET replies, over `plan` when the caller planned already. A `src` that can
 /// release the lock gives it back every `batch_size` series, and the read stops there once its
 /// requester has given up; a caller on the main thread reads in one lock hold.
-pub fn read_mget_values<S: GilSource + ?Sized>(
+fn read_mget_rows<S: GilSource + ?Sized>(
     src: &S,
     plan: Option<SeriesCursor>,
     options: &MGetRequest,
     batch_size: NonZeroUsize,
-) -> ValkeyResult<Vec<MGetValue>> {
+) -> ValkeyResult<Vec<MGetRow>> {
     let replan = || SeriesCursor::plan(src.db(), SeriesSelection::Matching(&options.filters), None);
+    let shows_labels = options.with_labels || !options.selected_labels.is_empty();
 
     read_planned(plan, replan, |cursor| {
-        let mut values = Vec::with_capacity(cursor.remaining());
+        let mut rows = Vec::with_capacity(cursor.remaining());
         for_each_planned_series(src, cursor, batch_size, |ctx, series, key| {
-            let (sample, labels) = mget_series_fields(
-                ctx,
-                &series,
-                options.latest,
-                options.with_labels,
-                &options.selected_labels,
-            );
-            values.push(mget_value(key.as_slice(), labels, sample));
+            let sample = if options.latest {
+                get_latest_compaction_sample(ctx, &series).or(series.last_sample)
+            } else {
+                series.last_sample
+            };
+            rows.push(MGetRow {
+                key: key.as_slice().to_vec(),
+                labels: if shows_labels {
+                    series.labels.clone()
+                } else {
+                    MetricName::default()
+                },
+                sample,
+            });
             Ok(ControlFlow::Continue(()))
         })?;
-        Ok(values)
+        Ok(rows)
     })
 }
 
-fn mget_series_fields(
-    ctx: &Context,
-    series: &TimeSeries,
-    latest: bool,
-    with_labels: bool,
+fn reply_with_rows(
+    ctx: &ReplyContext<'_>,
+    rows: &[MGetRow],
     selected_labels: &[String],
-) -> (Option<Sample>, Vec<Option<Label>>) {
-    let sample = if latest {
-        get_latest_compaction_sample(ctx, series).or(series.last_sample)
-    } else {
-        series.last_sample
-    };
-    // SELECTED_LABELS entries are positionally aligned with the request:
-    // a label missing from the series keeps its requested name with an
-    // empty value, so the reply can render [name, nil] like the reference.
-    let series_labels = get_series_labels(series, with_labels, selected_labels);
-    let labels = if selected_labels.is_empty() {
-        series_labels
-            .into_iter()
-            .map(|label| label.map(|x| Label::new(x.name, x.value)))
-            .collect()
-    } else {
-        series_labels
-            .into_iter()
-            .zip(selected_labels.iter())
-            .map(|(label, requested)| {
-                Some(label.map_or_else(
-                    || Label::new(requested.as_str(), ""),
-                    |x| Label::new(x.name, x.value),
-                ))
-            })
-            .collect()
-    };
-    (sample, labels)
+) -> ValkeyResult {
+    reply_with_mget_rows(ctx, rows, |row, labels| {
+        row.push_labels(selected_labels, labels);
+        let sample = row.sample.map(|s| (s.timestamp, s.value));
+        (row.key.as_slice(), sample)
+    })
+}
+
+/// A shard's share of a clustered TS.MGET. The labels are copied for the wire here, after the
+/// last lock hold.
+pub fn read_mget_values<S: GilSource + ?Sized>(
+    src: &S,
+    options: &MGetRequest,
+) -> ValkeyResult<Vec<MGetValue>> {
+    let rows = read_mget_rows(src, None, options, DEFAULT_SERIES_BATCH_SIZE)?;
+    let mut labels = Vec::new();
+    let mut values = Vec::with_capacity(rows.len());
+    for row in &rows {
+        labels.clear();
+        row.push_labels(&options.selected_labels, &mut labels);
+        values.push(MGetValue {
+            key: row.key.clone(),
+            labels: labels
+                .iter()
+                .map(|(name, value)| FanoutLabel {
+                    name: name.to_string(),
+                    value: value.to_string(),
+                })
+                .collect(),
+            sample: row.sample.map(Into::into),
+        });
+    }
+    Ok(values)
 }
 
 #[cfg(test)]

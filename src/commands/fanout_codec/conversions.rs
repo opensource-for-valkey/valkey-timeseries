@@ -10,7 +10,6 @@ use super::generated::{
     ValueRange as FanoutValueFilter,
 };
 use crate::aggregators::PartialState;
-use crate::commands::fanout_codec::MGetValue;
 use crate::common::Sample;
 use crate::common::binop::ComparisonOperator;
 use crate::labels::Label;
@@ -262,21 +261,6 @@ impl From<RangeGroupingOptions> for FanoutGroupingOptions {
 
 /// An MGET result as it crosses the wire. The key is borrowed: a shard reading in batches has
 /// it only for as long as it holds the lock.
-pub(crate) fn mget_value(
-    key: &[u8],
-    labels: Vec<Option<Label>>,
-    sample: Option<Sample>,
-) -> MGetValue {
-    MGetValue {
-        key: key.to_vec(),
-        labels: labels
-            .into_iter()
-            .map(|l| l.map_or_else(FanoutLabel::default, |l| l.into()))
-            .collect(),
-        sample: sample.map(Into::into),
-    }
-}
-
 pub fn deserialize_match_filter_options(
     range: Option<FanoutMetaDateRangeFilter>,
     filters: Option<Vec<FanoutSeriesSelector>>,

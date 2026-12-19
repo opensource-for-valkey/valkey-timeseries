@@ -7,7 +7,6 @@ use crate::common::replies::ReplyContext;
 use crate::error_consts;
 use crate::fanout::{FanoutClientCommand, FanoutTarget, NodeInfo};
 use crate::fanout::{FanoutCommandResult, FanoutContext};
-use crate::series::index::DEFAULT_SERIES_BATCH_SIZE;
 use crate::series::request_types::MGetRequest;
 use valkey_module::{Context, Status, ValkeyError, ValkeyResult};
 
@@ -57,7 +56,7 @@ impl FanoutClientCommand for MGetFanoutCommand {
         };
 
         Ok(MultiGetResponse {
-            values: read_mget_values(ctx, None, &mreq, DEFAULT_SERIES_BATCH_SIZE)?,
+            values: read_mget_values(ctx, &mreq)?,
         })
     }
 
