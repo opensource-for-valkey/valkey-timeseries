@@ -1,3 +1,6 @@
+// Named `valkey_module` on purpose: it makes the `#[command]` entry point below lend the
+// arguments instead of retaining each one (see `borrowed_args`).
+use crate::commands::borrowed_args::{self as valkey_module, BorrowedArgs};
 use crate::commands::command_parser::{parse_plain_timestamp, parse_timestamp, parse_value_arg};
 use crate::common::block_on_keys::signal_timeseries_ready;
 use crate::common::context::notify_keyspace_event;
@@ -181,7 +184,7 @@ acl_categories!(TS_MADD, "ts.madd", "write timeseries");
         find_keys: Range({ last_key: -1, steps: 3, limit: 0 })
     }]
 })]
-pub fn ts_madd_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+pub fn ts_madd_cmd(ctx: &Context, args: BorrowedArgs<'_>) -> ValkeyResult {
     let arg_count = args.len() - 1;
 
     if arg_count < 3 || !arg_count.is_multiple_of(3) {
