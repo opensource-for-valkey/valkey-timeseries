@@ -1326,7 +1326,7 @@ pub(super) fn parse_mrange_options(args: &mut CommandArgIterator) -> ValkeyResul
                     return Err(ValkeyError::Str(error_consts::EMPTY_SELECTED_LABELS));
                 }
                 if repeated.accept(token) {
-                    options.selected_labels = value;
+                    options.selected_labels = value.into();
                 }
             }
             CommandArgToken::HashTag => {

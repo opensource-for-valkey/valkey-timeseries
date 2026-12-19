@@ -5,14 +5,15 @@ use crate::aggregators::{
 use crate::common::binop::ComparisonOperator;
 use crate::common::hash::hash_f64;
 use crate::common::{MultiSample, Sample, Timestamp};
-use crate::labels::Label;
 use crate::labels::filters::SeriesSelector;
+use crate::labels::{Label, MetricName};
 use crate::series::chunks::{ChunkOps, TimeSeriesChunk};
 use crate::series::{DateRange, TimestampRange, ValueFilter};
 use get_size2::GetSize;
 use smallvec::{SmallVec, smallvec};
 use std::fmt::Display;
 use std::hash::Hash;
+use std::sync::Arc;
 use valkey_module::{RedisModuleIO, ValkeyError, ValkeyResult, ValkeyString};
 
 pub use crate::aggregators::{AggregationType, BucketAlignment, BucketTimestamp};
@@ -385,7 +386,8 @@ pub struct MRangeOptions {
     pub range: RangeOptions,
     pub filters: Vec<SeriesSelector>,
     pub with_labels: bool,
-    pub selected_labels: Vec<String>,
+    /// Shared with every series of the reply ([`ReplyLabels`]), which reads its labels by them.
+    pub selected_labels: Arc<[String]>,
     pub tags: Vec<String>,
     /// `LOCAL`: answer from this node alone, skipping the cluster fan-out.
     pub local: bool,
@@ -481,6 +483,63 @@ impl SeriesResultData {
     }
 }
 
+/// The labels a `TS.MRANGE` reply shows of one series.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReplyLabels {
+    /// Those of a series on this node, shared with it rather than copied: a label set is
+    /// immutable, so this outlives the module lock, and the series.
+    Series {
+        labels: MetricName,
+        /// `SELECTED_LABELS`, or empty for every label.
+        selected: Arc<[String]>,
+    },
+    /// Those of a group, or of a series a peer sent.
+    Owned(Vec<Label>),
+}
+
+impl Default for ReplyLabels {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl From<Vec<Label>> for ReplyLabels {
+    fn from(labels: Vec<Label>) -> Self {
+        Self::Owned(labels)
+    }
+}
+
+impl ReplyLabels {
+    /// How many labels the reply shows, a selected one the series lacks included.
+    pub fn count(&self) -> usize {
+        match self {
+            Self::Series { labels, selected } if selected.is_empty() => labels.len(),
+            Self::Series { selected, .. } => selected.len(),
+            Self::Owned(labels) => labels.len(),
+        }
+    }
+
+    /// Appends the labels as `(name, value)`. An empty value stands for a selected label the
+    /// series lacks ([`MetricName::push_shown`]).
+    pub fn push_pairs<'a>(&'a self, out: &mut Vec<(&'a str, &'a str)>) {
+        match self {
+            Self::Series { labels, selected } => labels.push_shown(selected, out),
+            Self::Owned(labels) => out.extend(
+                labels
+                    .iter()
+                    .map(|label| (label.name.as_str(), label.value.as_str())),
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn pairs(&self) -> Vec<(&str, &str)> {
+        let mut pairs = Vec::new();
+        self.push_pairs(&mut pairs);
+        pairs
+    }
+}
+
 #[derive(Default, Clone, Debug)]
 pub(crate) struct MRangeSeriesResult {
     /// The series key, verbatim. Valkey key names are binary-safe, so this is
@@ -490,7 +549,7 @@ pub(crate) struct MRangeSeriesResult {
     /// the synthetic `<label>=<value>` group name.
     pub key: Vec<u8>,
     pub group_label_value: Option<String>,
-    pub labels: Vec<Label>,
+    pub labels: ReplyLabels,
     /// Source series keys backing a GROUPBY group (sorted). Empty for
     /// non-grouped results. RESP3 replies report these in the per-group
     /// `sources` metadata map regardless of WITHLABELS.

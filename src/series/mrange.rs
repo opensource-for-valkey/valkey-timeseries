@@ -22,11 +22,13 @@ use crate::labels::Label;
 use crate::series::chunks::{TimeSeriesChunk, UncompressedChunk, samples_to_chunk_lossless};
 use crate::series::index::series_by_selectors;
 use crate::series::request_types::{
-    MRangeOptions, MRangeSeriesResult, RangeGroupingOptions, RangeOptions, SeriesResultData,
+    MRangeOptions, MRangeSeriesResult, RangeGroupingOptions, RangeOptions, ReplyLabels,
+    SeriesResultData,
 };
-use crate::series::{RangeSnapshot, SeriesGuard, SnapshotKeep, TimeSeries, get_series_labels};
+use crate::series::{RangeSnapshot, SeriesGuard, SnapshotKeep, TimeSeries};
 use ahash::AHashMap;
 use orx_parallel::Par;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString};
 
@@ -440,7 +442,7 @@ fn process_mrange(
             // The coordinator labels a group from its key, reducer and sources only, so a
             // member's own labels would be built and shipped just to be dropped.
             options.with_labels = false;
-            options.selected_labels.clear();
+            options.selected_labels = Arc::default();
         }
     }
     let is_grouped = options.grouping.is_some();
@@ -698,7 +700,7 @@ fn handle_non_grouped(
             }
         };
 
-        let labels = convert_labels(meta.series, options.with_labels, &options.selected_labels);
+        let labels = reply_labels(meta.series, &options);
 
         MRangeSeriesResult {
             group_label_value: meta.group_label_value,
@@ -834,7 +836,7 @@ fn handle_grouping<M: GroupMember>(
                 samples,
             )))
         };
-        let labels = group_data.labels;
+        let labels = group_data.labels.into();
         let key = format!("{}={}", grouping.group_label, label_value).into_bytes();
         MRangeSeriesResult {
             key,
@@ -872,7 +874,7 @@ fn grouped_result<M>(
     MRangeSeriesResult {
         key: format!("{}={}", grouping.group_label, label_value).into_bytes(),
         group_label_value: Some(label_value),
-        labels: group_data.labels,
+        labels: group_data.labels.into(),
         sources: group_data.source_keys,
         data: SeriesResultData::Chunk(TimeSeriesChunk::Uncompressed(UncompressedChunk::from_vec(
             samples,
@@ -1249,31 +1251,15 @@ pub(crate) fn collect_samples<I: Iterator<Item = Sample>>(
     samples
 }
 
-/// [`get_series_labels`] as owned reply labels. A selected label the series lacks comes back
-/// with an empty value, which the reply layer writes as a null: `SELECTED_LABELS` names every
-/// label asked for, present or not.
-fn convert_labels(
-    series: &TimeSeries,
-    with_labels: bool,
-    selected_labels: &[String],
-) -> Vec<Label> {
-    let labels = get_series_labels(series, with_labels, selected_labels);
-    if selected_labels.is_empty() {
-        return labels.into_iter().flatten().map(Label::from).collect();
+/// The labels the reply shows of `series`, shared with it.
+fn reply_labels(series: &TimeSeries, options: &MRangeOptions) -> ReplyLabels {
+    if !options.with_labels && options.selected_labels.is_empty() {
+        return ReplyLabels::default();
     }
-    labels
-        .into_iter()
-        .zip(selected_labels)
-        .map(|(label, name)| {
-            label.map_or_else(
-                || Label {
-                    name: name.clone(),
-                    value: String::new(),
-                },
-                Label::from,
-            )
-        })
-        .collect()
+    ReplyLabels::Series {
+        labels: series.labels.clone(),
+        selected: options.selected_labels.clone(),
+    }
 }
 
 pub(crate) fn build_mrange_grouped_labels(
@@ -1367,7 +1353,7 @@ fn group_series_by_label<M: GroupMember>(
 /// reply key and labels.
 pub struct SnapshotSeries {
     pub key: Vec<u8>,
-    pub labels: Vec<Label>,
+    pub labels: ReplyLabels,
     pub snapshot: RangeSnapshot,
     pub latest: Option<Sample>,
     pub empty_fill: EmptyFillBounds,
@@ -1489,7 +1475,7 @@ pub(crate) fn local_mrange_query<R>(
 /// For a grouped query, the options each member is snapshotted with. A group is aggregated
 /// per series before it is reduced, ascending and unlimited whatever the reply's order:
 /// direction and COUNT apply to the reduced stream, and EMPTY must be told so. Members'
-/// own labels are never reported, so they are not copied either.
+/// own labels are never reported, so they are not kept either.
 fn group_member_options(options: &MRangeOptions) -> Option<MRangeOptions> {
     options.grouping.as_ref()?;
     let mut member = options.clone();
@@ -1497,7 +1483,7 @@ fn group_member_options(options: &MRangeOptions) -> Option<MRangeOptions> {
     member.reply_reverse = false;
     member.range.count = None;
     member.with_labels = false;
-    member.selected_labels.clear();
+    member.selected_labels = Arc::default();
     Some(member)
 }
 
@@ -1565,7 +1551,7 @@ fn snapshot_one(
     let reply_reverse = options.is_reverse || options.reply_reverse;
     SnapshotSeries {
         key,
-        labels: convert_labels(series, options.with_labels, &options.selected_labels),
+        labels: reply_labels(series, options),
         snapshot: series.snapshot_range_keeping(start, end, snapshot_keep(options, limit)),
         latest,
         empty_fill: match limit {
@@ -1599,11 +1585,11 @@ pub(crate) fn snapshot_shard_mrange(
     }
     let series_guards = series_by_selectors(ctx, &options.filters, None)?;
     // Under GROUPBY the coordinator labels a group from its key, reducer and sources only;
-    // a member's own labels would be copied under the lock just to be dropped.
+    // a member's own labels would be kept just to be dropped.
     if options.grouping.is_some() && (options.with_labels || !options.selected_labels.is_empty()) {
         let mut members = options.clone();
         members.with_labels = false;
-        members.selected_labels.clear();
+        members.selected_labels = Arc::default();
         return Ok(snapshot_series(ctx, &series_guards, &members, limit));
     }
     Ok(snapshot_series(ctx, &series_guards, options, limit))
@@ -2534,7 +2520,7 @@ mod tests {
                             let (start, end) = options.range.get_timestamp_range();
                             SnapshotSeries {
                                 key: key.into(),
-                                labels: Vec::new(),
+                                labels: Default::default(),
                                 snapshot: series.snapshot_range(start, end),
                                 latest: None,
                                 empty_fill: range_empty_fill_bounds(
@@ -2621,7 +2607,7 @@ mod tests {
                                 .iter()
                                 .map(|(series, key, group)| SnapshotSeries {
                                     key: (*key).into(),
-                                    labels: Vec::new(),
+                                    labels: Default::default(),
                                     snapshot: series.snapshot_range(start, end),
                                     latest: None,
                                     empty_fill: range_empty_fill_bounds(
@@ -2698,7 +2684,7 @@ mod tests {
         let (start, end) = options.range.get_timestamp_range();
         let snapshots = vec![SnapshotSeries {
             key: b"a".to_vec(),
-            labels: Vec::new(),
+            labels: Default::default(),
             snapshot: s1.snapshot_range(start, end),
             latest: None,
             empty_fill: Default::default(),
@@ -2868,7 +2854,7 @@ mod tests {
                             .iter()
                             .map(|(s, key, group)| SnapshotSeries {
                                 key: (*key).into(),
-                                labels: Vec::new(),
+                                labels: Default::default(),
                                 snapshot: s.snapshot_range(start, end),
                                 latest: None,
                                 empty_fill: range_empty_fill_bounds(
@@ -3277,7 +3263,7 @@ mod tests {
                         let (start, end) = options.range.get_timestamp_range();
                         SnapshotSeries {
                             key: key.into(),
-                            labels: Vec::new(),
+                            labels: Default::default(),
                             snapshot: series.snapshot_range(start, end),
                             latest: None,
                             empty_fill: range_empty_fill_bounds(
@@ -3585,6 +3571,61 @@ mod tests {
         let mut series = TimeSeries::with_options(options).unwrap();
         let _ = series.add(100, 1.0, None);
         series
+    }
+
+    /// A reply shares the label set of the series, on the main thread and off it, so reading a
+    /// series copies no label under the module lock, and the labels outlive the series.
+    #[test]
+    fn test_reply_labels_are_shared_with_the_series() {
+        let options = |with_labels: bool, selected: &[&str]| MRangeOptions {
+            range: RangeOptions::with_range(0, 500).unwrap(),
+            with_labels,
+            selected_labels: selected.iter().map(|name| name.to_string()).collect(),
+            ..Default::default()
+        };
+        let all = [("host", "h1"), ("region", "us")];
+        let chosen = [("region", "us"), ("nope", ""), ("host", "h1")];
+        for (options, expected) in [
+            (options(true, &[]), &all[..]),
+            (options(false, &["region", "nope", "host"]), &chosen[..]),
+        ] {
+            let series = labelled_series(&all);
+            let inline = process_mrange(
+                vec![meta(&series, "a", None)],
+                options.clone(),
+                MRangeScope::Client,
+                None,
+                &|| false,
+            )
+            .unwrap();
+            let snapshot = snapshot_one(&series, "a".into(), None, &options, None);
+            let deferred = decode_snapshot_series(vec![snapshot], &options, &|| false).unwrap();
+            for result in [&inline[0], &deferred[0]] {
+                let ReplyLabels::Series { labels, .. } = &result.labels else {
+                    panic!("labels were copied: {:?}", result.labels);
+                };
+                assert!(labels.is_shared_with(&series.labels));
+                assert_eq!(result.labels.count(), expected.len());
+            }
+            drop(series);
+            assert_eq!(inline[0].labels.pairs(), expected);
+            assert_eq!(deferred[0].labels.pairs(), expected);
+
+            let wire = crate::commands::fanout_codec::SeriesRangeResponse::try_from(
+                deferred.into_iter().next().unwrap(),
+            )
+            .unwrap();
+            let sent: Vec<_> = wire
+                .labels
+                .iter()
+                .map(|label| (label.name.as_str(), label.value.as_str()))
+                .collect();
+            assert_eq!(sent, expected);
+        }
+
+        let series = labelled_series(&all);
+        let unlabelled = snapshot_one(&series, "a".into(), None, &options(false, &[]), None);
+        assert_eq!(unlabelled.labels, ReplyLabels::default());
     }
 
     /// A shard sends the coordinator only the series that carry the GROUPBY label: one

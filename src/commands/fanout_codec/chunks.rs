@@ -159,7 +159,16 @@ impl TryFrom<MRangeSeriesResult> for SeriesRangeResponse {
             SeriesResultData::Rows(rows) => serialize_rows(&rows)?,
         };
 
-        let labels: Vec<FanoutLabel> = value.labels.into_iter().map(Into::into).collect();
+        // Copied for the wire here: on a shard, after the lock is released.
+        let mut labels = Vec::new();
+        value.labels.push_pairs(&mut labels);
+        let labels = labels
+            .into_iter()
+            .map(|(name, value)| FanoutLabel {
+                name: name.to_string(),
+                value: value.to_string(),
+            })
+            .collect();
 
         Ok(SeriesRangeResponse {
             key: value.key,
@@ -198,7 +207,7 @@ impl TryFrom<SeriesRangeResponse> for MRangeSeriesResult {
         Ok(MRangeSeriesResult {
             key,
             group_label_value,
-            labels,
+            labels: labels.into(),
             sources: Vec::new(),
             data,
         })
@@ -214,7 +223,7 @@ mod tests {
         MRangeSeriesResult {
             key: key.into(),
             group_label_value: Some("g".into()),
-            labels: Vec::new(),
+            labels: Default::default(),
             sources: Vec::new(),
             data: SeriesResultData::Rows(rows),
         }
@@ -246,7 +255,7 @@ mod tests {
             let result = MRangeSeriesResult {
                 key: b"a".to_vec(),
                 group_label_value: Some("g".into()),
-                labels: Vec::new(),
+                labels: Default::default(),
                 sources: Vec::new(),
                 data: SeriesResultData::Chunk(TimeSeriesChunk::Uncompressed(
                     UncompressedChunk::from_vec(samples.clone()),
@@ -378,7 +387,7 @@ mod tests {
         let result = MRangeSeriesResult {
             key: "a".into(),
             group_label_value: Some("g".into()),
-            labels: Vec::new(),
+            labels: Default::default(),
             sources: Vec::new(),
             data: SeriesResultData::Chunk(chunk),
         };

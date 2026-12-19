@@ -218,23 +218,6 @@ pub struct MGetRow {
     sample: Option<Sample>,
 }
 
-impl MGetRow {
-    /// Appends the labels the reply shows, as `(name, value)`. `selected_labels` entries are
-    /// positionally aligned with the request: a label missing from the series keeps its
-    /// requested name with an empty value, so the reply can render [name, nil] like the
-    /// reference.
-    fn push_labels<'a>(&'a self, selected_labels: &'a [String], out: &mut Vec<(&'a str, &'a str)>) {
-        if selected_labels.is_empty() {
-            out.extend(self.labels.iter().map(|label| (label.name, label.value)));
-        } else {
-            out.extend(selected_labels.iter().map(|name| {
-                let value = self.labels.get_value(name).unwrap_or_default();
-                (name.as_str(), value)
-            }));
-        }
-    }
-}
-
 /// Reads what TS.MGET replies, over `plan` when the caller planned already. A `src` that can
 /// release the lock gives it back every `batch_size` series, and the read stops there once its
 /// requester has given up; a caller on the main thread reads in one lock hold.
@@ -276,7 +259,7 @@ fn reply_with_rows(
     selected_labels: &[String],
 ) -> ValkeyResult {
     reply_with_mget_rows(ctx, rows, |row, labels| {
-        row.push_labels(selected_labels, labels);
+        row.labels.push_shown(selected_labels, labels);
         let sample = row.sample.map(|s| (s.timestamp, s.value));
         (row.key.as_slice(), sample)
     })
@@ -293,7 +276,7 @@ pub fn read_mget_values<S: GilSource + ?Sized>(
     let mut values = Vec::with_capacity(rows.len());
     for row in &rows {
         labels.clear();
-        row.push_labels(&options.selected_labels, &mut labels);
+        row.labels.push_shown(&options.selected_labels, &mut labels);
         values.push(MGetValue {
             key: row.key.clone(),
             labels: labels
