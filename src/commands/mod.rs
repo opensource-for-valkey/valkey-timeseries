@@ -34,6 +34,7 @@ macro_rules! acl_categories {
 }
 
 mod analysis_runner;
+mod borrowed_args;
 pub mod command_parser;
 mod debug;
 pub(crate) mod fanout_codec;
