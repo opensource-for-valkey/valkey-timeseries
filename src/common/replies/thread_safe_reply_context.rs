@@ -85,7 +85,7 @@ impl DisconnectWatch {
     }
 
     /// The flag the callback sets; it stays readable after [`Self::forget`].
-    pub(crate) fn flag(&self) -> &AtomicBool {
+    pub(crate) fn flag(&self) -> &Arc<AtomicBool> {
         &self.flag
     }
 
@@ -233,7 +233,7 @@ impl ThreadSafeReplyContext {
 
     /// Set once the client has disconnected: the reply will not be read, so the work can
     /// stop.
-    pub(crate) fn disconnected(&self) -> &AtomicBool {
+    pub(crate) fn disconnected(&self) -> &Arc<AtomicBool> {
         self.blocked_client.disconnect.flag()
     }
 

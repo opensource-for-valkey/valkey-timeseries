@@ -223,6 +223,28 @@ class TestTsMgetBackgroundScheduling(ValkeyTimeSeriesTestCaseDebugMode):
             small.close()
             large.close()
 
+    def test_clients_that_disconnect_leave_nothing_behind(self):
+        """Their reads are queued or running when the connection closes."""
+        populate(self.client)
+        command = ('TS.MGET', 'WITHLABELS', 'FILTER', 'service=api')
+        expected = self.client.execute_command(*command)
+        packed = b''.join(self.client.connection_pool.get_connection('_').pack_command(*command))
+        for _ in range(5):
+            leavers = [socket.create_connection((self.server.bind_ip, self.server.port))
+                       for _ in range(50)]
+            for leaver in leavers:
+                leaver.sendall(packed)
+            for leaver in leavers:
+                leaver.close()
+
+        def lane_is_idle():
+            metrics = self.debug_metrics()
+            return (metrics['exec_analysis_queued'] == 0 and metrics['exec_analysis_running'] == 0
+                    and self.client.info('clients')['blocked_clients'] == 0)
+
+        wait_for_true(lane_is_idle, timeout=15)
+        assert self.client.execute_command(*command) == expected
+
     def test_a_full_lane_answers_inline(self):
         """TS.MGET was never refused for load before it used the lane, and still is not."""
         populate(self.client)

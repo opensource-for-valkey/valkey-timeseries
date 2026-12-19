@@ -15,6 +15,7 @@ use crate::series::index::{
     SeriesCursor, SeriesSelection, plan_if_cheap, read_db_index, series_read_exceeds_inline_budget,
 };
 use crate::series::request_types::MetaDateRangeFilter;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyValue};
 
@@ -145,6 +146,9 @@ pub(crate) fn can_read_on_analysis_lane(ctx: &Context) -> bool {
 /// lock it takes re-selects the one and re-installs the other. `reply` answers the client with
 /// what it read; an error from `read` is answered as an error reply.
 ///
+/// A client that disconnects ends its read: one still queued does not start, a batched one
+/// stops at its next batch, and no reply is built.
+///
 /// The read gives the module lock back between batches, so it is not a point-in-time view:
 /// it can observe writes made while it runs. Callers check [`can_read_on_analysis_lane`] first
 /// and run inline when it says no; [`schedule_series_read`] does that for a series read.
@@ -176,10 +180,79 @@ where
 {
     // Read here, on the main thread, where the GIL is held.
     let src = FanoutContext::new(caller_user_name(ctx)?, get_current_db(ctx));
-    run_reserved_on_analysis_lane(ctx, slot, move |thread_ctx| match read(&src) {
-        Ok(value) => reply(&thread_ctx.get_reply_context(), value),
-        Err(err) => {
-            thread_ctx.reply(Err(err));
+    run_reserved_on_analysis_lane(ctx, slot, move |thread_ctx| {
+        match read_unless_gone(&src, thread_ctx.disconnected(), read) {
+            Ok(value) => reply(&thread_ctx.get_reply_context(), value),
+            Err(err) => {
+                thread_ctx.reply(Err(err));
+            }
         }
     })
+}
+
+/// Runs `read` for a client whose disconnect sets `gone`, which `src` reports as
+/// [`FanoutContext::expired`] from here on. Fails without reading when the client has already
+/// gone, and discards what was read when it went meanwhile.
+fn read_unless_gone<T>(
+    src: &FanoutContext,
+    gone: &Arc<AtomicBool>,
+    read: impl FnOnce(&FanoutContext) -> ValkeyResult<T>,
+) -> ValkeyResult<T> {
+    const GONE: ValkeyError = ValkeyError::Str(error_consts::FANOUT_REQUESTER_GAVE_UP);
+
+    src.set_cancel_flag(Arc::clone(gone));
+    if src.is_cancelled() {
+        return Err(GONE);
+    }
+    let value = read(src)?;
+    if src.is_cancelled() {
+        return Err(GONE);
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gave_up<T>(result: ValkeyResult<T>) -> bool {
+        matches!(result, Err(ValkeyError::Str(msg)) if msg == error_consts::FANOUT_REQUESTER_GAVE_UP)
+    }
+
+    #[test]
+    fn a_read_whose_client_stays_is_answered() {
+        let src = FanoutContext::new(None, 0);
+        let gone = Arc::new(AtomicBool::new(false));
+        let result = read_unless_gone(&src, &gone, |src| {
+            assert!(!src.expired());
+            Ok(7)
+        });
+        assert_eq!(result.unwrap(), 7);
+    }
+
+    #[test]
+    fn a_queued_read_whose_client_left_does_not_start() {
+        let src = FanoutContext::new(None, 0);
+        let gone = Arc::new(AtomicBool::new(true));
+        let mut started = false;
+        let result = read_unless_gone(&src, &gone, |_| {
+            started = true;
+            Ok(())
+        });
+        assert!(gave_up(result));
+        assert!(!started);
+    }
+
+    /// The batched readers stop on `expired`; one that had finished has its result dropped.
+    #[test]
+    fn a_read_sees_its_client_leave() {
+        let src = FanoutContext::new(None, 0);
+        let gone = Arc::new(AtomicBool::new(false));
+        let result = read_unless_gone(&src, &gone, |src| {
+            gone.store(true, Ordering::Relaxed);
+            assert!(src.expired());
+            Ok(())
+        });
+        assert!(gave_up(result));
+    }
 }
