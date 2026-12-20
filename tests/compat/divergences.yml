@@ -1710,7 +1710,7 @@
     the other aggregators are unchanged.
   since: 0.1.0
 
-# Behavior-kind: owner sign-off is required in the introducing PR (§5.3).
+# ⚠️ `behavior`-kind: owner sign-off 2026-12-20 (§5.3).
 # Probed on redis:8.12 (2026-12-20). documentation_only: the delta is a missing or stale row on a
 # destination, which no regex could scope away from real bugs. Pinned by
 # tests/compat/test_compat_compaction.py::TestAllNanBucketOnDestination.
@@ -1729,7 +1729,7 @@
     survives, which here goes with the bucket. The same NaN written in time order publishes
     nothing on either engine.
   rationale: >
-    Owner sign-off pending (behavior kind, §5.3). A destination bucket must equal a fresh
+    Accepted (owner sign-off 2026-12-20, §5.3). A destination bucket must equal a fresh
     computation of its source bucket, as for DIV-0060, and the reference's own
     `TS.RANGE src ... AGGREGATION` reports no row for the bucket. Rule chains, which the
     reference does not have, also depend on it: the counter aggregators give NaN routinely, and
