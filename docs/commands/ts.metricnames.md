@@ -51,8 +51,9 @@ TS.METRICNAMES CURSOR cursor
 - `IGNORE_CASE` toggles case sensitivity in string matching. Defaults to `false`.
 - `INCLUDE_METADATA` include to return `score` and `cardinality` in addition to label names.
 - `SORTBY` specify the sort order of the results.
-- `FILTER_BY_RANGE` limits results to series with data in the given range. With `NOT`, this filter is inverted.
-- `LIMIT` bounds the number of results returned.
+- `FILTER_BY_RANGE` limits results to series with data in the given range. With `NOT`, this filter is inverted. It
+  requires `FILTER`.
+- `LIMIT` bounds the number of results returned: between `1` and `1000`, and `100` when omitted.
 - `HASHTAG` restricts cluster fan-out to the nodes owning the comma-separated hash tags. It has no effect on standalone
   servers and only selects cluster nodes; it does not filter metric names or series keys.
 - `LOCAL` answers from the series held by the node that receives the command, without fanning out. It is mutually

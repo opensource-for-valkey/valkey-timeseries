@@ -1,8 +1,8 @@
 # Server benchmark driver
 
 Comparative, application-visible benchmarks of Valkey TimeSeries against the
-repository's pinned RedisTimeSeries reference. Design and rules:
-[docs/plans/rts-comparative-benchmarks-plan.md](../../docs/plans/rts-comparative-benchmarks-plan.md).
+repository's pinned RedisTimeSeries reference. Usage and rules:
+[docs/topics/comparative-benchmarks.md](../../docs/topics/comparative-benchmarks.md).
 Clean-room boundary: [tests/compat/README.md](../../tests/compat/README.md) — the
 reference is a black-box target reached only over the wire.
 
@@ -120,10 +120,8 @@ malformed selectors are rejected. A scenario names:
 
 Profiles: `smoke` (10 × 1,000, one case per family), `core` (1,000 × 1,000, ingest /
 point / range / memory), `agg` (the core fixture; scan-only probe, count/min/sum/avg at
-100 buckets, avg at 1,000, GROUPBY at 10 and 100 groups — the profile behind
-`docs/plans/aggregation-performance-plan.md`), `range` (the core fixture; raw RANGE windows with RESP3 twins,
-`head100`, GET as a control — the profile behind
-`docs/plans/range-performance-plan.md`), `query` (aggregations, label queries at
+100 buckets, avg at 1,000, GROUPBY at 10 and 100 groups), `range` (the core fixture; raw RANGE windows with RESP3 twins,
+`head100`, GET as a control), `query` (aggregations, label queries at
 1/10/100 % selectivity, 10 and 100 groups), `mrange` (the query fixture; raw MRANGE from
 10 × 10 to 100k samples per reply, `head100`, WITHLABELS and RESP3 twins, lone (c1) against
 contended (c8) reads, per-series aggregation, GROUPBY at c1 and c8), the encoding variants `core-gorilla` and `core-uncompressed`, and the

@@ -3,12 +3,13 @@
     TS.READ key timestamp [BLOCK milliseconds min_count] [MAX_COUNT max_count]
                           [CONDITION op value]
 
-Every assertion here is anchored to an observation of the pinned RedisTimeSeries 8.10 reference
-recorded in docs/plans/ts-read-implementation-plan.md §6, or to a server mechanic established in §7.
-Probe numbers in the docstrings refer to that table.
+Every assertion here is anchored to a black-box observation of the pinned RedisTimeSeries 8.10
+reference, or to a server mechanic. Probe numbers in the docstrings refer to the original probe
+log, which is not kept in the repository.
 
 `CONDITION` is the exception: it is an additive Valkey TimeSeries extension the reference rejects
-outright, so its tests are anchored to docs/plans/ts-read-condition-plan.md rather than to a probe.
+outright, so its tests are anchored to its documented behavior (docs/commands/ts.read.md) rather
+than to a probe.
 
 Synchronization note: these tests never sleep to wait for a reader to block. A blocked reader is
 detected through `blocked_clients` in `INFO clients`, so the write that is supposed to wake it is

@@ -143,14 +143,13 @@ jobs:
       - name: Run integration tests
         run: python3 -m pytest --cache-clear -v -n auto --dist=loadscope "tests/" --ignore=tests/compat
 
-  # RedisTimeSeries compatibility smoke gate (docs/plans/rts-compatibility-test-plan.md §8):
+  # RedisTimeSeries compatibility smoke gate:
   # Tier A smoke subset diffed against the pinned redis:8.12 reference image,
   # RESP3 only, single subject server version.
   compat-smoke:
     runs-on: ubuntu-latest
-    # Non-blocking until the first-run divergences are triaged
-    # (docs/plans/rts-compat-first-run-findings.md); flip to blocking as the
-    # Phase 1 exit action.
+    # Non-blocking until the first-run divergences are triaged; flip to blocking
+    # as the Phase 1 exit action.
     continue-on-error: true
     env:
       SERVER_VERSION: "8.1"

@@ -430,8 +430,7 @@ class TestRuleLifecycle:
     def test_backfill_as_first_write_after_createrule(self, diff, write):
         """A rule created on a source that already holds samples, whose first write is a
         back-fill into the bucket holding the source's last sample: does the bucket open from
-        that one write, or from what the source holds? Decides the batch-of-one unification
-        (docs/plans/2026-10-14-compaction-refactor.md, Task 8)."""
+        that one write, or from what the source holds? Decides the batch-of-one unification."""
         diff("TS.CREATE", "c:cbf:src")
         for ts, value in ((0, 1.0), (1200, 2.0), (1500, 4.0)):
             diff("TS.ADD", "c:cbf:src", ts, value)

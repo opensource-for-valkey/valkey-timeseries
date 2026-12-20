@@ -586,7 +586,7 @@ class TestTimeSeriesReplication(ReplicationTestCase):
         assert replica_samples == primary_samples
         return primary_samples
 
-    # --- compaction equivalence helpers (docs/plans/2026-10-14-compaction-refactor.md)
+    # --- compaction equivalence helpers
 
     @staticmethod
     def info_debug(client, key):

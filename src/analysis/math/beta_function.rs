@@ -1,6 +1,6 @@
 // Implementation of the Beta function and related methods in Rust
 // Ported from: https://github.com/AndreyAkinshin/perfolizer
-// License: Apache-2.0
+// License: MIT
 
 use super::gamma_function::log_gamma;
 

@@ -32,7 +32,7 @@ All three commands share a common set of search, filtering, and sorting capabili
 ### 1. Server-Side Filtering and Limits
 
 Instead of returning every label in the database, you can restrict your search space using series selectors (the
-`FILTER` argument) and time ranges (`FILTER_BY_RANGE`). You can also cap the number of results returned using `LIMIT`.
+`FILTER` argument) and time ranges (`FILTER_BY_RANGE`, which requires `FILTER`). You can also cap the number of results returned using `LIMIT`.
 This eliminates the need to download unnecessary label data to the client just to populate a dropdown menu.
 
 ### 2. Fuzzy Matching and Typo Tolerance
@@ -142,7 +142,8 @@ the top, so ask for `score` or `cardinality` explicitly.
 ### 5. Rich Metadata
 
 By including the `INCLUDE_METADATA` flag, the commands return not just the string names, but also the relevance
-`score` and the `cardinality` (the number of times that label/value appears).
+`score` and the `cardinality` (the number of series carrying that label or value, of the selected series with
+`FILTER`).
 UI clients and AI/ML query assistants can use this metadata to make informed decisions about which queries to run next
 or how to render exploration paths.
 
@@ -177,7 +178,8 @@ A page from a cursor has the same form as the first, with its own `next_cursor` 
 
 ### 7. Cluster-Aware Fanout
 
-In a Valkey cluster, these commands automatically fan out to all nodes. The coordinator node merges the results,
+In a Valkey cluster, these commands automatically fan out to all nodes (with `HASHTAG`, only to the nodes owning the
+given hash tags; with `LOCAL`, not at all). The coordinator node merges the results,
 recalculates global cardinalities, and applies the final sorts and limits before returning a unified response to the
 client.
 
@@ -195,12 +197,14 @@ TS.<COMMAND> [label]
   [SORTBY <value|score|cardinality> [ASC|DESC]]
   [FILTER_BY_RANGE [NOT] fromTimestamp toTimestamp]
   [LIMIT limit]
+  [HASHTAG hash_tag,... | LOCAL]
   [FILTER selector ...]
 
 TS.<COMMAND> CURSOR cursor
 ```
 
-*(Note: `TS.LABELVALUES` requires a `label` name as its first argument, except with `CURSOR`).*
+*(Note: `TS.LABELVALUES` requires a `label` name as its first argument, except with `CURSOR`. `LIMIT` is `1` to
+`1000`, `100` when omitted. `SORTBY score` supports `DESC` only.)*
 
 ## Practical Examples
 

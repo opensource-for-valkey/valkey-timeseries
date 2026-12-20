@@ -18,9 +18,9 @@ TS.MRANGE fromTimestamp toTimestamp
     [WITHLABELS | SELECTED_LABELS label...]
     [COUNT count]
     [HASHTAG hash_tag,... | LOCAL]
-    [[ALIGN align] AGGREGATION aggregator[(op value)][,aggregator[(op value)]...] bucketDuration [BUCKETTIMESTAMP bt] [EMPTY]]
+    [[ALIGN align] AGGREGATION aggregator[op value][,aggregator[op value]...] bucketDuration [BUCKETTIMESTAMP bt] [EMPTY]]
     FILTER selector...
-    [GROUPBY label REDUCE reducer[(op value)]]
+    [GROUPBY label REDUCE reducer[op value]]
     [EXCLUDEEMPTY]
 ```
 
@@ -52,7 +52,7 @@ TS.MRANGE -6h +3h FILTER metric_type=temperature
 
 ### FILTER selector...
 
-One or more [series selectors](../topics/series-selectors.md) to match time series. At least one selector is required.
+One or more [series selectors](../topics/filter-syntax.md) to match time series. At least one selector is required.
 
 **Example:**
 
@@ -65,10 +65,10 @@ FILTER metric_type=temperature
 
 ### LATEST
 
-When specified and a series has compaction rules, returns samples from the latest compacted series instead of raw
-samples.
+When a matched series is a compaction (the destination of a `TS.CREATERULE` rule), also report its latest,
+still-open bucket, computed from the source series. Series that are not compactions are unaffected.
 
-**Default:** Returns raw samples.
+**Default:** Returns only the stored samples.
 
 ### FILTER_BY_TS ts...
 
@@ -151,16 +151,16 @@ TS.MRANGE - + FILTER metric_type=temperature LOCAL
 
 ### ALIGN align
 
-Specify the alignment strategy for aggregation buckets. Must be specified before `AGGREGATION`.
+Specify the alignment strategy for aggregation buckets. Placed before `AGGREGATION`, it must be immediately followed
+by it; it may also follow `bucketDuration`.
 
 **Valid values:**
 
-- `start` - Align buckets to start timestamp (default)
-- `end` - Align buckets to end timestamp
-- `-` - Align to start of time range
-- `+` - Align to end of time range
+- `start` or `-` - Align buckets to the range start timestamp
+- `end` or `+` - Align buckets to the range end timestamp
 - Unix timestamp in milliseconds
-- Time value with units (e.g., `1h`)
+
+**Default:** buckets are aligned to timestamp `0`.
 
 **Example:**
 
@@ -188,19 +188,24 @@ independently across the series of a group.
 - `any` - 1 if any sample satisfies a condition, else 0
 - `avg` - Average value
 - `count` - Count of samples
+- `countall` - Count of all samples, including `NaN` samples
 - `countif` - Count of samples satisfying a condition
+- `countnan` - Count of `NaN` samples
 - `first` - First sample value
+- `increase` - Total increase of a monotonic counter, handling resets
+- `irate` - Instantaneous per-second rate from the bucket's last sample and the one before it
 - `last` - Last sample value
 - `max` - Maximum value
 - `min` - Minimum value
 - `none` - 1 if no samples satisfy a condition, else 0
 - `range` - Difference between max and min
-- `rate` - Per-second rate of change (only for numeric values)
+- `rate` - Per-second rate of change of a counter: `increase` divided by the bucket duration in seconds
 - `share` - Ratio of samples satisfying a condition to total samples
 - `std.p` - Population standard deviation
 - `std.s` - Sample standard deviation
 - `sum` - Sum of values
 - `sumif` - Sum of values satisfying a condition
+- `twa` - Time-weighted average (see [TS.RANGE](ts.range.md#time-weighted-average))
 - `var.p` - Population variance
 - `var.s` - Sample variance
 
@@ -239,9 +244,9 @@ Specify which timestamp to use for aggregated buckets.
 
 **Valid values:**
 
-- `start` - Bucket start time (default)
-- `end` - Bucket end time
-- `mid` - Bucket midpoint time
+- `start` or `-` - Bucket start time (default)
+- `end` or `+` - Bucket end time
+- `mid` or `~` - Bucket midpoint time
 
 **Example:**
 
@@ -251,7 +256,8 @@ AGGREGATION avg 1h BUCKETTIMESTAMP mid
 
 #### EMPTY
 
-Include empty buckets (buckets with no samples) in results with no value.
+Include empty buckets (buckets with no samples) in results, reported with each aggregator's empty-bucket value
+(for example `0` for `count` and `sum`, `NaN` for `avg`); see [TS.RANGE](ts.range.md#supported-aggregators).
 
 **Example:**
 
@@ -261,7 +267,8 @@ AGGREGATION avg 1h EMPTY
 
 ### GROUPBY label REDUCE reducer
 
-Group matching series by label value and apply a reducer across each group.
+Group matching series by the value of `label` and apply a reducer across each group. Series that do not have the
+label are left out of the result.
 
 **Example:**
 
@@ -271,7 +278,8 @@ GROUPBY region REDUCE sum
 
 **Supported reducers:**
 
-Supports all aggregators except `first`, `last`, `rate`, `irate`, and `increase` (e.g., `avg`, `sum`, `count`, `max`, `min`, etc.)
+Supports all aggregators except `first`, `last`, `rate`, `irate`, `increase`, and `twa` (e.g., `avg`, `sum`, `count`, `max`, `min`, etc.).
+Any other name is rejected with `TSDB: Invalid reducer type`.
 
 #### Inline condition: reducerop value
 
@@ -310,11 +318,11 @@ TS.MRANGE - 500 EXCLUDEEMPTY FILTER region=us-west
 Returns an array where each element represents a matched series (or group when using `GROUPBY`):
 
 ```
-1) 1) "series:key"              # Series key (or group label value)
-   2) 1) "label1"               # Labels (if WITHLABELS or SELECTED_LABELS)
-      2) "value1"
-      3) "label2"
-      4) "value2"
+1) 1) "series:key"              # Series key (or label=value for a group)
+   2) 1) 1) "label1"            # Labels (if WITHLABELS or SELECTED_LABELS)
+         2) "value1"
+      2) 1) "label2"
+         2) "value2"
    3) 1) 1) (integer) 1609459200000  # Timestamp
          2) "23.5"                     # Value
       2) 1) (integer) 1609459260000
@@ -322,10 +330,17 @@ Returns an array where each element represents a matched series (or group when u
       ...
 ```
 
-- If no labels are requested, element 2 is empty
-- Element 3 contains timestamp-value pairs
-- When using `GROUPBY`, element 1 contains the group label value instead of series key
-- Series/groups are returned in no guaranteed order
+- If no labels are requested, element 2 is empty. A `SELECTED_LABELS` label the series does not have is reported
+  with a null value
+- Element 3 contains timestamp-value pairs; with several aggregators, each row is the timestamp followed by one value
+  per aggregator
+- When using `GROUPBY`, element 1 is `label=value` (for example `region=us-west`) instead of a series key. With
+  `WITHLABELS`, element 2 holds the group label, `__reducer__` (the reducer name) and `__source__` (the comma-separated
+  keys of the group's series); otherwise it is empty
+- Series are returned sorted by key, groups by group label value
+- In RESP3 the reply is a map keyed by series key (or `label=value`). Each value is `[labels, {aggregators: [...]},
+  samples]`, or for a group `[labels, {reducers: [...]}, {sources: [...]}, samples]`, where `labels` is a map of
+  label name to value
 
 ## Complexity
 
@@ -342,12 +357,12 @@ O(n×m×k) where:
 ```bash
 127.0.0.1:6379> TS.MRANGE 1609459200000 1609545600000 WITHLABELS FILTER sensor_id=12
 1) 1) "temperature:sensor:12"
-   2) 1) "sensor_id"
-      2) "12"
-      3) "metric_type"
-      4) "temperature"
-      5) "location"
-      6) "warehouse"
+   2) 1) 1) "sensor_id"
+         2) "12"
+      2) 1) "metric_type"
+         2) "temperature"
+      3) 1) "location"
+         2) "warehouse"
    3) 1) 1) (integer) 1609459200000
          2) "23.5"
       2) 1) (integer) 1609459260000
@@ -361,8 +376,8 @@ O(n×m×k) where:
 ```bash
 127.0.0.1:6379> TS.MRANGE - + SELECTED_LABELS region FILTER_BY_VALUE 20 25 FILTER metric_type=temperature
 1) 1) "temperature:sensor:12"
-   2) 1) "region"
-      2) "us-west"
+   2) 1) 1) "region"
+         2) "us-west"
    3) 1) 1) (integer) 1609459200000
          2) "23.5"
       2) 1) (integer) 1609459260000
@@ -385,18 +400,18 @@ O(n×m×k) where:
 
 ```bash
 127.0.0.1:6379> TS.MRANGE - + FILTER metric_type=temperature GROUPBY region REDUCE avg
-1) 1) "us-west"
-   2) (empty array)
-   3) 1) 1) (integer) 1609459200000
-         2) "23.5"
-      2) 1) (integer) 1609459260000
-         2) "23.8"
-2) 1) "us-east"
+1) 1) "region=us-east"
    2) (empty array)
    3) 1) 1) (integer) 1609459200000
          2) "21.2"
       2) 1) (integer) 1609459260000
          2) "21.5"
+2) 1) "region=us-west"
+   2) (empty array)
+   3) 1) 1) (integer) 1609459200000
+         2) "23.5"
+      2) 1) (integer) 1609459260000
+         2) "23.8"
 ```
 
 ### Query with timestamp filter and count limit
@@ -452,14 +467,14 @@ O(n×m×k) where:
 - Aggregation is applied before grouping when both are specified
 - Grouped floating-point results (for example, `REDUCE std.s`) can differ in trailing digits between cluster and
   standalone deployments because reduction order can differ; compare with a numerical tolerance
-- `LATEST` is useful when you have compaction rules and want aggregated data without querying compacted series directly
+- `LATEST` matters when the filter matches compaction series: without it, their still-open bucket is not reported
 - On a server with cluster mode disabled, a large read (or any read while other clients' `TS.MRANGE`/`TS.MREVRANGE`
   reads are arriving) is decoded and answered off the main thread. The reply is unchanged, but the client is blocked
   meanwhile: see [Standalone background `TS.MRANGE`](../../COMPATIBILITY.md#standalone-background-tsmrange-tsmrevrange)
 
 ## See Also
 
-- [TS.RANGE](range.md) - Query a single series over a time range
-- [TS.MREVRANGE](mrevrange.md) - Query multiple series in reverse order
-- [TS.MGET](mget.md) - Get the last sample from multiple series
-- [Series Selectors](../topics/series-selectors.md) - Label filter syntax
+- [TS.RANGE](ts.range.md) - Query a single series over a time range
+- [TS.MREVRANGE](ts.mrevrange.md) - Query multiple series in reverse order
+- [TS.MGET](ts.mget.md) - Get the last sample from multiple series
+- [Filter syntax](../topics/filter-syntax.md) - Label filter syntax

@@ -198,6 +198,9 @@ Quoted strings follow PromQL's rules, which are Go's:
   other escape is an error, as is a raw newline (write `\n`).
 - Backtick strings are raw: no escapes, so `` `C:\` `` is `C:\`, and they cannot contain a backtick.
 
+A value may also be left unquoted when it is written as a name (see [Notes](#notes)) or a number, and is then taken as
+written: `{city=NYC}`, `{port=8080}`.
+
 The same rules apply to `METRIC` label values and to the quoted pattern of `=~` / `!~` in a basic filter. Basic filter
 values (above) are never unquoted.
 
@@ -214,10 +217,11 @@ FILTER temperature{city="NYC"} sensor!=outdoor
 The first selects series whose `region` is `us-east-1` **and** whose `sensor_type` is `temperature`. Two arguments
 that name different metrics, such as `temperature{city="NYC"} humidity{city="LA"}`, select nothing.
 
-At least one argument must contain a positive matcher (`label=value`, a list, a regex match, a metric name). A list of
-only negative or absence matchers, such as `FILTER region!=eu` or `FILTER region=`, is rejected with
-`TSDB: please provide at least one matcher`; it is accepted once another argument supplies the positive matcher
-(`FILTER metric=cpu region!=eu`).
+At least one argument must contain a positive matcher, one that a series without the label cannot satisfy
+(`label=value`, a list, `^=`, a regex match that does not match the empty string, a metric name); in a selector with
+`or`, every branch needs one. A list of only negative, absence or presence matchers, such as `FILTER region!=eu`,
+`FILTER region=` or `FILTER region!=`, is rejected with `TSDB: please provide at least one matcher`; it is accepted
+once another argument supplies the positive matcher (`FILTER metric=cpu region!=eu`).
 
 To select series that match **either** of two conditions, write one Prometheus-style selector with `or`. It is a
 single argument, so quote it in a shell or `valkey-cli`:

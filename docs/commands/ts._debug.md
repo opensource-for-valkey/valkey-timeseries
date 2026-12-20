@@ -33,7 +33,7 @@ The setting takes effect immediately and can be turned back off with `CONFIG SET
 ## Syntax
 
 ````aiignore
-TS._DEBUG <subcommand> [arguments]</subcommand>
+TS._DEBUG <subcommand> [arguments]
 ````
 
 ## Subcommands
@@ -43,12 +43,14 @@ TS._DEBUG <subcommand> [arguments]</subcommand>
 | `HELP`            | Display available subcommands and brief descriptions    |
 | `METRICS`         | Report this node's module metrics, or reset them        |
 | `STRINGPOOLSTATS` | Report statistics for the global string interning pool  |
-| `INDEXMEMORY`     | Report the label index's heap footprint (fields as in `INFO ts_index`, without its per-database `ts_index_db<N>` lines; `series` counts every series in the index, including those a slot import has not published yet, as `ts_index_series` does; each `*Bytes` field is followed by a `*BytesHuman` string such as `1.21M`). `postingsBytes` is an approximation from each bitmap's shape, not a measurement: it reads high on lists the optimizer has just shrunk, reads low after removals until the optimizer compacts the lists they emptied, and does not count allocator size classes or the extra tree levels ids from several epochs add. For the exact figure, `INFO ts_index` reports `ts_index_roaring_bytes`, the process-wide heap of all posting bitmaps, including those queries hold while running. With a node target other than `LOCAL`, the bytes and `series` are summed over the nodes asked, which is exact since each series lives on one shard; `databases` counts each database once, however many shards hold it; and the term count is reported as `shardTerms`, summed over shards, so a term stored on several shards (`env=prod`) counts once per shard. Distinct terms across the cluster come from `TS.LABELSTATS` |
+| `INDEXMEMORY`     | `TS._DEBUG INDEXMEMORY [ALLDBS] [LOCAL \| PRIMARY \| CLUSTER \| HASHTAG hash_tag,...]`. Report the label index's heap footprint for the selected database, or summed over every database with `ALLDBS` (fields as in `INFO ts_index`, without its per-database `ts_index_db<N>` lines; `series` counts every series in the index, including those a slot import has not published yet, as `ts_index_series` does; each `*Bytes` field is followed by a `*BytesHuman` string such as `1.21M`). `postingsBytes` is an approximation from each bitmap's shape, not a measurement: it reads high on lists the optimizer has just shrunk, reads low after removals until the optimizer compacts the lists they emptied, and does not count allocator size classes or the extra tree levels ids from several epochs add. For the exact figure, `INFO ts_index` reports `ts_index_roaring_bytes`, the process-wide heap of all posting bitmaps, including those queries hold while running. With a node target other than `LOCAL`, the bytes and `series` are summed over the nodes asked, which is exact since each series lives on one shard; `databases` counts each database once, however many shards hold it; `nodes` is how many nodes were summed (`1` locally); and the term count is reported as `shardTerms`, summed over shards, so a term stored on several shards (`env=prod`) counts once per shard. Distinct terms across the cluster come from `TS.LABELSTATS` |
 | `INFLIGHT`        | List this node's fan-out requests still waiting on peers |
 | `PEER_REQUESTS`   | Count, or list with `VERBOSE`, the fan-out requests this node is serving for peers (cluster mode only) |
 | `QUERYINDEX`      | Query this node's local index only, without cluster fan-out |
+| `REFRESH_CLUSTERMAP` | Rebuild this node's cluster map from `CLUSTER NODES` now and report a map of `outcome` (`changed`, `unchanged` or `superseded`), `consistent`, `shards` and `fingerprint` (a string). Cluster mode only; a failed rebuild keeps the previous map and errors |
 | `LIST_CONFIGS`    | List module configuration parameters and current values |
 | `PANIC_NEXT_ANALYSIS_JOB` | Make the next background analysis job (`TS.OUTLIERS` on a large range) panic, to test that its client still gets an error reply |
+| `FAIL_NEXT_COMPACTION` | Make the next compaction rule application fail, to test dirty-rule recovery. Replies `OK` |
 
 ### Reply protocol
 
@@ -634,14 +636,14 @@ outside cluster mode.
 Returns memory usage and efficiency statistics for the global string interning pool. The pool deduplicates repeated
 label names and values across all time series.
 
-The command reports the pool of the node you are connected to. With `CLUSTER` it fans out to one
-primary per shard and sums their pools; every primary must have `debug-mode` enabled, or the
+The command reports the pool of the node you are connected to. With `CLUSTER` or `PRIMARY` it fans out to one
+primary per shard, and with `HASHTAG` to the primaries of the shards owning those tags, and sums their pools; every primary must have `debug-mode` enabled, or the
 command fails. See **With `CLUSTER`** below for how the sums read.
 
 ### Syntax
 
 ```bash
-TS._DEBUG STRINGPOOLSTATS [k] [CLUSTER]
+TS._DEBUG STRINGPOOLSTATS [k] [LOCAL | PRIMARY | CLUSTER | HASHTAG hash_tag,...]
 ```
 
 ### Arguments
@@ -650,6 +652,7 @@ TS._DEBUG STRINGPOOLSTATS [k] [CLUSTER]
 |----------|---------|----------|-----------------------------------------------------------------------------------------|
 | `k`      | integer | No       | If provided and greater than `0`, include top-K entries ranked by ref count and by size |
 | `CLUSTER` | keyword | No      | Sum every shard primary's pool instead of reporting this node's. An error on a standalone server |
+| `LOCAL`, `PRIMARY`, `HASHTAG hash_tag,...` | keyword | No | The other node targets (see [Cluster scope](#cluster-scope)); `PRIMARY` is the same as `CLUSTER` here. At most one target |
 
 ### Return Value
 
@@ -801,19 +804,21 @@ TS._DEBUG LIST_CONFIGS [VERBOSE]
 | Parameter                      | Type     | Default         | Description                                                                             |
 |--------------------------------|----------|-----------------|-----------------------------------------------------------------------------------------|
 | `ts-chunk-size-bytes`          | integer  | 4096            | Maximum memory per time series chunk, in bytes                                          |
-| `ts-encoding`                  | enum     | `COMPRESSED`    | Default chunk encoding: `CHIMP`, `GORILLA` or `UNCOMPRESSED`                            |
-| `ts-duplicate-policy`          | enum     | `BLOCK`         | Policy for handling duplicate timestamps: `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`, `SUM` |
+| `ts-encoding`                  | enum     | `compressed`    | Default chunk encoding: `CHIMP`, `GORILLA` or `UNCOMPRESSED` (`COMPRESSED` = `CHIMP`)   |
+| `ts-duplicate-policy`          | enum     | `block`         | Policy for handling duplicate timestamps: `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`, `SUM` |
 | `ts-retention-policy`          | duration | `0` (no expiry) | Default retention period (milliseconds)                                                 |
-| `ts-compaction-policy`         | string   | `None`          | Default compaction rules applied to all new time series. Filtered aggregations (`all`, `any`, `countif`, `sumif`, `share`, `none`) need an inline condition, e.g. `countif>5:1M:1h` |
-| `ts-compatibility-mode`        | enum     | `EXTENDED`      | Which side of a value divergence from RedisTimeSeries to take: `EXTENDED` or `STRICT`   |
+| `ts-compaction-policy`         | string   | empty (none)    | Default compaction rules applied to all new time series. Filtered aggregations (`all`, `any`, `countif`, `sumif`, `share`, `none`) need an inline condition, e.g. `countif>5:1M:1h` |
+| `ts-compatibility-mode`        | enum     | `extended`      | Which side of a value divergence from RedisTimeSeries to take: `EXTENDED` or `STRICT`   |
 | `ts-decimal-digits`            | integer  | `none`          | Round sample values to N decimal places; `none` disables rounding                       |
 | `ts-significant-digits`        | integer  | `none`          | Round sample values to N significant digits; `none` disables rounding                   |
 | `ts-ignore-max-time-diff`      | duration | `0ms`           | Max time delta (ms) for which a duplicate sample is silently ignored                    |
 | `ts-ignore-max-val-diff`     | float    | 0.0             | Max value delta for which a duplicate sample is silently ignored                        |
-| `ts-num-threads`               | integer  | 8               | Number of worker threads for parallel query processing                                  |
-| `ts-fanout-command-timeout`    | duration | —               | Timeout (ms) for fanout (cluster scatter/gather) commands                               |
-| `ts-cluster-map-expiration-ms` | duration | —               | How long (ms) cluster slot-map entries are cached; `0` disables caching                 |
+| `ts-num-threads`               | integer  | 4               | Number of worker threads for parallel query processing (1–16; startup only)             |
+| `ts-fanout-command-timeout`    | duration | 5000 ms         | Timeout (ms) for fanout (cluster scatter/gather) commands                               |
+| `ts-cluster-map-expiration-ms` | duration | 750 ms          | How long (ms) cluster slot-map entries are cached; `0` disables caching                 |
 | `ts-outliers-max-samples`      | integer  | 1000000         | Most samples one `TS.OUTLIERS` request may read (minimum 1000) |
+| `ts-index-persist`             | boolean  | `yes`           | Persist the postings index as an RDB aux field instead of rebuilding it on load         |
+| `debug-mode`                   | boolean  | `no`            | Enable the `TS._DEBUG` command surface                                                   |
 
 ### Examples
 

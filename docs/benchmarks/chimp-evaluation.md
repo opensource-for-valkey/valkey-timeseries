@@ -8,6 +8,44 @@ The runs used the same changes on a development branch, at `f6e446a35` and `114f
 not in this repository. The commits named here have identical codec files, report tools and data
 generators, so they reproduce the same measurements.
 
+## Current state (2026-12-20)
+
+This report records the codec at `f0c7429e6`. On 2026-12-16 the ELF erasure layer was removed
+from Chimp (`29f1592c2`, #241): the ELF port has no upstream license, and its erasure step is
+patent-claimed. Chimp is now plain Chimp. The format changed in place, without a version bump.
+
+What still applies from [Changes retained](#changes-retained):
+
+| Change | Status |
+|---|---|
+| Decoder validation of `01` headers | Current. A `01` header whose leading count plus width exceeds 64 is either the extended-window escape or is rejected as corrupt. |
+| Full XOR-window reuse (`10`) | Current, chosen by bit cost with selects. |
+| Extended leading counts (32 + 3k, 17-bit header) | Current. Buckets are still 0, 8, 12, 16, 18, 20, 22, 24. |
+| Timestamp tiers, including the 16-bit tier | Current. They moved to `src/series/chunks/stream/timestamps.rs`. |
+| ELF bypass, digit count, α in the header, previous-α hint | **Removed** with ELF. |
+
+What that changed in the figures below:
+- A repeat is the 2-bit `00` flag, so a repeated sample with a regular timestamp costs **3 bits**,
+  not 4. A constant series costs 0.377 B per sample against Gorilla's 0.251 (1.50×), not about 2×.
+- Without ELF, nothing exploits decimal precision. The `_q2` advantage (0.37–0.38× Gorilla's bytes)
+  is gone; Chimp is now 3–10 % smaller than Gorilla on those workloads. Counters and discrete sets
+  shrank, because they no longer pay ELF's per-sample marker.
+- The digit-count and previous-α results describe code that no longer exists, so the encode-time
+  gains measured here are not a guide to the current codec.
+- The module encoding version is **1** (`TIMESERIES_TYPE_ENCODING_VERSION`), and formats change
+  in place until the first release.
+
+For current numbers, use these sources:
+- Compression: `benches/baselines/compression_baseline.csv`.
+- What ELF contributed: [data/elf-bypass](data/elf-bypass/notes.md). Its `plain-chimp.csv` Chimp
+  rows are byte-identical to the current baseline.
+- Encode and read latency against Gorilla, re-measured without ELF:
+  [the encodings guide](../topics/encodings.md). Chimp bulk-encodes in 0.95–1.05× Gorilla's time
+  and decodes in 0.76–0.82×.
+
+The rest of this document is the original evaluation. It is unchanged except for notes marked
+*Later change*.
+
 ## Decision
 
 Retain every change listed below. Over the 36 unshifted cases, Chimp encodes about
@@ -42,6 +80,8 @@ grows with length was not investigated here. It is the next lever for the encode
 The plan did not target constant series, and their regular-timestamp rows are unchanged.
 They are still about 2× Gorilla's bytes (516 vs 266 B per 1,000 regular samples), because
 a Chimp repeat costs 4 bits; with jittered or irregular timestamps the gap is 6–10 %.
+*Later change:* without ELF a repeat costs 3 bits, and a constant series is 1.50× Gorilla's
+bytes.
 
 **Persistence.** The bit grammar changed in place, and the module encoding version was
 **not** bumped (it stays at 2, reading 1–2), because nothing has been released. Chimp
@@ -49,7 +89,8 @@ chunks carry no grammar marker, so RDB, DUMP and AOF files containing Chimp seri
 written by builds from before this change will not decode correctly, and no load-time
 error protects them. Delete local `dump.rdb`/AOF files written by those builds, or
 re-ingest their logical samples. (An earlier revision of this branch bumped the version
-to 3 and refused older payloads; that was reverted.)
+to 3 and refused older payloads; that was reverted.) *Later change:* the module encoding
+version was reverted to 1, and it loads only version 1.
 
 **Cluster fan-out.** The optional wire-version guard for fan-out chunks (plan Task 14) was
 **skipped by ruling**: the module is unreleased and a cluster runs one build. A cluster
@@ -60,19 +101,19 @@ rolling upgrade. Adding the guard is an independent follow-up.
 
 - **Decoder validation:** a `01` header whose leading count plus width exceeds 64 is
   rejected as corrupt instead of producing a negative shift.
-- **ELF bypass:** integers and values on a 1/16 grid skip the decimal search and are
+- **ELF bypass** *(removed with ELF, #241)*: integers and values on a 1/16 grid skip the decimal search and are
   stored raw. These values can never be erased (see Rejected alternatives for why the
   bound is 1/16 and not 1/2^15). The classifier is
   `v.trunc() == v || (v·16).trunc() == v·16`, for normal doubles.
-- **Digit count:** a top-down count to 15 significant digits replaces the climb/strip
+- **Digit count** *(removed with ELF, #241)*: a top-down count to 15 significant digits replaces the climb/strip
   search. It uses constant-divisor zero stripping and an exactness check only where `10^i`
   is exact (`i ≤ 22`). Outside the table range, the decimal scale comes from the binary
   exponent rather than `log10`.
-- **α in the header:** case `11` now carries the number of erased decimal places
+- **α in the header** *(removed with ELF, #241)*: case `11` now carries the number of erased decimal places
   (α, 4 bits) instead of β\*. Recovery is `copysign(ceil(|v'|·10^α)/10^α, v')`, with no
   decimal-scale lookup in the decoder. α stays fixed when a fixed-decimal value crosses a
   power of ten.
-- **Previous-α hint:** the encoder first tries the last α (case `0`). It skips the hint
+- **Previous-α hint** *(removed with ELF, #241)*: the encoder first tries the last α (case `0`). It skips the hint
   after a raw value and forces a full count every 16th sample. Both conditions derive from
   persisted state, so a reloaded encoder writes the same bytes as an uninterrupted one.
 - **Full XOR-window reuse:** flag `10` reuses the stored leading *and* trailing counts.
@@ -86,7 +127,8 @@ rolling upgrade. Adding the guard is an independent follow-up.
   keeps headroom.
 - **Timestamp tiers:** a 16-bit tier (`11110` + 16 bits = 21 bits) is added. Every tier
   except the 64-bit escape is written in one call. The 32- and 64-bit escapes cost 38 and 70 bits (previously 37 and
-  69). Delta-of-delta zero stays 1 bit, so a repeated sample still costs 4 bits.
+  69). Delta-of-delta zero stays 1 bit, so a repeated sample still costs 4 bits (3 since
+  ELF was removed).
 - Golden fixtures for the current grammar (no encoding version) and a refreshed compression baseline.
 
 ## Measurements
@@ -215,6 +257,10 @@ Read single-row changes below about 10 % at 1,000 samples, or about 6 % at 10,00
 indistinguishable from noise on this machine.
 
 ## Rejected alternatives
+
+*Later change:* the fraction-bit limit, bypass classifier, two-pass recovery and previous-α
+entries tune ELF, so they no longer apply. The repeat-run skip was retried without ELF;
+see its last bullet.
 
 **Fraction-bit limit 15 for the ELF bypass.** The plan assumed that a double with
 `k ≤ 15` fractional mantissa bits has a shortest decimal of exactly `k` digits, and so can
@@ -385,7 +431,7 @@ git worktree remove /tmp/chimp-cand
 
 Both builds come from worktrees at the recorded commits, so later changes on the branch
 don't leak in, and the baseline uses the candidate's copy of the tool, which uses only APIs
-present at the baseline. `Cargo.lock` is untracked, so copy it into each worktree. Then run each arm three times per sample count, rotating the order, with
+present at the baseline. `Cargo.lock` is not tracked at those commits (it was committed later, in #191), so copy it into each worktree. Then run each arm three times per sample count, rotating the order, with
 nothing else compiling:
 
 ```sh

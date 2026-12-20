@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "agg",
-  "description": "Aggregation profile (docs/plans/aggregation-performance-plan.md): the core fixture; scan-only probe, raw full range and GET as controls, count/min/sum/avg at 100 buckets, avg at 1,000, GROUPBY at 10 and 100 groups. Plan defaults: 5 paired trials, 5 s warm-up, 30 s read trials.",
+  "description": "Aggregation profile: the core fixture; scan-only probe, raw full range and GET as controls, count/min/sum/avg at 100 buckets, avg at 1,000, GROUPBY at 10 and 100 groups. Plan defaults: 5 paired trials, 5 s warm-up, 30 s read trials.",
   "fixture": {
     "series": 1000,
     "samples_per_series": 1000,

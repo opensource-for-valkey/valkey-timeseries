@@ -152,3 +152,17 @@ This was not exercised against a live server.
 Validation: `cargo test --offline --features enable-system-alloc --lib series::chunks::chimp -q --jobs 1` passed all 45 existing Chimp tests. Worktree remains clean.
 
 Note (2026-10-29, added in Task 13): the paragraphs above describe the original probe run. The probe sources in `/tmp` were not retained, and this directory is now tracked; see the provenance line at the top and [the Chimp evaluation](../../chimp-evaluation.md).
+
+Later change (checked 2026-12-20): the findings above describe the codec at `7d5a3d058`, not the
+current one. Since then:
+- The ELF bypass shipped in #148, and ELF itself was removed from Chimp in #241 (`29f1592c2`).
+  `get_alpha_and_beta_star` and `elf64.rs` no longer exist.
+- Flag `10` reuses the full stored window, chosen by bit cost, and a repeat keeps the window
+  (`src/series/chunks/chimp/encoder.rs`).
+- Leading counts past 24 have an extended-window escape (exact counts 32..=54, written as
+  32 + 3k), so large counters no longer fall onto the 40-bit payload path.
+- The timestamp grammar has a 16-bit tier (21/38/70-bit escapes), and every tier but the 64-bit
+  escape is one write (`src/series/chunks/stream/timestamps.rs`).
+- The decoder rejects a `01` header whose leading count plus width exceeds 64 unless it is the
+  extended-window escape, so the malformed-header panic is fixed.
+- Still as described: `01`/`11` split at `tz > 6`, and Chimp chunks carry no bitstream version.

@@ -836,7 +836,7 @@ fn request_received(
 
     // Feature gate: a newer peer may demand envelope features via the header;
     // reject explicitly (addressable, fast) rather than mis-process the
-    // request. See docs/topics/fanout-compatibility-handshake.md.
+    // request.
     if has_unsupported_features(header.required_features) {
         metrics::FANOUT_REJECTED_UNSUPPORTED_FEATURES.incr();
         let e = FanoutError::unsupported_features();

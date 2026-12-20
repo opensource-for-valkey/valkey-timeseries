@@ -9,7 +9,7 @@ TS.OUTLIERS key fromTimestamp toTimestamp
   [METHOD method [method-options]]
   [OUTPUT <FULL | SIMPLE | CLEANED>]
   [DIRECTION <POSITIVE | NEGATIVE | BOTH>]
-  [SEASONALITY period1 [period2 [period3 [period4]]]]
+  [SEASONALITY <AUTO | period1 [period2 [period3 [period4]]]>]
 ```
 
 [Examples](#examples)
@@ -63,6 +63,8 @@ Filter anomalies by direction. One of:
 * `POSITIVE` - Detect only positive outliers (spikes above normal)
 * `NEGATIVE` - Detect only negative outliers (dips below normal)
 
+`+` and `-` are accepted as aliases for `POSITIVE` and `NEGATIVE`.
+
 </details>
 
 <details open>
@@ -96,7 +98,7 @@ without `SEASONALITY`.
 <summary><code>METHOD</code></summary>
 
 Specifies the outlier detection algorithm. Optional: without it the command runs `METHOD ZSCORE THRESHOLD 3.0`. The
-following methods are supported:
+following methods are supported. Every `THRESHOLD` below must be a positive, finite number.
 
 #### CUSUM
 
@@ -133,7 +135,7 @@ METHOD ESD [ALPHA alpha] [MAX_OUTLIERS max]
 * `ALPHA` - Significance level for the test, in the range `(0, 1)`. Default: `0.05`. Lower values are more conservative
   and report fewer outliers.
 * `MAX_OUTLIERS` - Upper bound on how many outliers to search for. Must be a positive integer, less than half the
-  number of finite samples in the range, and at most `1000`. Default: `min(n/2, 100)`, where `n` is the number of
+  number of finite samples in the range (rounded down), and at most `1000`. Default: `min(n/2, 100)`, where `n` is the number of
   finite samples in the range; pass a larger value explicitly if you expect more than 100 outliers.
 
 Unlike the fence-based methods, ESD does not take a threshold. It works down from the most extreme observation,
@@ -202,6 +204,10 @@ METHOD ZSCORE [THRESHOLD threshold]
 
 * `THRESHOLD` - Number of standard deviations from mean. Default: `3.0`. Values beyond `mean ± threshold × σ` are
   outliers.
+
+`ZSCORE` also takes a variant right after the method name: `METHOD ZSCORE [STANDARD | MODIFIED | SMOOTHED]
+[THRESHOLD threshold] [LAG lag] [INFLUENCE influence]`. `MODIFIED` and `SMOOTHED` run `MODIFIED-ZSCORE` and
+`SMOOTHED-ZSCORE`; `LAG` or `INFLUENCE` without a variant selects `SMOOTHED`, and with any other variant is an error.
 
 ---
 
@@ -292,11 +298,14 @@ METHOD RCF [NUM_TREES trees]
 
 * `NUM_TREES` - Number of trees in forest. Default: `100`. Must be an integer from `1` to `512`.
 * `SAMPLE_SIZE` - Sample size per tree. Default: `256`. Must be an integer from `3` to `4096`.
-* `THRESHOLD` - Anomaly score threshold in standard deviations above the mean of the forest scores. Default: `3.0`
+* `THRESHOLD` - Anomaly score threshold in standard deviations above the mean of the forest scores. Must be positive. Default: `3.0`
 * `CONTAMINATION` - The amount of contamination in the data set, i.e., the proportion of outliers in the data set. From above `0` up to `0.5`.
 * `SHINGLE_SIZE` - Sliding window size. Default: `1`. Must be an integer from `1` to `128` and no larger than the number of *finite* samples in the query range: `NaN` and infinite samples are left out of the analysis, so they do not count. Use values > 1 for contextual anomalies.
 * `OUTPUT_AFTER` - Warmup period (samples). Must be a positive integer. Default: `1 + SAMPLE_SIZE / 4` (`65` for the default sample size). Values below that default can flag the forest's learning curve, including on flat data.
 * `DECAY` - Time decay factor, from `0` to `1`. Default: `0.1 / SAMPLE_SIZE`. Controls how quickly old data is forgotten.
+
+`NUM_TREES × SAMPLE_SIZE × SHINGLE_SIZE` (with defaults filled in) must not exceed `16777216` (16 Mi); a larger
+combination is refused before the range is read.
 
 `THRESHOLD` and `CONTAMINATION` are alternative ways to set the cutoff for anomaly scores; if both are given, the later one applies. `THRESHOLD`
 places the cutoff a number of standard deviations above the mean of the forest scores, while `CONTAMINATION` places it
@@ -340,7 +349,8 @@ reverse of the `samples` tuples in the `FULL` format.
       the rest. See [Anomaly scores](#anomaly-scores).
     * `signal` - Deviation direction (`-1`, `0`, `1`)
 * `parameters` - A map of the parameters used for the detection method.
-* `seasonality` - (optional) A map describing the seasonality parameters used.
+* `seasonality` - (present only with `SEASONALITY`) A map describing the seasonality used: `method` → `auto` for
+  `SEASONALITY AUTO`, otherwise `periods` → the array of requested periods in ascending order.
 * `method_info` - Algorithm-specific metadata (map, if available):
     * For the fence-based methods (ZSCORE, MODIFIED-ZSCORE, MAD, DOUBLE-MAD, IQR): `lower_fence`, `upper_fence`, and
       `center_line` where the method defines one
@@ -448,8 +458,8 @@ Get detailed analysis with metadata for API request spikes:
       3) "0.15"
       4) (integer) 0
    2) 1) (integer) 1609462800000
-      2) "135.2"
-      3) "0.18"
+      2) "275.9"
+      3) "0.62"
       4) (integer) 1
    ...
 7) "parameters"
@@ -577,7 +587,7 @@ Detect pattern-based anomalies using a sliding window:
 * **Expensive detections run in the background:**
     * Where a detection runs depends on its estimated cost, which the sample count, the method, its options and
       `SEASONALITY` all raise. The lightest methods with no seasonality stay on the main thread up to about 5,000
-      samples. With default options `esd` leaves it from about 500 samples and `rcf` from about 7, or from the fewest
+      samples. With default options `esd` leaves it from about 2,800 samples and `rcf` from about 7, or from the fewest
       samples detection accepts when `NUM_TREES` and `SAMPLE_SIZE` are large, since building the forest is part of
       the cost; two-period seasonality leaves it from about 150. Past that point the detection runs on the analysis lane, a small pool of
       worker threads (`ts-num-threads`, clamped to 2–8), so the server keeps serving other clients meanwhile.

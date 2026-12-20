@@ -219,7 +219,7 @@ A join that reads more than 65,536 samples runs in the background, and so does a
 aggregation that could fill more than 65,536 buckets: the client is blocked
 until the result is ready, and the server keeps serving other clients meanwhile. If too many
 background jobs are already queued, the command fails with
-`TSDB: TS.JOIN: too many queued jobs`. Inside `MULTI`, a script or a module call, a join
+`TSDB: TS.JOIN: too many queued jobs (limit N)`. Inside `MULTI`, a script or a module call, a join
 always runs inline.
 
 With `COUNT`, a larger join is first tried inline, since it usually needs only the start of

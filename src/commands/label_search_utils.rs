@@ -567,7 +567,7 @@ pub(super) fn run_label_search(
 }
 
 /// Starting budgets, not a latency guarantee: strings, bitmaps and selector complexity
-/// vary. See `docs/plans/label-search-precheck-benchmark.md` for the measurements.
+/// vary.
 ///
 /// A name scan or plain value scan costs about 10–20 ns an entry, so this budget holds the
 /// main thread for roughly 75–150 µs at most. Below it, handing the search to the analysis

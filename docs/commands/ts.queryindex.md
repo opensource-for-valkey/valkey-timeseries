@@ -177,9 +177,13 @@ TS.QUERYINDEX FILTER_BY_RANGE NOT 1609459200000 1609545600000 name=cpu
 
 ## Errors
 
-- `ERR wrong number of arguments` — No selector was provided.
-- `TSDB: please provide at least one matcher` — All selectors are negative or otherwise unbounded.
-- `TSDB: invalid timestamp` — A `FILTER_BY_RANGE` timestamp cannot be parsed.
+- `ERR wrong number of arguments` — No argument was provided.
+- `TSDB: please provide at least one matcher` — No selector follows the options, or all selectors
+  are negative or otherwise unbounded.
+- `TSDB: wrong fromTimestamp` / `TSDB: wrong toTimestamp` — A `FILTER_BY_RANGE` timestamp cannot
+  be parsed.
+- `TSDB: LOCAL and HASHTAG are mutually exclusive` — Both were given.
+- `TSDB: invalid argument` — Something follows a trailing `HASHTAG` / `LOCAL`.
 - A malformed selector produces a series-selector parsing error.
 
 ## Complexity

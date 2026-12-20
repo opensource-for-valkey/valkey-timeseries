@@ -49,7 +49,7 @@ pub enum ErrorKind {
     /// The message header demanded envelope features (required_features bits)
     /// this node does not support. Rejecting explicitly lets a newer peer fail
     /// fast (or degrade) instead of this node silently mis-processing the
-    /// message. See docs/topics/fanout-compatibility-handshake.md.
+    /// message.
     UnsupportedFeatures = 10,
 
     /// The request selected a database that is not available on this node.

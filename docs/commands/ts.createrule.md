@@ -4,7 +4,7 @@
 
 ```
 TS.CREATERULE sourceKey destKey 
-AGGREGATION aggregatorop value bucketDuration [alignTimestamp]
+AGGREGATION aggregator[op value] bucketDuration [alignTimestamp]
 ```
 
 ## Description
@@ -34,6 +34,8 @@ emptying the source clears the unfinished state. See
     - `any` — 1 if any value satisfies a condition, else 0
     - `avg` — Average value
     - `count` — Count of values
+    - `countall` — Count of all values, `NaN` included
+    - `countnan` — Count of `NaN` values
     - `countif` — Count of values satisfying a condition
     - `share` — Ratio of values satisfying a condition to total values
     - `none` — 1 if no values satisfy a condition, else 0
@@ -45,15 +47,12 @@ emptying the source clears the unfinished state. See
     - `sum` — Sum of values
     - `min` — Minimum value
     - `max` — Maximum value
-    - `count` — Number of samples
-    - `first` — First value in the bucket
-    - `last` — Last value in the bucket
     - `range` — Difference between max and min
     - `sumif` — Sum of values satisfying a condition
-    - `stdp` — Population standard deviation
-    - `stds` — Sample standard deviation
-    - `var_p` — Population variance
-    - `var_s` — Sample variance
+    - `std.p` — Population standard deviation
+    - `std.s` — Sample standard deviation
+    - `var.p` — Population variance
+    - `var.s` — Sample variance
     - `rate` — `increase` per second of bucket (handles resets)
 - **bucketDuration**: The duration of each aggregation bucket (e.g., `1h`, `30m`, `5000ms`).
 - **op value**: Inline comparison condition attached directly to `aggregator` with no separator,
@@ -101,9 +100,12 @@ Returns `OK` on success.
 - `TSDB: the source key and destination key should be different` — Source and destination are the same.
 - `TSDB: the destination key already has a src rule` — Destination already has an incoming compaction rule or is itself
   a compaction destination.
-- `TSDB: invalid aggregator` — Unsupported aggregation function.
-- `TSDB: invalid bucket duration` — Invalid duration format.
-- `TSDB: circular compaction rule` — Creating this rule would form a cycle.
+- `TSDB: Unknown aggregation type` — Unsupported aggregation function.
+- `TSDB: Couldn't parse AGGREGATION` — The `AGGREGATION` keyword is missing, or the bucket duration cannot be parsed.
+- `TSDB: bucketDuration must be greater than zero` — The bucket duration is zero or negative.
+- `TSDB: invalid aggregation condition` — An inline `op value` condition cannot be parsed.
+- `TSDB: Couldn't parse alignTimestamp` — `alignTimestamp` cannot be parsed.
+- `TSDB: circular dependency in compaction rules` — Creating this rule would form a cycle.
 - `TSDB: missing condition for aggregator` — `all`/`any`/`countif`/`sumif`/`share`/`none` used without an inline `op value` condition.
 - `TSDB: aggregation type does not support a filter condition` — An inline condition was attached to an aggregator that doesn't accept one.
 

@@ -106,7 +106,7 @@ class TestTimeSeriesACL(ValkeyTimeSeriesTestCaseBase):
 
         TS.GET, TS.RANGE, TS.REVRANGE and TS.INFO declare a key spec, so the server
         refuses a denied key before the handler runs and the module skips its own
-        per-request ACL resolve (docs/plans/range-performance-plan.md, phase 3). This
+        per-request ACL resolve. This
         pins the server-side denial for every one of them, and that a command whose
         keys are only known at runtime (TS.MRANGE) still fails closed in the module.
         """

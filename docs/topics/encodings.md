@@ -33,8 +33,8 @@ The default encoding is **Chimp**, but it can be changed at runtime via the
 `ts-encoding` Valkey config parameter (`CHIMP`, `GORILLA`, or `UNCOMPRESSED`).
 The alias `COMPRESSED` maps to the current default (Chimp).
 
-The default chunk size is **4,096 bytes** (configurable via `ts-chunk-size`,
-range 64 B – 1 MiB, must be a multiple of 8).
+The default chunk size is **4,096 bytes** (configurable via `ts-chunk-size-bytes`,
+range 48 B – 1 MiB, must be a multiple of 8).
 
 ---
 
@@ -59,13 +59,13 @@ range 64 B – 1 MiB, must be a multiple of 8).
 - Predictable memory footprint, and the only encoding that reports an *exact*
   rather than amortized `bytes per sample`
 - Mutations are a `Vec` insert. Both compressed encodings must decode and
-  re-encode the entire chunk on an out-of-order upsert (see
-  [Mutation cost](#mutation-cost)), so this is the only encoding where backfill
-  is cheap
+  re-encode the entire chunk on an out-of-order upsert, so this is the only
+  encoding where backfill is cheap
 
 **Weaknesses:**
-- 16× larger on disk than the typical compressed representation
-- Fits 2–32× fewer samples per chunk than a compressed encoding, so a
+- About 3× larger than the typical compressed representation (geomean ratio
+  3.20; see [Compression summary](#compression-summary))
+- Fits 2–64× fewer samples per chunk than a compressed encoding, so a
   fixed chunk budget covers a much shorter time span
 
 **When to use:**
@@ -376,13 +376,14 @@ unless the data-type table above points elsewhere.
 
 | Parameter | Valkey Config | Default |
 |---|---|---|
-| Encoding | `ts-encoding` | `CHIMP` |
-| Chunk size | `ts-chunk-size` | `4096` (4 KiB) |
+| Encoding | `ts-encoding` | `compressed` (an alias for `CHIMP`) |
+| Chunk size | `ts-chunk-size-bytes` | `4096` (4 KiB) |
 | Duplicate policy | `ts-duplicate-policy` | `BLOCK` |
 
-Per-series override: `TS.CREATE` and `TS.ALTER` accept `ENCODING` and
-`CHUNK_SIZE` arguments to override the global defaults for individual
-time-series keys.
+Per-series override: `TS.CREATE` accepts `ENCODING` and `CHUNK_SIZE` arguments
+to override the global defaults for individual time-series keys. `TS.ALTER`
+can change `CHUNK_SIZE`; it validates `ENCODING` but ignores it, so a series
+keeps the encoding it was created with.
 
 ---
 

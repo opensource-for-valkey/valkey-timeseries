@@ -53,8 +53,8 @@ TS.LABELNAMES CURSOR cursor
 - `SORTBY` determine how matching metrics should be sorted in the response.
 - `FILTER_BY_RANGE` limits the result to only labels from series which have data in the date range [`fromTimestamp` ..
   `toTimestamp`]. If `NOT` is specified, this filter is inverted to exclude labels from series with data in the
-  specified date range.
-- `LIMIT` limits the number of results returned.
+  specified date range. It requires `FILTER`.
+- `LIMIT` limits the number of results returned: between `1` and `1000`, and `100` when omitted.
 - `HASHTAG` restricts cluster fan-out to the nodes owning the comma-separated hash tags. It is ignored on standalone
   servers and only selects cluster nodes; it does not filter labels or series keys.
 - `LOCAL` answers from the series held by the node that receives the command, without fanning out. It is mutually
@@ -85,7 +85,7 @@ TS.LABELNAMES CURSOR cursor
 
 Map reply with the following fields:
 
-- `results`: array of matching label names.
+- `results`: array of matching label names; with `INCLUDE_METADATA`, each is `[name, score, cardinality]`.
 - `has_more`: boolean indicating whether more results are available.
 - `next_cursor`: present when `has_more` is `true` and the results are ordered by value or score. Pass it as
   `TS.LABELNAMES CURSOR next_cursor` for the next page.

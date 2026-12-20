@@ -33,8 +33,8 @@
 //! exactly as the unbatched read does.
 //!
 //! # Staged for the `TS.MGET`/`TS.MRANGE` conversion
-//! Two mechanisms here have no production caller yet; `docs/plans/batched-mrange-mget-plan.md`
-//! adds them:
+//! Two mechanisms here have no production caller yet; the `TS.MGET`/`TS.MRANGE` conversion
+//! is to add them:
 //! - **Batch weight** ([`BatchLimit::weighed`], [`DEFAULT_BATCH_COPY_BYTES`],
 //!   [`for_each_series_batch_then`]): every caller today passes a series count only, so a batch
 //!   never ends on weight.

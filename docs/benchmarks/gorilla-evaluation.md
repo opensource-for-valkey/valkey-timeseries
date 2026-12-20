@@ -8,6 +8,18 @@ The runs used `3d2dc61c5` as the baseline, a development-branch commit that is n
 repository. `106088e57` has identical codec files, report tools and data generators, so it
 reproduces the same measurements.
 
+## Current state (2026-12-20)
+
+The Gorilla grammar described here is still the shipped one. The timestamp buckets, the window
+refresh policy and the 18-bit extended window are unchanged. The timestamp prefix is still read
+bit by bit (`src/series/chunks/stream/varbit.rs`). The sparse-checkpoint prototype is still
+`gorilla_seek_report`, gated by `test-utils`. What has changed since this evaluation:
+- The module encoding version is **1**, not 2 (see the *Later change* note under Decision).
+- Chimp lost its ELF layer (#241). The comparisons against Chimp in
+  [the encodings guide](../topics/encodings.md) were re-measured afterwards. Gorilla now wins the
+  constant and discrete workloads by 1.50× and 1.17× in bytes, Chimp decodes in 0.76–0.82×
+  Gorilla's time, and Gorilla encodes 5–8 % faster than Chimp at 10,000 samples per chunk (5 % bulk, 8 % append).
+
 ## Decision
 
 Retain wider timestamp buckets, conservative XOR-window refreshes, an extended
@@ -165,7 +177,7 @@ mixed read/write benchmarks. The prototype and seek-state APIs are gated by
 ## Reproduction and data
 
 Build the candidate's reports from a worktree at the candidate commit, so later changes on
-the branch don't leak in (`Cargo.lock` is untracked, so copy it in):
+the branch don't leak in (`Cargo.lock` is not tracked at that commit, so copy it in):
 
 ```sh
 git worktree add --detach /tmp/gorilla-cand 7d5a3d058

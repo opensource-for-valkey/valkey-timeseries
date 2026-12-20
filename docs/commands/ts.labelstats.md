@@ -34,7 +34,8 @@ instead of over the whole index.
   Example: `LABEL region` returns the most common `region` values.
 
 - `LIMIT <n>`  
-  Limits the number of items returned in each top-N section. Higher values may increase runtime.
+  Limits the number of items returned in each top-N section: between `1` and `1000`, and `10` when omitted.
+  Higher values may increase runtime.
   Every section is ordered by count, highest first; equal counts are ordered by ascending name,
   and a limit that falls inside a run of equal counts keeps the smallest names. In cluster mode
   the limit is applied after the shards' counts are summed, so the sections are exact; each
@@ -105,7 +106,8 @@ instead of over the whole index.
 
 ## Return
 
-A map containing the following fields.
+A map containing the following fields. Each item of a ranked section is a one-entry map from the
+`name` to its `count`, which RESP2 shows as the pair `name`, `count`.
 
 ### `totalSeries`
 
@@ -133,7 +135,7 @@ database fails the command.
 Top-K highest cardinality metrics:
 
 - `name`: the metric name
-- `count`: cardinality (series count) having `LABEL=<name>`
+- `count`: cardinality (series count) having `__name__=<name>`
 
 - This answers "which metrics have the most series?"
 

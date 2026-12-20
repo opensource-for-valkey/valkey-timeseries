@@ -5,18 +5,23 @@ create a timeseries.
 ```
 TS.CREATE key
   [RETENTION retentionPeriod]
-  [ENCODING <COMPRESSED|UNCOMPRESSED>]
+  [ENCODING <CHIMP|GORILLA|UNCOMPRESSED|COMPRESSED>]
   [CHUNK_SIZE chunkSize]
   [DUPLICATE_POLICY policy]
-  [DEDUPE_INTERVAL duplicateTimediff]
+  [IGNORE ignoreMaxTimediff ignoreMaxValDiff]
   [SIGNIFICANT_DIGITS significantDigits | DECIMAL_DIGITS <decimalDigits|none>]
-  [[LABELS [label value ...] | METRIC metricName]
+  [METRIC metricName | LABELS [label value ...]]
 ```
 #### Options
 - **ENCODING**: The encoding to use for the timeseries: `CHIMP`, `GORILLA`, `UNCOMPRESSED`, or
-  `COMPRESSED` (an alias for the configured default compressed encoding). Default is `COMPRESSED`,
-  which resolves to `CHIMP` unless `ts-encoding` says otherwise.
-- **DUPLICATE_POLICY**: The policy to use for duplicate samples. Default is `BLOCK`.
+  `COMPRESSED` (an alias for `CHIMP`). The bare keywords `COMPRESSED` / `UNCOMPRESSED` without
+  `ENCODING` are also accepted. Default is the `ts-encoding` configuration, `CHIMP` unless configured
+  otherwise.
+- **DUPLICATE_POLICY**: The policy to use for duplicate samples: `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`,
+  or `SUM`. Default is the `ts-duplicate-policy` configuration, `BLOCK` unless configured otherwise.
+- **IGNORE**: Ignore a sample whose timestamp is at most `ignoreMaxTimediff` after the latest sample's
+  and whose value differs from it by at most `ignoreMaxValDiff`. Applies only when the duplicate policy
+  is `LAST`. Defaults are the `ts-ignore-max-time-diff` / `ts-ignore-max-val-diff` configuration.
 - **SIGNIFICANT_DIGITS** / **DECIMAL_DIGITS**: Round sample values to 1-16 significant digits, or to 0-16
   decimal places (`0` rounds to whole numbers). The two are mutually exclusive. `DECIMAL_DIGITS none` means
   *no rounding*, and takes precedence over a configured `ts-decimal-digits` / `ts-significant-digits` default:
@@ -28,9 +33,11 @@ TS.CREATE key
 is key name for the time series.
 </details>
 
+### Optional Arguments
+
 <details open><summary><code>metric</code></summary> 
-The metric name in Prometheus format, e.g. `node_memory_used_bytes{hostname="host1.domain.com"}`
-is key name for time series. See https://prometheus.io/docs/concepts/data_model/#metric-names-and-labels
+The metric name in Prometheus format, e.g. `node_memory_used_bytes{hostname="host1.domain.com"}`.
+See https://prometheus.io/docs/concepts/data_model/#metric-names-and-labels
 
 The metric name (`node_memory_used_bytes`) is required and becomes the series' `__name__` label,
 so a `__name__` label inside the braces is rejected with `TSDB: invalid metric name`.
@@ -47,10 +54,9 @@ exactly once. `TS.INFO` reports the series' `metric` in this same form, so it ca
 `METRIC`.
 </details>
 
-### Optional Arguments
-
 <details open><summary><code>LABELS [label value ...]</code></summary>
-Label name-value pairs for the series. Names and values must be non-empty, and a name must not
+Label name-value pairs for the series. `LABELS` must be the last option: every argument after it is
+a label name or value. `METRIC` and `LABELS` are mutually exclusive (`TSDB: metric already set`). Names and values must be non-empty, and a name must not
 contain `=` (`TSDB: label name must not contain '='`): no filter could select such a label.
 Values may contain `=`. RedisTimeSeries stores such
 names; see [COMPATIBILITY.md](../../COMPATIBILITY.md) (DIV-0063). Neither a name nor a value may
@@ -74,14 +80,10 @@ the duration as milliseconds, or a duration expression like `3wk`
 </details>
 
 <details open><summary><code>chunkSize</code></summary>
-The chunk size for the timeseries, in bytes. Default is `4096`.
-</details>
-
-<details open><summary><code>dedupeInterval</code></summary>
-Limits sample ingest to the timeseries. If a sample arrives less than `dedupeInterval` from the most
-recent sample it is ignored. Default is `0`
+The chunk size for the timeseries, in bytes: a multiple of 8 between `48` and `1048576`. Default is the
+`ts-chunk-size-bytes` configuration, `4096` unless configured otherwise.
 </details>
 
 ```sh
-127.0.0.1:6379> TS.CREATE req_total:post:handler:{us-east-1} METRIC api_http_requests_total{method="POST",handler="/messages"} CHUNK_SIZE 8192 DUPLICATE_POLICY SUM DEDUPE_INTERVAL 2s
+127.0.0.1:6379> TS.CREATE req_total:post:handler:{us-east-1} CHUNK_SIZE 8192 DUPLICATE_POLICY SUM METRIC api_http_requests_total{method="POST",handler="/messages"}
 ```

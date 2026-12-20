@@ -4,8 +4,7 @@ Two jobs:
 
 1. Put the vendored valkey-test-framework on ``sys.path`` (it lives under
    ``tests/build/`` and is cloned by ``build.sh``).
-2. Make the suite safe to run under ``pytest-xdist``. See
-   ``docs/plans/parallel-integration-tests-plan.md``.
+2. Make the suite safe to run under ``pytest-xdist`` (``./build.sh --parallel``).
 
 The parallel-safety work is entirely inert when xdist is not in use: with no
 ``PYTEST_XDIST_WORKER`` in the environment everything below resolves to a single

@@ -1,6 +1,5 @@
 //! Per-append cost of driving one compaction rule, the path every `TS.ADD` into a ruled series
-//! pays. Gate for the batch-of-one switch (docs/plans/2026-10-14-compaction-refactor.md, Task 9):
-//! save a baseline before the switch, compare after.
+//! pays. Gate for the batch-of-one switch: save a baseline before the switch, compare after.
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 use valkey_timeseries::aggregators::AggregationType;

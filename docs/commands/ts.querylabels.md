@@ -54,7 +54,8 @@ RESP3. Empty when nothing matches.
 
 Returns an error reply in the following cases:
 
-- The subtype is missing or is neither `LABELS` nor `VALUES` —
+- No argument is given — wrong number of arguments.
+- The subtype is neither `LABELS` nor `VALUES` —
   `TSDB: unknown subtype, must be one of LABELS|VALUES`.
 - `VALUES` is given without a label name — wrong number of arguments.
 - A token other than `HASHTAG`, `LOCAL` or `FILTER` follows the subtype, or a token other than
@@ -63,7 +64,7 @@ Returns an error reply in the following cases:
 - `LOCAL` and `HASHTAG` are both given — `TSDB: LOCAL and HASHTAG are mutually exclusive`.
 - `FILTER` is given with no selectors —
   `TSDB: FILTER given with no filter expressions`.
-- A selector is malformed — `TSDB: series selector is invalid`.
+- A selector is malformed — a series-selector parsing error describing the problem.
 - Every selector is negative (for example only `label!=value`), so the list is unbounded —
   `TSDB: please provide at least one matcher`.
 

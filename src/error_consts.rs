@@ -188,8 +188,8 @@ pub const BULK_LENGTH_MISMATCH: &str = "TSDB: timestamps and values length misma
 pub const BULK_INVALID_VALUE: &str = "TSDB: invalid value (expected number)";
 pub const BULK_INVALID_TIMESTAMP: &str = "TSDB: invalid timestamp (expected u64)";
 
-// TS.READ. All four texts are verbatim from the 8.10 reference (probed 2026-08-01, see
-// docs/plans/ts-read-implementation-plan.md §6). Note the failure *class* split the reference uses:
+// TS.READ. All four texts are verbatim from the 8.10 reference (probed 2026-08-01).
+// Note the failure *class* split the reference uses:
 // duplicated/malformed options resolve to plain wrong-arity, only the value-range failures
 // below get a TSDB: message.
 pub const READ_MAX_COUNT_MUST_BE_POSITIVE: &str = "TSDB: MAX_COUNT must be a positive integer";

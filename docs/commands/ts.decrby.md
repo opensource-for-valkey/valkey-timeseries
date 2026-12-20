@@ -10,11 +10,11 @@ TS.DECRBY key value
   [TIMESTAMP timestamp]
   [RETENTION duration]
   [DUPLICATE_POLICY policy]
-  [ENCODING <COMPRESSED|UNCOMPRESSED>]
+  [ENCODING <CHIMP|GORILLA|UNCOMPRESSED|COMPRESSED>]
   [CHUNK_SIZE chunkSize]
-  [METRIC metric | LABELS labelName labelValue ...]
   [IGNORE ignoreMaxTimediff ignoreMaxValDiff]
   [SIGNIFICANT_DIGITS significantDigits | DECIMAL_DIGITS <decimalDigits|none>]
+  [METRIC metric | LABELS labelName labelValue ...]
 ```
 
 ## Required arguments
@@ -31,10 +31,10 @@ TS.DECRBY key value
 | `TIMESTAMP timestamp` | Timestamp in milliseconds, or `*` for the current server time. | Current server time |
 | `RETENTION duration` | Retention period in milliseconds. Duration expressions such as `1d` are also accepted. | Module configuration |
 | `DUPLICATE_POLICY policy` | Policy used when creating the series: `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`, or `SUM`. | `BLOCK` |
-| `ENCODING <COMPRESSED\|UNCOMPRESSED>` | Storage encoding for a newly created series. | `COMPRESSED` |
+| `ENCODING <CHIMP\|GORILLA\|UNCOMPRESSED\|COMPRESSED>` | Storage encoding for a newly created series. `COMPRESSED` is an alias for `CHIMP`. | Module configuration (`CHIMP`) |
 | `CHUNK_SIZE chunkSize` | Chunk size in bytes for a newly created series. | `4096` |
 | `METRIC metric` | Prometheus-style metric name for a newly created series. |—|
-| `LABELS labelName labelValue ...` | Label name-value pairs for a newly created series. Names must not contain `=`; names and values must not contain a NUL byte. |—|
+| `LABELS labelName labelValue ...` | Label name-value pairs for a newly created series. Names must not contain `=`; names and values must not contain a NUL byte. Must be the last option: every argument after it is a label name or value. |—|
 | `IGNORE ignoreMaxTimediff ignoreMaxValDiff` | Ignore the update when it is within both the time and value thresholds. | No filtering |
 | `SIGNIFICANT_DIGITS significantDigits` | Round values to 1–16 significant digits. | No rounding |
 | `DECIMAL_DIGITS decimalDigits` | Round values to 0–16 decimal places. `0` rounds to whole numbers; `none` turns rounding off. | No rounding |
@@ -101,6 +101,8 @@ TS.DECRBY measurement 1.23456 DECIMAL_DIGITS 2
 - `ERR wrong number of arguments` — A required argument is missing.
 - `TSDB: invalid increase/decrease value` — The decrement is not a valid number or is `NaN`.
 - `TSDB: invalid timestamp` — The timestamp cannot be parsed.
+- `TSDB: invalid timestamp, must be a nonnegative integer` — The timestamp is negative.
+- `TSDB: missing timestamp value` — `TIMESTAMP` is the last argument.
 - `TSDB: timestamp must be equal to or higher than the maximum existing timestamp` — The timestamp, or the current server time when none is given, is older than the latest sample.
 - `TSDB: cannot increment/decrement NaN value` — The latest sample is `NaN`.
 - `WRONGTYPE` — The key exists but is not a time series.
@@ -111,4 +113,4 @@ O(1) amortized time.
 
 ## ACL categories
 
-`@write`, `@fast`, `@timeseries`
+`@write`, `@timeseries`

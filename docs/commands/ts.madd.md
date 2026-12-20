@@ -30,8 +30,9 @@ At least one triplet must be provided, and the total number of arguments after t
 
 An array of results, one for each sample added, in the order they were provided. Each result can be:
 
-- A sample object (array with timestamp and value) representing the successfully added sample
-- An error message string if the sample could not be added
+- An integer: the timestamp of the added sample (for a sample `IGNORE` dropped, the timestamp of the series' latest
+  sample)
+- An error reply if the sample could not be added
 
 ## Errors
 
@@ -42,7 +43,11 @@ Per-item errors are returned in place of that item's result and do not abort the
 
 - `TSDB: the key is not a TSDB key` if the key does not exist, or exists and holds another type
 - `TSDB: invalid timestamp` if a timestamp cannot be parsed
+- `TSDB: invalid timestamp, must be a nonnegative integer` if a timestamp is negative
 - `TSDB: invalid value` if a value cannot be parsed as a number
+- `TSDB: Timestamp is older than retention` if the sample falls before the series' retention window
+- `TSDB: Error at upsert, update is not supported when DUPLICATE_POLICY is set to BLOCK mode, ...` if the duplicate
+  policy refuses the sample
 
 ## Examples
 

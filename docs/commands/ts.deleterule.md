@@ -43,7 +43,7 @@ O(1).
 
 ## ACL categories
 
-`@write`, `@fast`, `@timeseries`
+`@write`, `@timeseries`
 
 ## Example
 

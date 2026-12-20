@@ -35,8 +35,8 @@ copy.
 Issue the same commands with the same client libraries. `TS.CREATE`, `TS.ALTER`,
 `TS.DEL`, `TS.CREATERULE`, `TS.DELETERULE`, `TS.ADD`, `TS.MADD`, `TS.INCRBY`,
 `TS.DECRBY`, `TS.GET`, `TS.MGET`, `TS.RANGE`, `TS.REVRANGE`, `TS.READ`, `TS.MRANGE`,
-`TS.MREVRANGE`, `TS.INFO`, `TS.QUERYINDEX`, and `TS.QUERYLABELS` all keep their argument
-order, option names, and reply shapes.
+`TS.MREVRANGE`, `TS.NRANGE`, `TS.NREVRANGE`, `TS.INFO`, `TS.QUERYINDEX`, and
+`TS.QUERYLABELS` all keep their argument order, option names, and reply shapes.
 
 `TS.READ` includes the blocking form: cursor sentinels (`-`, `+`, `$`), `BLOCK milliseconds
 min_count`, and `MAX_COUNT` all behave as they do on RedisTimeSeries 8.10, down to returning a
@@ -66,7 +66,7 @@ valkey-timeseries exposes them through Valkey's native configuration machinery u
 | RedisTimeSeries | valkey-timeseries |
 |---|---|
 | `RETENTION_POLICY` | `ts-retention-policy` |
-| `CHUNK_SIZE_BYTES` | `ts-chunk-size` |
+| `CHUNK_SIZE_BYTES` | `ts-chunk-size-bytes` |
 | `DUPLICATE_POLICY` | `ts-duplicate-policy` |
 | `ENCODING` | `ts-encoding` |
 | `NUM_THREADS` | `ts-num-threads` (startup-only) |
@@ -155,11 +155,20 @@ parse labels into name-keyed maps and are unaffected; hand-rolled parsers that r
 ### 6. Review ACL keyspace restrictions
 
 valkey-timeseries enforces the calling user's ACL keyspace restrictions on label-based
-multi-series operations (`TS.MRANGE`, `TS.MREVRANGE`, `TS.MGET`, `TS.QUERYINDEX`, and the
-label-discovery commands), so a client only sees series it is permitted to access.
-RedisTimeSeries applies these less consistently. A query that looked complete there may
-return a filtered subset here when the user's key permissions are narrower than the set of
-matching series.
+multi-series operations; RedisTimeSeries applies these less consistently. What a user whose
+key permissions are narrower than the set of matching series gets depends on the command:
+
+- `TS.MGET`, `TS.MRANGE`, `TS.MREVRANGE`, and `TS.QUERYINDEX … FILTER_BY_RANGE` fail with a
+  permission error if any matching series is unreadable.
+- `TS.QUERYLABELS` silently omits unreadable series, so labels belonging only to them never
+  appear.
+- The label-discovery commands (`TS.LABELNAMES`, `TS.LABELVALUES`, `TS.METRICNAMES`,
+  `TS.LABELSTATS`) require read access to every key (`TS.LABELSTATS TOTALS` without
+  `FILTER` answers such a user with the series count only).
+- `TS.QUERYINDEX` without `FILTER_BY_RANGE` reads only the label index and returns every
+  matching key name regardless of read access.
+
+A query that succeeded there may therefore fail, or return fewer labels, here.
 
 Read-only (`%R~`) and write-only (`%W~`) key permissions are also enforced more strictly. In
 particular, `TS.INCRBY` and `TS.DECRBY` need both permissions on the key, where
@@ -171,6 +180,18 @@ Where RedisTimeSeries silently accepted extraneous or malformed input — unreco
 trailing arguments, filter fragments outside the documented grammar — valkey-timeseries
 may reject it with an error. This is deliberate, and it is the safe direction: you get a
 visible, fixable error instead of wrong data. Fix the offending call sites.
+
+Some inputs also have limits RedisTimeSeries lacks: a label name may not contain `=`, no
+label name or value may contain a NUL byte, a series holds at most 128 labels, and a series
+may be the source of at most 8 live compaction rules. `COMPATIBILITY.md` gives the full set.
+
+### 8. Handle the queue-full error on large standalone reads
+
+With cluster mode disabled, a `TS.QUERYINDEX`, `TS.QUERYLABELS`, or range-filtered `TS.CARD`
+that reads more than 512 series runs on background workers and can be refused when their
+queue is full. Treat that error as transient and retry it, rather than as an empty result.
+`TS.MGET` is never refused this way. These background reads are not point-in-time
+snapshots; issue the command inside `MULTI` where the reply must reflect a single instant.
 
 ---
 
@@ -219,7 +240,7 @@ an unstable computation to reproduce.
 RedisTimeSeries uses the textbook `E[x²] − E[x]²` identity, which fails two ways:
 
 - **Overflow** — a sample above ~1.34e154 squares to `+Inf`, and the bucket returns `NaN`.
-  `std.p` of a single `1.8e308` sample: `NaN` there, `0` here (one sample has zero
+  `std.p` of a single `1.7976931348623157e308` sample: `NaN` there, `0` here (one sample has zero
   variance).
 - **Cancellation** — samples clustered tightly relative to their magnitude lose accuracy
   at *any* magnitude. `{100, 100.0001}` disagrees at 2.2e-4 relative;
@@ -334,14 +355,11 @@ parsed values are bit-identical.
 
 ## Extensions
 
-valkey-timeseries adds surfaces RedisTimeSeries does not have: forecasting
-(`TS.FORECAST`, `TS.AUTOFORECAST`), anomaly and outlier detection (`TS.OUTLIERS`),
-decomposition and trend analysis (`TS.DECOMPOSE`, `TS.TREND`), correlation
-(`TS.AUTOCORRELATION`, `TS.XCORR`), stationarity and periodicity (`TS.STATIONARITY`,
-`TS.PERIODS`), feature extraction (`TS.FEATURES`), gap filling (`TS.FILLGAPS`), joins
-(`TS.JOIN`), and richer discovery (`TS.LABELNAMES`, `TS.LABELVALUES`, `TS.METRICNAMES`,
-`TS.LABELSTATS`). It also accepts some combinations of existing options that
-RedisTimeSeries rejects.
+valkey-timeseries adds surfaces RedisTimeSeries does not have: anomaly and outlier
+detection (`TS.OUTLIERS`), joins (`TS.JOIN`), bulk ingest and deletion (`TS.ADDBULK`,
+`TS.MDEL`), richer discovery (`TS.LABELNAMES`, `TS.LABELVALUES`, `TS.METRICNAMES`,
+`TS.LABELSTATS`), and new options such as `CONDITION` on `TS.READ`. It also accepts some
+combinations of existing options that RedisTimeSeries rejects.
 
 Neither form can affect a migrating application — it cannot have been using a surface that
 returned an error. Adopting them does, however, cost you portability back to
@@ -364,6 +382,7 @@ RedisTimeSeries.
 | 9 | Review ACL keyspace restrictions | you don't use ACL key patterns |
 | 10 | Re-baseline consumers of `std.*` / `var.*` | you don't use the variance family |
 | 11 | Re-baseline `sum` / `avg` over mixed-magnitude buckets — reads, `GROUPBY … REDUCE` reducers, and compaction rules | your values stay within a few orders of magnitude |
+| 12 | Retry the queue-full error from large standalone `TS.QUERYINDEX` / `TS.QUERYLABELS` / `TS.CARD` reads | cluster mode enabled, or no read matches more than 512 series |
 
 ---
 
@@ -372,12 +391,14 @@ RedisTimeSeries.
 A behavior difference on a **compatible** surface — command syntax, query semantics, data
 model — is a defect worth reporting: an application that produces different results, fails
 where it succeeded, or succeeds where it failed. Not defects: anything in the
-"Intentional Incompatibilities" list above, stricter input validation, reply/label
-ordering, error wording, and last-digit floating-point noise.
+[Intentional Incompatibilities](../../COMPATIBILITY.md#intentional-incompatibilities)
+section of `COMPATIBILITY.md`, stricter input validation, reply/label ordering, error
+wording, and last-digit floating-point noise.
 
-Where a compatibility bug is fixed in a minor or patch release, the old behavior stays
+Where a compatibility bug is fixed in a minor or patch release, the old behavior is to stay
 available through `ts-emulate-release` (set it to a release identifier below the fix to
-keep the old behavior). `INFO` fields count uses of emulated incompatible behavior so you
-can find call sites that still depend on it.
+keep the old behavior), with `INFO` fields counting uses of emulated incompatible behavior
+so you can find call sites that still depend on it. No such fix has been recorded yet, so
+current builds do not register `ts-emulate-release`.
 
 Full contract and rationale: [COMPATIBILITY.md](../../COMPATIBILITY.md).
