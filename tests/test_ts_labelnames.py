@@ -1,4 +1,5 @@
 import pytest
+from valkey import ResponseError
 from valkeytestframework.util.waiters import *
 from valkeytestframework.conftest import resource_port_tracker
 from valkey_timeseries_test_case import ValkeyTimeSeriesTestCaseBase
@@ -874,3 +875,26 @@ class TestTsLabelNames(ValkeyTimeSeriesTestCaseBase):
 
         unfiltered = self._exec_fuzzy('SORTBY', 'value')
         assert self._exec_fuzzy('SEARCH', '', 'SORTBY', 'value').results == unfiltered.results
+
+    def test_label_searches_report_a_selector_parse_error(self):
+        """A FILTER that does not parse reports the parser's error, as TS.QUERYINDEX does,
+        on every label search command; a filter with no positive matcher keeps its own error."""
+        self.setup_test_data(self.client)
+        malformed = '{name="cpu"'
+
+        with pytest.raises(ResponseError) as excinfo:
+            self.client.execute_command('TS.QUERYINDEX', malformed)
+        expected = str(excinfo.value)
+        assert 'please provide at least one matcher' not in expected
+
+        for command in (
+            ('TS.LABELNAMES',),
+            ('TS.LABELVALUES', 'name'),
+            ('TS.METRICNAMES',),
+        ):
+            with pytest.raises(ResponseError) as excinfo:
+                self.client.execute_command(*command, 'FILTER', malformed)
+            assert str(excinfo.value) == expected, command
+
+            with pytest.raises(ResponseError, match='please provide at least one matcher'):
+                self.client.execute_command(*command, 'FILTER', 'name!=cpu')
