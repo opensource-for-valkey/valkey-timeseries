@@ -178,9 +178,11 @@ pub(super) fn check_search_limit(limit: u64) -> ValkeyResult<usize> {
         .ok_or(ValkeyError::Str(error_consts::INVALID_LIMIT_VALUE))
 }
 
-/// One `FILTER` selector.
+/// One `FILTER` selector. A selector that does not parse reports the parser's error, as on
+/// the other commands that take a `FILTER`; `MISSING_FILTER` is kept for a filter with no
+/// positive matcher.
 pub(super) fn parse_filter_selector(text: &str) -> ValkeyResult<SeriesSelector> {
-    parse_series_selector(text).map_err(|_| ValkeyError::Str(error_consts::MISSING_FILTER))
+    Ok(parse_series_selector(text)?)
 }
 
 /// Sets the `SEARCH` expression of `parsed`. An empty expression is no search, as in

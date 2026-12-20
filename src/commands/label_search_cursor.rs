@@ -329,10 +329,10 @@ fn args_from_payload(
     }
 
     for text in payload.filter {
-        parsed
-            .series_filter
-            .matchers
-            .push(parse_filter_selector(&text)?);
+        // The text parsed when the cursor was issued, so a failure here means a corrupt cursor.
+        let selector =
+            parse_filter_selector(&text).map_err(|_| ValkeyError::Str(INVALID_CURSOR))?;
+        parsed.series_filter.matchers.push(selector);
         parsed.filter_texts.push(text);
     }
     if !parsed.series_filter.matchers.is_empty() {
@@ -682,6 +682,16 @@ mod tests {
                 LabelSearchType::Value
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_cursor_whose_filter_does_not_parse_is_invalid() {
+        let json = r#"{"v":1,"cmd":"label_names","filter":["{"],"after":"a"}"#;
+        let err = decode_json(json, LabelSearchType::Name).unwrap_err();
+        assert!(
+            matches!(err, ValkeyError::Str(text) if text == INVALID_CURSOR),
+            "{err:?}"
         );
     }
 
