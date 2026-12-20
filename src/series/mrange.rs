@@ -87,7 +87,7 @@ impl GroupMember for MRangeSeriesMeta<'_> {
     }
 
     fn estimated_samples(&self, start: Timestamp, end: Timestamp) -> usize {
-        estimated_samples_in_range(self.series, start, end)
+        self.series.estimate_window(start, end).decoded
     }
 
     fn samples<'a>(&'a self, range: &RangeOptions) -> Box<dyn Iterator<Item = Sample> + 'a> {
@@ -559,25 +559,6 @@ impl<'a> ReadDeadline<'a> {
         }
         Ok(results)
     }
-}
-
-/// Rough number of samples `series` holds inside `[start, end]`, from its sample
-/// count and timestamp span alone — no chunk is touched. Only used to decide
-/// whether a request is worth dispatching to the pool, so being off by a factor
-/// of a few does not matter.
-fn estimated_samples_in_range(series: &TimeSeries, start: Timestamp, end: Timestamp) -> usize {
-    let Some(last) = series.last_sample.map(|s| s.timestamp) else {
-        return 0;
-    };
-    let first = series.first_timestamp;
-    if end < first || start > last {
-        return 0;
-    }
-    let span = (last - first).max(1) as f64;
-    let overlap = (end.min(last) - start.max(first)).max(0) as f64;
-    // A one-sample span still counts its sample.
-    ((series.total_samples as f64 * (overlap / span)).ceil() as usize)
-        .clamp(1, series.total_samples.max(1))
 }
 
 /// Most sample-equivalents charged per series on top of its samples, for deciding whether a
@@ -1423,7 +1404,10 @@ fn estimated_hold_ns(series: &TimeSeries, options: &MRangeOptions) -> usize {
     let range = &options.range;
     let (start, end) = range.get_timestamp_range();
     let count = range.count.unwrap_or(usize::MAX);
-    let samples = estimated_samples_in_range(series, start, end);
+    let window = series.estimate_window(start, end);
+    let samples = window.inside;
+    // Decoded on the way to the window, whatever is then read of it.
+    let passed_over = window.decoded - samples;
     let (read, shown) = match &range.aggregation {
         // COUNT stops the decode too, unless samples are passed over looking for a match.
         None if range.value_filter.is_none() => (samples.min(count), samples.min(count)),
@@ -1451,7 +1435,10 @@ fn estimated_hold_ns(series: &TimeSeries, options: &MRangeOptions) -> usize {
         options.selected_labels.len()
     };
     (HOLD_NS_PER_SERIES + HOLD_NS_PER_LABEL * labels)
-        .saturating_add(read.saturating_mul(HOLD_NS_PER_SAMPLE_READ))
+        .saturating_add(
+            read.saturating_add(passed_over)
+                .saturating_mul(HOLD_NS_PER_SAMPLE_READ),
+        )
         .saturating_add(shown.saturating_mul(HOLD_NS_PER_VALUE_SHOWN))
 }
 
@@ -3564,6 +3551,62 @@ mod tests {
         let mut outside = read();
         outside.range = RangeOptions::with_range(900_000_000, 1_000_000_000).unwrap();
         assert!(!defers(&long, 1, &outside));
+    }
+
+    /// One sample at 0, then `n` a millisecond apart from [`DENSE_FROM`].
+    fn dense_tail_series(n: i64) -> TimeSeries {
+        let mut samples = vec![(0, 1.0)];
+        samples.extend((0..n).map(|i| (DENSE_FROM + i, (i % 97) as f64)));
+        make_series(&samples)
+    }
+
+    const DENSE_FROM: i64 = 1_000_000_000;
+
+    /// Samples bunched at one end of a series' span are counted where they are, not spread
+    /// over it: reading the dense end is a long read, reading the sparse rest is not.
+    #[test]
+    fn test_dense_window_of_a_sparse_series_is_a_long_read() {
+        let over = |start: i64, end: i64| MRangeOptions {
+            range: RangeOptions::with_range(start, end).unwrap(),
+            ..Default::default()
+        };
+        let defers = |series: &TimeSeries, count: usize, options: &MRangeOptions| {
+            worth_deferring(std::iter::repeat_n(series, count), options)
+        };
+        let dense = dense_tail_series(30_000);
+        assert!(dense.chunks.len() > 2, "fixture must span several chunks");
+        let tail = over(DENSE_FROM, DENSE_FROM + 30_000);
+        assert!(defers(&dense, 32, &tail));
+        assert!(defers(&dense, 1, &tail));
+        assert!(!defers(&dense, 1, &over(0, DENSE_FROM / 2)));
+
+        // The decode of such a window is worth the pool too.
+        let metas: Vec<_> = (0..4).map(|_| meta(&dense, "k", None)).collect();
+        assert_eq!(
+            request_par_threads(metas.len(), estimated_work(&metas, &tail.range)),
+            0
+        );
+    }
+
+    /// A chunk is decoded from its first sample, so a window inside one costs the chunk even
+    /// when it returns, or is estimated to return, next to nothing.
+    #[test]
+    fn test_window_inside_a_chunk_is_charged_for_decoding_it() {
+        let series = dense_tail_series(1_000);
+        assert_eq!(series.chunks.len(), 1, "fixture must be a single chunk");
+        let last = DENSE_FROM + 999;
+        let mut options = MRangeOptions {
+            range: RangeOptions::with_range(last, last).unwrap(),
+            ..Default::default()
+        };
+        let defers = |count: usize, options: &MRangeOptions| {
+            worth_deferring(std::iter::repeat_n(&series, count), options)
+        };
+        assert!(!defers(8, &options));
+        assert!(defers(64, &options));
+        // COUNT does not shorten the way to the window's first sample.
+        options.range.count = Some(1);
+        assert!(defers(64, &options));
     }
 
     /// A standalone GROUPBY reduces the same from snapshots as from the live series: the
