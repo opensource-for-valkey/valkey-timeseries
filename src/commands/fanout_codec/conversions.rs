@@ -590,7 +590,7 @@ impl TryFrom<&MultiRangeRequest> for MRangeOptions {
             range,
             filters,
             with_labels,
-            selected_labels,
+            selected_labels: selected_labels.into(),
             grouping,
             is_reverse,
             reply_reverse: false,
@@ -626,7 +626,7 @@ impl TryFrom<MultiRangeRequest> for MRangeOptions {
             range,
             filters,
             with_labels,
-            selected_labels,
+            selected_labels: selected_labels.into(),
             grouping,
             is_reverse,
             reply_reverse: false,
@@ -644,7 +644,7 @@ impl TryFrom<&MRangeOptions> for MultiRangeRequest {
         let filters: Vec<FanoutSeriesSelector> = serialize_matchers_list(&value.filters)?;
         let with_labels = value.with_labels;
 
-        let selected_labels = value.selected_labels.clone();
+        let selected_labels = value.selected_labels.to_vec();
 
         let grouping: Option<FanoutGroupingOptions> =
             value.grouping.as_ref().map(|group| group.into());
@@ -669,7 +669,7 @@ impl TryFrom<MRangeOptions> for MultiRangeRequest {
         let filters: Vec<FanoutSeriesSelector> = serialize_matchers_list(&value.filters)?;
         let with_labels = value.with_labels;
 
-        let selected_labels = value.selected_labels;
+        let selected_labels = value.selected_labels.to_vec();
 
         let grouping: Option<FanoutGroupingOptions> = value.grouping.map(|group| group.into());
 

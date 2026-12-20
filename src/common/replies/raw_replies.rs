@@ -1,6 +1,5 @@
 use super::reply_context::ReplyContext;
 use crate::common::{MultiSample, Sample, Timestamp};
-use crate::labels::Label;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_long};
 use valkey_module::{
@@ -77,28 +76,25 @@ pub fn reply_label<C: IntoRawCtx>(ctx: C, label: &str, value: &str) {
     reply_label_ex(ctx, label, value);
 }
 
-pub fn reply_with_labels<C: IntoRawCtx>(ctx: C, labels: &[Label]) {
+pub fn reply_with_labels<C: IntoRawCtx>(ctx: C, labels: &[(&str, &str)]) {
     let raw_ctx = ctx.into_raw();
     reply_with_array(raw_ctx, labels.len());
-    for label in labels {
-        reply_label(raw_ctx, &label.name, &label.value);
+    for (name, value) in labels {
+        reply_label(raw_ctx, name, value);
     }
 }
 
 /// RESP3 form of a label set: a map of name -> value, with a null value for a
 /// label that exists in the request but not on the series (SELECTED_LABELS).
-pub fn reply_with_labels_map<'a, C: IntoRawCtx>(
-    ctx: C,
-    labels: impl ExactSizeIterator<Item = &'a Label>,
-) {
+pub fn reply_with_labels_map<C: IntoRawCtx>(ctx: C, labels: &[(&str, &str)]) {
     let raw_ctx = ctx.into_raw();
     reply_with_map(raw_ctx, labels.len());
-    for label in labels {
-        reply_with_bulk_string(raw_ctx, &label.name);
-        if label.value.is_empty() {
+    for (name, value) in labels {
+        reply_with_bulk_string(raw_ctx, name);
+        if value.is_empty() {
             raw::reply_with_null(raw_ctx);
         } else {
-            reply_with_bulk_string(raw_ctx, &label.value);
+            reply_with_bulk_string(raw_ctx, value);
         }
     }
 }

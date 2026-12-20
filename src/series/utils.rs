@@ -6,7 +6,7 @@ use crate::common::context::{
 use crate::common::rounding::{NO_ROUNDING_KEYWORD, RoundingStrategy};
 use crate::error_consts;
 use crate::fanout::{calculate_hash_slot, is_clustered};
-use crate::labels::{InternedLabel, Label, MAX_LABELS_PER_SERIES, MetricName};
+use crate::labels::{Label, MAX_LABELS_PER_SERIES, MetricName};
 use crate::parser::metric_name::parse_metric_name;
 use crate::series::chunks::ChunkEncoding;
 use crate::series::compaction::{
@@ -492,25 +492,6 @@ fn replicate_policy_destination(
             &align,
         ],
     );
-}
-
-pub fn get_series_labels<'a>(
-    series: &'a TimeSeries,
-    with_labels: bool,
-    selected_labels: &[String],
-) -> Vec<Option<InternedLabel<'a>>> {
-    if !with_labels && selected_labels.is_empty() {
-        return vec![];
-    }
-
-    if selected_labels.is_empty() {
-        series.labels.iter().map(Some).collect::<Vec<_>>()
-    } else {
-        selected_labels
-            .iter()
-            .map(|name| series.get_label(name))
-            .collect::<Vec<_>>()
-    }
 }
 
 #[cfg(test)]

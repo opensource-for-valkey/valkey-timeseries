@@ -215,6 +215,26 @@ impl MetricName {
         })
     }
 
+    /// Appends the labels a reply shows, as `(name, value)`: those `selected` names, in that
+    /// order, or every label when it names none. A selected label missing from the set keeps its
+    /// requested name with an empty value, which the reply writes as a null.
+    pub fn push_shown<'a>(&'a self, selected: &'a [String], out: &mut Vec<(&'a str, &'a str)>) {
+        if selected.is_empty() {
+            out.extend(self.iter().map(|label| (label.name, label.value)));
+        } else {
+            out.extend(selected.iter().map(|name| {
+                let value = self.get_value(name).unwrap_or_default();
+                (name.as_str(), value)
+            }));
+        }
+    }
+
+    /// Whether both are one shared set, not merely equal ones.
+    #[cfg(test)]
+    pub fn is_shared_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn to_label_vec(&self) -> Vec<Label> {
         self.iter()
             .map(|label| Label::new(label.name, label.value))

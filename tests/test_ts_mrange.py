@@ -714,6 +714,65 @@ class TestTimeSeriesMRangeDeferred(ValkeyTimeSeriesTestCaseDebugMode):
             else:
                 assert isinstance(deferred, list), query
 
+    def load_labelled(self, client, count):
+        pipe = client.pipeline(transaction=False)
+        for i in range(count):
+            key = f'l:{i}'
+            pipe.execute_command('TS.CREATE', key, 'LABELS', 'service', 'api', 'host', f'h{i:04}', 'kind', 'l')
+            pipe.execute_command('TS.ADD', key, 1000 + i, i)
+        pipe.execute()
+
+    # Each series counts for 1024 work units, so eight are read inline and 600 deferred.
+    @pytest.mark.parametrize('count', [8, 600])
+    @pytest.mark.parametrize('command', ['TS.MRANGE', 'TS.MREVRANGE'])
+    def test_labels_follow_the_request(self, command, count):
+        """WITHLABELS replies every label; SELECTED_LABELS those asked for, in the order asked,
+        with a null for one the series lacks. An inline and a deferred read agree."""
+        self.load_labelled(self.client, count)
+        resp3 = valkey.Valkey(host=self.server.bind_ip, port=self.server.port, protocol=3)
+
+        def shown(i):
+            return {
+                ('WITHLABELS',): [[b'host', f'h{i:04}'.encode()], [b'kind', b'l'], [b'service', b'api']],
+                ('SELECTED_LABELS', 'service', 'nope', 'host'):
+                    [[b'service', b'api'], [b'nope', None], [b'host', f'h{i:04}'.encode()]],
+                (): [],
+            }
+
+        try:
+            for options in shown(0):
+                query = (command, '-', '+', *options, 'FILTER', 'kind=l')
+                rows = {row[0]: row[1] for row in self.client.execute_command(*query)}
+                assert rows == {f'l:{i}'.encode(): shown(i)[options] for i in range(count)}, options
+                rows = {key: row[0] for key, row in resp3.execute_command(*query).items()}
+                assert rows == {
+                    f'l:{i}'.encode(): {name: value for name, value in shown(i)[options]}
+                    for i in range(count)}, options
+        finally:
+            resp3.close()
+
+    def test_labels_outlive_series_deleted_during_the_read(self):
+        """A deferred read holds the labels of series that other clients delete meanwhile, and
+        can be the last to let go of them."""
+        count = 600
+        self.load_labelled(self.client, count)
+        writer = self.server.get_new_client()
+        query = ('TS.MRANGE', '-', '+', 'WITHLABELS', 'FILTER', 'kind=l')
+
+        def churn():
+            for _ in range(15):
+                writer.delete(*(f'l:{i}' for i in range(count)))
+                self.load_labelled(writer, count)
+
+        churning = threading.Thread(target=churn)
+        churning.start()
+        while churning.is_alive():
+            for key, labels, _ in self.client.execute_command(*query):
+                host = f"h{int(key.split(b':')[1]):04}".encode()
+                assert labels == [[b'host', host], [b'kind', b'l'], [b'service', b'api']]
+        churning.join()
+        assert len(self.client.execute_command(*query)) == count
+
     def test_killed_clients_leave_nothing_blocked(self):
         """Clients killed while their deferred reads are in flight are let go: nothing stays
         blocked, the lane drains, and the next read is answered."""

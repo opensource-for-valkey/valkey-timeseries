@@ -7,7 +7,6 @@ use crate::common::replies::{
     reply_with_samples, reply_with_slice,
 };
 use crate::fanout::{FanoutTarget, client_allows_replica_fanout, compute_query_fanout_mode};
-use crate::labels::Label;
 use crate::series::chunks::ChunkOps;
 use crate::series::request_types::{MRangeOptions, MRangeSeriesResult, SeriesResultData};
 use valkey_module::{Context, ValkeyResult, ValkeyValue, raw};
@@ -49,15 +48,19 @@ impl MRangeReplyShape {
     }
 }
 
-pub fn reply_with_mrange_series_result(ctx: &Context, series: &MRangeSeriesResult) {
+/// `labels` are those of `series`, as the caller laid them out.
+fn reply_with_mrange_series_result(
+    ctx: &Context,
+    series: &MRangeSeriesResult,
+    labels: &[(&str, &str)],
+) {
     reply_with_array(ctx, 3);
 
     // Raw bytes, not a `&str`: key names are binary-safe, so the client must get back exactly
     // the name it used.
     reply_with_slice(ctx, &series.key);
 
-    // series.labels has the same count as selected_labels
-    reply_with_labels(ctx, &series.labels);
+    reply_with_labels(ctx, labels);
 
     reply_with_mrange_series_samples(ctx, series);
 }
@@ -72,8 +75,8 @@ fn reply_with_mrange_series_samples(ctx: &Context, series: &MRangeSeriesResult) 
 /// A synthetic label injected into grouped WITHLABELS replies (RESP2 surface);
 /// RESP3 reports the same information in the reducers/sources metadata maps
 /// and keeps only the group label in the label map.
-fn is_synthetic_group_label(label: &Label) -> bool {
-    label.name == REDUCER_KEY || label.name == SOURCE_KEY
+fn is_synthetic_group_label(name: &str) -> bool {
+    name == REDUCER_KEY || name == SOURCE_KEY
 }
 
 /// Runs on the main thread or, for a deferred or fan-out reply, on a lane through a thread-safe
@@ -83,10 +86,14 @@ pub(super) fn reply_with_mrange_series_results(
     series_results: &[MRangeSeriesResult],
     shape: &MRangeReplyShape,
 ) -> ValkeyResult {
+    // One list for the whole reply: the labels are borrowed, so a series allocates nothing.
+    let mut labels = Vec::new();
     if !ctx.is_resp3() {
         reply_with_array(ctx, series_results.len());
         for series in series_results {
-            reply_with_mrange_series_result(ctx, series);
+            labels.clear();
+            series.labels.push_pairs(&mut labels);
+            reply_with_mrange_series_result(ctx, series, &labels);
         }
         return Ok(ValkeyValue::NoReply);
     }
@@ -97,14 +104,12 @@ pub(super) fn reply_with_mrange_series_results(
     reply_with_map(ctx, series_results.len());
     for series in series_results {
         reply_with_slice(ctx, &series.key);
+        labels.clear();
+        series.labels.push_pairs(&mut labels);
         if let Some(grouping) = &shape.grouping {
             reply_with_array(ctx, 4);
-            let labels: Vec<&Label> = series
-                .labels
-                .iter()
-                .filter(|l| !is_synthetic_group_label(l))
-                .collect();
-            reply_with_labels_map(ctx, labels.into_iter());
+            labels.retain(|(name, _)| !is_synthetic_group_label(name));
+            reply_with_labels_map(ctx, &labels);
 
             reply_with_map(ctx, 1);
             reply_with_bulk_string(ctx, "reducers");
@@ -119,7 +124,7 @@ pub(super) fn reply_with_mrange_series_results(
             }
         } else {
             reply_with_array(ctx, 3);
-            reply_with_labels_map(ctx, series.labels.iter());
+            reply_with_labels_map(ctx, &labels);
 
             reply_with_map(ctx, 1);
             reply_with_bulk_string(ctx, "aggregators");

@@ -314,7 +314,7 @@ impl MRangeFanoutCommand {
         let local_entries: usize = self
             .local_series
             .iter()
-            .map(|series| REPLY_PER_ENTRY_WORK + series.labels.len())
+            .map(|series| REPLY_PER_ENTRY_WORK + series.labels.count())
             .sum();
         let partials: usize = self
             .group_partials
@@ -664,7 +664,7 @@ fn handle_group_partials(
             MRangeSeriesResult {
                 key: format!("{}={}", group_options.group_label, label).into_bytes(),
                 group_label_value: Some(label),
-                labels,
+                labels: labels.into(),
                 sources,
                 data,
             }
@@ -763,7 +763,7 @@ fn process_group(
     MRangeSeriesResult {
         key: format!("{}={}", group_options.group_label, label).into_bytes(),
         group_label_value: Some(label),
-        labels,
+        labels: labels.into(),
         sources: data.keys.to_vec(),
         data: result_data,
     }
@@ -864,7 +864,7 @@ mod tests {
         MRangeSeriesResult {
             key: key.into(),
             group_label_value: group.map(String::from),
-            labels: Vec::new(),
+            labels: Default::default(),
             sources: Vec::new(),
             data: SeriesResultData::Chunk(TimeSeriesChunk::Uncompressed(
                 UncompressedChunk::from_vec(data),
@@ -982,7 +982,8 @@ mod tests {
                     name: name.into(),
                     value: value.into(),
                 })
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
             sources: Vec::new(),
             data: SeriesResultData::Chunk(TimeSeriesChunk::Uncompressed(
                 UncompressedChunk::from_vec(data),
@@ -1140,18 +1141,13 @@ mod tests {
             "max of per-series buckets per timestamp"
         );
 
-        let source = group
-            .labels
-            .iter()
-            .find(|l| l.name == SOURCE_KEY)
-            .expect("__source__ label present");
-        assert_eq!(source.value, "a,b");
+        assert!(group.labels.pairs().contains(&(SOURCE_KEY, "a,b")));
 
         // Without WITHLABELS the label array must be empty
         options.with_labels = false;
         let results = handle_grouping(make_responses(), &options).unwrap();
         assert_eq!(results.len(), 1);
-        assert!(results[0].labels.is_empty());
+        assert_eq!(results[0].labels.count(), 0);
         assert_eq!(results[0].key, "region=us".as_bytes());
     }
 
@@ -1289,12 +1285,7 @@ mod tests {
             samples(&[(0, 10.0), (100, 3.0), (200, 7.0)]),
             "sum merged across shards per bucket"
         );
-        let source = group
-            .labels
-            .iter()
-            .find(|l| l.name == SOURCE_KEY)
-            .expect("__source__ label present");
-        assert_eq!(source.value, "a,b,c");
+        assert!(group.labels.pairs().contains(&(SOURCE_KEY, "a,b,c")));
 
         // Reverse + COUNT apply to the finalized buckets
         options.is_reverse = true;
@@ -1305,7 +1296,7 @@ mod tests {
             result_samples(&results[0]),
             samples(&[(200, 7.0), (100, 3.0)])
         );
-        assert!(results[0].labels.is_empty());
+        assert_eq!(results[0].labels.count(), 0);
     }
 
     fn limit_for(is_reverse: bool, count: usize) -> SampleLimit {
@@ -1618,12 +1609,7 @@ mod tests {
         assert_eq!(rows[2].timestamp, 200);
         assert_eq!(rows[2].values.as_slice(), &[7.0, 7.0]);
 
-        let source = group
-            .labels
-            .iter()
-            .find(|l| l.name == SOURCE_KEY)
-            .expect("__source__ label present");
-        assert_eq!(source.value, "a,b");
+        assert!(group.labels.pairs().contains(&(SOURCE_KEY, "a,b")));
 
         // MREVRANGE ordering + COUNT on rows
         options.is_reverse = true;
@@ -1666,7 +1652,7 @@ mod tests {
         to_response(MRangeSeriesResult {
             key: key.into(),
             group_label_value: group.map(String::from),
-            labels: Vec::new(),
+            labels: Default::default(),
             sources: Vec::new(),
             data: SeriesResultData::Rows(rows),
         })
@@ -1835,12 +1821,7 @@ mod tests {
                 result_rows(&pushed[0]),
                 "reverse={is_reverse} count={count:?}"
             );
-            let source = pushed[0]
-                .labels
-                .iter()
-                .find(|l| l.name == SOURCE_KEY)
-                .expect("__source__ label present");
-            assert_eq!(source.value, "a,b,c");
+            assert!(pushed[0].labels.pairs().contains(&(SOURCE_KEY, "a,b,c")));
         }
     }
 
@@ -2356,7 +2337,8 @@ mod tests {
                                     result.labels = vec![
                                         crate::labels::Label::new("region", group.unwrap_or("")),
                                         crate::labels::Label::new("id", key),
-                                    ];
+                                    ]
+                                    .into();
                                 }
                                 result
                             })
