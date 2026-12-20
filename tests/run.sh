@@ -38,7 +38,7 @@ kill_our_servers
 # A cancelled run must not leave servers holding their ports.
 trap kill_our_servers EXIT INT TERM
 
-# Serial unless asked otherwise; see docs/plans/parallel-integration-tests-plan.md.
+# Serial unless asked otherwise (./build.sh --parallel[=N] or PARALLEL_WORKERS).
 PARALLEL_WORKERS="${PARALLEL_WORKERS:-0}"
 
 is_valid_parallel_workers() {

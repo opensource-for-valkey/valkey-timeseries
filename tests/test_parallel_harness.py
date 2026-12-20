@@ -1,4 +1,4 @@
-"""Guards for the parallel-execution harness (docs/plans/parallel-integration-tests-plan.md).
+"""Guards for the parallel-execution harness (tests/conftest.py, tests/parallel_ports.py).
 
 None of this starts a server; it checks the invariants that make it safe for several
 pytest-xdist workers to share a machine. They are worth asserting because every one of

@@ -186,5 +186,6 @@ Valkey module (Rust crate) exposing `TS.*` commands via `valkey_module!` in `src
 [COMPATIBILITY.md](COMPATIBILITY.md), [tests/compat/README.md](tests/compat/README.md),
 `docs/COMMANDS.md`, `docs/overview.md`.
 
-This file favors discoverable, executable facts over domain rationale — `docs/` (including
-in-progress `docs/plans/`) carries the deeper design and investigation notes.
+This file favors discoverable, executable facts over domain rationale — `docs/` carries the
+deeper design and investigation notes (plans under `docs/plans/` are local working documents
+and are not committed).

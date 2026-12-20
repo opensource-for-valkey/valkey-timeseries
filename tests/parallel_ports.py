@@ -4,8 +4,6 @@ Lives in its own module rather than in ``conftest.py`` because three importable
 ``conftest`` modules sit on ``sys.path`` during a run (this suite's, and one in each
 copy of the vendored framework), so ``from conftest import ...`` does not reliably
 name this one.
-
-See docs/plans/parallel-integration-tests-plan.md.
 """
 
 import fcntl

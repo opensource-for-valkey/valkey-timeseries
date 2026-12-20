@@ -8,7 +8,8 @@ reference, or to a server mechanic. Probe numbers in the docstrings refer to the
 log, which is not kept in the repository.
 
 `CONDITION` is the exception: it is an additive Valkey TimeSeries extension the reference rejects
-outright, so its tests are anchored to docs/plans/ts-read-condition-plan.md rather than to a probe.
+outright, so its tests are anchored to its documented behavior (docs/commands/ts.read.md) rather
+than to a probe.
 
 Synchronization note: these tests never sleep to wait for a reader to block. A blocked reader is
 detected through `blocked_clients` in `INFO clients`, so the write that is supposed to wake it is
