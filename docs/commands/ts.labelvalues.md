@@ -117,8 +117,9 @@ Return an error reply in the following cases:
 - An unknown `SORTBY` key — `TSDB: SORTBY must be value, score, or cardinality`; `SORTBY score ASC` —
   `TSDB: SORTBY score ASC is not supported`.
 - `LIMIT` is not a whole number in `[1, 1000]` — `TSDB: invalid LIMIT value`.
-- `FILTER` with no selector, a malformed selector, or only negative or unbounded selectors —
-  `TSDB: please provide at least one matcher`.
+- `FILTER` with no selector, or only negative or unbounded selectors —
+  `TSDB: please provide at least one matcher`; a selector that does not parse — the parser's
+  error, as on `TS.QUERYINDEX`.
 - `FILTER_BY_RANGE` without `FILTER` — `TSDB: at least one FILTER is required when filtering by date range`.
 - `LOCAL` and `HASHTAG` both given — `TSDB: LOCAL and HASHTAG are mutually exclusive`.
 - The caller cannot read every key — a permissions error.
