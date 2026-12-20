@@ -11,7 +11,8 @@ projection, using neighbors from the joined timeline.
 Standalone `TS.LABELNAMES`, `TS.LABELVALUES`, `TS.METRICNAMES` and `TS.QUERYLABELS` run on
 bounded background workers when estimated work is large. `TS.QUERYINDEX` and
 `TS.CARD FILTER_BY_RANGE` share these workers for reads estimated to exceed 512 series, as does `TS.MGET`,
-whose limit falls as it replies more labels. Small requests, transactions and
+whose limit falls as it replies more labels, and `TS.LABELSTATS` above about 8,000 distinct
+label-value pairs (fewer with `FILTER` or a large `LIMIT`). Small requests, transactions and
 scripts run inline, as do standalone `TS.CARD` counts without a range filter.
 
 `TS.LABELNAMES`, `TS.LABELVALUES` and `TS.METRICNAMES` take one `SEARCH` expression: a term, or terms combined

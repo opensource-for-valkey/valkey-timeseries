@@ -5,7 +5,8 @@ mod tests {
     use crate::labels::Label;
     use crate::labels::filters::{LabelFilter, SeriesSelector};
     use crate::series::index::{
-        PostingStat, TimeSeriesIndex, index_loaded_series, index_series_keep_id, next_timeseries_id,
+        LabelScan, PostingStat, TimeSeriesIndex, index_loaded_series, index_series_keep_id,
+        next_timeseries_id,
     };
     use crate::series::time_series::TimeSeries;
     use crate::series::{CompactionRule, SeriesLink};
@@ -699,7 +700,7 @@ mod tests {
         let selectors = vec![SeriesSelector::parse("region=us").unwrap()];
 
         let before = index
-            .stats_by_selectors(&selectors, Some("host"), 10)
+            .stats_by_selectors(&selectors, Some("host"), 10, LabelScan::Inline)
             .expect("call should succeed");
         assert_eq!(before.series_count, 2);
         assert_eq!(
@@ -710,7 +711,7 @@ mod tests {
         index.mark_id_as_stale(doomed.id);
 
         let after = index
-            .stats_by_selectors(&selectors, Some("host"), 10)
+            .stats_by_selectors(&selectors, Some("host"), 10, LabelScan::Inline)
             .expect("call should succeed");
 
         assert_eq!(
@@ -1191,9 +1192,11 @@ mod tests {
     #[test]
     fn label_totals_agree_with_stats() {
         let index = totals_fixture();
-        let stats = index.stats_by_selectors(&[], None, usize::MAX).unwrap();
+        let stats = index
+            .stats_by_selectors(&[], None, usize::MAX, LabelScan::Inline)
+            .unwrap();
         let totals = index
-            .label_totals_by_selectors(&[], true, &|| false)
+            .label_totals_by_selectors(&[], true, LabelScan::Inline)
             .unwrap();
         assert_eq!(totals.series_count, stats.series_count);
         assert_eq!(totals.label_names.len(), stats.label_count);
@@ -1204,7 +1207,7 @@ mod tests {
         );
         assert!(
             index
-                .label_totals_by_selectors(&[], false, &|| false)
+                .label_totals_by_selectors(&[], false, LabelScan::Inline)
                 .unwrap()
                 .pairs
                 .is_none()
@@ -1216,7 +1219,7 @@ mod tests {
         let index = totals_fixture();
         let selectors = [SeriesSelector::parse(r#"latency{region="nowhere"}"#).unwrap()];
         let totals = index
-            .label_totals_by_selectors(&selectors, true, &|| false)
+            .label_totals_by_selectors(&selectors, true, LabelScan::Inline)
             .unwrap();
         assert_eq!((totals.series_count, totals.pair_count), (0, 0));
         assert!(totals.label_names.is_empty());
@@ -1232,10 +1235,12 @@ mod tests {
             let series = create_series_from_metric_name(&format!(r#"up{{host="h{i}"}}"#));
             index.index_timeseries(&series, format!("series-{i}").as_bytes());
         }
-        let census = index.label_census_by_selectors(&[], &|| true).unwrap();
+        let census = index
+            .label_census_by_selectors(&[], LabelScan::Background(&|| true))
+            .unwrap();
         assert_eq!(census.series_count, 3);
         let totals = index
-            .label_totals_by_selectors(&[], false, &|| true)
+            .label_totals_by_selectors(&[], false, LabelScan::Background(&|| true))
             .unwrap();
         assert_eq!(totals.pair_count, 4);
     }
@@ -1248,7 +1253,7 @@ mod tests {
             index.index_timeseries(&series, format!("series-{i}").as_bytes());
         }
         let totals = index
-            .label_totals_by_selectors(&[], true, &|| false)
+            .label_totals_by_selectors(&[], true, LabelScan::Inline)
             .unwrap();
         assert_eq!(totals.pair_count, 51);
         assert_eq!(totals.label_names, ["__name__", "host"]);

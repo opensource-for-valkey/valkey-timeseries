@@ -17,7 +17,7 @@
 use crate::common::logging::{log_debug, log_notice, log_warning};
 use crate::common::metrics::asm as metrics;
 use crate::common::module_options::{HANDLE_ATOMIC_SLOT_MIGRATION, declare_module_options};
-use crate::common::sync::{lock, write_lock};
+use crate::common::sync::lock;
 use crate::fanout::NUM_SLOTS;
 use crate::fanout::{is_clustered, mark_cluster_map_stale};
 use crate::series::index::TIMESERIES_INDEX;
@@ -389,7 +389,7 @@ fn for_each_db_postings(mut f: impl FnMut(&mut Postings) -> u64) -> u64 {
     let indexes = TIMESERIES_INDEX.pin();
     indexes
         .values()
-        .map(|index| f(&mut write_lock(&index.inner)))
+        .map(|index| f(&mut index.write_inner()))
         .sum()
 }
 
@@ -398,7 +398,7 @@ fn publish_import(slots: &RangeSetBlaze<u16>) {
     let mut dbs = Vec::new();
     let mut published = 0;
     for (db, index) in TIMESERIES_INDEX.pin().iter() {
-        let in_db = write_lock(&index.inner).publish_hidden_in_slots(slots);
+        let in_db = index.write_inner().publish_hidden_in_slots(slots);
         if in_db > 0 {
             dbs.push(*db);
             published += in_db;

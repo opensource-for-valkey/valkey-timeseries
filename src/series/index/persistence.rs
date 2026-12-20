@@ -21,7 +21,7 @@ use crate::common::logging::{log_debug, log_notice, log_warning};
 use crate::common::metrics::index_reconciliation::RECONCILE;
 use crate::common::metrics::rdb::{LOAD_FAILURE, LOAD_SUCCESS, save_counters};
 use crate::common::metrics::task::TaskRun;
-use crate::common::sync::{read_lock, write_lock};
+use crate::common::sync::read_lock;
 use crate::common::threads::LockGil;
 use crate::config::is_index_persist_enabled;
 use crate::series::series_data_type::VK_TIME_SERIES_TYPE;
@@ -296,7 +296,7 @@ pub(crate) fn load_index_from_rdb(rdb: *mut RedisModuleIO) -> c_int {
             for (db, postings) in sections {
                 let series_count = postings.id_to_key.len();
                 let index = get_db_index(db);
-                *write_lock(&index.inner) = postings;
+                *index.write_inner() = postings;
                 preloaded.insert(db);
                 log_notice(format!(
                     "Preloaded postings index for db {db} ({series_count} series)"
@@ -679,7 +679,7 @@ fn reconcile_db(db: i32, run: &TaskRun<'_>) {
         if !missing.is_empty() {
             dangling += missing.len();
             let index = get_db_index(db);
-            let mut postings = write_lock(&index.inner);
+            let mut postings = index.write_inner();
             postings.mark_ids_as_stale(&missing);
         }
     }
@@ -702,7 +702,7 @@ fn discard_preloaded_indexes() {
     let dbs: Vec<i32> = take_preloaded_dbs();
     for db in dbs {
         let index = get_db_index(db);
-        write_lock(&index.inner).clear();
+        index.write_inner().clear();
         log_warning(format!(
             "Load failed; discarded preloaded postings index for db {db}"
         ));

@@ -93,9 +93,15 @@ instead of over the whole index.
   and a shard's database (`db=`) rules apply in both cases),
   then releases it before planning selectors and scanning the postings. Cardinality counts and
   distinct-label totals come from the same scan, which gives the postings lock back between
-  batches.
-- Writes can affect later batches, so a cluster report is not a point-in-time snapshot of a
-  shard. A standalone report retains the module lock for the whole read.
+  batches. A large merge of the shards' counts runs on a background worker of the receiving node.
+- On a standalone server, and with `LOCAL`, a large report runs on a background worker in the
+  same way. The cutoff is about 8,000 distinct `label=value` pairs in the database, or about
+  2,000 with `FILTER`, however few series it matches. A large `LIMIT` lowers it: with
+  `LIMIT 1000`, about 480 pairs. Smaller reports run on the main thread, as do all of them inside
+  `MULTI`, a script or a module call, or when the workers' queue is full.
+- Writes can affect later batches, so a report from a cluster or a background worker is not a
+  point-in-time snapshot. Issue the command inside `MULTI` on a standalone server, or with
+  `LOCAL`, for one that is.
 
 ## Return
 
