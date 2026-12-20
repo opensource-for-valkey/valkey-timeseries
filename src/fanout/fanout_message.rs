@@ -12,7 +12,7 @@ pub const FANOUT_MESSAGE_MARKER: u32 = 0xBADCAB;
 /// intake with [`FanoutError::unsupported_features`] instead of being silently
 /// mis-processed. No bits are defined yet: allocate one only for a future
 /// envelope/payload change the receiver cannot ignore (e.g. payload
-/// compression) — see docs/topics/fanout-compatibility-handshake.md.
+/// compression).
 pub(super) const SUPPORTED_MESSAGE_FEATURES: u64 = 0;
 
 /// True when `required_features` demands a feature outside
