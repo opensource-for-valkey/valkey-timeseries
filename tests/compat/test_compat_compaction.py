@@ -970,8 +970,7 @@ class TestAllNanBucketOnDestination:
             diff, aggregator, ("TS.ADD", "s", 500, 1), ("TS.ADD", "s", 120, "nan"))
         assert _same_samples(ref, [(100, published)]), ref
         assert sub == []
-        if aggregator != "twa":
-            assert ref_source == sub_source == []
+        assert ref_source == sub_source == []
 
     def test_reference_keeps_the_nan_once_numbers_arrive(self, diff):
         (ref, ref_source), (sub, sub_source) = self._both(
