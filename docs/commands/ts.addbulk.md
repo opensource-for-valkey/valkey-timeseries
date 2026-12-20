@@ -10,11 +10,11 @@ TS.ADDBULK key data
   [RETENTION duration] 
   [DUPLICATE_POLICY policy] 
   [ON_DUPLICATE policy_ovr] 
-  [ENCODING COMPRESSED|UNCOMPRESSED] 
+  [ENCODING CHIMP|GORILLA|UNCOMPRESSED|COMPRESSED] 
   [CHUNK_SIZE chunkSize] 
-  [METRIC metric | LABELS labelName labelValue ...] 
   [IGNORE ignoreMaxTimediff ignoreMaxValDiff] 
   [SIGNIFICANT_DIGITS significantDigits | DECIMAL_DIGITS <decimalDigits|none>]
+  [METRIC metric | LABELS labelName labelValue ...] 
 ```
 
 ### Required arguments
@@ -51,7 +51,7 @@ retention. Default: module configuration.
 
 Policy for handling duplicate timestamps:
 
-- `BLOCK` - Ignore duplicate (default when no policy is set)
+- `BLOCK` - Refuse the duplicate (default when no policy is set, unless `ts-duplicate-policy` says otherwise)
 - `FIRST` - Keep first occurrence
 - `LAST` - Keep last occurrence
 - `MIN` - Keep minimum value
@@ -66,18 +66,21 @@ Override the duplicate policy for this command invocation only. Does not modify 
 
 </summary>
 
-<summary><code>ENCODING COMPRESSED|UNCOMPRESSED</code>
+<summary><code>ENCODING CHIMP|GORILLA|UNCOMPRESSED|COMPRESSED</code>
 
 Storage encoding:
 
-- `COMPRESSED` - Chimp compression (default)
+- `CHIMP` - Chimp compression (default, unless `ts-encoding` says otherwise)
+- `GORILLA` - Gorilla compression
 - `UNCOMPRESSED` - Raw storage
+- `COMPRESSED` - An alias for `CHIMP`
 
 </summary>
 
 <summary><code>CHUNK_SIZE chunkSize</code>
 
-Maximum size in bytes for each chunk. Actual memory usage may exceed this slightly. Default: 4096.
+Maximum size in bytes for each chunk: a multiple of 8 between 48 and 1048576. Actual memory usage may exceed this
+slightly. Default: 4096 (`ts-chunk-size-bytes`).
 
 </summary>
 
@@ -86,7 +89,8 @@ Maximum size in bytes for each chunk. Actual memory usage may exceed this slight
 Series metadata for filtering and queries:
 
 - `METRIC` - A prometheus style metric specification (e.g. http_errors_total{service="auth",region="us-east"})
-- `LABELS` - Explicit label name-value pairs; names must not contain `=`, and names and values must not contain a NUL byte
+- `LABELS` - Explicit label name-value pairs; names must not contain `=`, and names and values must not contain a NUL
+  byte. `LABELS` must be the last option: every argument after it is a label name or value
 
 </summary>
 
@@ -97,7 +101,7 @@ Filtering thresholds for incoming samples:
 - `ignoreMaxTimediff` - Maximum time difference (ms) from last sample
 - `ignoreMaxValDiff` - Maximum absolute value difference from last sample
 
-Samples exceeding either threshold are dropped.
+A sample within both thresholds of the latest sample is dropped. Applies only when the duplicate policy is `LAST`.
 
 </summary>
 
@@ -161,7 +165,8 @@ The `data` argument expects a JSON object with the following structure:
   the payload is ingested and the others are refused as duplicates, whatever the policy (`TS.MADD` folds them by the
   policy instead)
 - **Chunk allocation:** New chunks are created automatically as needed
-- **Series creation:** If the key doesn't exist, a new series is created with the provided options
+- **Series creation:** If the key doesn't exist, a new series is created with the provided options. If it exists, the
+  options are still validated, but only `ON_DUPLICATE` is used
 - **Ingestion count:** Only successfully inserted samples are counted; dropped or blocked samples are excluded from the
   success count
 - **Keyspace events:** `ts.add` is emitted once when at least one sample was ingested, including a sample that only
@@ -202,7 +207,6 @@ TS.ADDBULK sensor:pressure:tank2 '{"values":[101.3,101.5],"timestamps":[16200000
 - **TSDB: invalid value (expected number):** A value is not a JSON number
 - **TSDB: invalid timestamp (expected u64):** A timestamp is not a non-negative JSON integer
 - **TSDB: invalid timestamp:** A timestamp is larger than `9223372036854775807`
-- **missing key or metric_name:** `metric` provided without `key` or `metric_name`
 
 #### Notes
 

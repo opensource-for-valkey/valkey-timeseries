@@ -10,9 +10,9 @@ TS.ALTER key
   [RETENTION duration]
   [CHUNK_SIZE chunkSize]
   [DUPLICATE_POLICY policy]
-  [METRIC metric | LABELS labelName labelValue ...]
   [IGNORE ignoreMaxTimediff ignoreMaxValDiff]
   [SIGNIFICANT_DIGITS significantDigits | DECIMAL_DIGITS <decimalDigits|none>]
+  [METRIC metric | LABELS labelName labelValue ...]
 ```
 
 ## Arguments
@@ -23,8 +23,9 @@ TS.ALTER key
 - `DUPLICATE_POLICY policy` — Policy for duplicate timestamps: `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`, or `SUM`.
 - `METRIC metric` — Replace the series labels with the labels parsed from a Prometheus-style metric name.
 - `LABELS labelName labelValue ...` — Replace the complete label set. Provide no pairs to clear all labels.
+  `LABELS` must be the last option: every argument after it is a label name or value.
   A label name must not contain `=`, and neither a name nor a value may contain a NUL byte (see [`TS.CREATE`](ts.create.md)); a rejected list leaves the labels unchanged.
-- `IGNORE ignoreMaxTimediff ignoreMaxValDiff` — Ignore incoming samples within both the time and value thresholds.
+- `IGNORE ignoreMaxTimediff ignoreMaxValDiff` — Ignore incoming samples within both the time and value thresholds. Applies only when the duplicate policy is `LAST`.
 - `SIGNIFICANT_DIGITS significantDigits` — Round values to 1–16 significant digits.
 - `DECIMAL_DIGITS decimalDigits` — Round values to 0–16 decimal places. `0` rounds to whole numbers.
   `DECIMAL_DIGITS none` switches rounding off (and is a no-op on a series without rounding).
@@ -53,9 +54,9 @@ Returns `OK` on success.
 - `ERR wrong number of arguments` — The key is missing.
 - A key-does-not-exist error — The key does not exist.
 - `WRONGTYPE` — The key exists but is not a time series.
-- `TSDB: invalid duration` — The retention duration cannot be parsed.
+- `TSDB: Couldn't parse RETENTION` — The retention duration cannot be parsed.
 - A chunk-size or rounding error — An option value is outside its valid range.
-- `TSDB: invalid duplicate policy` — The duplicate policy is unknown.
+- `TSDB: Unknown DUPLICATE_POLICY` — The duplicate policy is unknown.
 - A label parsing error — Labels or a metric name are malformed.
 - `TSDB: error trimming expired samples` — `RETENTION` was widened or set to `0`, but the expired samples stored under the old window could not be removed because a chunk no longer decodes. Nothing is altered.
 
@@ -88,5 +89,5 @@ TS.ALTER temperature LABELS sensor room1 location kitchen
 Clear all labels and configure ignore thresholds:
 
 ```
-TS.ALTER temperature LABELS IGNORE 5000 0.1
+TS.ALTER temperature IGNORE 5000 0.1 LABELS
 ```

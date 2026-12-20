@@ -40,20 +40,21 @@ the end of the time range to query, inclusive. Accepts:
 ## Optional Arguments
 
 <details open><summary><code>LATEST</code></summary>
-When querying a compaction, return the latest bucket value even if the bucket is not yet closed. This is in addition to the regular range results. 
+When querying a compaction, return the latest bucket value even if the bucket is not yet closed. This is in addition to the regular range results. On a series that is not a compaction destination, `LATEST` has no effect.
 </details>
 <details open><summary><code>FILTER_BY_TS timestamp ...</code></summary>
-Include only samples at the specified timestamp(s). Multiple timestamps can be provided. Applied before aggregation.
+Include only samples at the specified timestamp(s). Multiple timestamps can be provided, up to 128. Each is an absolute
+timestamp (milliseconds, `*`, or RFC3339); the relative offsets accepted by `fromTimestamp`/`toTimestamp` are not. Applied before aggregation.
 </details>
 <details open><summary><code>FILTER_BY_VALUE min max</code></summary>
 Include only samples with values in `[min, max]`. Both bounds are inclusive. Applied before aggregation.
 </details>
 <details open><summary><code>COUNT count</code></summary>
 Limit output to the first `count` samples or buckets. When used with aggregation, limits bucket
-count (not samples per bucket).
+count (not samples per bucket). `count` must be a positive integer.
 </details>
 <details open><summary><code>AGGREGATION aggregatorop value[,aggregatorop value...] bucketDuration</code></summary>
-Aggregate raw samples into fixed-size time buckets. See [Aggregators](#aggregators) for supported aggregation functions.
+Aggregate raw samples into fixed-size time buckets. See [Aggregators](#supported-aggregators) for supported aggregation functions.
 
 `aggregator` may be a comma-separated list of up to 16 distinct aggregators (e.g. `avg,max,count`).
 All aggregators share the bucket parameters (`bucketDuration`, `ALIGN`, `BUCKETTIMESTAMP`, `EMPTY`).
@@ -72,28 +73,30 @@ everything — three independent conditions in a single clause.
 </details>
 <details open><summary><code>ALIGN align</code></summary> 
 Control bucket alignment:
-  - `start` — Align buckets to range start
-  - `end` — Align buckets to range end
+  - `start` (or `-`) — Align buckets to range start; requires an explicit `fromTimestamp` (not `-`)
+  - `end` (or `+`) — Align buckets to range end; requires an explicit `toTimestamp` (not `+`)
   - Numeric timestamp — Align all buckets to a specific timestamp
-  - If omitted, uses module default alignment.
+  - If omitted, buckets are aligned to timestamp `0`.
+
+`ALIGN` may also follow the bucket duration, alongside `BUCKETTIMESTAMP` and `EMPTY`.
 </details>
 <details open><summary><code>BUCKETTIMESTAMP bt</code></summary>
 (Optional) Which timestamp to return for each bucket:
 
-- `start` (default) — Bucket start time
-- `end` — Bucket end time
-- `mid` — Bucket midpoint
+- `start` or `-` (default) — Bucket start time
+- `end` or `+` — Bucket end time
+- `mid` or `~` — Bucket midpoint
 
 </details>
 ### Aggregation
 
 - **`AGGREGATION aggregator[op value][,aggregator[op value]...] bucketDuration`** — Aggregate raw samples into fixed-size time buckets
-  - **`aggregator`** — Aggregation function(s) to apply (see [Aggregators](#aggregators)); a
+  - **`aggregator`** — Aggregation function(s) to apply (see [Aggregators](#supported-aggregators)); a
     comma-separated list produces one output column per aggregator, in the order specified
   - **`op value`** — Inline comparison condition for a filtered aggregator, e.g. `countif>5`.
     `op` is one of `>`, `<`, `>=`, `<=`, `==`, `!=`; `value` is the number to compare against.
     Only samples satisfying the condition are included in that aggregator's computation.
-  - **`bucketDuration`** — Bucket size in milliseconds (must be positive)
+  - **`bucketDuration`** — Bucket size in milliseconds, or a duration string such as `5m` (must be positive)
 ---
 
 ## Supported Aggregators
@@ -104,12 +107,14 @@ Control bucket alignment:
 |------------|--------------------------------|--------------------|
 | `avg`      | Arithmetic mean                | `NaN`              |
 | `sum`      | Sum of all values              | `0`                |
-| `count`    | Number of samples              | `0`                |
+| `count`    | Number of non-NaN samples      | `0`                |
+| `countall` | Number of samples, NaN included | `0`               |
+| `countnan` | Number of NaN samples          | `0`                |
 | `min`      | Minimum value                  | `NaN`              |
 | `max`      | Maximum value                  | `NaN`              |
 | `range`    | Difference between max and min | `NaN`              |
-| `first`    | Earliest sample value          | —                  |
-| `last`     | Latest sample value            | —                  |
+| `first`    | Earliest sample value          | `NaN`              |
+| `last`     | Latest sample value            | Value of the previous non-empty bucket |
 | `twa`      | Time-weighted mean of interpolated samples | See below |
 
 ### Time-weighted average
@@ -187,7 +192,8 @@ sum only matching samples; without one they operate over every sample in the buc
 Array of `[timestamp, value]` pairs
 
 **With aggregation:**  
-Array of `[bucketTimestamp, aggregatedValue]` pairs
+Array of `[bucketTimestamp, aggregatedValue]` pairs; with a list of aggregators, each row is
+`[bucketTimestamp, value1, value2, ...]`, one value per aggregator in the order specified
 
 ---
 
@@ -201,12 +207,12 @@ Get all samples in a time range:
 TS.RANGE temperature 1609459200000 1609545600000
 ```
 
-### Latest Sample
+### Latest Open Bucket
 
-Get the most recent sample:
+On a compaction series, return every stored bucket plus the still-open latest bucket:
 
 ```
-TS.RANGE temperature - + LATEST
+TS.RANGE temperature:hourly - + LATEST
 ```
 
 ### Value Filtering
@@ -222,7 +228,7 @@ TS.RANGE temperature 1609459200000 1609545600000 FILTER_BY_VALUE 20 30
 Get samples at exact timestamps:
 
 ```
-TS.RANGE sensor:001 - + FILTER_BY_TS -2h 1609459260000 1609459320000
+TS.RANGE sensor:001 - + FILTER_BY_TS 1609459200000 1609459260000 1609459320000
 ```
 
 ### Hourly Average
@@ -287,7 +293,8 @@ TS.RANGE cpu:utilization 1609459200000 1609545600000 AGGREGATION countif>90,sumi
   first sample or after its last, however wide the window is. `FILTER_BY_TS`/`FILTER_BY_VALUE`
   narrow that extent to the samples they keep.
 - **Filtered Aggregators:** Condition filters are applied within each bucket after timestamp/value filters
-- **Reverse Queries:** `TS.REVRANGE` adjusts semantics of `FIRST`/`LAST` appropriately
+- **Reverse Queries:** `TS.REVRANGE` returns the same buckets newest first; `first`/`last` keep
+  their chronological meaning
 - **Bucket Boundaries:** Computed based on alignment and `bucketDuration`
 - **Special Values:** Use `-inf`/`+inf` for unbounded value ranges
 
@@ -296,12 +303,18 @@ TS.RANGE cpu:utilization 1609459200000 1609545600000 AGGREGATION countif>90,sumi
 ## Common Errors
 
 - **Wrong arity** — Missing required arguments
-- **invalid AGGREGATION value** — Unrecognized aggregator name
+- **TSDB: Unknown aggregation type** — Unrecognized aggregator name
 - **TSDB: missing condition for aggregator** — A filtered aggregator (`countif`, `sumif`, `all`, `any`, `none`, `share`) was given without an inline `(op value)` condition
 - **TSDB: aggregation type does not support a filter condition** — An inline condition was attached to an aggregator that doesn't accept one (anything but `countif`, `sumif`, `all`, `any`, `none`, `share`, `count`, `sum`)
-- **invalid BUCKETTIMESTAMP** — Invalid bucket timestamp option
-- **invalid ALIGN** — Invalid alignment parameter
-- **invalid bucketDuration** — Bucket duration must be a positive integer
+- **TSDB: duplicate aggregation '...'** / **TSDB: too many aggregations (max 16)** — The aggregator list repeats an aggregator or names more than 16
+- **TSDB: unknown BUCKETTIMESTAMP parameter** — Invalid bucket timestamp option
+- **TSDB: unknown ALIGN parameter** — Invalid alignment parameter
+- **TSDB: ALIGN parameter can only be used with AGGREGATION** — `ALIGN` not followed by `AGGREGATION`
+- **TSDB: start alignment can only be used with explicit start timestamp** (and the `end` counterpart) — `ALIGN start` with `-`, or `ALIGN end` with `+`
+- **TSDB: bucketDuration must be greater than zero** — Zero or negative bucket duration
+- **TSDB: Couldn't parse AGGREGATION** — Missing or unparseable aggregator list or bucket duration
+- **TSDB: Invalid COUNT value** — `COUNT` below 1
+- **TSDB: the key does not exist** — The key is missing
 
 ---
 

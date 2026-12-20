@@ -12,7 +12,7 @@ TS.MDEL [fromTimestamp toTimestamp] [HASHTAG hash_tag,... | LOCAL] FILTER ... [H
 
 ### FILTER
 
-Label filters to select time series. At least one filter is required.
+Label filters to select time series, in [filter syntax](../topics/filter-syntax.md). At least one filter is required.
 
 ## Optional arguments
 
@@ -43,10 +43,12 @@ When omitted, entire time series matching the filters are deleted.
 - Unix timestamp in milliseconds
 - `-` for minimum timestamp
 - `+` for maximum timestamp
+- `*` for the current time, or a relative offset such as `-1h`, as in
+  [`TS.MRANGE`](ts.mrange.md#fromtimestamp-totimestamp)
 
 ## Return value
 
-Returns an integer representing the total number of samples or series deleted.
+Returns an integer: with a time range, the total number of samples deleted; without one, the number of series deleted.
 
 ## Complexity
 
@@ -82,12 +84,12 @@ Deletes all api latency time series that have both `region=us-west` and `status=
 - With a time range, a series that [`TS.DEL`](ts.del.md#behavior) would refuse, because the range starts in a compaction
   bucket older than its retention period, is skipped: nothing is deleted from it, it adds nothing to the returned count,
   and the number of skipped series is logged as a warning
-- Keyspace events are emitted for each modified series (`ts.del`)
+- With a time range, a `ts.del` keyspace event is emitted for each modified series
 - Use with caution – overly broad filters may delete more data than intended
 
 ## Related commands
 
-- [`TS.DEL`](/commands/ts.del/) - Delete samples from a single time series
-- [`TS.RANGE`](/commands/ts.range/) - Query time range from a single series
-- [`TS.MRANGE`](/commands/ts.mrange/) - Query time range from multiple series
-- [`TS.QUERYINDEX`](/commands/ts.queryindex/) - Find series matching label filters
+- [`TS.DEL`](ts.del.md) - Delete samples from a single time series
+- [`TS.RANGE`](ts.range.md) - Query time range from a single series
+- [`TS.MRANGE`](ts.mrange.md) - Query time range from multiple series
+- [`TS.QUERYINDEX`](ts.queryindex.md) - Find series matching label filters

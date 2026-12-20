@@ -15,7 +15,8 @@ TS.GET key [LATEST]
 ## Optional Arguments
 
 **LATEST**: retrieves the latest compacted sample of the series. If the series is a compaction,
-a possibly partial bucket may be returned.
+a possibly partial bucket may be returned. On a series that is not a compaction destination,
+`LATEST` has no effect. Any other third argument is an error (`TSDB: wrong 3rd argument`).
 If the source rule is dirty after a failed application or load repair, the open bucket is
 recomputed from retained source samples for this read. The saved rule remains dirty until the
 next source write rebuilds it.
@@ -27,7 +28,8 @@ Returns an array containing:
 - **Timestamp** (integer): Unix timestamp in milliseconds of the sample.
 - **Value** (float): The numeric value of the sample.
 
-Returns an empty array if the time series is empty or does not exist.
+Returns an empty array if the time series is empty. A key that does not exist is an error:
+`TSDB: the key does not exist`.
 
 ## Examples
 
@@ -50,7 +52,9 @@ Get the latest compacted sample:
 Empty time series:
 
 ```
-> TS.GET nonexistent:key
+> TS.CREATE empty:series
+OK
+> TS.GET empty:series
 (empty array)
 ```
 
@@ -62,7 +66,6 @@ retained source samples in the open bucket.
 
 ## See Also
 
-- [TS.RANGE](./range.md) – Query a range of samples
-- [TS.MGET](./mget.md) – Get the latest sample from multiple series
-- [TS.ADD](./add.md) – Add a sample to a time series
-```
+- [TS.RANGE](./ts.range.md) – Query a range of samples
+- [TS.MGET](./ts.mget.md) – Get the latest sample from multiple series
+- [TS.ADD](./ts.add.md) – Add a sample to a time series

@@ -9,8 +9,8 @@ TS.MREVRANGE fromTimestamp toTimestamp
     [FILTER_BY_VALUE min max]
     [WITHLABELS | SELECTED_LABELS label...]
     [COUNT count]
-    [[ALIGN align] AGGREGATION aggregator[(op value)][,aggregator[(op value)]...] bucketDuration [BUCKETTIMESTAMP bt] [EMPTY]]
-    [GROUPBY label REDUCE reducer[(op value)]]
+    [[ALIGN align] AGGREGATION aggregator[op value][,aggregator[op value]...] bucketDuration [BUCKETTIMESTAMP bt] [EMPTY]]
+    [GROUPBY label REDUCE reducer[op value]]
     [HASHTAG hash_tag,... | LOCAL]
     FILTER selector...
     [EXCLUDEEMPTY]

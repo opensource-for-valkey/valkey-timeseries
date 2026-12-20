@@ -63,8 +63,6 @@ In cluster mode, counts only the series held by the node that receives the comma
 #### Return
 
 [Integer number](https://redis.io/docs/reference/protocol-spec#resp-integers) of unique time series.
-The data section of the query result consists of a list of objects that contain the label name/value pairs which identify
-each series.
 
 
 #### Error
@@ -74,6 +72,10 @@ Return an error reply in the following cases:
 - No `FILTER` and no `FILTER_BY_RANGE`, and the caller cannot read every key:
   `TSDB: current user doesn't have read permission to one or more keys that match the specified filter`.
 - `FILTER_BY_RANGE` without a `FILTER`: `TSDB: TS.CARD requires at least one matcher or a date range`.
+- `FILTER` with no selector, or only negative or otherwise unbounded selectors:
+  `TSDB: please provide at least one matcher`.
+- `LOCAL` and `HASHTAG` both given: `TSDB: LOCAL and HASHTAG are mutually exclusive`.
+- An unknown argument: `TSDB: invalid argument`.
 
 #### Examples
 

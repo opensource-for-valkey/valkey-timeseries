@@ -43,10 +43,10 @@ Returns the number of samples deleted as an integer.
 
 ## Errors
 
-- `ERR wrong number of arguments` — The key or either timestamp is missing.
+- `ERR wrong number of arguments` — The key or either timestamp is missing, or an extra argument follows them.
 - A key-does-not-exist error — The key does not exist.
 - `WRONGTYPE` — The key exists but is not a time series.
-- `TSDB: invalid timestamp` — A timestamp cannot be parsed.
+- `TSDB: wrong fromTimestamp` / `TSDB: wrong toTimestamp` — A timestamp cannot be parsed.
 - `TSDB: When a series has compactions, deleting samples or compaction buckets beyond the series retention period is not
   possible` — The range starts in a compaction bucket that retention has already reached. See [Behavior](#behavior).
 - `TSDB: error deleting range` — An internal error occurred while deleting the range.
@@ -57,7 +57,7 @@ O(N), where N is the number of samples removed.
 
 ## ACL categories
 
-`@write`, `@fast`, `@timeseries`
+`@write`, `@timeseries`
 
 ## Examples
 

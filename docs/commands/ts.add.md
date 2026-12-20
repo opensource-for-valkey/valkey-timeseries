@@ -9,11 +9,11 @@ TS.ADD key timestamp value
  [RETENTION duration]
  [DUPLICATE_POLICY policy]
  [ON_DUPLICATE policy_ovr]
- [ENCODING <COMPRESSED|UNCOMPRESSED>]
+ [ENCODING <CHIMP|GORILLA|UNCOMPRESSED|COMPRESSED>]
  [CHUNK_SIZE chunkSize]
- [METRIC metric | LABELS labelName labelValue ...]
  [IGNORE ignoreMaxTimediff ignoreMaxValDiff]
  [SIGNIFICANT_DIGITS significantDigits | DECIMAL_DIGITS <decimalDigits|none>]
+ [METRIC metric | LABELS labelName labelValue ...]
 ```
 
 ## Required Arguments
@@ -28,14 +28,14 @@ TS.ADD key timestamp value
 
 | Argument                                    | Description                                                                                                                   | Default                 |
 |---------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------|-------------------------|
-| `RETENTION duration`                        | Data retention duration in milliseconds (or with time unit: `s`, `ms`, `m`, `h`, `d`)                                         | No limit                |
-| `DUPLICATE_POLICY policy`                   | Policy for handling duplicate timestamps: `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`, `SUM`                                       | `BLOCK`                 |
+| `RETENTION duration`                        | Data retention duration in milliseconds (or with time unit: `s`, `ms`, `m`, `h`, `d`)                                         | `ts-retention-policy` (no limit) |
+| `DUPLICATE_POLICY policy`                   | Policy for handling duplicate timestamps: `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX`, `SUM`                                       | `ts-duplicate-policy` (`BLOCK`) |
 | `ON_DUPLICATE policy_ovr`                   | Override duplicate policy for this sample                                                                                     | Uses `DUPLICATE_POLICY` |
-| `ENCODING <COMPRESSED\|UNCOMPRESSED>`       | Chunk encoding format                                                                                                         | `COMPRESSED`            |
-| `CHUNK_SIZE chunkSize`                      | Size of memory chunks (bytes, must be multiple of 8, range `[4096..134217728]`, supports units: `kb`, `Ki`, `mb`, `Mi`, etc.) | `4096`                  |
+| `ENCODING <CHIMP\|GORILLA\|UNCOMPRESSED\|COMPRESSED>` | Chunk encoding format (`COMPRESSED` is an alias for `CHIMP`)                                                     | `ts-encoding` (`CHIMP`) |
+| `CHUNK_SIZE chunkSize`                      | Size of memory chunks (bytes, must be multiple of 8, range `[48..1048576]`, supports units: `kb`, `Ki`, `mb`, `Mi`, etc.)     | `ts-chunk-size-bytes` (`4096`) |
 | `METRIC metric`                             | Metric name (alternative to `LABELS` for simple metric identification)                                                        | —                       |
-| `LABELS labelName labelValue ...`           | Labels for a newly created series (even number of arguments; names must not contain `=`, and names and values must not contain a NUL byte); ignored if the series exists        | —                       |
-| `IGNORE ignoreMaxTimediff ignoreMaxValDiff` | Ignore samples within `ignoreMaxTimediff` (ms) and `ignoreMaxValDiff` threshold                                               | No filtering            |
+| `LABELS labelName labelValue ...`           | Labels for a newly created series (even number of arguments; names must not contain `=`, and names and values must not contain a NUL byte); must be the last option, as every argument after it is a label name or value; ignored if the series exists        | —                       |
+| `IGNORE ignoreMaxTimediff ignoreMaxValDiff` | Ignore samples within `ignoreMaxTimediff` (ms) and `ignoreMaxValDiff` threshold; applies only when the duplicate policy is `LAST` | No filtering            |
 | `SIGNIFICANT_DIGITS significantDigits`      | Round values to N significant digits (1-16; see note below)                                                                   | No rounding             |
 | `DECIMAL_DIGITS decimalDigits`              | Round values to N decimal places (0-16; `0` rounds to whole numbers); `none` turns rounding off                               | No rounding             |
 
@@ -49,12 +49,14 @@ TS.ADD key timestamp value
 
 ## Return Value
 
-Returns the timestamp of the added sample as an integer.
+Returns the timestamp of the added sample as an integer. When `IGNORE` drops the sample, returns the timestamp of
+the series' latest sample.
 
 ## Behavior
 
 - **Sample Handling:**
-  - If the series doesn't exist, it is created with the provided options.
+  - If the series doesn't exist, it is created with the provided options. If it exists, every option except
+    `ON_DUPLICATE` is ignored without being validated.
   - If `DUPLICATE_POLICY` is set and a sample at the same timestamp exists, the policy determines how it's handled.
   - If `IGNORE` is configured, samples within the specified time and value thresholds are ignored and not stored.
 - **Notifications:** Keyspace notifications are sent for the `ts.add` event.
@@ -114,12 +116,13 @@ TS.ADD measurement * 3.14159265359 DECIMAL_DIGITS 2
 
 - `ERR wrong number of arguments` — Missing required arguments.
 - `TSDB: invalid timestamp` — Timestamp cannot be parsed.
-- `TSDB: invalid value` — Value is not a valid number, NaN, or infinite.
-- `TSDB: invalid duration` — Retention duration cannot be parsed.
-- `TSDB: invalid encoding` — Encoding must be `COMPRESSED` or `UNCOMPRESSED`.
+- `TSDB: invalid timestamp, must be a nonnegative integer` — Timestamp is negative.
+- `TSDB: invalid value` — Value is not a valid number.
+- `TSDB: the key is not a TSDB key` — The key exists but is not a time series.
+- `TSDB: Couldn't parse RETENTION` — Retention duration cannot be parsed.
+- `TSDB: unknown ENCODING parameter` — Encoding is not one of the values above.
 - `TSDB: CHUNK_SIZE value must be...` — Invalid chunk size (not in range or not a multiple of 8).
-- `TSDB: invalid duplicate policy` — Unknown duplicate policy.
-- `TSDB: error running compaction...` — Internal error during automatic compaction.
+- `TSDB: Unknown DUPLICATE_POLICY` — Unknown duplicate policy.
 
 ## Complexity
 
@@ -127,4 +130,4 @@ O(1) amortized time to add a sample.
 
 ## ACL Categories
 
-`@write`, `@fast`, `@timeseries`
+`@write`, `@timeseries`

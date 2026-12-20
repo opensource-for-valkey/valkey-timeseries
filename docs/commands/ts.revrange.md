@@ -38,6 +38,9 @@ TS.REVRANGE key fromTimestamp toTimestamp
 - **Numeric timestamp** (milliseconds)
 - `-` meaning **earliest**
 - `+` meaning **latest**
+- `*` meaning **the current time**
+- A signed duration offset, e.g. `-2h` — from the current time for `fromTimestamp`, from the resolved
+  `fromTimestamp` for `toTimestamp` (see [`TS.RANGE`](./ts.range.md))
 
 ---
 
@@ -47,15 +50,15 @@ TS.REVRANGE key fromTimestamp toTimestamp
 
 | Option   | Arguments | Description                                                                                      |
 |----------|-----------|--------------------------------------------------------------------------------------------------|
-| `LATEST` | (none)    | Return the current value of the latest "unclosed" bucket, if it exists.                          |
-| `COUNT`  | `count`   | Maximum number of returned samples (or buckets when aggregated). Must be a non-negative integer. |
+| `LATEST` | (none)    | On a compaction series, also return the current value of the latest "unclosed" bucket, if it exists. |
+| `COUNT`  | `count`   | Maximum number of returned samples (or buckets when aggregated). Must be a positive integer.     |
 
 #### Filtering
 
 | Option            | Arguments | Description                                                                                                                                                                                     |
 |-------------------|-----------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `FILTER_BY_TS`    | `ts...`   | Only return samples whose timestamps match one of the provided timestamps. Must provide at least 1 timestamp; capped at **128** timestamps; timestamps outside the requested range are ignored. |
-| `FILTER_BY_VALUE` | `min max` | Only return samples with values in `[min, max]`. `max` must be `>= min`.                                                                                                                        |
+| `FILTER_BY_VALUE` | `min max` | Only return samples with values in `[min, max]`. If `min > max`, no sample matches.                                                                                                             |
 
 #### Aggregation / downsampling
 
@@ -98,7 +101,9 @@ Supported `aggregator` values for `AGGREGATION`:
 |------------|--------------------------------------------------------------------------------------------------------|
 | `avg`      | Average of values in the bucket.                                                                       |
 | `sum`      | Sum of values in the bucket. If `EMPTY` is enabled, empty buckets yield `0`.                           |
-| `count`    | Number of samples in the bucket. If `EMPTY` is enabled, empty buckets yield `0`.                       |
+| `count`    | Number of non-NaN samples in the bucket. If `EMPTY` is enabled, empty buckets yield `0`.               |
+| `countall` | Number of samples in the bucket, NaN included. If `EMPTY` is enabled, empty buckets yield `0`.         |
+| `countnan` | Number of NaN samples in the bucket. If `EMPTY` is enabled, empty buckets yield `0`.                   |
 | `min`      | Minimum value in the bucket.                                                                           |
 | `max`      | Maximum value in the bucket.                                                                           |
 | `range`    | `max - min` within the bucket.                                                                         |
@@ -111,9 +116,10 @@ Supported `aggregator` values for `AGGREGATION`:
 | `increase` | Counter increase over the bucket (handles counter resets).                                             |
 | `rate`     | Counter rate per second over the bucket window (`increase / window_seconds`).                          |
 | `irate`    | Instantaneous per-second rate from the last two samples in the bucket/window (handles counter resets). |
+| `twa`      | Time-weighted average of the interpolated samples (see [`TS.RANGE`](./ts.range.md#time-weighted-average)). |
 | `countif`  | Count of samples matching the inline `operatorvalue` condition.                                         |
 | `sumif`    | Sum of sample values matching the inline `operatorvalue` condition.                                   |
-| `share`    | Fraction of samples matching the condition (range `[0..1]`), or empty when no samples.                 |
+| `share`    | Fraction of samples matching the condition (range `[0..1]`), or `NaN` when no samples.                 |
 | `all`      | `1.0` if all samples match the condition, else `0.0`.                                                  |
 | `any`      | `1.0` if any sample matches the condition, else `0.0`.                                                  |
 | `none`     | `1.0` if no samples match the condition, else `0.0`.                                                    |
@@ -134,7 +140,7 @@ An array of samples (or buckets), ordered from newest to oldest:
 
 - Without `AGGREGATION`: raw samples in reverse chronological order.
 - With `AGGREGATION`: buckets in reverse order; the bucket timestamp is controlled by `BUCKETTIMESTAMP` (default
-  `start`).
+  `start`). With a list of aggregators each row is `[timestamp, value1, value2, ...]`, one value per aggregator.
 
 ---
 

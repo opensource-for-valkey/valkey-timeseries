@@ -82,7 +82,7 @@ A suffix is lowercase and joined to its number as a single argument, so `1S` and
 rejected, as is any negative duration. An unparseable wait limit reports the same error as a
 negative one: `TSDB: BLOCK milliseconds must be a non-negative integer`.
 
-This is the same duration syntax `TS.CREATE` takes for `RETENTION` and `DEDUPE_INTERVAL`. The bare
+This is the same duration syntax `TS.CREATE` takes for `RETENTION` and the `IGNORE` time difference. The bare
 millisecond form is the portable one — use it where the command also has to run against
 RedisTimeSeries.
 
@@ -220,18 +220,21 @@ Block until the condition is met. `share>500` returns a fraction from `0.0` to `
 Add some raw latency samples to see the alert in action:
 ```
 > TS.ADD api:latency:raw 1000 450
-OK
+(integer) 1000
 > TS.ADD api:latency:raw 2000 600
-OK
+(integer) 2000
 > TS.ADD api:latency:raw 3000 700
-OK
+(integer) 3000
 > TS.ADD api:latency:raw 4000 300
-OK
+(integer) 4000
 > TS.ADD api:latency:raw 5000 800
-OK
+(integer) 5000
+> TS.ADD api:latency:raw 60000 200
+(integer) 60000
 ```
 
-The worker is woken by the condition check on the server.
+The first minute's bucket is written to the compacted series when a sample arrives in the next
+minute; its share is `0.6`, so the worker is woken by the condition check on the server.
 
 
 ## Paging and tailing
@@ -314,7 +317,7 @@ this for you.
 | Key holds a non-series value | `WRONGTYPE Operation against a key holding the wrong kind of value` |
 | Negative or unparseable `timestamp` | `TSDB: invalid timestamp` |
 | `MAX_COUNT` zero, negative, or non-integer | `TSDB: MAX_COUNT must be a positive integer` |
-| `min_count` zero or negative | `TSDB: BLOCK min_count must be a positive integer` |
+| `min_count` zero, negative, or non-integer | `TSDB: BLOCK min_count must be a positive integer` |
 | Negative `milliseconds`, or a wait limit that is neither a number of milliseconds nor a valid [duration](#duration-syntax) | `TSDB: BLOCK milliseconds must be a non-negative integer` |
 | `min_count` greater than `max_count` | `TSDB: BLOCK min_count must be <= MAX_COUNT` |
 | `milliseconds` above 4611686018427387903, when the read has to wait | `ERR timeout is out of range` |

@@ -16,22 +16,24 @@ TS.MGET
 
 ### FILTER selector...
 
-One or more [series selectors](../topics/series-selectors.md) to match time series. At least one selector is required.
+One or more [series selectors](../topics/filter-syntax.md) to match time series. At least one selector is required.
+`FILTER` may be given only once (`TSDB: FILTER specified more than once`); list every selector after it.
 
 **Example:**
 
 ```
-FILTER sensor_id=12 FILTER region=us-west
+FILTER sensor_id=12 region=us-west
 ```
 
 ## Optional Arguments
 
 ### LATEST
 
-When specified and a series has compaction rules, returns the latest compacted sample instead of the raw last sample.
-Useful for getting aggregated data without needing to query the compacted series directly.
+When a matched series is a compaction (the destination of a `TS.CREATERULE` rule), report its latest, still-open
+bucket, computed from the source series, instead of its last stored sample. Series that are not compactions are
+unaffected.
 
-**Default:** Returns the last raw sample from the series.
+**Default:** Returns the last stored sample of each series.
 
 ### WITHLABELS
 
@@ -70,17 +72,20 @@ Returns an array where each element represents a matched series:
 
 ```
 1) 1) "series:key"              # Series key
-   2) 1) "label1"               # Labels (if WITHLABELS or SELECTED_LABELS)
-      2) "value1"
-      3) "label2"
-      4) "value2"
+   2) 1) 1) "label1"            # Labels (if WITHLABELS or SELECTED_LABELS)
+         2) "value1"
+      2) 1) "label2"
+         2) "value2"
    3) 1) (integer) 1609459200000  # Timestamp
       2) "42.5"                    # Value
 ```
 
-- If no labels are requested, element 2 is empty
+- If no labels are requested, element 2 is empty. A `SELECTED_LABELS` label the series does not have is reported
+  with a null value
 - If the series has no samples, element 3 is empty
 - Series are returned in no guaranteed order
+- In RESP3 the reply is a map keyed by series key; each value is `[labels, sample]`, where `labels` is a map of label
+  name to value
 
 ## Complexity
 
@@ -93,12 +98,12 @@ O(n) where n is the number of time series that match the filter(s).
 ```bash
 127.0.0.1:6379> TS.MGET WITHLABELS FILTER sensor_id=12
 1) 1) "temperature:sensor:12"
-   2) 1) "sensor_id"
-      2) "12"
-      3) "metric_type"
-      4) "temperature"
-      5) "location"
-      6) "warehouse"
+   2) 1) 1) "sensor_id"
+         2) "12"
+      2) 1) "metric_type"
+         2) "temperature"
+      3) 1) "location"
+         2) "warehouse"
    3) 1) (integer) 1609459200000
       2) "23.5"
 ```
@@ -108,17 +113,17 @@ O(n) where n is the number of time series that match the filter(s).
 ```bash
 127.0.0.1:6379> TS.MGET SELECTED_LABELS sensor_id location FILTER metric_type=temperature
 1) 1) "temperature:sensor:12"
-   2) 1) "sensor_id"
-      2) "12"
-      3) "location"
-      4) "warehouse"
+   2) 1) 1) "sensor_id"
+         2) "12"
+      2) 1) "location"
+         2) "warehouse"
    3) 1) (integer) 1609459200000
       2) "23.5"
 2) 1) "temperature:sensor:13"
-   2) 1) "sensor_id"
-      2) "13"
-      3) "location"
-      4) "office"
+   2) 1) 1) "sensor_id"
+         2) "13"
+      2) 1) "location"
+         2) "office"
    3) 1) (integer) 1609459201000
       2) "21.8"
 ```
@@ -136,7 +141,7 @@ O(n) where n is the number of time series that match the filter(s).
 ### Multiple filter selectors
 
 ```bash
-127.0.0.1:6379> TS.MGET FILTER sensor_id=12 FILTER region=us-west
+127.0.0.1:6379> TS.MGET FILTER sensor_id=12 region=us-west
 1) 1) "temperature:sensor:12"
    2) (empty array)
    3) 1) (integer) 1609459200000
@@ -157,11 +162,11 @@ O(n) where n is the number of time series that match the filter(s).
   is planned, and a series renamed meanwhile to a key already read makes that key appear twice. Inside `MULTI` or a
   script the read runs on the main thread and reflects a single instant. A read that finds the workers' queue full also
   runs on the main thread; it is not refused
-- The `LATEST` option is particularly useful when you have compaction rules and want the most recent aggregated value
-  without querying the compacted series directly
+- `LATEST` matters when the filter matches compaction series: without it, a compaction reports its last closed
+  bucket rather than the bucket still being filled
 
 ## See Also
 
-- [TS.GET](get.md) - Get the last sample from a single series
-- [TS.MRANGE](mrange.md) - Query multiple series over a time range
-- [Series Selectors](../topics/series-selectors.md) - Label filter syntax
+- [TS.GET](ts.get.md) - Get the last sample from a single series
+- [TS.MRANGE](ts.mrange.md) - Query multiple series over a time range
+- [Filter syntax](../topics/filter-syntax.md) - Label filter syntax

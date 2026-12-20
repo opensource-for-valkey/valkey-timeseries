@@ -38,7 +38,7 @@ have data in the date range [`fromTimestamp` .. `toTimestamp`]
 
 <details open><summary><code>toTimestamp</code></summary>
 If specified along with `fromTimestamp`, this limits the result to only labels from series which
-have data in the date range [`fromTimestamp` .. `toTimestamp`]
+have data in the date range [`fromTimestamp` .. `toTimestamp`]. `FILTER_BY_RANGE` requires `FILTER`.
 </details>
 
 <details open><summary><code>CURSOR cursor</code></summary>
@@ -83,6 +83,7 @@ exclusive with `HASHTAG`; no effect on a standalone server.
   [Label and Metric Discovery](../topics/label-discovery.md).
 - Without `SORTBY`, results are ordered by value ascending, with or without `SEARCH`, as in
   the Prometheus search API. To rank matches by relevance, pass `SORTBY score`; `score` sorts best first.
+- `LIMIT` is between `1` and `1000`, and `100` when omitted.
 - `SORTBY score DESC` and `SORTBY cardinality DESC` select the highest-ranked values before
   applying `LIMIT`. Equal scores or cardinalities are ordered by value ascending.
 - A value's `cardinality` (reported with `INCLUDE_METADATA`, and ranked by `SORTBY cardinality`) is the number of
@@ -107,21 +108,34 @@ Map reply with the following fields:
 
 Return an error reply in the following cases:
 
-- Invalid options.
-- TODO.
+- No label name is given — wrong number of arguments.
+- An unknown option — `TSDB: unrecognized argument '<arg>'`.
+- `SEARCH` is given twice — `TSDB: SEARCH may be given only once`; an invalid expression is refused with a `TSDB:`
+  error naming the problem.
+- `THRESHOLD` is not a whole number in `[0, 100]` — `TSDB: THRESHOLD must be a whole number in [0..100]`.
+- An unknown `ALGORITHM` — `Unknown search algorithm: <name>`.
+- An unknown `SORTBY` key — `TSDB: SORTBY must be value, score, or cardinality`; `SORTBY score ASC` —
+  `TSDB: SORTBY score ASC is not supported`.
+- `LIMIT` is not a whole number in `[1, 1000]` — `TSDB: invalid LIMIT value`.
+- `FILTER` with no selector, a malformed selector, or only negative or unbounded selectors —
+  `TSDB: please provide at least one matcher`.
+- `FILTER_BY_RANGE` without `FILTER` — `TSDB: at least one FILTER is required when filtering by date range`.
+- `LOCAL` and `HASHTAG` both given — `TSDB: LOCAL and HASHTAG are mutually exclusive`.
+- The caller cannot read every key — a permissions error.
+- A cursor that cannot be decoded — `TSDB: invalid cursor`; `CURSOR` with other options —
+  `TSDB: CURSOR must be the only argument`; a cursor from another command —
+  `TSDB: the cursor belongs to another command`.
 
 #### Examples
 
-This example queries for all label mut values for the job label:
+This example queries for all values of the `job` label:
 ```
 TS.LABELVALUES job HASHTAG tenant-a FILTER service=api
 ```
-```json
-{
-   "status" : "success",
-   "data" : [
-      "node",
-      "prometheus"
-   ]
-}
+```
+1) "results"
+2) 1) "node"
+   2) "prometheus"
+3) "has_more"
+4) (integer) 0
 ```
