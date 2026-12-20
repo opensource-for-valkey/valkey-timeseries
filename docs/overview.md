@@ -25,13 +25,12 @@ The command set generally follows the `TS.<COMMAND>` pattern.
 
 * `TS.CREATE`: Create a new time series with specific retention, encoding, and chunk size policies.
 * `TS.ALTER`: Modify the configuration of an existing series.
-* `TS.DEL`: Remove an entire time series from the database.
-* `TS.MDEL`: Remove multiple time series matching a filter from the database.
+* `TS.MDEL`: Delete samples within a time range, or entire time series, from every series matching a filter.
 
 ### Ingestion
 
 * `TS.ADD`: Append a new sample (timestamp, value) to a series.
-* `TS.MADD`: Append samples to multiple series atomically.
+* `TS.MADD`: Append samples to one or more series in one command; an item that fails does not abort the rest.
 * `TS.ADDBULK`: Append multiple samples to a single series in one command.
 * `TS.INCRBY` / `TS.DECRBY`: Increment or decrement the value of the latest sample.
 * `TS.DEL`: Delete samples within a specific time range.
@@ -40,8 +39,11 @@ The command set generally follows the `TS.<COMMAND>` pattern.
 
 * `TS.GET`: Retrieve the last sample of a series.
 * `TS.MGET`: Retrieve the last sample from multiple series matching a filter.
-* `TS.RANGE`: Query a range of samples from a single series.
-* `TS.MRANGE`: Query ranges across multiple series based on filters.
+* `TS.RANGE` / `TS.REVRANGE`: Query a range of samples from a single series, in forward or reverse order.
+* `TS.MRANGE` / `TS.MREVRANGE`: Query ranges across multiple series based on filters.
+* `TS.NRANGE` / `TS.NREVRANGE`: Query a range across an explicit list of same-slot series, grouping the results by
+  timestamp.
+* `TS.JOIN`: Join the samples of two series over a timestamp range.
 * `TS.READ`: Read samples at or after a timestamp, optionally filtered by a value condition and
   optionally blocking until enough matching samples arrive. The streaming counterpart to
   `TS.RANGE`, for tailing a series and for alerting on it.
@@ -158,7 +160,7 @@ ts_compaction` counts it in `ts_compaction_policy_skipped_total`.
   read access to every matching series. Filtered index-only counts have no per-key read checks;
   bare counts require read access to all keys.
 * `TS.LABELNAMES`: Get all label names used in the index.
-* `TS.METRICNAMES`: Search metric names with substring and optional fuzzy matching.
+* `TS.METRICNAMES`: Get metric names in the index, optionally searched with fuzzy or substring matching.
 * `TS.LABELVALUES`: Get all values for a specific label name in the index.
 * `TS.LABELSTATS`: Get statistics about label usage in the index. Cluster reads release the
   module lock after checking permissions, then compute counts and distinct-label totals in
@@ -186,13 +188,13 @@ Pages ordered by value or score carry a `next_cursor` while there are more resul
 On standalone servers, `TS.LABELNAMES`, `TS.LABELVALUES`, `TS.METRICNAMES` and
 `TS.QUERYLABELS` run on a bounded pool of background workers when the index size and query
 options suggest substantial work, and give the server back to other clients between batches.
-`TS.CARD FILTER_BY_RANGE` shares these workers when estimated to read more than 512 series;
+`TS.QUERYINDEX` and `TS.CARD FILTER_BY_RANGE` share these workers when estimated to read more than 512 series;
 cheap filters use their exact match count, while expensive selectors use the database size.
 `TS.MGET` does the same above 512 series, or fewer when it replies labels: 256 with two
 `SELECTED_LABELS`, 85 with `WITHLABELS`. `TS.LABELSTATS` does above about 8,000 distinct
 label-value pairs, or 2,000 with `FILTER`, and sooner with a large `LIMIT`.
-The pool and its queue (256 jobs) are shared with `TS.OUTLIERS`, so long outlier jobs can delay
-large reads and the reverse. Small reads, transactions and scripts run inline, as do standalone
+The pool and its queue (256 jobs) are shared with `TS.OUTLIERS` and large `TS.JOIN`s, so long
+outlier or join jobs can delay large reads and the reverse. Small reads, transactions and scripts run inline, as do standalone
 `TS.CARD` counts without a range filter. Background reads can observe changes between batches
 rather than a database snapshot. A read of series fixes which series it visits when it is
 planned, on arrival for cheap filters, so one that waits in the queue misses series created in
@@ -221,11 +223,11 @@ Valkey TimeSeries uses a label-based indexing system separate from the key space
 
 `valkey-timeseries` maintains a per-node, per-database inverted index to map labels to series.
 `INFO ts_index` reports its footprint summed over every database, and the series and term
-counts of each database holding an index on lines of their own (see
+counts and byte share of each database holding an index on lines of their own (see
 [INFO sections](topics/info.md)).
 The indexes themselves exist separate from the Valkey database itself. Applications don't directly modify an index,
 rather
-mutation operations on keys within the declared keyspace of an index automatically update the index with the labels of
+creating, altering, renaming or deleting a time series key automatically updates the index with the labels of
 that key.
 
 # Index Replication
@@ -256,8 +258,8 @@ intra-cluster RPC
 to execute commands as needed. Thus, the application interface to valkey-timeseries operates the same in cluster and
 non-cluster mode.
 
-Timeseries uses a simple architecture where index definitions are replicated on every node, but the corresponding index
-only contains the data which is co-resident on that node. Index update operations remain wholly local to a node and will
+Timeseries uses a simple architecture where every node maintains its own index, which only contains the series
+co-resident on that node. Index update operations remain wholly local to a node and will
 scale horizontally (save/restore operations also wholly node local). Vertical scaling is also effective because of the
 multithreaded architecture.
 

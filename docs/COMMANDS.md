@@ -32,8 +32,8 @@ In cluster mode, the commands that fan out take `HASHTAG tag[,tag...]` to ask on
 `LOCAL` to answer from the receiving node alone; the two are mutually exclusive. See
 [Scoping the fan-out](overview.md#scoping-the-fan-out-hashtag-and-local).
 
-`LATEST` on `TS.GET`, `TS.MGET`, `TS.RANGE`, `TS.REVRANGE`, `TS.MRANGE` and `TS.MREVRANGE`
-recomputes a dirty compaction rule's open bucket from retained source samples, including before
+`LATEST` on `TS.GET`, `TS.MGET`, `TS.RANGE`, `TS.REVRANGE`, `TS.MRANGE`, `TS.MREVRANGE`,
+`TS.NRANGE` and `TS.NREVRANGE` recomputes a dirty compaction rule's open bucket from retained source samples, including before
 the first write after load. Reads leave the saved rule state unchanged, so each one repeats the
 scan until the next source write.
 

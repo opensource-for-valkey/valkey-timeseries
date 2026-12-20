@@ -10,7 +10,7 @@ are identical, so only the Chimp rows differ between them.
 
 | File | Mode |
 |---|---|
-| `elf-chimp.csv` | The shipped codec: ELF + Chimp. Chimp ratios are within 0.3 % of `benches/baselines/compression_baseline.csv`. |
+| `elf-chimp.csv` | The codec as shipped at `7cf6c3ec0`: ELF + Chimp. Chimp ratios are within 0.3 % of `benches/baselines/compression_baseline.csv`. |
 | `elf-raw-path.csv` | ELF never erases: every distinct value takes the raw case (`10` marker). Repeats keep their 1-bit marker. |
 | `plain-chimp.csv` | ELF removed: every value goes straight to the Chimp encoder with no ELF marker. |
 
@@ -24,8 +24,9 @@ The switch was an environment variable, `CHIMP_ELF_EXPERIMENT`, read once in `co
 - `write_repeat`:
   - `plain`: use `add_repeat_prefixed_r::<R>(&mut self.writer, 0, 0)` (no ELF marker).
 
-The plain-Chimp stream cannot be decoded. The report only counts encoded bytes, so this does
-not affect the sizes, but it means these runs contain no encode or decode timings.
+At the time, no decoder could read the plain-Chimp stream. The report only counts encoded
+bytes, so this did not affect the sizes, but it means these runs contain no encode or decode
+timings.
 
 ## Result
 
@@ -55,3 +56,11 @@ rows are within 0.2 % of `elf-chimp.csv`, which confirms that ELF erases almost 
 
 The `_q2` datasets are synthetic values rounded to two decimal places. How common such data
 is in real deployments decides what dropping ELF would cost.
+
+## Later change
+
+ELF was removed from Chimp in `29f1592c2` (#241, 2026-12-16), so plain Chimp is now the shipped
+codec. The current codec writes exactly the plain-Chimp stream: the Chimp rows of
+`plain-chimp.csv` are identical to those of `benches/baselines/compression_baseline.csv`
+(checked 2026-12-20). `elf-chimp.csv` and `elf-raw-path.csv` now describe a codec that no
+longer exists.
