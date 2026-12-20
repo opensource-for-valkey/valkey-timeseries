@@ -12,6 +12,7 @@ use crate::fanout::{
 };
 use crate::series::index::{LabelCensus, LabelScan, PostingsStats, StatsBuilder, read_db_index};
 use ahash::AHashMap;
+use prost::Message;
 use std::default::Default;
 use valkey_module::{Context, Status, ValkeyError, ValkeyResult};
 
@@ -39,27 +40,34 @@ impl StatsResults {
 /// One node's census.
 pub enum LabelStatsShare {
     /// As counted here: the coordinator's own share, or a shard's before it is sent.
-    Counted(StatsResponse),
+    Counted {
+        census: StatsResponse,
+        /// Its encoded size, taken by the worker that counted it: finding it walks every pair,
+        /// and the coordinator may ask on the main thread.
+        wire_size: usize,
+    },
     /// A peer's, as received. It holds every label-value pair of its shard and arrives on the
     /// main thread, so it is decoded with the merge, which a large reply moves off it.
     Wire(Vec<u8>),
 }
 
 impl LabelStatsShare {
-    /// Roughly its size on the wire, without walking its values.
+    fn counted(census: StatsResponse) -> Self {
+        let wire_size = census.encoded_len();
+        LabelStatsShare::Counted { census, wire_size }
+    }
+
+    /// Its size on the wire, in constant time.
     fn wire_size(&self) -> usize {
         match self {
-            LabelStatsShare::Counted(census) => {
-                let pairs: usize = census.labels.iter().map(|label| label.values.len()).sum();
-                pairs * WIRE_BYTES_PER_PAIR
-            }
+            LabelStatsShare::Counted { wire_size, .. } => *wire_size,
             LabelStatsShare::Wire(bytes) => bytes.len(),
         }
     }
 
     fn into_census(self) -> ValkeyResult<StatsResponse> {
         match self {
-            LabelStatsShare::Counted(census) => Ok(census),
+            LabelStatsShare::Counted { census, .. } => Ok(census),
             LabelStatsShare::Wire(bytes) => StatsResponse::deserialize(&bytes),
         }
     }
@@ -68,7 +76,7 @@ impl LabelStatsShare {
 impl Serialized for LabelStatsShare {
     fn serialize(&self, dest: &mut Vec<u8>) {
         match self {
-            LabelStatsShare::Counted(census) => census.serialize(dest),
+            LabelStatsShare::Counted { census, .. } => census.serialize(dest),
             LabelStatsShare::Wire(bytes) => dest.extend_from_slice(bytes),
         }
     }
@@ -79,9 +87,6 @@ impl Deserialized for LabelStatsShare {
         Ok(LabelStatsShare::Wire(buf.to_vec()))
     }
 }
-
-/// A typical label-value pair in a [`StatsResponse`].
-const WIRE_BYTES_PER_PAIR: usize = 32;
 
 /// Shares totalling less than this are decoded, merged and replied on the main thread. They cost
 /// about 3 ns a byte, so this holds it for about 25 us, roughly what handing them to the reply
@@ -157,7 +162,7 @@ impl FanoutClientCommand for LabelStatsFanoutCommand {
         // high-cardinality label (a per-series `host` or `uid`) costs about one value per series.
         let census = read_db_index(ctx.db())
             .label_census_by_selectors(&matchers, LabelScan::Background(&|| ctx.expired()))?;
-        Ok(LabelStatsShare::Counted(census.into()))
+        Ok(LabelStatsShare::counted(census.into()))
     }
 
     fn generate_request(&self) -> StatsRequest {
@@ -282,7 +287,7 @@ mod tests {
         });
         // The first share as the coordinator's own, the rest as peers send them.
         for (i, shard) in shards.iter().enumerate() {
-            let share = LabelStatsShare::Counted(shard.clone());
+            let share = LabelStatsShare::counted(shard.clone());
             let share = if i == 0 { share } else { received(&share) };
             command.on_response(share, &target()).unwrap();
         }
@@ -398,7 +403,7 @@ mod tests {
     #[test]
     fn a_share_that_does_not_decode_fails_the_merge() {
         let mut command = LabelStatsFanoutCommand::default();
-        let good = LabelStatsShare::Counted(census(1, &[("host", &[("a", 1)])]));
+        let good = LabelStatsShare::counted(census(1, &[("host", &[("a", 1)])]));
         command.on_response(good, &target()).unwrap();
         // A length-delimited field that runs past the end.
         command
@@ -414,7 +419,7 @@ mod tests {
         let share = |pairs: usize| {
             let names: Vec<String> = (0..pairs).map(|i| format!("host-{i:020}")).collect();
             let values: Vec<(&str, u64)> = names.iter().map(|name| (name.as_str(), 1)).collect();
-            LabelStatsShare::Counted(census(pairs as u64, &[("host", &values)]))
+            LabelStatsShare::counted(census(pairs as u64, &[("host", &values)]))
         };
         let off_main = |shares: Vec<LabelStatsShare>| {
             let mut command = LabelStatsFanoutCommand::default();
@@ -428,5 +433,11 @@ mod tests {
         assert!(off_main(vec![share(300)]));
         assert!(off_main(vec![received(&share(300))]));
         assert!(off_main(vec![share(150), received(&share(150))]));
+
+        // A few pairs with long values are as much to merge as many short ones.
+        let long = "x".repeat(MERGE_INLINE_BYTES);
+        let long = LabelStatsShare::counted(census(1, &[("host", &[(&long, 1)])]));
+        assert!(off_main(vec![received(&long)]));
+        assert!(off_main(vec![long]));
     }
 }

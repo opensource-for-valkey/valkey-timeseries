@@ -205,8 +205,8 @@ impl TimeSeriesIndex {
         } else {
             (other, self)
         };
-        let mut first_inner = write_lock(&first.inner);
-        let mut second_inner = write_lock(&second.inner);
+        let mut first_inner = first.write_inner();
+        let mut second_inner = second.write_inner();
         first_inner.swap(&mut second_inner);
         // Under the write locks, so a scan's next hold cannot see the swapped postings with
         // the old generation.
@@ -1274,6 +1274,28 @@ mod tests {
             drop(hold);
         });
         assert_eq!(index.pair_count(), 3);
+    }
+
+    /// `SWAPDB` locks two indexes, and a scan of either must let it in.
+    #[test]
+    fn a_swap_counts_as_a_queued_writer_of_the_index_it_waits_for() {
+        let (a, b) = (two_series_two_labels(), TimeSeriesIndex::new());
+        for scanned in [&a, &b] {
+            std::thread::scope(|scope| {
+                let hold = scanned.get_postings();
+                scope.spawn(|| a.swap(&b));
+                let started = Instant::now();
+                while scanned.writers_waiting.load(Ordering::Relaxed) == 0
+                    && started.elapsed() < Duration::from_secs(10)
+                {
+                    std::thread::yield_now();
+                }
+                let waiting = scanned.writers_waiting.load(Ordering::Relaxed);
+                drop(hold);
+                assert_eq!(waiting, 1);
+            });
+            assert_eq!(scanned.writers_waiting.load(Ordering::Relaxed), 0);
+        }
     }
 
     /// A name whose values span several scan batches is still one census entry.
