@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
 # server_bench.sh — comparative server benchmarks: Valkey TimeSeries versus the
-# pinned RedisTimeSeries reference. See docs/plans/rts-comparative-benchmarks-plan.md
-# and tools/server_bench/README.md.
+# pinned RedisTimeSeries reference. See tools/server_bench/README.md and
+# docs/topics/comparative-benchmarks.md.
 #
 #   tools/server_bench.sh --profile smoke --dry-run      # counts, fixture size, budget; no servers
 #   tools/server_bench.sh --profile smoke                 # subject (local process) vs reference (Docker)

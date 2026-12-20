@@ -3,7 +3,7 @@
 No Docker is involved: a shim named ``docker`` is put first on PATH and records every
 invocation, and the two probes that need a live server (``_compat_ref_wait_ping``,
 ``_compat_ref_validate_pin``) are redefined after sourcing. What is asserted is the
-part the benchmark harness (docs/plans/rts-comparative-benchmarks-plan.md) depends on
+part the benchmark harness (tools/server_bench.sh) depends on
 before it can trust the shared helper:
 
 * the compose file / project overrides are applied, and defaults are unchanged;

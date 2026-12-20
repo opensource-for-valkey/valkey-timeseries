@@ -152,8 +152,7 @@ Valkey module (Rust crate) exposing `TS.*` commands via `valkey_module!` in `src
 - Server benchmarks (`tools/server_bench/`, own workspace + committed lockfile; `tools/benchmark_dataset.rs`
   exports fixtures; `docker-compose.bench.yml` extends the compat reference pin): only a
   `containers-equal-limits` run (`--subject-docker` with a Linux `.so`) is publishable — the report
-  banners everything else. Plan: `docs/plans/rts-comparative-benchmarks-plan.md`; details:
-  `tools/server_bench/README.md`. Aggregate `sum`/`avg` deviations are reported, never tolerated away.
+  banners everything else. Details: `tools/server_bench/README.md`. Aggregate `sum`/`avg` deviations are reported, never tolerated away.
 
 ## Warnings / gotchas
 

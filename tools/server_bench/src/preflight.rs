@@ -184,7 +184,7 @@ fn check_engine(
             if !problems.is_empty() {
                 bail!(
                     "{name}: reference pin mismatch: {}. Results against an unpinned reference \
-                     are not comparable; see docs/plans/rts-reference-bumps.md",
+                     are not comparable",
                     problems.join("; ")
                 );
             }

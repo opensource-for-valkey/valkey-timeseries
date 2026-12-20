@@ -1,9 +1,7 @@
 # RedisTimeSeries compatibility harness
 
 Differential tests that verify valkey-timeseries behaves like RedisTimeSeries 8.12
-on the shared command surface. Implements Tier A of
-[docs/plans/rts-compatibility-test-plan.md](../../docs/plans/rts-compatibility-test-plan.md);
-the compatibility contract itself is described in
+on the shared command surface. The compatibility contract itself is described in
 [COMPATIBILITY.md](../../COMPATIBILITY.md).
 
 ## ⚠️ Clean-room rule (read first)
@@ -22,9 +20,8 @@ Nothing from the RedisTimeSeries repository may be vendored, copied, ported, or
 fetched at CI time. Running the official `redis:8.12` binary image as a black-box
 test target is fine; its source and tests are off-limits.
 
-The pinned image is a reviewed choice: see
-[docs/plans/rts-reference-bumps.md](../../docs/plans/rts-reference-bumps.md) for what moved
-at each bump, and add a section there when changing the pin.
+The pinned image is a reviewed choice: when changing the pin, re-probe the registry
+claims against the new reference and record what moved in the pull request.
 
 ## How it works
 

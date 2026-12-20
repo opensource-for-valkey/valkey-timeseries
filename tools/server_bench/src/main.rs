@@ -1,4 +1,4 @@
-//! Comparative server benchmark driver (docs/plans/rts-comparative-benchmarks-plan.md).
+//! Comparative server benchmark driver (see tools/server_bench/README.md).
 //!
 //! Subcommands:
 //!

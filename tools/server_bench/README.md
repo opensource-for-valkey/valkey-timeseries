@@ -1,8 +1,8 @@
 # Server benchmark driver
 
 Comparative, application-visible benchmarks of Valkey TimeSeries against the
-repository's pinned RedisTimeSeries reference. Design and rules:
-[docs/plans/rts-comparative-benchmarks-plan.md](../../docs/plans/rts-comparative-benchmarks-plan.md).
+repository's pinned RedisTimeSeries reference. Usage and rules:
+[docs/topics/comparative-benchmarks.md](../../docs/topics/comparative-benchmarks.md).
 Clean-room boundary: [tests/compat/README.md](../../tests/compat/README.md) — the
 reference is a black-box target reached only over the wire.
 

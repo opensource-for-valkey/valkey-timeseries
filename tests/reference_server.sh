@@ -66,12 +66,12 @@ _compat_ref_compose() {
 
 # --- pin -------------------------------------------------------------------
 # Must track the image pinned in docker-compose.compat.yml. Bump both together, in
-# one reviewed change recorded in docs/plans/rts-reference-bumps.md.
+# one reviewed change.
 COMPAT_REFERENCE_VERSION="${COMPAT_REFERENCE_VERSION:-8.12.0}"
 COMPAT_REFERENCE_MODULE_VERSION="${COMPAT_REFERENCE_MODULE_VERSION:-81200}"
 
-# The pin for which a §3.1 equivalence run (native binary vs. the pinned image) has
-# been recorded in docs/plans/rts-reference-bumps.md. While this does not match
+# The pin for which an equivalence run (native binary vs. the pinned image) has
+# been verified. While this does not match
 # COMPAT_REFERENCE_VERSION, `auto` never selects binary mode — it is not yet known
 # that the two artifacts behave identically.
 _COMPAT_REF_EQUIVALENCE_VERIFIED_PIN=""
@@ -441,8 +441,7 @@ if problems:
     print("reference pin mismatch: " + "; ".join(problems), file=sys.stderr)
     print(
         "The registry claims in tests/compat/divergences.yml and info-fields-8.12.yml\n"
-        "were probed against the pinned reference; re-probe them before moving the pin\n"
-        "(docs/plans/rts-reference-bumps.md).",
+        "were probed against the pinned reference; re-probe them before moving the pin.",
         file=sys.stderr,
     )
     sys.exit(1)
