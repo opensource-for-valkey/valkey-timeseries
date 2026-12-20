@@ -580,22 +580,27 @@ fn estimated_samples_in_range(series: &TimeSeries, start: Timestamp, end: Timest
         .clamp(1, series.total_samples.max(1))
 }
 
-/// Sample-equivalents charged per series on top of its samples, for deciding whether a
+/// Most sample-equivalents charged per series on top of its samples, for deciding whether a
 /// request's decode is worth dispatching to the pool: iterator setup, chunk lookup, result
-/// and label construction. Measured at 0.3–0.6 µs a series against ~15 ns a decoded sample.
-///
-/// This was 1024, from a figure that counted everything a series costs the main thread
-/// (opening the key, the reply), most of which is outside the parallel section. It sent any
-/// four series to the pool, where sixteen series of 100 samples take 35 µs against 29 µs
-/// in a plain loop, and sixteen of 16 samples 31 µs against 10 µs.
+/// and the label set's reference. See [`decode_work`].
 const PER_SERIES_WORK: usize = 32;
+
+/// Work of decoding `samples` samples of one series, in the units of [`request_par_threads`].
+///
+/// The charge per series is capped at its samples, because handing a series to the pool costs
+/// about what its fixed work does: a loop decodes 1,024 one-sample series in 121 µs and the
+/// pool in 173 µs. From there the pool starts to win at about 110 series of 16 samples and 16
+/// of 100 (M2, pool of 4, 2026-12-19).
+fn decode_work(samples: usize) -> usize {
+    samples + samples.min(PER_SERIES_WORK)
+}
 
 /// Work estimate for a set of series over the request's range.
 fn estimated_work<M: GroupMember>(metas: &[M], options: &RangeOptions) -> usize {
     let (start, end) = options.get_timestamp_range();
     metas
         .iter()
-        .map(|m| PER_SERIES_WORK + m.estimated_samples(start, end))
+        .map(|m| decode_work(m.estimated_samples(start, end)))
         .sum()
 }
 
@@ -1607,7 +1612,7 @@ pub(crate) fn decode_shard_snapshots(
 ) -> ValkeyResult<Vec<MRangeSeriesResult>> {
     let work = series
         .iter()
-        .map(|s| PER_SERIES_WORK + s.snapshot.estimated_samples())
+        .map(|s| decode_work(s.snapshot.estimated_samples()))
         .sum();
     let threads = request_par_threads(series.len(), work_with_encoding(work, compress));
     // The decode runs after the lock is released, so it is where a requester that
@@ -1687,7 +1692,7 @@ pub(crate) fn decode_group_partials(
     let work = grouped
         .values()
         .flatten()
-        .map(|s| PER_SERIES_WORK + s.snapshot.estimated_samples())
+        .map(|s| decode_work(s.snapshot.estimated_samples()))
         .sum();
     let threads = request_par_threads(grouped.len(), work);
     // As in `process_mrange_group_partials`: a requester that has given up stops the
@@ -3423,6 +3428,21 @@ mod tests {
         assert_eq!(threads(16, false), 1);
         assert_eq!(threads(16, true), 0);
         assert_eq!(threads(64, false), 0);
+    }
+
+    /// Series with nothing but a sample or two each gain nothing from the pool, even a thousand
+    /// of them: handing each one over costs about what decoding it does.
+    #[test]
+    fn test_many_one_sample_series_decode_sequentially() {
+        let one = make_series(&[(10, 1.0)]);
+        let range = RangeOptions::with_range(0, 10_000).unwrap();
+        let threads = |count: usize| {
+            let metas: Vec<_> = (0..count).map(|_| meta(&one, "k", None)).collect();
+            request_par_threads(count, estimated_work(&metas, &range))
+        };
+        assert_eq!(threads(128), 1);
+        assert_eq!(threads(1_024), 1);
+        assert_eq!(threads(4_000), 0);
     }
 
     /// A standalone GROUPBY reduces the same from snapshots as from the live series: the
