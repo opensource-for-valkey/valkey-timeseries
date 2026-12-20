@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 #[cfg(test)]
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{RwLock, RwLockReadGuard};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::memory::IndexCounts;
 use super::posting_stats::{
@@ -22,7 +22,7 @@ use crate::series::index::{EMPTY_INDEX, IndexKey};
 use crate::series::{SeriesRef, TimeSeries};
 use std::ops::{Bound, Deref, DerefMut};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use valkey_module::{AclPermissions, Context, ValkeyError, ValkeyResult, ValkeyString};
 
 /// A read-only guard for accessing Postings data.
@@ -85,8 +85,27 @@ const STATS_BATCH_SIZE: usize = 512;
 /// in a row is not a workload worth more attempts.
 pub(super) const SWAP_RETRY_ATTEMPTS: usize = 3;
 
+/// Longest a background scan waits between two batches for queued writers to take the postings
+/// lock: far longer than a thread takes to wake, yet a steady stream of writers cannot stop the
+/// scan.
+const WRITER_WAIT_LIMIT: Duration = Duration::from_millis(1);
+
+/// Who runs a label scan, which decides what it does between two postings-lock holds.
+#[derive(Clone, Copy)]
+pub enum LabelScan<'a> {
+    /// A caller holding the module lock throughout. The main thread cannot be waiting for the
+    /// postings lock meanwhile, and nobody can give up on the scan.
+    Inline,
+    /// A worker without the module lock. Between batches the scan stops once this says the
+    /// requester has given up, and otherwise lets queued writers in.
+    Background(&'a dyn Fn() -> bool),
+}
+
 pub struct TimeSeriesIndex {
+    /// Lock it for writing through [`Self::write_inner`], which counts the writers waiting.
     pub(crate) inner: RwLock<Postings>,
+    /// Writers waiting for `inner`. A hint for [`Self::let_writers_in`], so `Relaxed` throughout.
+    writers_waiting: AtomicUsize,
     /// Changes whenever this index's contents are exchanged for another database's (`SWAPDB`).
     /// See [`Self::generation`].
     generation: AtomicU64,
@@ -106,6 +125,30 @@ impl Clone for TimeSeriesIndex {
     }
 }
 impl TimeSeriesIndex {
+    /// The postings lock, for writing.
+    pub(super) fn write_inner(&self) -> RwLockWriteGuard<'_, Postings> {
+        self.writers_waiting.fetch_add(1, Ordering::Relaxed);
+        let guard = write_lock(&self.inner);
+        self.writers_waiting.fetch_sub(1, Ordering::Relaxed);
+        guard
+    }
+
+    /// Waits, for at most `limit`, until no writer is queued for the postings lock. For a scan
+    /// between two read holds, without the lock.
+    ///
+    /// Giving the lock back is not enough: `RwLock` is unfair, so a scan that asks again at once
+    /// gets it before the writer it woke has run, and that writer (usually the main thread,
+    /// creating a series) waits for the whole scan rather than one batch.
+    fn let_writers_in(&self, limit: Duration) {
+        if self.writers_waiting.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let started = Instant::now();
+        while self.writers_waiting.load(Ordering::Relaxed) > 0 && started.elapsed() < limit {
+            std::thread::yield_now();
+        }
+    }
+
     pub fn new() -> Self {
         Self::from_postings(Postings::default())
     }
@@ -113,6 +156,7 @@ impl TimeSeriesIndex {
     pub(crate) fn from_postings(postings: Postings) -> Self {
         TimeSeriesIndex {
             inner: RwLock::new(postings),
+            writers_waiting: AtomicUsize::new(0),
             generation: AtomicU64::new(next_generation()),
         }
     }
@@ -137,7 +181,7 @@ impl TimeSeriesIndex {
         if self.refuses_writes() {
             return Postings::default();
         }
-        let mut inner = write_lock(&self.inner);
+        let mut inner = self.write_inner();
         let postings = std::mem::take(&mut *inner);
         self.generation.store(next_generation(), Ordering::SeqCst);
         postings
@@ -161,8 +205,8 @@ impl TimeSeriesIndex {
         } else {
             (other, self)
         };
-        let mut first_inner = write_lock(&first.inner);
-        let mut second_inner = write_lock(&second.inner);
+        let mut first_inner = first.write_inner();
+        let mut second_inner = second.write_inner();
         first_inner.swap(&mut second_inner);
         // Under the write locks, so a scan's next hold cannot see the swapped postings with
         // the old generation.
@@ -190,7 +234,7 @@ impl TimeSeriesIndex {
         if self.refuses_writes() {
             return;
         }
-        let mut inner = write_lock(&self.inner);
+        let mut inner = self.write_inner();
         inner.index_timeseries(ts, key);
     }
 
@@ -200,7 +244,7 @@ impl TimeSeriesIndex {
         if self.refuses_writes() {
             return;
         }
-        let mut inner = write_lock(&self.inner);
+        let mut inner = self.write_inner();
         inner.remove_timeseries_for_key(series, old_key);
         inner.index_timeseries(series, new_key);
     }
@@ -209,7 +253,7 @@ impl TimeSeriesIndex {
         if self.refuses_writes() {
             return;
         }
-        let mut inner = write_lock(&self.inner);
+        let mut inner = self.write_inner();
         inner.remove_timeseries(series);
     }
 
@@ -218,7 +262,7 @@ impl TimeSeriesIndex {
         if self.refuses_writes() {
             return false;
         }
-        let mut inner = write_lock(&self.inner);
+        let mut inner = self.write_inner();
         inner.remove_timeseries_for_key(series, key)
     }
 
@@ -240,7 +284,7 @@ impl TimeSeriesIndex {
             !self.is_shared_empty(),
             "a write reached the shared empty index"
         );
-        let guard = write_lock(&self.inner);
+        let guard = self.write_inner();
         PostingsWriteGuard::new(guard)
     }
 
@@ -348,7 +392,7 @@ impl TimeSeriesIndex {
                 "Index consistency: {} series ids have no key and were queued for removal.",
                 dangling_ids.len()
             ));
-            write_lock(&self.inner).mark_ids_as_stale(&dangling_ids);
+            self.write_inner().mark_ids_as_stale(&dangling_ids);
         }
 
         if acl_denied {
@@ -392,33 +436,33 @@ impl TimeSeriesIndex {
     /// fan-out shard's statistics: the coordinator sums these and ranks the totals, which a
     /// shard's own top-N could not establish. Names and values come in index order.
     ///
-    /// `expired` is asked between batches; once it says so, the scan stops with
+    /// A [`LabelScan::Background`] scan whose requester gives up stops with
     /// [`FANOUT_REQUESTER_GAVE_UP`](error_consts::FANOUT_REQUESTER_GAVE_UP).
     pub fn label_census_by_selectors(
         &self,
         selectors: &[SeriesSelector],
-        expired: &dyn Fn() -> bool,
+        scan: LabelScan<'_>,
     ) -> ValkeyResult<LabelCensus> {
         self.read_without_swap(|| {
             let matching = self.matching_postings(selectors)?;
-            self.collect_census(matching.as_ref(), expired)
+            self.collect_census(matching.as_ref(), scan)
         })
     }
 
     /// The distinct totals of the series matching `selectors`: series, label names and
     /// label-value pairs, with a sketch of the pairs when `with_sketch`. A `TS.LABELSTATS TOTALS`
     /// read: one scan like [`Self::label_census_by_selectors`], but nothing per value is kept,
-    /// and it stops the same way once `expired` says so.
+    /// and it stops the same way once its requester gives up.
     pub fn label_totals_by_selectors(
         &self,
         selectors: &[SeriesSelector],
         with_sketch: bool,
-        expired: &dyn Fn() -> bool,
+        scan: LabelScan<'_>,
     ) -> ValkeyResult<LabelTotals> {
         // A retry after SWAPDB starts a fresh sketch: `collect_totals` builds it per attempt.
         self.read_without_swap(|| {
             let matching = self.matching_postings(selectors)?;
-            self.collect_totals(matching.as_ref(), with_sketch, expired)
+            self.collect_totals(matching.as_ref(), with_sketch, scan)
         })
     }
 
@@ -453,7 +497,7 @@ impl TimeSeriesIndex {
     /// (the metric name when `Some("")`; the list is `None` when `label` is), and `limit` bounds
     /// the length of each top-N list.
     pub fn stats(&self, label: Option<&str>, limit: usize) -> ValkeyResult<PostingsStats> {
-        self.read_without_swap(|| self.collect_stats(None, label, limit))
+        self.read_without_swap(|| self.collect_stats(None, label, limit, LabelScan::Inline))
     }
 
     /// [`TimeSeriesIndex::stats`], restricted to the series matching `filters` (AND-ed together).
@@ -477,21 +521,23 @@ impl TimeSeriesIndex {
                 let inner = read_lock(&self.inner);
                 inner.postings_for_label_filters(filters)?.into_owned()
             };
-            self.collect_stats(Some(&matching), label, limit)
+            self.collect_stats(Some(&matching), label, limit, LabelScan::Inline)
         })
     }
 
     /// [`TimeSeriesIndex::stats`], restricted to the series matching `selectors` (AND-ed
-    /// together); an empty `selectors` slice matches everything.
+    /// together); an empty `selectors` slice matches everything. It stops like
+    /// [`Self::label_census_by_selectors`] once its requester gives up.
     pub fn stats_by_selectors(
         &self,
         selectors: &[SeriesSelector],
         label: Option<&str>,
         limit: usize,
+        scan: LabelScan<'_>,
     ) -> ValkeyResult<PostingsStats> {
         self.read_without_swap(|| {
             let matching = self.matching_postings(selectors)?;
-            self.collect_stats(matching.as_ref(), label, limit)
+            self.collect_stats(matching.as_ref(), label, limit, scan)
         })
     }
 
@@ -504,7 +550,7 @@ impl TimeSeriesIndex {
         label: Option<&str>,
         limit: usize,
     ) -> PostingsStats {
-        self.collect_stats(matching, label, limit)
+        self.collect_stats(matching, label, limit, LabelScan::Inline)
             .expect("a scan that never expires cannot fail")
     }
 
@@ -515,6 +561,7 @@ impl TimeSeriesIndex {
         matching: Option<&PostingsBitmap>,
         focus_label: Option<&str>,
         limit: usize,
+        scan: LabelScan<'_>,
     ) -> ValkeyResult<PostingsStats> {
         let mut stats = StatsBuilder::new(focus_label, limit);
         if matching.is_some_and(PostingsBitmap::is_empty) {
@@ -525,8 +572,7 @@ impl TimeSeriesIndex {
         let series_count = self.series_count_within(matching);
         // Label names may not contain `=`, so a name's keys sit together in the byte-ordered
         // label index, as the builder needs, and each `IndexKey` holds `name=value` already.
-        // A local read: no requester to give up on it.
-        self.scan_label_pairs(matching, &|| false, |name, value, key, count| {
+        self.scan_label_pairs(matching, scan, |name, value, key, count| {
             stats.add(name, value, key.as_str(), count);
         })?;
         Ok(stats.finish(series_count))
@@ -536,14 +582,14 @@ impl TimeSeriesIndex {
     fn collect_census(
         &self,
         matching: Option<&PostingsBitmap>,
-        expired: &dyn Fn() -> bool,
+        scan: LabelScan<'_>,
     ) -> ValkeyResult<LabelCensus> {
         if matching.is_some_and(PostingsBitmap::is_empty) {
             return Ok(LabelCensus::default());
         }
         let series_count = self.series_count_within(matching);
         let mut labels: Vec<LabelValues> = Vec::new();
-        self.scan_label_pairs(matching, expired, |name, value, _, count| {
+        self.scan_label_pairs(matching, scan, |name, value, _, count| {
             let entry = (value.to_owned(), count);
             match labels.last_mut() {
                 Some(label) if label.name == name => label.values.push(entry),
@@ -564,7 +610,7 @@ impl TimeSeriesIndex {
         &self,
         matching: Option<&PostingsBitmap>,
         with_sketch: bool,
-        expired: &dyn Fn() -> bool,
+        scan: LabelScan<'_>,
     ) -> ValkeyResult<LabelTotals> {
         let mut totals = LabelTotals {
             pairs: with_sketch.then(new_pair_sketch),
@@ -574,7 +620,7 @@ impl TimeSeriesIndex {
             return Ok(totals);
         }
         totals.series_count = self.series_count_within(matching);
-        self.scan_label_pairs(matching, expired, |name, _, key, _| {
+        self.scan_label_pairs(matching, scan, |name, _, key, _| {
             // Names arrive grouped (see `collect_stats`), so a new name is a new run.
             if totals.label_names.last().is_none_or(|last| last != name) {
                 totals.label_names.push(name.to_owned());
@@ -600,13 +646,12 @@ impl TimeSeriesIndex {
 
     /// Calls `visit(name, value, key, count)` for each label-index key, in key order, with the
     /// number of visible series (within `matching`, when given) it holds; keys holding none are
-    /// skipped. Gives the postings lock back every [`STATS_BATCH_SIZE`] keys, and between two
-    /// batches stops with [`FANOUT_REQUESTER_GAVE_UP`](error_consts::FANOUT_REQUESTER_GAVE_UP)
-    /// once `expired` says the fan-out requester has given up. A finished scan is never refused.
+    /// skipped. Gives the postings lock back every [`STATS_BATCH_SIZE`] keys; what happens
+    /// between two batches depends on `scan`. A finished scan is never refused.
     fn scan_label_pairs(
         &self,
         matching: Option<&PostingsBitmap>,
-        expired: &dyn Fn() -> bool,
+        scan: LabelScan<'_>,
         mut visit: impl FnMut(&str, &str, &IndexKey, u64),
     ) -> ValkeyResult<()> {
         let mut iterator = BatchIterator::new(self, STATS_BATCH_SIZE, matching);
@@ -616,8 +661,13 @@ impl TimeSeriesIndex {
                     visit(name, value, key, count);
                 }
             });
-            if !iterator.is_complete() && expired() {
-                return Err(ValkeyError::Str(error_consts::FANOUT_REQUESTER_GAVE_UP));
+            if let LabelScan::Background(gave_up) = scan
+                && !iterator.is_complete()
+            {
+                if gave_up() {
+                    return Err(ValkeyError::Str(error_consts::FANOUT_REQUESTER_GAVE_UP));
+                }
+                self.let_writers_in(WRITER_WAIT_LIMIT);
             }
         }
         Ok(())
@@ -674,7 +724,7 @@ impl TimeSeriesIndex {
             !self.is_shared_empty(),
             "a write reached the shared empty index"
         );
-        let mut inner = write_lock(&self.inner);
+        let mut inner = self.write_inner();
         f(&mut inner, state)
     }
 
@@ -684,7 +734,7 @@ impl TimeSeriesIndex {
         if self.is_shared_empty() {
             return;
         }
-        let mut inner = write_lock(&self.inner);
+        let mut inner = self.write_inner();
         inner.mark_id_as_stale(id);
     }
 
@@ -693,7 +743,7 @@ impl TimeSeriesIndex {
         if ids.is_empty() || self.is_shared_empty() {
             return 0;
         }
-        let mut inner = write_lock(&self.inner);
+        let mut inner = self.write_inner();
         inner.mark_ids_as_stale(ids)
     }
 
@@ -702,7 +752,7 @@ impl TimeSeriesIndex {
         start_prefix: Option<IndexKey>,
         count: usize,
     ) -> Option<IndexKey> {
-        let mut inner = write_lock(&self.inner);
+        let mut inner = self.write_inner();
         inner.optimize_postings(start_prefix, count)
     }
 
@@ -722,11 +772,9 @@ impl TimeSeriesIndex {
             if should_stop() {
                 return false;
             }
-            cursor = write_lock(&self.inner).optimize_postings_within(
-                cursor,
-                max_lists,
-                Some(hold_budget),
-            );
+            cursor =
+                self.write_inner()
+                    .optimize_postings_within(cursor, max_lists, Some(hold_budget));
             if cursor.is_none() {
                 return true;
             }
@@ -1014,7 +1062,7 @@ mod tests {
                 .into_iter()
                 .collect();
             let stats = index
-                .stats_by_selectors(&selectors, Some("host"), 10)
+                .stats_by_selectors(&selectors, Some("host"), 10, LabelScan::Inline)
                 .unwrap();
             assert_eq!(
                 (
@@ -1025,14 +1073,17 @@ mod tests {
                 expected
             );
             let census = index
-                .label_census_by_selectors(&selectors, &|| false)
+                .label_census_by_selectors(&selectors, LabelScan::Inline)
                 .unwrap();
             let pairs: usize = census.labels.iter().map(|label| label.values.len()).sum();
             assert_eq!((census.series_count, census.labels.len(), pairs), expected);
         }
 
         let census = index
-            .label_census_by_selectors(&[SeriesSelector::parse("scope=yes").unwrap()], &|| false)
+            .label_census_by_selectors(
+                &[SeriesSelector::parse("scope=yes").unwrap()],
+                LabelScan::Inline,
+            )
             .unwrap();
         let census: Vec<_> = census
             .labels
@@ -1160,21 +1211,100 @@ mod tests {
         };
         let gave_up = |err: ValkeyError| matches!(err, ValkeyError::Str(msg) if msg == error_consts::FANOUT_REQUESTER_GAVE_UP);
 
-        let err = index.label_census_by_selectors(&[], &expired).err();
+        let err = index
+            .label_census_by_selectors(&[], LabelScan::Background(&expired))
+            .err();
         assert!(err.is_some_and(gave_up), "census was not abandoned");
         assert_eq!(asked.get(), 1, "census read past its first batch");
 
         asked.set(0);
-        let err = index.label_totals_by_selectors(&[], true, &expired).err();
+        let err = index
+            .label_totals_by_selectors(&[], true, LabelScan::Background(&expired))
+            .err();
         assert!(err.is_some_and(gave_up), "totals were not abandoned");
         assert_eq!(asked.get(), 1, "totals read past their first batch");
+
+        asked.set(0);
+        let err = index
+            .stats_by_selectors(&[], None, 10, LabelScan::Background(&expired))
+            .err();
+        assert!(err.is_some_and(gave_up), "stats were not abandoned");
+        assert_eq!(asked.get(), 1, "stats read past their first batch");
+    }
+
+    /// Queues a writer behind a read hold, as a scan batch would, and returns once it waits.
+    fn queue_writer<'s>(
+        scope: &'s std::thread::Scope<'s, '_>,
+        index: &'s TimeSeriesIndex,
+    ) -> std::thread::ScopedJoinHandle<'s, ()> {
+        let writer = scope.spawn(|| {
+            index
+                .get_postings_mut()
+                .add_posting_for_label_value(99, "late", "x");
+        });
+        while index.writers_waiting.load(Ordering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        writer
+    }
+
+    #[test]
+    fn a_background_scan_lets_a_queued_writer_in_before_its_next_batch() {
+        let index = two_series_two_labels();
+        std::thread::scope(|scope| {
+            let hold = index.get_postings();
+            queue_writer(scope, &index);
+            drop(hold);
+            index.let_writers_in(Duration::from_secs(30));
+            // The writer had the lock before this read could ask for it again.
+            assert_eq!(index.pair_count(), 3);
+        });
+        assert_eq!(index.writers_waiting.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_scan_stops_waiting_for_a_writer_that_cannot_get_in() {
+        let index = two_series_two_labels();
+        std::thread::scope(|scope| {
+            let hold = index.get_postings();
+            queue_writer(scope, &index);
+            // `hold` keeps the writer out: only the limit ends the wait.
+            index.let_writers_in(Duration::from_millis(1));
+            assert_eq!(index.writers_waiting.load(Ordering::Relaxed), 1);
+            drop(hold);
+        });
+        assert_eq!(index.pair_count(), 3);
+    }
+
+    /// `SWAPDB` locks two indexes, and a scan of either must let it in.
+    #[test]
+    fn a_swap_counts_as_a_queued_writer_of_the_index_it_waits_for() {
+        let (a, b) = (two_series_two_labels(), TimeSeriesIndex::new());
+        for scanned in [&a, &b] {
+            std::thread::scope(|scope| {
+                let hold = scanned.get_postings();
+                scope.spawn(|| a.swap(&b));
+                let started = Instant::now();
+                while scanned.writers_waiting.load(Ordering::Relaxed) == 0
+                    && started.elapsed() < Duration::from_secs(10)
+                {
+                    std::thread::yield_now();
+                }
+                let waiting = scanned.writers_waiting.load(Ordering::Relaxed);
+                drop(hold);
+                assert_eq!(waiting, 1);
+            });
+            assert_eq!(scanned.writers_waiting.load(Ordering::Relaxed), 0);
+        }
     }
 
     /// A name whose values span several scan batches is still one census entry.
     #[test]
     fn census_lists_each_name_once_across_batches() {
         let (index, expected) = label_name_fixture();
-        let census = index.label_census_by_selectors(&[], &|| false).unwrap();
+        let census = index
+            .label_census_by_selectors(&[], LabelScan::Inline)
+            .unwrap();
         assert_eq!(census.series_count, 1200);
 
         let mut names = AHashMap::new();
@@ -1228,7 +1358,12 @@ mod tests {
         assert_eq!(missing.series_count_by_focus_label_value, Some(Vec::new()));
 
         let none_matched = index
-            .stats_by_selectors(&[SeriesSelector::parse("ab=nope").unwrap()], None, 10)
+            .stats_by_selectors(
+                &[SeriesSelector::parse("ab=nope").unwrap()],
+                None,
+                10,
+                LabelScan::Inline,
+            )
             .unwrap();
         assert!(none_matched.series_count_by_focus_label_value.is_none());
         assert_eq!(none_matched.series_count, 0);

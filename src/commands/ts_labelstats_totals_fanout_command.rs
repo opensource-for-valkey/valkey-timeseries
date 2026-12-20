@@ -8,7 +8,7 @@ use crate::common::replies::ReplyContext;
 use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
-use crate::series::index::{LabelTotals, PAIR_SKETCH_LG_K, read_db_index};
+use crate::series::index::{LabelScan, LabelTotals, PAIR_SKETCH_LG_K, read_db_index};
 use ahash::AHashSet;
 use datasketches::cpc::{CpcSketch, CpcUnion, CpcWrapper};
 use valkey_module::{Context, Status, ValkeyResult};
@@ -140,7 +140,11 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
                 ..Default::default()
             });
         }
-        let totals = index.label_totals_by_selectors(&matchers, true, &|| ctx.expired())?;
+        let totals = index.label_totals_by_selectors(
+            &matchers,
+            true,
+            LabelScan::Background(&|| ctx.expired()),
+        )?;
         Ok(totals.into())
     }
 

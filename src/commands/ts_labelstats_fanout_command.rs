@@ -6,13 +6,15 @@ use crate::commands::ts_labelstats::reply_with_postings_stats;
 use crate::commands::utils::get_multi_command_targets;
 use crate::common::acl::check_metadata_permissions;
 use crate::common::replies::ReplyContext;
+use crate::fanout::serialization::{Deserialized, Serialized};
 use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
-use crate::series::index::{LabelCensus, PostingsStats, StatsBuilder, read_db_index};
+use crate::series::index::{LabelCensus, LabelScan, PostingsStats, StatsBuilder, read_db_index};
 use ahash::AHashMap;
+use prost::Message;
 use std::default::Default;
-use valkey_module::{Context, Status, ValkeyResult};
+use valkey_module::{Context, Status, ValkeyError, ValkeyResult};
 
 /// The shards' label censuses summed: series counts by label name, then value. Every section of
 /// the reply derives from these once all shards have answered.
@@ -22,9 +24,79 @@ struct StatsResults {
     labels: AHashMap<String, AHashMap<String, u64>>,
 }
 
+impl StatsResults {
+    fn add(&mut self, census: StatsResponse) {
+        self.series_count = self.series_count.saturating_add(census.series_count);
+        for label in census.labels {
+            let values = self.labels.entry(label.name).or_default();
+            for ValueCount { value, count } in label.values {
+                let total = values.entry(value).or_default();
+                *total = total.saturating_add(count);
+            }
+        }
+    }
+}
+
+/// One node's census.
+pub enum LabelStatsShare {
+    /// As counted here: the coordinator's own share, or a shard's before it is sent.
+    Counted {
+        census: StatsResponse,
+        /// Its encoded size, taken by the worker that counted it: finding it walks every pair,
+        /// and the coordinator may ask on the main thread.
+        wire_size: usize,
+    },
+    /// A peer's, as received. It holds every label-value pair of its shard and arrives on the
+    /// main thread, so it is decoded with the merge, which a large reply moves off it.
+    Wire(Vec<u8>),
+}
+
+impl LabelStatsShare {
+    fn counted(census: StatsResponse) -> Self {
+        let wire_size = census.encoded_len();
+        LabelStatsShare::Counted { census, wire_size }
+    }
+
+    /// Its size on the wire, in constant time.
+    fn wire_size(&self) -> usize {
+        match self {
+            LabelStatsShare::Counted { wire_size, .. } => *wire_size,
+            LabelStatsShare::Wire(bytes) => bytes.len(),
+        }
+    }
+
+    fn into_census(self) -> ValkeyResult<StatsResponse> {
+        match self {
+            LabelStatsShare::Counted { census, .. } => Ok(census),
+            LabelStatsShare::Wire(bytes) => StatsResponse::deserialize(&bytes),
+        }
+    }
+}
+
+impl Serialized for LabelStatsShare {
+    fn serialize(&self, dest: &mut Vec<u8>) {
+        match self {
+            LabelStatsShare::Counted { census, .. } => census.serialize(dest),
+            LabelStatsShare::Wire(bytes) => dest.extend_from_slice(bytes),
+        }
+    }
+}
+
+impl Deserialized for LabelStatsShare {
+    fn deserialize(buf: &[u8]) -> ValkeyResult<Self> {
+        Ok(LabelStatsShare::Wire(buf.to_vec()))
+    }
+}
+
+/// Shares totalling less than this are decoded, merged and replied on the main thread. They cost
+/// about 3 ns a byte, so this holds it for about 25 us, roughly what handing them to the reply
+/// lane costs.
+const MERGE_INLINE_BYTES: usize = 8 << 10;
+
 pub struct LabelStatsFanoutCommand {
     options: LabelStatsOptions,
-    state: StatsResults,
+    /// The shards' answers, merged by [`FanoutClientCommand::reply`].
+    shares: Vec<LabelStatsShare>,
 }
 
 impl LabelStatsFanoutCommand {
@@ -36,8 +108,21 @@ impl LabelStatsFanoutCommand {
 
         Self {
             options,
-            state: StatsResults::default(),
+            shares: Vec::new(),
         }
+    }
+
+    /// Merges the shards' answers and ranks the sums.
+    fn merged_stats(&mut self) -> ValkeyResult<PostingsStats> {
+        let mut state = StatsResults::default();
+        for share in std::mem::take(&mut self.shares) {
+            state.add(share.into_census()?);
+        }
+        Ok(rank_stats(
+            state,
+            self.options.label.as_deref(),
+            self.options.limit,
+        ))
     }
 }
 
@@ -54,13 +139,13 @@ crate::fanout::fanout_operation!(LABEL_STATS_FANOUT, LabelStatsFanoutCommand);
 
 impl FanoutClientCommand for LabelStatsFanoutCommand {
     type Request = StatsRequest;
-    type Response = StatsResponse;
+    type Response = LabelStatsShare;
 
     fn name() -> &'static str {
         "cmd:label_stats"
     }
 
-    fn get_local_response(ctx: &FanoutContext, req: StatsRequest) -> ValkeyResult<StatsResponse> {
+    fn get_local_response(ctx: &FanoutContext, req: StatsRequest) -> ValkeyResult<LabelStatsShare> {
         let matchers = deserialize_matchers_list(Some(req.filters))?;
 
         {
@@ -75,9 +160,9 @@ impl FanoutClientCommand for LabelStatsFanoutCommand {
         // global one (a value second everywhere can win overall), so the coordinator ranks after
         // summing. That makes the reply linear in the shard's distinct label-value pairs; a
         // high-cardinality label (a per-series `host` or `uid`) costs about one value per series.
-        let census =
-            read_db_index(ctx.db()).label_census_by_selectors(&matchers, &|| ctx.expired())?;
-        Ok(census.into())
+        let census = read_db_index(ctx.db())
+            .label_census_by_selectors(&matchers, LabelScan::Background(&|| ctx.expired()))?;
+        Ok(LabelStatsShare::counted(census.into()))
     }
 
     fn generate_request(&self) -> StatsRequest {
@@ -92,29 +177,33 @@ impl FanoutClientCommand for LabelStatsFanoutCommand {
     }
 
     fn on_response(&mut self, resp: Self::Response, _target: &NodeInfo) -> FanoutCommandResult {
-        let state = &mut self.state;
-        state.series_count = state.series_count.saturating_add(resp.series_count);
-        for label in resp.labels {
-            let values = state.labels.entry(label.name).or_default();
-            for ValueCount { value, count } in label.values {
-                let total = values.entry(value).or_default();
-                *total = total.saturating_add(count);
-            }
-        }
+        self.shares.push(resp);
         Ok(())
     }
 
+    // `reply` only merges the shards' answers and writes the result, so it may run on the reply
+    // lane.
+    fn should_reply_off_main_thread(&self) -> bool {
+        let size: usize = self.shares.iter().map(LabelStatsShare::wire_size).sum();
+        size >= MERGE_INLINE_BYTES
+    }
+
     fn reply(&mut self, ctx: &ReplyContext) -> Status {
-        let state = std::mem::take(&mut self.state);
-        let stats = merged_stats(state, self.options.label.as_deref(), self.options.limit);
-        reply_with_postings_stats(ctx, &stats);
-        Status::Ok
+        match self.merged_stats() {
+            Ok(stats) => {
+                reply_with_postings_stats(ctx, &stats);
+                Status::Ok
+            }
+            Err(err) => ctx.reply(Err(ValkeyError::String(format!(
+                "TSDB: invalid label statistics from shard: {err}"
+            )))),
+        }
     }
 }
 
 /// Ranks the summed censuses as a standalone read ranks its own index, so the two report the
 /// same statistics for the same series.
-fn merged_stats(state: StatsResults, focus_label: Option<&str>, limit: usize) -> PostingsStats {
+fn rank_stats(state: StatsResults, focus_label: Option<&str>, limit: usize) -> PostingsStats {
     let mut stats = StatsBuilder::new(focus_label, limit);
     let mut pair = String::new();
     for (name, values) in &state.labels {
@@ -196,14 +285,20 @@ mod tests {
             label: label.map(str::to_string),
             ..Default::default()
         });
-        for shard in shards {
-            command.on_response(shard.clone(), &target()).unwrap();
+        // The first share as the coordinator's own, the rest as peers send them.
+        for (i, shard) in shards.iter().enumerate() {
+            let share = LabelStatsShare::counted(shard.clone());
+            let share = if i == 0 { share } else { received(&share) };
+            command.on_response(share, &target()).unwrap();
         }
-        merged_stats(
-            std::mem::take(&mut command.state),
-            command.options.label.as_deref(),
-            command.options.limit,
-        )
+        command.merged_stats().unwrap()
+    }
+
+    /// `share` as the coordinator holds it after a trip over the wire.
+    fn received(share: &LabelStatsShare) -> LabelStatsShare {
+        let mut bytes = Vec::new();
+        share.serialize(&mut bytes);
+        LabelStatsShare::deserialize(&bytes).unwrap()
     }
 
     fn ranked(stats: &[PostingStat]) -> Vec<(&str, u64)> {
@@ -303,5 +398,46 @@ mod tests {
             StatsResponse::from(local),
             census(2, &[("host", &[("a", 1), ("b", 1)])])
         );
+    }
+
+    #[test]
+    fn a_share_that_does_not_decode_fails_the_merge() {
+        let mut command = LabelStatsFanoutCommand::default();
+        let good = LabelStatsShare::counted(census(1, &[("host", &[("a", 1)])]));
+        command.on_response(good, &target()).unwrap();
+        // A length-delimited field that runs past the end.
+        command
+            .on_response(LabelStatsShare::Wire(vec![0x12, 0x7f, 0x01]), &target())
+            .unwrap();
+        assert!(command.merged_stats().is_err());
+    }
+
+    /// The merge leaves the main thread by the size of every share together, whether they were
+    /// counted here or received.
+    #[test]
+    fn large_shares_are_merged_off_the_main_thread() {
+        let share = |pairs: usize| {
+            let names: Vec<String> = (0..pairs).map(|i| format!("host-{i:020}")).collect();
+            let values: Vec<(&str, u64)> = names.iter().map(|name| (name.as_str(), 1)).collect();
+            LabelStatsShare::counted(census(pairs as u64, &[("host", &values)]))
+        };
+        let off_main = |shares: Vec<LabelStatsShare>| {
+            let mut command = LabelStatsFanoutCommand::default();
+            for share in shares {
+                command.on_response(share, &target()).unwrap();
+            }
+            command.should_reply_off_main_thread()
+        };
+        assert!(!off_main(vec![]));
+        assert!(!off_main(vec![share(100), received(&share(100))]));
+        assert!(off_main(vec![share(300)]));
+        assert!(off_main(vec![received(&share(300))]));
+        assert!(off_main(vec![share(150), received(&share(150))]));
+
+        // A few pairs with long values are as much to merge as many short ones.
+        let long = "x".repeat(MERGE_INLINE_BYTES);
+        let long = LabelStatsShare::counted(census(1, &[("host", &[(&long, 1)])]));
+        assert!(off_main(vec![received(&long)]));
+        assert!(off_main(vec![long]));
     }
 }
