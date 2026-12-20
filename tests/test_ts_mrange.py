@@ -653,8 +653,8 @@ class TestTimeSeriesMRangeDeferred(ValkeyTimeSeriesTestCaseDebugMode):
     SAMPLES = 2000
 
     def load(self, prefix='d'):
-        """SERIES x SAMPLES samples under `group=<prefix>`: 64 * (1024 + 2000) work units,
-        past the threshold above which a lone read is deferred."""
+        """SERIES x SAMPLES samples under `group=<prefix>`: about 2 ms of decoding alone, past
+        the main-thread time above which a lone read is deferred."""
         pipe = self.client.pipeline(transaction=False)
         for i in range(self.SERIES):
             key = f'{prefix}:{i}'
@@ -722,7 +722,8 @@ class TestTimeSeriesMRangeDeferred(ValkeyTimeSeriesTestCaseDebugMode):
             pipe.execute_command('TS.ADD', key, 1000 + i, i)
         pipe.execute()
 
-    # Each series counts for 1024 work units, so eight are read inline and 600 deferred.
+    # A one-sample series costs the main thread about 0.8 us, and a read is deferred from 350 us:
+    # eight are read inline and 600 deferred.
     @pytest.mark.parametrize('count', [8, 600])
     @pytest.mark.parametrize('command', ['TS.MRANGE', 'TS.MREVRANGE'])
     def test_labels_follow_the_request(self, command, count):

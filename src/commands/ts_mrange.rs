@@ -129,8 +129,8 @@ fn mrange_internal(ctx: &Context, args: Vec<ValkeyString>, reverse: bool) -> Val
 /// [`MRANGE_EXECUTOR`] lane through a thread-safe reply context, as TS.OUTLIERS does.
 ///
 /// Answers inline unless other clients keep the main thread busy
-/// ([`mrange_contended`]) or the request carries enough work to pay for the
-/// block/unblock round trip ([`DEFER_MIN_WORK`](crate::series::mrange::DEFER_MIN_WORK));
+/// ([`mrange_contended`]) or the request would hold it long enough to be worth the
+/// block/unblock round trip (`worth_deferring` in `series::mrange`);
 /// then snapshots on the main thread and decodes and replies on the
 /// [`MRANGE_EXECUTOR`] lane.
 ///
