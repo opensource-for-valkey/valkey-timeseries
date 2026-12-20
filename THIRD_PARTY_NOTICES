@@ -80,16 +80,6 @@ Copyright: The Chimp authors
 Files:     src/series/chunks/chimp/encoder.rs (port of Chimp / ChimpDecompressor)
 
 -------------------------------------------------------------------------------
-ELF (Erasing-based Lossless Floating-point compression)
--------------------------------------------------------------------------------
-Source:    https://github.com/Spatio-Temporal-Lab/elf (package org.urbcomp.startdb.compress.elf)
-License:   none published (the upstream repository has no license file)
-Copyright: The ELF authors
-Files:     src/series/chunks/chimp/elf64.rs (port of Elf64Utils)
-           src/series/chunks/chimp/compressor.rs (the AbstractElfCompressor /
-           AbstractElfDecompressor layer)
-
--------------------------------------------------------------------------------
 redis-aggregation
 -------------------------------------------------------------------------------
 Source:    https://github.com/cryptorelay/redis-aggregation

@@ -4,7 +4,6 @@ This guide explains how the repository measures Valkey TimeSeries (the **subject
 against the pinned RedisTimeSeries reference server (the **reference**): what the
 harness measures, how a run proceeds, how to run one, and how to read the results.
 
-- Design and rules: [docs/plans/rts-comparative-benchmarks-plan.md](../plans/rts-comparative-benchmarks-plan.md)
 - Driver reference (subcommands, scenario schema, run directory):
   [tools/server_bench/README.md](../../tools/server_bench/README.md)
 
@@ -168,12 +167,11 @@ The wrapper classifies each run by its deployment and records the kind in the ma
 | `deployment.kind` | Setup | Use |
 | --- | --- | --- |
 | `self-check` | Two subject processes (`--self-check`) | Checks the harness itself; never a product comparison |
-| `mixed` | Native subject process vs Docker reference (the default on macOS) | Smoke checks only. It mostly measures the Docker VM network hop |
+| `mixed` | Native subject process vs Docker reference (the default) | Smoke checks only. It mostly measures the Docker VM network hop |
 | `containers-equal-limits` | Both engines in containers with equal CPU and memory limits (`--subject-docker`) | The only kind that can be published |
 
 Every kind other than `containers-equal-limits` is flagged exploratory, both on stderr
-and in the report banner. A publishable result also needs the conditions set out in
-the plan:
+and in the report banner. A publishable result also needs:
 
 - both containers run native-architecture on a dedicated Linux host;
 - the subject image is pinned by digest (`BENCH_VALKEY_IMAGE=valkey/valkey:9.1@sha256:…`);
@@ -273,6 +271,7 @@ labelled by its encoding pair.
 | `agg` | core | Scan-only probe, count/min/sum/avg at 100 buckets, avg at 1,000, GROUPBY at 10/100 groups |
 | `range` | core | Raw RANGE windows with RESP3 twins, `head100`, GET as a control |
 | `query` | core | Aggregations, label queries at 1/10/100 % selectivity, 10/100 groups |
+| `mrange` | core | MRANGE windows at 1/10/100 % selectivity, `head100`, WITHLABELS and RESP3 twins, avg at ~100 buckets, GROUPBY at 10 groups, c1 vs c8 |
 | `core-gorilla`, `core-uncompressed` | core | Encoding diagnostics |
 | `core-counter`, `core-noisy`, `core-jitter` | core | Dataset (value and timestamp) variants |
 | `core-shallow`, `core-deep` | 100,000 × 10; 1 × 1,000,000 | Shape variants that keep the total sample count fixed |
@@ -345,12 +344,11 @@ score, or subtract the PING/GET transport controls from measured latency.
 
 ## Not covered yet
 
-The current harness covers steps 1–3 of the plan: the foundation, ingest/read/memory,
-and query breadth. Still missing:
+The current harness covers the foundation, ingest/read/memory, and query breadth. Still missing:
 
-- updates, retention, compaction and open-loop mixed traffic (step 4);
+- updates, retention, compaction and open-loop mixed traffic;
 - automatic write-trace calibration and a fresh server process per memory trial;
-- a manually triggered CI smoke job, dedicated-host runs and baseline tracking (step 5).
+- a manually triggered CI smoke job, dedicated-host runs and baseline tracking.
 
 Cluster fan-out, replication, RDB/AOF, TLS, and module-only commands (`TS.ADDBULK`,
 `TS.JOIN`, `TS.OUTLIERS`) are separate future projects. A cluster comparison would need

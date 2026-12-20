@@ -32,9 +32,10 @@ descriptions documented there. They leave out the duration histograms, which `IN
 shape for, and they ignore `METRICS RESET`: counters only ever increase from module start. The
 `clustermap` and `exec` sections of `TS._DEBUG METRICS` have no `INFO` counterpart.
 
-Counters end in `_total`. Every field ending in `_bytes` is followed by a `_bytes_human` field
-rendering it as the server renders `used_memory_human` (`1.21M`); it is for people, and a
-scraper should skip it.
+Counters end in `_total`. Every byte field is followed by a field of the same name with `_human`
+appended, after `_total` on a counter (`ts_index_bytes_human`,
+`ts_fanout_request_sent_bytes_total_human`), rendering it as the server renders
+`used_memory_human` (`1.21M`); it is for people, and a scraper should skip it.
 
 ## ts_index
 
