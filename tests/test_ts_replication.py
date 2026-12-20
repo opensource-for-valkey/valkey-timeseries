@@ -9,7 +9,7 @@ from valkey import ResponseError
 
 # Hypothesis drives one test here (the replica-oracle fuzzer); without it only that test skips.
 try:
-    from hypothesis import HealthCheck, given, settings
+    from hypothesis import HealthCheck, example, given, settings
     from hypothesis import strategies as st
 
     HAVE_HYPOTHESIS = True
@@ -25,7 +25,9 @@ logger = logging.getLogger(__name__)
 
 REPLICATION_TIMEOUT = 3
 
-FUZZ_SRC, FUZZ_MID, FUZZ_TOP = "ts:fuzz:src", "ts:fuzz:mid", "ts:fuzz:top"
+FUZZ_CHAIN = ("ts:fuzz:src", "ts:fuzz:mid", "ts:fuzz:top")
+# Takes the same writes as FUZZ_CHAIN, with each batch sent as one TS.ADD per sample.
+FUZZ_TWIN = ("ts:twin:src", "ts:twin:mid", "ts:twin:top")
 
 if HAVE_HYPOTHESIS:
     _sample = st.tuples(
@@ -37,6 +39,16 @@ if HAVE_HYPOTHESIS:
         st.tuples(st.just("MADD"), st.lists(_sample, min_size=1, max_size=5)),
         st.tuples(st.just("ADDBULK"), st.lists(_sample, min_size=1, max_size=8, unique_by=lambda s: s[0])),
         st.tuples(st.just("DEL"), st.integers(0, 4000), st.integers(0, 4000)),
+        # A client write into the first or the second destination, but never on a bucket start:
+        # the rule publishes there too, and which of the two a back-fill then finds can depend on
+        # how the writes were batched (docs/commands/ts.createrule.md).
+        st.tuples(st.just("DIRECT"), st.integers(1, 2), _sample.filter(lambda s: s[0] % 100)),
+    )
+    # The counters give a bucket with no earlier sample NaN, which the level above does not count.
+    _fuzz_agg = st.sampled_from(["sum", "avg", "last", "rate", "increase", "irate"])
+    _fuzz_rules = st.tuples(
+        st.tuples(_fuzz_agg, st.sampled_from([200, 500, 1000])),
+        st.tuples(_fuzz_agg, st.sampled_from([500, 1000, 2000])),
     )
 
 
@@ -1561,47 +1573,78 @@ class TestTimeSeriesReplication(ReplicationTestCase):
         self.assert_equivalent_between(new_primary, new_replica, src, dst)
 
     def apply_fuzz_op(self, op):
-        """Apply one generated op to the primary. Every generated op is valid, so a rejection is a
-        regression and must fail the example, not be swallowed."""
+        """Apply one generated op to both chains on the primary. Every generated op is valid, so a
+        rejection is a regression and must fail the example, not be swallowed."""
         kind = op[0]
+        (src, *destinations), (twin, *twin_destinations) = FUZZ_CHAIN, FUZZ_TWIN
+        singles = []
         if kind == "ADD":
-            ts, value = op[1]
-            self.client.execute_command("TS.ADD", FUZZ_SRC, ts, value)
+            singles = [op[1]]
+            self.client.execute_command("TS.ADD", src, *op[1])
         elif kind == "MADD":
-            args = [arg for ts, value in op[1] for arg in (FUZZ_SRC, ts, value)]
+            singles = op[1]
+            args = [arg for ts, value in op[1] for arg in (src, ts, value)]
             self.client.execute_command("TS.MADD", *args)
         elif kind == "ADDBULK":
+            singles = sorted(op[1])   # the order TS.ADDBULK writes in
             payload = json.dumps({"timestamps": [ts for ts, _ in op[1]], "values": [v for _, v in op[1]]})
-            self.client.execute_command("TS.ADDBULK", FUZZ_SRC, payload, "ON_DUPLICATE", "LAST")
+            self.client.execute_command("TS.ADDBULK", src, payload, "ON_DUPLICATE", "LAST")
+        elif kind == "DIRECT":
+            for chain in (destinations, twin_destinations):
+                self.client.execute_command("TS.ADD", chain[op[1] - 1], *op[2])
         else:
             lo, hi = sorted(op[1:])
-            self.client.execute_command("TS.DEL", FUZZ_SRC, lo, hi)
+            for key in (src, twin):
+                self.client.execute_command("TS.DEL", key, lo, hi)
+        for ts, value in singles:
+            self.client.execute_command("TS.ADD", twin, ts, value)
 
-    def run_random_sequence(self, ops):
-        """Replica oracle: any sequence of writes and deletes through a two-level chain leaves the
-        replica with the primary's destinations. A failure is a determinism bug in the engine:
-        promote Hypothesis's shrunk example into a named test next to this one."""
+    def assert_batches_equal_single_writes(self):
+        """Both chains hold the same samples at every level. Values are compared with a tolerance:
+        a batch adds up a bucket in another order than its single writes."""
+        for key, twin in zip(FUZZ_CHAIN, FUZZ_TWIN):
+            batched, single = ([(ts, float(value)) for ts, value in
+                                self.client.execute_command("TS.RANGE", k, "-", "+")]
+                               for k in (key, twin))
+            assert [ts for ts, _ in batched] == [ts for ts, _ in single], key
+            assert [v for _, v in batched] == pytest.approx(
+                [v for _, v in single], rel=1e-9, abs=1e-6, nan_ok=True), key
+
+    def run_random_sequence(self, rules, ops):
+        """Two oracles over one sequence of writes and deletes through a two-level chain. The
+        replica must end with the primary's destinations, and a chain that took each batch as
+        single writes must end with the same samples as the one that took it whole. A failure is
+        a bug in the engine: promote Hypothesis's shrunk example into a named test next to this
+        one, or into test_compactions_add.py when only the second oracle fails."""
         self.client.execute_command("FLUSHALL")
         self.wait_for_replication()
-        self.client.execute_command("TS.CREATE", FUZZ_SRC, "DUPLICATE_POLICY", "LAST")
-        self.client.execute_command("TS.CREATE", FUZZ_MID)
-        self.client.execute_command("TS.CREATE", FUZZ_TOP)
-        self.client.execute_command("TS.CREATERULE", FUZZ_SRC, FUZZ_MID, "AGGREGATION", "sum", 1000)
-        self.client.execute_command("TS.CREATERULE", FUZZ_MID, FUZZ_TOP, "AGGREGATION", "avg", 2000)
+        for chain in (FUZZ_CHAIN, FUZZ_TWIN):
+            for key in chain:
+                self.client.execute_command("TS.CREATE", key, "DUPLICATE_POLICY", "LAST")
+            for source, destination, rule in zip(chain, chain[1:], rules):
+                self.client.execute_command("TS.CREATERULE", source, destination, "AGGREGATION", *rule)
         for op in ops:
             self.apply_fuzz_op(op)
-        self.assert_compaction_equivalent(FUZZ_SRC, FUZZ_MID, FUZZ_TOP)
-        self.assert_rule_state_equivalent(FUZZ_SRC, FUZZ_MID)
+        self.assert_compaction_equivalent(*FUZZ_CHAIN)
+        self.assert_rule_state_equivalent(*FUZZ_CHAIN[:2])
+        self.assert_batches_equal_single_writes()
 
     if HAVE_HYPOTHESIS:
         @settings(
-            max_examples=40,
+            max_examples=100,
             deadline=None,
             suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow],
         )
-        @given(ops=st.lists(_fuzz_op, min_size=1, max_size=30))
-        def test_replication_compaction_random_sequences(self, ops):
-            self.run_random_sequence(ops)
+        @given(rules=_fuzz_rules, ops=st.lists(_fuzz_op, min_size=1, max_size=30))
+        # 1010 alone makes mid's bucket 1000 NaN, so top's bucket [1000, 1500) is retracted until
+        # 1400 arrives. The single writes lost the direct write inside it, and the batch did not.
+        @example(
+            rules=(("increase", 200), ("last", 500)),
+            ops=[("DIRECT", 2, (1090, 1.0)), ("DIRECT", 1, (1900, 1.0)),
+                 ("MADD", [(2580, 1.0), (1010, 1.0), (1400, 1.0)])],
+        )
+        def test_replication_compaction_random_sequences(self, rules, ops):
+            self.run_random_sequence(rules, ops)
     else:
         @pytest.mark.skip(reason="hypothesis is not installed")
         def test_replication_compaction_random_sequences(self):
