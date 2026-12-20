@@ -154,7 +154,7 @@ Smaller reads, `TS.CARD` without `FILTER_BY_RANGE`, and any of these commands is
 
 ### Standalone background `TS.MRANGE` (`TS.MREVRANGE`)
 
-**What differs.** On a server with cluster mode disabled, a `TS.MRANGE` or `TS.MREVRANGE` read is answered off the main thread when it reads enough samples to pay for the hand-off, or when other clients' range reads are arriving at the same time. The matching series are copied under the command, so the reply is the same point-in-time answer an inline read gives; decoding, `GROUPBY` reduction and the reply then run on a bounded pool of background workers. Meanwhile the client is blocked, which is visible to an operator:
+**What differs.** On a server with cluster mode disabled, a `TS.MRANGE` or `TS.MREVRANGE` read is answered off the main thread when answering it would hold the main thread long enough to pay for the hand-off (about 0.35 ms, estimated from the series, labels and samples it returns), or when other clients' range reads are arriving at the same time. The matching series are copied under the command, so the reply is the same point-in-time answer an inline read gives; decoding, `GROUPBY` reduction and the reply then run on a bounded pool of background workers. Meanwhile the client is blocked, which is visible to an operator:
 
 - `CLIENT LIST` and `CLIENT INFO` show the client with `flags=b`, and `INFO clients` counts it in `blocked_clients`. Alerts and dashboards that treat `blocked_clients` as a backlog of blocking-list or stream readers will also count these reads.
 - `CLIENT UNBLOCK` does not release such a client: the read has no timeout to end it early. `CLIENT KILL` does, and stops the decode.

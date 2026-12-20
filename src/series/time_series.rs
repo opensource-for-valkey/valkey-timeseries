@@ -986,6 +986,46 @@ impl TimeSeries {
         }
     }
 
+    /// Estimates what reading `[start, end]` takes from the headers of the chunks it touches;
+    /// nothing is decoded. Only a chunk the window cuts is estimated, by assuming its samples
+    /// are evenly spaced, so unevenness is misjudged within a chunk but not across them.
+    pub(crate) fn estimate_window(&self, start: Timestamp, end: Timestamp) -> WindowEstimate {
+        let start = start.max(self.get_min_timestamp());
+        if start > end || !self.overlaps(start, end) {
+            return WindowEstimate::default();
+        }
+        if start <= self.first_timestamp && end >= self.last_timestamp() {
+            return WindowEstimate {
+                inside: self.total_samples,
+                decoded: self.total_samples,
+            };
+        }
+        let Some((first, last)) = self.get_chunk_index_bounds(start, end) else {
+            return WindowEstimate::default();
+        };
+        let mut estimate = WindowEstimate::default();
+        for chunk in &self.chunks[first..=last] {
+            let (len, from, to) = (chunk.len(), chunk.first_timestamp(), chunk.last_timestamp());
+            if len == 0 || from > end || to < start {
+                continue;
+            }
+            let inside = if start <= from && end >= to {
+                len
+            } else {
+                let overlap = end.min(to).saturating_sub(start.max(from)) as f64;
+                let span = to.saturating_sub(from).max(1) as f64;
+                ((len as f64 * (overlap / span)).ceil() as usize).clamp(1, len)
+            };
+            estimate.inside += inside;
+            // An uncompressed chunk is sliced; the others are decoded from their first sample.
+            estimate.decoded += match chunk {
+                TimeSeriesChunk::Uncompressed(_) => inside,
+                _ => len,
+            };
+        }
+        estimate
+    }
+
     /// Iterate the samples physically stored in `[start, end]`, **without** clamping `start`
     /// to the current retention window the way [`Self::range_iter`] does.
     ///
@@ -1700,6 +1740,15 @@ impl RangeSnapshot {
     pub(crate) fn chunk_count(&self) -> usize {
         self.chunks.len()
     }
+}
+
+/// What reading a window of a series takes, from [`TimeSeries::estimate_window`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WindowEstimate {
+    /// Samples in the window.
+    pub inside: usize,
+    /// Samples decoded to get them: those of every compressed chunk the window touches.
+    pub decoded: usize,
 }
 
 /// How much of a window a [`RangeSnapshot`] has to hold.

@@ -87,7 +87,7 @@ impl GroupMember for MRangeSeriesMeta<'_> {
     }
 
     fn estimated_samples(&self, start: Timestamp, end: Timestamp) -> usize {
-        estimated_samples_in_range(self.series, start, end)
+        self.series.estimate_window(start, end).decoded
     }
 
     fn samples<'a>(&'a self, range: &RangeOptions) -> Box<dyn Iterator<Item = Sample> + 'a> {
@@ -561,41 +561,27 @@ impl<'a> ReadDeadline<'a> {
     }
 }
 
-/// Rough number of samples `series` holds inside `[start, end]`, from its sample
-/// count and timestamp span alone — no chunk is touched. Only used to decide
-/// whether a request is worth dispatching to the pool, so being off by a factor
-/// of a few does not matter.
-fn estimated_samples_in_range(series: &TimeSeries, start: Timestamp, end: Timestamp) -> usize {
-    let Some(last) = series.last_sample.map(|s| s.timestamp) else {
-        return 0;
-    };
-    let first = series.first_timestamp;
-    if end < first || start > last {
-        return 0;
-    }
-    let span = (last - first).max(1) as f64;
-    let overlap = (end.min(last) - start.max(first)).max(0) as f64;
-    // A one-sample span still counts its sample.
-    ((series.total_samples as f64 * (overlap / span)).ceil() as usize)
-        .clamp(1, series.total_samples.max(1))
-}
-
-/// Sample-equivalents charged per series on top of its samples, for deciding whether a
+/// Most sample-equivalents charged per series on top of its samples, for deciding whether a
 /// request's decode is worth dispatching to the pool: iterator setup, chunk lookup, result
-/// and label construction. Measured at 0.3–0.6 µs a series against ~15 ns a decoded sample.
-///
-/// This was 1024, from a figure that counted everything a series costs the main thread
-/// (opening the key, the reply), most of which is outside the parallel section. It sent any
-/// four series to the pool, where sixteen series of 100 samples take 35 µs against 29 µs
-/// in a plain loop, and sixteen of 16 samples 31 µs against 10 µs.
+/// and the label set's reference. See [`decode_work`].
 const PER_SERIES_WORK: usize = 32;
+
+/// Work of decoding `samples` samples of one series, in the units of [`request_par_threads`].
+///
+/// The charge per series is capped at its samples, because handing a series to the pool costs
+/// about what its fixed work does: a loop decodes 1,024 one-sample series in 121 µs and the
+/// pool in 173 µs. From there the pool starts to win at about 110 series of 16 samples and 16
+/// of 100 (M2, pool of 4, 2026-12-19).
+fn decode_work(samples: usize) -> usize {
+    samples + samples.min(PER_SERIES_WORK)
+}
 
 /// Work estimate for a set of series over the request's range.
 fn estimated_work<M: GroupMember>(metas: &[M], options: &RangeOptions) -> usize {
     let (start, end) = options.get_timestamp_range();
     metas
         .iter()
-        .map(|m| PER_SERIES_WORK + m.estimated_samples(start, end))
+        .map(|m| decode_work(m.estimated_samples(start, end)))
         .sum()
 }
 
@@ -1388,39 +1374,87 @@ pub(crate) fn is_snapshot_answerable(options: &MRangeOptions) -> bool {
     snapshot_supports(&options.range)
 }
 
-/// Least estimated work (units of [`estimated_defer_work`]) a TS.MRANGE needs before
-/// it is deferred when no other client is competing for the main thread. Deferring adds
-/// a block/unblock round trip through the event loop: 30–40 µs measured for a lone
-/// client, and lost in the noise under load. Main-thread time runs at ~11 ns per unit,
-/// so this keeps a lone request inline until it would hold the main thread for about
-/// 350 µs.
+/// Main-thread time, in nanoseconds, from which a TS.MRANGE is deferred when no other client
+/// is competing for the main thread. Deferring costs the caller a block/unblock round trip,
+/// about 40 µs, so a shorter read is answered inline: nobody is known to be waiting, and the
+/// caller would pay for it. Requests that do compete are deferred by the contention check
+/// whatever their size.
+const DEFER_MIN_HOLD_NS: usize = 350_000;
+
+/// What an inline answer costs the main thread, for [`estimated_hold_ns`]. Rough figures from
+/// timing the stages of 32 to 128 series of 1 and 120 samples (2026-12-19, Linux container on
+/// an M2). They only place the cutoff, so being off by half does not matter; being off by ten
+/// does, as charging every series alike was: it deferred 32 one-sample series, 25 µs of
+/// work, and kept a 30,000-sample reply of 3 ms on the main thread.
 ///
-/// It was 8192, the point where deferring frees as much main-thread time as the round
-/// trip costs. That cost a lone client 15–18 % of its throughput on sixteen-series
-/// queries (190 µs inline), which is too much to pay when nobody is waiting; requests
-/// that do compete are deferred by the contention check whatever their size.
-pub const DEFER_MIN_WORK: usize = 32_768;
+/// Finding and opening a series, and its part of the reply besides labels and samples.
+const HOLD_NS_PER_SERIES: usize = 700;
+/// One label replied, name and value.
+const HOLD_NS_PER_LABEL: usize = 80;
+/// One sample decoded, and aggregated if the read does that.
+const HOLD_NS_PER_SAMPLE_READ: usize = 15;
+/// One value replied with its timestamp. Nearly all of it is the server's own reply calls.
+const HOLD_NS_PER_VALUE_SHOWN: usize = 100;
 
-/// Sample-equivalents a series costs the main thread on top of its samples when it is
-/// answered inline: opening the key, labels, the reply. Far more than
-/// [`PER_SERIES_WORK`], which counts only the decode's share.
-const DEFER_PER_SERIES_WORK: usize = 1024;
-
-/// Main-thread work a request would cost answered inline, in the units
-/// [`DEFER_MIN_WORK`] is set in. A non-aggregated COUNT caps each series'
-/// samples: the decode stops there, deferred or not.
-fn estimated_defer_work(guards: &[(SeriesGuard, ValkeyString)], options: &MRangeOptions) -> usize {
-    let (start, end) = options.range.get_timestamp_range();
-    let cap = match (&options.range.aggregation, options.range.count) {
-        (None, Some(count)) => count,
-        _ => usize::MAX,
+/// Estimated time the main thread would spend answering `options` for `series` inline.
+///
+/// A GROUPBY is charged as if its members were replied one by one. Its reply is smaller, but
+/// how much smaller is not known until the groups are built, and reducing has a cost too.
+fn estimated_hold_ns(series: &TimeSeries, options: &MRangeOptions) -> usize {
+    let range = &options.range;
+    let (start, end) = range.get_timestamp_range();
+    let count = range.count.unwrap_or(usize::MAX);
+    let window = series.estimate_window(start, end);
+    let samples = window.inside;
+    // Decoded on the way to the window, whatever is then read of it.
+    let passed_over = window.decoded - samples;
+    let (read, shown) = match &range.aggregation {
+        // COUNT stops the decode too, unless samples are passed over looking for a match.
+        None if range.value_filter.is_none() => (samples.min(count), samples.min(count)),
+        None => (samples, samples.min(count)),
+        Some(_) if samples == 0 => (0, 0),
+        Some(aggregation) => {
+            let first = start.max(series.first_timestamp);
+            let span = end
+                .min(series.last_timestamp())
+                .saturating_sub(first)
+                .max(0) as u64;
+            let buckets = (span / aggregation.bucket_duration.max(1)) as usize + 1;
+            let rows = if aggregation.report_empty {
+                buckets
+            } else {
+                buckets.min(samples)
+            };
+            let columns = aggregation.aggregations.len();
+            (samples, rows.min(count).saturating_mul(columns))
+        }
     };
-    guards
-        .iter()
-        .map(|(guard, _)| {
-            DEFER_PER_SERIES_WORK + estimated_samples_in_range(guard, start, end).min(cap)
-        })
-        .sum()
+    let labels = if options.with_labels {
+        series.labels.len()
+    } else {
+        options.selected_labels.len()
+    };
+    (HOLD_NS_PER_SERIES + HOLD_NS_PER_LABEL * labels)
+        .saturating_add(
+            read.saturating_add(passed_over)
+                .saturating_mul(HOLD_NS_PER_SAMPLE_READ),
+        )
+        .saturating_add(shown.saturating_mul(HOLD_NS_PER_VALUE_SHOWN))
+}
+
+/// Whether a lone read of `series` would hold the main thread for [`DEFER_MIN_HOLD_NS`].
+fn worth_deferring<'a>(
+    series: impl Iterator<Item = &'a TimeSeries>,
+    options: &MRangeOptions,
+) -> bool {
+    let mut hold = 0usize;
+    for series in series {
+        hold = hold.saturating_add(estimated_hold_ns(series, options));
+        if hold >= DEFER_MIN_HOLD_NS {
+            return true;
+        }
+    }
+    false
 }
 
 /// A non-clustered, non-grouped TS.MRANGE after its single key lookup: either
@@ -1431,7 +1465,7 @@ pub(crate) enum LocalMRange<R> {
 }
 
 /// Resolves and ACL-checks the series once, then defers when the request is
-/// `contended` or carries at least [`DEFER_MIN_WORK`], and `reserve` yields a
+/// `contended` or long enough ([`worth_deferring`]), and `reserve` yields a
 /// worker slot —
 /// copying out what the decode needs while the guards are held. Otherwise it
 /// answers inline, exactly as [`process_mrange_query`] would. `options` must
@@ -1446,11 +1480,12 @@ pub(crate) fn local_mrange_query<R>(
         return Err(ValkeyError::Str(error_consts::MISSING_FILTER));
     }
     let series_guards = series_by_selectors(ctx, &options.filters, None)?;
-    let slot = if contended || estimated_defer_work(&series_guards, options) >= DEFER_MIN_WORK {
-        reserve()
-    } else {
-        None
-    };
+    let slot =
+        if contended || worth_deferring(series_guards.iter().map(|(guard, _)| &**guard), options) {
+            reserve()
+        } else {
+            None
+        };
     let Some(slot) = slot else {
         let metas = series_guards
             .iter()
@@ -1607,7 +1642,7 @@ pub(crate) fn decode_shard_snapshots(
 ) -> ValkeyResult<Vec<MRangeSeriesResult>> {
     let work = series
         .iter()
-        .map(|s| PER_SERIES_WORK + s.snapshot.estimated_samples())
+        .map(|s| decode_work(s.snapshot.estimated_samples()))
         .sum();
     let threads = request_par_threads(series.len(), work_with_encoding(work, compress));
     // The decode runs after the lock is released, so it is where a requester that
@@ -1687,7 +1722,7 @@ pub(crate) fn decode_group_partials(
     let work = grouped
         .values()
         .flatten()
-        .map(|s| PER_SERIES_WORK + s.snapshot.estimated_samples())
+        .map(|s| decode_work(s.snapshot.estimated_samples()))
         .sum();
     let threads = request_par_threads(grouped.len(), work);
     // As in `process_mrange_group_partials`: a requester that has given up stops the
@@ -3423,6 +3458,155 @@ mod tests {
         assert_eq!(threads(16, false), 1);
         assert_eq!(threads(16, true), 0);
         assert_eq!(threads(64, false), 0);
+    }
+
+    /// Series with nothing but a sample or two each gain nothing from the pool, even a thousand
+    /// of them: handing each one over costs about what decoding it does.
+    #[test]
+    fn test_many_one_sample_series_decode_sequentially() {
+        let one = make_series(&[(10, 1.0)]);
+        let range = RangeOptions::with_range(0, 10_000).unwrap();
+        let threads = |count: usize| {
+            let metas: Vec<_> = (0..count).map(|_| meta(&one, "k", None)).collect();
+            request_par_threads(count, estimated_work(&metas, &range))
+        };
+        assert_eq!(threads(128), 1);
+        assert_eq!(threads(1_024), 1);
+        assert_eq!(threads(4_000), 0);
+    }
+
+    /// A lone read is deferred for the time it would hold the main thread, which follows what it
+    /// decodes and replies rather than how many series it matches.
+    #[test]
+    fn test_lone_read_defers_by_main_thread_time() {
+        let read = || MRangeOptions {
+            range: RangeOptions::with_range(0, 1_000_000_000).unwrap(),
+            ..Default::default()
+        };
+        let aggregated = |bucket_duration: u64, report_empty: bool| {
+            let mut options = read();
+            options.range.aggregation = Some(AggregationOptions {
+                aggregations: smallvec::smallvec![AggregationType::Avg.into()],
+                bucket_duration,
+                timestamp_output: Default::default(),
+                alignment: Default::default(),
+                report_empty,
+            });
+            options
+        };
+        let defers = |series: &TimeSeries, count: usize, options: &MRangeOptions| {
+            worth_deferring(std::iter::repeat_n(series, count), options)
+        };
+        let names: Vec<String> = (0..11).map(|i| format!("l{i}")).collect();
+        let pairs: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "v")).collect();
+        let one = labelled_series(&pairs);
+        let many = |n: i64| {
+            make_series(
+                &(0..n)
+                    .map(|i| (i * 1_000, (i % 97) as f64))
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        // One sample a series: the hand-off would cost more than it frees, until labels or
+        // the number of series add up.
+        let mut labelled = read();
+        labelled.with_labels = true;
+        let mut selected = read();
+        selected.selected_labels = ["l1", "l2"].iter().map(|s| s.to_string()).collect();
+        for options in [&read(), &labelled, &selected] {
+            assert!(!defers(&one, 128, options));
+            assert!(defers(&one, 512, options));
+        }
+        assert!(!defers(&one, 300, &read()));
+        assert!(defers(&one, 300, &labelled));
+
+        // Raw samples are dear to reply, so one long series is enough.
+        let long = many(30_000);
+        assert!(!defers(&many(1_000), 1, &read()));
+        assert!(defers(&long, 1, &read()));
+        // COUNT stops a raw read early, but not one that must look for matching values.
+        let mut counted = read();
+        counted.range.count = Some(10);
+        assert!(!defers(&long, 1, &counted));
+        counted.range.value_filter = Some(crate::series::ValueFilter::new(0.0, 1.0).unwrap());
+        assert!(defers(&long, 1, &counted));
+
+        // Aggregated samples cost only their decode; the buckets are what is replied.
+        let dense = many(120);
+        assert!(defers(&dense, 64, &read()));
+        assert!(!defers(&dense, 64, &aggregated(10_000, false)));
+        // Two aggregators reply two values a bucket.
+        let mut two = aggregated(2_000, false);
+        assert!(!defers(&dense, 36, &two));
+        let columns = &mut two.range.aggregation.as_mut().unwrap().aggregations;
+        columns.push(AggregationType::Max.into());
+        assert!(defers(&dense, 36, &two));
+        // EMPTY replies a bucket where there is no sample.
+        let sparse = make_series(&[(0, 1.0), (100_000_000, 2.0)]);
+        assert!(!defers(&sparse, 1, &aggregated(1_000, false)));
+        assert!(defers(&sparse, 1, &aggregated(1_000, true)));
+
+        // Samples outside the window cost nothing.
+        let mut outside = read();
+        outside.range = RangeOptions::with_range(900_000_000, 1_000_000_000).unwrap();
+        assert!(!defers(&long, 1, &outside));
+    }
+
+    /// One sample at 0, then `n` a millisecond apart from [`DENSE_FROM`].
+    fn dense_tail_series(n: i64) -> TimeSeries {
+        let mut samples = vec![(0, 1.0)];
+        samples.extend((0..n).map(|i| (DENSE_FROM + i, (i % 97) as f64)));
+        make_series(&samples)
+    }
+
+    const DENSE_FROM: i64 = 1_000_000_000;
+
+    /// Samples bunched at one end of a series' span are counted where they are, not spread
+    /// over it: reading the dense end is a long read, reading the sparse rest is not.
+    #[test]
+    fn test_dense_window_of_a_sparse_series_is_a_long_read() {
+        let over = |start: i64, end: i64| MRangeOptions {
+            range: RangeOptions::with_range(start, end).unwrap(),
+            ..Default::default()
+        };
+        let defers = |series: &TimeSeries, count: usize, options: &MRangeOptions| {
+            worth_deferring(std::iter::repeat_n(series, count), options)
+        };
+        let dense = dense_tail_series(30_000);
+        assert!(dense.chunks.len() > 2, "fixture must span several chunks");
+        let tail = over(DENSE_FROM, DENSE_FROM + 30_000);
+        assert!(defers(&dense, 32, &tail));
+        assert!(defers(&dense, 1, &tail));
+        assert!(!defers(&dense, 1, &over(0, DENSE_FROM / 2)));
+
+        // The decode of such a window is worth the pool too.
+        let metas: Vec<_> = (0..4).map(|_| meta(&dense, "k", None)).collect();
+        assert_eq!(
+            request_par_threads(metas.len(), estimated_work(&metas, &tail.range)),
+            0
+        );
+    }
+
+    /// A chunk is decoded from its first sample, so a window inside one costs the chunk even
+    /// when it returns, or is estimated to return, next to nothing.
+    #[test]
+    fn test_window_inside_a_chunk_is_charged_for_decoding_it() {
+        let series = dense_tail_series(1_000);
+        assert_eq!(series.chunks.len(), 1, "fixture must be a single chunk");
+        let last = DENSE_FROM + 999;
+        let mut options = MRangeOptions {
+            range: RangeOptions::with_range(last, last).unwrap(),
+            ..Default::default()
+        };
+        let defers = |count: usize, options: &MRangeOptions| {
+            worth_deferring(std::iter::repeat_n(&series, count), options)
+        };
+        assert!(!defers(8, &options));
+        assert!(defers(64, &options));
+        // COUNT does not shorten the way to the window's first sample.
+        options.range.count = Some(1);
+        assert!(defers(64, &options));
     }
 
     /// A standalone GROUPBY reduces the same from snapshots as from the live series: the
