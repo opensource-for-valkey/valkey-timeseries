@@ -1,5 +1,6 @@
 import itertools
 import json
+import math
 import random
 import time
 from typing import List, Tuple, Optional
@@ -696,20 +697,21 @@ def _keys(levels):
     return ["chain:src", *(f"chain:{level}" for level in range(1, levels + 1))]
 
 
-def _chain_levels(client, command, options, earlier, writes):
+def _chain_levels(client, command, options, earlier, writes, rules=None):
     """Every destination's rows after `earlier` and then `writes`, sent with `command`.
 
-    Sum rules of 10, 20, ... feed `chain:1`, `chain:2`, ..., which are created with `options`
-    (the TS.CREATE arguments of each). `earlier` is `(level, timestamp, value)` writes and
+    `rules`, as (aggregator, bucket duration), feed `chain:1`, `chain:2`, ...: sums of 10, 20, ...
+    unless given. The destinations are created with `options` (the TS.CREATE arguments of each).
+    `earlier` is `(level, timestamp, value)` writes and
     `writes` is `(timestamp, value)` writes to the source."""
     client.flushall()
     keys = _keys(len(options))
     client.execute_command("TS.CREATE", keys[0], "DUPLICATE_POLICY", "LAST")
     for key, option in zip(keys[1:], options):
         client.execute_command("TS.CREATE", key, *option)
-    for level, (source, destination) in enumerate(itertools.pairwise(keys)):
-        client.execute_command(
-            "TS.CREATERULE", source, destination, "AGGREGATION", "sum", 10 * 2 ** level)
+    rules = rules or [("sum", 10 * 2 ** level) for level in range(len(options))]
+    for (source, destination), rule in zip(itertools.pairwise(keys), rules, strict=True):
+        client.execute_command("TS.CREATERULE", source, destination, "AGGREGATION", *rule)
     for level, timestamp, value in earlier:
         client.execute_command("TS.ADD", keys[level], timestamp, value)
 
@@ -936,3 +938,105 @@ class TestIgnoringDestinationBatchEqualsSingleWrites(ValkeyTimeSeriesTestCaseBas
                 single = self._levels("TS.ADD", option, earlier, batch)
                 assert self._levels(command, option, earlier, batch) == single, (
                     command, option, earlier, batch)
+
+
+class TestRetractedBucketKeepsDirectWrites(ValkeyTimeSeriesTestCaseBase):
+    """A back-fill that leaves a bucket nothing to count takes the rule's own sample out of the
+    destination, and no other sample that a client wrote into the bucket's span.
+
+    A counter bucket is NaN until a sample before it gives it a baseline, and the level below does
+    not count NaN. Single writes can pass through such a state where a batch does not, or the
+    reverse, so a direct write lost to it was also lost on only one of the two paths.
+    """
+
+    COUNTERS = ("rate", "increase", "irate")
+    # (rules, earlier writes as (level, timestamp, value), batch, last level)
+    MADD_CASES = {
+        # 101 gives chain:1 a NaN bucket 100, alone in chain:2's bucket [100, 150) until 140.
+        "below_a_counter": (
+            [("increase", 10), ("last", 50)], [(2, 109, 1), (1, 190, 1)],
+            [(258, 1), (101, 1), (140, 1)], [[100, 0], [109, 1]]),
+        # The bucket that is retracted is chain:2's, and the direct write is one level further on.
+        "two_levels_below_a_counter": (
+            [("irate", 30), ("irate", 40), ("last", 30)], [(3, 32, 1), (0, 66, 1)],
+            [(397, 1), (110, 1), (205, 1), (46, 1)], [[32, 1]]),
+    }
+    SORTED_CASES = {
+        # The batch was the one to lose the direct write here.
+        "batch_recalculates_once": (
+            [("irate", 20), ("last", 20), ("last", 30)],
+            [(0, 2, 1), (0, 171, 1), (0, 137, 1), (3, 152, 1)], [(42, 8), (241, 1)], [[152, 1]]),
+    }
+    CASES = [
+        *(pytest.param("TS.MADD", *case, id=f"madd-{name}")
+          for name, case in (MADD_CASES | SORTED_CASES).items()),
+        *(pytest.param("TS.ADDBULK", *case, id=f"addbulk-{name}")
+          for name, case in SORTED_CASES.items()),
+    ]
+
+    def _levels(self, command, rules, earlier, writes):
+        options = [("DUPLICATE_POLICY", "LAST")] * len(rules)
+        levels = _chain_levels(self.client, command, options, earlier, writes, rules)
+        # NaN equals nothing, itself included.
+        return [[[t, None if math.isnan(v) else v] for t, v in level] for level in levels]
+
+    @pytest.mark.parametrize("command, rules, earlier, writes, last_level", CASES)
+    def test_batch_and_single_writes_keep_it(self, command, rules, earlier, writes, last_level):
+        single = self._levels("TS.ADD", rules, earlier, writes)
+        batched = self._levels(command, rules, earlier, writes)
+        assert single[-1] == last_level
+        assert batched == single
+
+    def test_random_batches_equal_single_writes(self):
+        """No direct write lands on a bucket start, which the rule publishes to as well: whether
+        a back-fill finds the one or the other there can depend on the batching."""
+        rng = random.Random(20261220)
+        for case in range(1500):
+            depth = rng.choice((2, 2, 3))
+            rules = [(rng.choice((*self.COUNTERS, "last", "sum")), rng.choice((10, 20, 30, 40, 50)))
+                     for _ in range(depth)]
+            earlier = [(0, rng.randrange(200), rng.randint(0, 9)) for _ in range(rng.randint(0, 4))]
+            earlier += [(rng.randint(1, depth), 10 * rng.randrange(20) + rng.randint(1, 9),
+                         rng.randint(0, 9)) for _ in range(rng.randint(1, 4))]
+            rng.shuffle(earlier)
+            writes = [(rng.randrange(400), rng.randint(0, 9)) for _ in range(rng.randint(2, 6))]
+            command, batch = (("TS.MADD", writes) if case % 2
+                              else ("TS.ADDBULK", sorted(dict(writes).items())))
+            single = self._levels("TS.ADD", rules, earlier, batch)
+            assert self._levels(command, rules, earlier, batch) == single, (
+                command, rules, earlier, batch)
+
+    def test_nan_back_fill_into_an_empty_bucket(self):
+        """One rule, and no published bucket to retract: as on the reference."""
+        c = self.client
+        c.execute_command("TS.CREATE", "src")
+        c.execute_command("TS.CREATE", "dst")
+        c.execute_command("TS.CREATERULE", "src", "dst", "AGGREGATION", "sum", 100)
+        c.execute_command("TS.ADD", "src", 500, 1)
+        c.execute_command("TS.ADD", "dst", 150, 9)
+        c.execute_command("TS.ADD", "src", 120, "nan")
+        assert c.execute_command("TS.RANGE", "dst", "-", "+") == [[150, b"9"]]
+
+    def test_retracting_the_newest_bucket_reopens_the_one_before(self):
+        """15 leaves src's bucket 10 only a NaN inside the retention window, so mid loses its
+        newest sample and dst's bucket 0, closed by it, is open again. The direct writes to dst
+        beside and after bucket 0 stay, and the next bucket of mid closes it once more."""
+        c = self.client
+        c.execute_command("TS.CREATE", "src", "RETENTION", 15)
+        for key in ("mid", "dst"):
+            c.execute_command("TS.CREATE", key)
+        c.execute_command("TS.CREATERULE", "src", "mid", "AGGREGATION", "sum", 10)
+        c.execute_command("TS.CREATERULE", "mid", "dst", "AGGREGATION", "sum", 10)
+        for ts, value in ((0, 5), (10, 7), (28, 8)):
+            c.execute_command("TS.ADD", "src", ts, value)
+        c.execute_command("TS.ADD", "dst", 4, 1)
+        c.execute_command("TS.ADD", "dst", 50, 2)
+        assert c.execute_command("TS.RANGE", "dst", "-", "+") == [[0, b"5"], [4, b"1"], [50, b"2"]]
+
+        c.execute_command("TS.ADD", "src", 15, "nan")
+        assert c.execute_command("TS.RANGE", "mid", "-", "+") == [[0, b"5"]]
+        assert c.execute_command("TS.RANGE", "dst", "-", "+") == [[4, b"1"], [50, b"2"]]
+
+        c.execute_command("TS.ADD", "src", 40, 1)
+        assert c.execute_command("TS.RANGE", "mid", "-", "+") == [[0, b"5"], [20, b"8"]]
+        assert c.execute_command("TS.RANGE", "dst", "-", "+") == [[0, b"5"], [4, b"1"], [50, b"2"]]

@@ -68,6 +68,8 @@ struct RuleOutcome {
     closed_bucket: bool,
     /// The span of `dest` a `RemoveRange` rewrote — the range `dest`'s own rules resync next.
     rewritten: Option<(Timestamp, Timestamp)>,
+    /// Timestamps taken out of `dest` (see `CompactionContext::retracted`).
+    retracted: Vec<Timestamp>,
 }
 
 /// Sorts and deduplicates a rule's written samples for use as the next cascade level's batch.
@@ -193,16 +195,16 @@ fn process_series_with_compaction(
 
     match op {
         CompactionOp::RemoveRange { .. } => {
-            let mut pending: SmallVec<[PendingRemoval; TEMP_VEC_LEN]> = SmallVec::new();
-            queue_rewritten_outcomes(&mut keys, &outcomes, 1, &mut pending);
-            cascade_removals(ctx, &series.key, pending, &mut first_error);
+            let mut pending: SmallVec<[PendingResync; TEMP_VEC_LEN]> = SmallVec::new();
+            queue_rewritten_outcomes(&keys, &outcomes, 1, &mut pending);
+            cascade_resyncs(ctx, &series.key, pending, &mut first_error);
         }
         _ => {
             let mut pending: SmallVec<[PendingCompactionWrite; TEMP_VEC_LEN]> = SmallVec::new();
             // Buckets a back-fill retracted at any level: they wrote nothing for that level's
             // rules to ingest, so they are resynced below once every level has ingested.
-            let mut retracted: SmallVec<[PendingRemoval; TEMP_VEC_LEN]> = SmallVec::new();
-            queue_rewritten_outcomes(&mut keys, &outcomes, 1, &mut retracted);
+            let mut retracted: SmallVec<[PendingResync; TEMP_VEC_LEN]> = SmallVec::new();
+            queue_retracted_outcomes(&keys, &outcomes, 1, &mut retracted);
             queue_written_outcomes(&mut keys, outcomes, 1, &mut written, &mut pending);
             if !pending.is_empty() {
                 visited.insert(&series.key);
@@ -241,7 +243,7 @@ fn process_series_with_compaction(
                 let AppliedRules { outcomes, error } =
                     apply_rules_on_destinations(&mut child, child_guards, batch_op);
                 first_error = first_error.or(error);
-                queue_rewritten_outcomes(&mut child_keys, &outcomes, depth + 1, &mut retracted);
+                queue_retracted_outcomes(&child_keys, &outcomes, depth + 1, &mut retracted);
                 queue_written_outcomes(
                     &mut child_keys,
                     outcomes,
@@ -250,11 +252,13 @@ fn process_series_with_compaction(
                     &mut pending,
                 );
             }
-            // A retracted bucket is a removal from its destination, so the destination's own
-            // rules recompute the span from what it holds now, as for a `TS.DEL`. This runs
-            // after the ingest, so it reads each level's final ingested state; levels at
-            // several depths may have retracted, and `cascade_removals` orders them.
-            cascade_removals(ctx, &series.key, retracted, &mut first_error);
+            // The destination's own rules recompute the buckets that held a retracted sample
+            // from what it holds now. Not the whole span, as for a `TS.DEL`: that drops the
+            // direct writes in it, and whether a bucket is retracted on the way to its final
+            // value can depend on how the writes were batched. This runs after the ingest, so
+            // it reads each level's final ingested state; levels at several depths may have
+            // retracted, and `cascade_resyncs` orders them.
+            cascade_resyncs(ctx, &series.key, retracted, &mut first_error);
         }
     }
 
@@ -302,21 +306,21 @@ fn queue_written_outcomes(
     }
 }
 
-/// Applies `pending` removals level by level: each destination's rules recompute the span of it
-/// the level above rewrote, and queue what they rewrote in turn. `source_key` (the series whose
+/// Applies `pending` resyncs level by level: each destination's rules recompute what the level
+/// above changed in it, and queue what they changed in turn. `source_key` (the series whose
 /// rules started the pass) is never revisited, and neither is any level already resynced.
 ///
 /// Levels are resynced parent before child, shallowest depth first, and each key once, over
-/// the union of every span queued for it. A resync rewrites the level's destinations, so they
+/// the union of every change queued for it. A resync rewrites the level's destinations, so they
 /// must not be resynced before it: on the ingest path, `pending` can hold a retraction at a
 /// level and another at its parent, and resyncing the child first read the parent's old state,
 /// then left the child out of the parent's resync as already visited — so the child and every
 /// level below it kept buckets aggregated from what the parent no longer held. A series has one
-/// source, so each key sits at one depth; its spans all arrive before its depth is processed.
-fn cascade_removals(
+/// source, so each key sits at one depth; its changes all arrive before its depth is processed.
+fn cascade_resyncs(
     ctx: &Context,
     source_key: &[u8],
-    mut pending: SmallVec<[PendingRemoval; TEMP_VEC_LEN]>,
+    mut pending: SmallVec<[PendingResync; TEMP_VEC_LEN]>,
     first_error: &mut Option<TsdbError>,
 ) {
     if pending.is_empty() {
@@ -325,26 +329,23 @@ fn cascade_removals(
     let mut visited = Visited::default();
     visited.insert(source_key);
     while let Some(depth) = pending.iter().map(|p| p.depth).min() {
-        let (mut level, rest): (SmallVec<[PendingRemoval; TEMP_VEC_LEN]>, _) =
+        let (mut level, rest): (SmallVec<[PendingResync; TEMP_VEC_LEN]>, _) =
             pending.into_iter().partition(|p| p.depth == depth);
         pending = rest;
         level.sort_unstable_by(|a, b| a.key.as_slice().cmp(b.key.as_slice()));
-        let mut merged: SmallVec<[PendingRemoval; TEMP_VEC_LEN]> = SmallVec::new();
-        for removal in level {
+        let mut merged: SmallVec<[PendingResync; TEMP_VEC_LEN]> = SmallVec::new();
+        for resync in level {
             match merged.last_mut() {
-                Some(last) if last.key.as_slice() == removal.key.as_slice() => {
-                    last.span = (
-                        last.span.0.min(removal.span.0),
-                        last.span.1.max(removal.span.1),
-                    );
+                Some(last) if last.key.as_slice() == resync.key.as_slice() => {
+                    last.change.merge(resync.change);
                 }
-                _ => merged.push(removal),
+                _ => merged.push(resync),
             }
         }
 
-        for PendingRemoval {
+        for PendingResync {
             key: child_key,
-            span: (start, end),
+            change,
             depth,
         } in merged
         {
@@ -364,42 +365,120 @@ fn cascade_removals(
                 continue;
             }
             let Destinations {
-                keys: mut child_keys,
+                keys: child_keys,
                 series: child_guards,
             } = child_destinations;
-            let child_op = CompactionOp::RemoveRange { start, end };
             let AppliedRules { outcomes, error } =
-                apply_rules_on_destinations(&mut child, child_guards, child_op);
+                apply_rules_on_destinations(&mut child, child_guards, change.as_op());
             *first_error = first_error.take().or(error);
-            queue_rewritten_outcomes(&mut child_keys, &outcomes, depth + 1, &mut pending);
+            match change {
+                LevelChange::Span(..) => {
+                    queue_rewritten_outcomes(&child_keys, &outcomes, depth + 1, &mut pending);
+                }
+                LevelChange::Samples(_) => {
+                    queue_changed_outcomes(&child_keys, &outcomes, depth + 1, &mut pending);
+                }
+            }
         }
     }
 }
 
-/// A cascaded removal: a destination whose span the level above rewrote, so its own rules must
-/// resync that span.
-struct PendingRemoval {
+/// What a level of a chain must bring its destinations up to date with. One cascade holds only
+/// one kind.
+enum LevelChange {
+    /// A `TS.DEL` rewrote this span.
+    Span(Timestamp, Timestamp),
+    /// An ingest removed or rewrote the samples at these timestamps.
+    Samples(Vec<Timestamp>),
+}
+
+impl LevelChange {
+    fn merge(&mut self, other: Self) {
+        match (self, other) {
+            (Self::Span(start, end), Self::Span(from, to)) => {
+                *start = from.min(*start);
+                *end = to.max(*end);
+            }
+            (Self::Samples(changed), Self::Samples(more)) => changed.extend(more),
+            _ => debug_assert!(false, "a cascade mixes a removal with an ingest"),
+        }
+    }
+
+    fn as_op(&self) -> CompactionOp<'_> {
+        match self {
+            Self::Span(start, end) => CompactionOp::RemoveRange {
+                start: *start,
+                end: *end,
+            },
+            Self::Samples(changed) => CompactionOp::Recalculate { changed },
+        }
+    }
+}
+
+/// A destination the level above changed, so its own rules must resync that change.
+struct PendingResync {
     key: ValkeyString,
-    span: (Timestamp, Timestamp),
+    change: LevelChange,
     /// The destination's depth below the pass's source: 1 for the source's own destinations.
     depth: usize,
 }
 
-/// Queues every destination whose span a removal rewrote, or an ingest retracted, for the next
-/// cascade level, with that span. `depth` is the destinations' depth below the pass's source.
+/// Queues every destination whose span a removal rewrote for the next cascade level, with that
+/// span. `depth` is the destinations' depth below the pass's source.
 fn queue_rewritten_outcomes(
-    keys: &mut [Option<ValkeyString>],
+    keys: &[Option<ValkeyString>],
     outcomes: &[RuleOutcome],
     depth: usize,
-    pending: &mut SmallVec<[PendingRemoval; TEMP_VEC_LEN]>,
+    pending: &mut SmallVec<[PendingResync; TEMP_VEC_LEN]>,
+) {
+    queue_resyncs(keys, outcomes, depth, pending, |outcome| {
+        outcome
+            .rewritten
+            .map(|(start, end)| LevelChange::Span(start, end))
+    });
+}
+
+/// Queues every destination an ingest took a sample out of, with the timestamps. What it wrote
+/// there the next level ingests (`queue_written_outcomes`).
+fn queue_retracted_outcomes(
+    keys: &[Option<ValkeyString>],
+    outcomes: &[RuleOutcome],
+    depth: usize,
+    pending: &mut SmallVec<[PendingResync; TEMP_VEC_LEN]>,
+) {
+    queue_resyncs(keys, outcomes, depth, pending, |outcome| {
+        (!outcome.retracted.is_empty()).then(|| LevelChange::Samples(outcome.retracted.clone()))
+    });
+}
+
+/// Queues every destination a `Recalculate` changed, with the timestamps it wrote or took out.
+fn queue_changed_outcomes(
+    keys: &[Option<ValkeyString>],
+    outcomes: &[RuleOutcome],
+    depth: usize,
+    pending: &mut SmallVec<[PendingResync; TEMP_VEC_LEN]>,
+) {
+    queue_resyncs(keys, outcomes, depth, pending, |outcome| {
+        let written = outcome.written.iter().map(|sample| sample.timestamp);
+        let changed: Vec<_> = written.chain(outcome.retracted.iter().copied()).collect();
+        (!changed.is_empty()).then_some(LevelChange::Samples(changed))
+    });
+}
+
+fn queue_resyncs(
+    keys: &[Option<ValkeyString>],
+    outcomes: &[RuleOutcome],
+    depth: usize,
+    pending: &mut SmallVec<[PendingResync; TEMP_VEC_LEN]>,
+    change: impl Fn(&RuleOutcome) -> Option<LevelChange>,
 ) {
     for outcome in outcomes {
         // Cloned, not taken: on the ingest path the same destination may also have written
         // samples to queue (`queue_written_outcomes`, which takes the key).
-        if let Some(span) = outcome.rewritten
+        if let Some(change) = change(outcome)
             && let Some(key) = keys[outcome.rule_index].clone()
         {
-            pending.push(PendingRemoval { key, span, depth });
+            pending.push(PendingResync { key, change, depth });
         }
     }
 }
@@ -467,6 +546,7 @@ fn runs_rules_in_parallel(op: &CompactionOp, rule_count: usize) -> bool {
     }
     match op {
         CompactionOp::Ingest { samples, .. } => samples.len() > 1,
+        CompactionOp::Recalculate { changed } => changed.len() > 1,
         CompactionOp::RemoveRange { .. } => true,
     }
 }
@@ -504,7 +584,8 @@ fn apply_rules_internal(
             let dest_prev_last = dest_guard.last_sample.map(|s| s.timestamp);
             if rule.dirty {
                 // A failed application left the open bucket short of samples the source stored.
-                // A removal rebuilds it anyway; an ingest does so here, before it streams in.
+                // The other operations rebuild it anyway; an ingest does so here, before it
+                // streams in.
                 if let CompactionOp::Ingest { prev_last, .. } = op {
                     rebuild_open_bucket_as_of(series, rule, prev_last);
                 }
@@ -513,7 +594,7 @@ fn apply_rules_internal(
             // An application can fail after committing buckets to `dest` (an `Ingest` streams
             // sample by sample), so its outcome is kept either way: `dest` holds those samples,
             // and its own rules must still see them.
-            let (error, written, closed_bucket, rewritten) = if take_injected_failure() {
+            let (error, written, closed_bucket, rewritten, retracted) = if take_injected_failure() {
                 (
                     Some(TsdbError::General(
                         "injected compaction failure".to_string(),
@@ -521,11 +602,18 @@ fn apply_rules_internal(
                     Vec::new(),
                     false,
                     None,
+                    Vec::new(),
                 )
             } else {
                 let mut cctx = CompactionContext::new(series, dest_guard, rule);
                 let error = apply_op(&mut cctx, op).err();
-                (error, cctx.written, cctx.closed_bucket, cctx.rewritten)
+                (
+                    error,
+                    cctx.written,
+                    cctx.closed_bucket,
+                    cctx.rewritten,
+                    cctx.retracted,
+                )
             };
             rule.dirty = error.is_some();
             let outcome = RuleOutcome {
@@ -534,6 +622,7 @@ fn apply_rules_internal(
                 written,
                 closed_bucket,
                 rewritten,
+                retracted,
             };
             (outcome, error)
         })

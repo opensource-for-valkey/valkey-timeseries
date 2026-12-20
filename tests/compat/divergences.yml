@@ -1709,3 +1709,30 @@
     both directions, and is what a dirty rule's `LATEST` already gives. Raw `LATEST` reads and
     the other aggregators are unchanged.
   since: 0.1.0
+
+# ⚠️ `behavior`-kind: owner sign-off 2026-12-20 (§5.3).
+# Probed on redis:8.12 (2026-12-20). documentation_only: the delta is a missing or stale row on a
+# destination, which no regex could scope away from real bugs. Pinned by
+# tests/compat/test_compat_compaction.py::TestAllNanBucketOnDestination.
+- id: DIV-0075
+  command: TS.RANGE
+  kind: behavior
+  documentation_only: true
+  description: >
+    When a back-fill or a `TS.DEL` leaves a closed bucket of a compaction source holding only
+    NaN, the destination holds no sample for it. RedisTimeSeries 8.12 writes the aggregator's
+    untouched state instead: NaN for sum, avg, first, last, std.p and twa, 1.797e308 for min,
+    -1.797e308 for max, -inf for range, 1 for count, 0 for var.s. A NaN never replaces a stored
+    value there, nor a number a stored NaN. So after `TS.ADD src 500 1`, `TS.ADD src 120 nan`,
+    `TS.ADD src 130 4` under `sum 100`, bucket 100 stays NaN (here 4); a bucket whose numbers
+    were deleted or have expired keeps its old value; and a direct write on the bucket start
+    survives, which here goes with the bucket. The same NaN written in time order publishes
+    nothing on either engine.
+  rationale: >
+    Accepted (owner sign-off 2026-12-20, §5.3). A destination bucket must equal a fresh
+    computation of its source bucket, as for DIV-0060, and the reference's own
+    `TS.RANGE src ... AGGREGATION` reports no row for the bucket. Rule chains, which the
+    reference does not have, also depend on it: the counter aggregators give NaN routinely, and
+    publishing a bucket of them would make a chain's rollups depend on how the writes were
+    batched.
+  since: 0.1.0

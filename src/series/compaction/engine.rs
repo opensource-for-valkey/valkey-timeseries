@@ -21,13 +21,14 @@ pub(super) struct CompactionContext<'a> {
     /// not `written`, decides the `ts.add:dest` notification: a back-fill that rewrites an
     /// already-closed bucket also lands in `written` (so it still cascades) but is silent.
     pub(super) closed_bucket: bool,
-    /// The span `[start, end]` of `dest` that `dest`'s own rules must resync: what a
-    /// [`CompactionOp::RemoveRange`] rewrote (recomputed from the parent, or retracted as
-    /// re-opened), set before any of it is touched so a removal that fails partway still names
-    /// it, and any bucket an [`CompactionOp::Ingest`] retracted because a back-fill left it with
-    /// no counted sample. A retraction writes nothing to `written`, so without this the next
-    /// level never learned of it and kept the bucket it had aggregated from the retracted one.
+    /// The span `[start, end]` of `dest` a [`CompactionOp::RemoveRange`] rewrote (recomputed from
+    /// the parent, or retracted as re-opened), which `dest`'s own rules must resync. Set before
+    /// any of it is touched, so a removal that fails partway still names it.
     pub(super) rewritten: Option<(Timestamp, Timestamp)>,
+    /// Buckets whose sample was taken out of `dest` because nothing in them counts any more.
+    /// That writes nothing to [`Self::written`], so `dest`'s own rules learn of it from here,
+    /// through a [`CompactionOp::Recalculate`].
+    pub(super) retracted: Vec<Timestamp>,
 }
 
 impl<'a> CompactionContext<'a> {
@@ -43,7 +44,18 @@ impl<'a> CompactionContext<'a> {
             written: Vec::new(),
             closed_bucket: false,
             rewritten: None,
+            retracted: Vec::new(),
         }
+    }
+
+    /// Takes the sample this rule published for the bucket at `bucket_start` out of `dest`. Only
+    /// that one: another sample in the bucket's span is a client's own write, which a back-fill
+    /// of the source leaves alone, as on the reference.
+    fn retract_bucket(&mut self, bucket_start: Timestamp) -> TsdbResult<()> {
+        if !self.dest.is_empty() && self.dest.remove_range(bucket_start, bucket_start)? > 0 {
+            self.retracted.push(bucket_start);
+        }
+        Ok(())
     }
 
     fn update(&mut self, ts: Timestamp, value: f64) {
@@ -93,6 +105,10 @@ pub enum CompactionOp<'a> {
         prev_last: Option<Timestamp>,
         input_order: &'a [Timestamp],
     },
+    /// Samples of the parent at `changed` were rewritten or removed by an ingest further up.
+    /// Recompute the buckets that hold them from what the parent holds now. Unlike
+    /// [`Self::RemoveRange`], this leaves every other sample of the destination alone.
+    Recalculate { changed: &'a [Timestamp] },
     /// The parent changed within `[start, end]` (samples removed from the source, or a cascaded
     /// level's destination rewritten): recompute every destination bucket overlapping it from
     /// what the parent holds now, and the rule's open bucket.
@@ -117,6 +133,7 @@ pub(super) fn apply_op(ctx: &mut CompactionContext<'_>, op: CompactionOp) -> Tsd
             prev_last,
             input_order,
         } => handle_batch_compaction(ctx, samples, prev_last, input_order),
+        CompactionOp::Recalculate { changed } => recalculate_changed_buckets(ctx, changed),
         CompactionOp::RemoveRange { start, end } => {
             handle_compaction_range_removal(ctx, start, end)
         }
@@ -554,12 +571,64 @@ where
             aggregated_value,
             BucketWrite::Recalculation,
         )?;
-    } else if ctx.dest.remove_range(bucket_start, bucket_last)? > 0 {
-        // No counted sample is left in the bucket, so it leaves the destination, and the
-        // destination's own rules must resync it (see `CompactionContext::rewritten`).
-        ctx.note_rewritten(bucket_start, bucket_last);
+    } else {
+        // No counted sample is left in the bucket, so it leaves the destination.
+        ctx.retract_bucket(bucket_start)?;
     }
 
+    Ok(())
+}
+
+/// Recompute the buckets holding the parent's samples at `changed`: see
+/// [`CompactionOp::Recalculate`].
+///
+/// When the parent lost its newest sample, the bucket holding what is now the newest is open
+/// again, and an open bucket has no destination entry (see [`resync_open_bucket_after_removal`]).
+fn recalculate_changed_buckets(
+    ctx: &mut CompactionContext,
+    changed: &[Timestamp],
+) -> TsdbResult<()> {
+    let mut buckets: SmallVec<[Timestamp; TEMP_VEC_LEN]> = changed
+        .iter()
+        .map(|&ts| ctx.rule.calc_bucket_start(ts))
+        .collect();
+    buckets.sort_unstable();
+    buckets.dedup();
+
+    let Some(last) = ctx.parent.last_sample else {
+        ctx.rule.clear();
+        for bucket in buckets {
+            ctx.retract_bucket(bucket)?;
+        }
+        return Ok(());
+    };
+
+    let min_ts = ctx.parent.get_min_timestamp();
+    let (newest, newest_last) = ctx.rule.get_bucket_range(last.timestamp);
+    // A failed application may have moved a `dirty` rule's open bucket anywhere.
+    if ctx.rule.dirty || ctx.rule.bucket_start.is_some_and(|open| open > newest) {
+        ctx.retract_bucket(newest)?;
+        recalculate_current_bucket(ctx, newest, newest_last, min_ts)?;
+    }
+
+    for bucket in buckets {
+        let bucket_last = ctx.rule.bucket_last(bucket);
+        if bucket == ctx.rule.bucket_start.unwrap_or(newest) {
+            recalculate_current_bucket(ctx, bucket, bucket_last, min_ts)?;
+        } else {
+            recalculate_bucket(ctx, bucket, bucket_last, min_ts, null_ts_filter)?;
+            refresh_successor(ctx, bucket_last, |_| min_ts)?;
+        }
+        twa::refresh_neighbors(
+            ctx,
+            twa::Change::Write,
+            bucket,
+            bucket_last,
+            min_ts,
+            None,
+            |_| Some(min_ts),
+        )?;
+    }
     Ok(())
 }
 

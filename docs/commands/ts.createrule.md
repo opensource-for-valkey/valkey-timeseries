@@ -81,6 +81,12 @@ emptying the source clears the unfinished state. See
   including one that joins two trees, is refused with
   `TSDB: compaction rule would make a tree of N rules; at most 64 are allowed`. A sample written
   at the top can close a bucket in every rule of its tree, so this bounds the work one write does.
+- A client may also write to a destination directly. A write to the source leaves such a sample
+  alone unless it sits exactly on a bucket start, where the rule publishes its own: a later
+  back-fill of that bucket replaces it, or removes it when nothing in the bucket counts. In a
+  chain, whether a back-fill removes it can then depend on whether the writes were sent as a batch
+  or one at a time, so keep direct writes off bucket starts. `TS.DEL` on the source removes
+  more: direct writes inside the buckets it recalculates, and any at or after the open bucket.
 - Rules whose destination was deleted, overwritten or re-created with another source count toward
   none of these limits. RedisTimeSeries 8.12 accepted 5,000 rules on one source, the most tried.
 - Circular dependencies are not allowed.

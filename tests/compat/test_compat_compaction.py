@@ -23,6 +23,7 @@ test code (see tests/compat/README.md).
 """
 
 import math
+import sys
 
 import pytest
 from valkey.exceptions import ResponseError
@@ -929,6 +930,88 @@ class TestNanBackfillOnDestination:
         ref_dst, sub_dst = both("TS.RANGE", "c:nbdst", "-", "+")
         assert ref_dst == [(0, 0.0)], f"expected RTS to keep the stale bucket, got {ref_dst!r}"
         assert len(sub_dst) == 1 and sub_dst[0][0] == 0 and math.isnan(sub_dst[0][1]), sub_dst
+
+
+class TestAllNanBucketOnDestination:
+    """DIV-0075 (ungated): a closed bucket recomputed while it holds nothing but NaN.
+
+    The destination holds no sample for such a bucket here, as `TS.RANGE ... AGGREGATION` over the
+    source reports no row for it on both engines. RTS publishes its aggregator's untouched state,
+    and a value that is NaN never replaces one, so whichever was there first stays. Pinned
+    per-engine, as DIV-0060 is.
+    """
+
+    @staticmethod
+    def _both(diff, aggregator, *commands, source_options=()):
+        """Each engine's destination rows and its own aggregation of the source, after `commands`
+        on a source `s` with a rule of 100 into `d`. Bucket 100 is closed by the sample at 500."""
+        states = []
+        for client in (diff.reference, diff.subject):
+            client.execute_command(
+                "TS.CREATE", "c:nan:s", "DUPLICATE_POLICY", "LAST", *source_options)
+            client.execute_command("TS.CREATE", "c:nan:d", "DUPLICATE_POLICY", "LAST")
+            rule = ("AGGREGATION", aggregator, 100)
+            client.execute_command("TS.CREATERULE", "c:nan:s", "c:nan:d", *rule)
+            for name, key, *args in commands:
+                client.execute_command(name, f"c:nan:{key}", *args)
+            states.append((
+                _float_samples(client.execute_command("TS.RANGE", "c:nan:d", "-", "+")),
+                _float_samples(client.execute_command("TS.RANGE", "c:nan:s", 0, 499, *rule)),
+            ))
+        return states
+
+    @pytest.mark.parametrize("aggregator, published", [
+        ("sum", math.nan), ("avg", math.nan), ("first", math.nan), ("last", math.nan),
+        ("std.p", math.nan), ("twa", math.nan), ("var.s", 0.0), ("count", 1.0),
+        ("range", -math.inf), ("min", sys.float_info.max), ("max", -sys.float_info.max),
+    ])
+    def test_back_fill_into_an_empty_bucket(self, diff, aggregator, published):
+        (ref, ref_source), (sub, sub_source) = self._both(
+            diff, aggregator, ("TS.ADD", "s", 500, 1), ("TS.ADD", "s", 120, "nan"))
+        assert _same_samples(ref, [(100, published)]), ref
+        assert sub == []
+        assert ref_source == sub_source == []
+
+    def test_reference_keeps_the_nan_once_numbers_arrive(self, diff):
+        (ref, ref_source), (sub, sub_source) = self._both(
+            diff, "sum", ("TS.ADD", "s", 500, 1), ("TS.ADD", "s", 120, "nan"),
+            ("TS.ADD", "s", 130, 4), ("TS.ADD", "s", 140, 5))
+        assert _same_samples(ref, [(100, math.nan)]), ref
+        assert sub == ref_source == sub_source == [(100, 9.0)]
+
+    @pytest.mark.parametrize("source_options, commands", [
+        pytest.param((), (("TS.ADD", "s", 120, 3), ("TS.ADD", "s", 130, "nan"),
+                          ("TS.ADD", "s", 500, 1), ("TS.DEL", "s", 120, 120)), id="deleted"),
+        pytest.param(("RETENTION", 400), (("TS.ADD", "s", 110, 3), ("TS.ADD", "s", 500, 1),
+                     ("TS.ADD", "s", 520, 1), ("TS.ADD", "s", 180, "nan")), id="expired"),
+    ])
+    def test_reference_keeps_the_value_of_numbers_that_are_gone(
+        self, diff, source_options, commands
+    ):
+        (ref, ref_source), (sub, sub_source) = self._both(
+            diff, "sum", *commands, source_options=source_options)
+        assert ref == [(100, 3.0)]
+        assert sub == ref_source == sub_source == []
+
+    def test_direct_write_on_the_bucket_start(self, diff):
+        """It shares the rule's slot, so it goes with the bucket here and outlasts the NaN there."""
+        (ref, _), (sub, _) = self._both(
+            diff, "sum", ("TS.ADD", "s", 500, 1), ("TS.ADD", "d", 100, 9),
+            ("TS.ADD", "s", 120, "nan"))
+        assert ref == [(100, 9.0)]
+        assert sub == []
+
+    def test_direct_write_inside_the_bucket_is_kept_by_both(self, diff):
+        (ref, _), (sub, _) = self._both(
+            diff, "sum", ("TS.ADD", "s", 500, 1), ("TS.ADD", "d", 150, 9),
+            ("TS.ADD", "s", 120, "nan"))
+        assert _same_samples(ref, [(100, math.nan), (150, 9.0)]), ref
+        assert sub == [(150, 9.0)]
+
+    def test_nan_in_time_order_publishes_nothing_on_either(self, diff):
+        (ref, _), (sub, _) = self._both(
+            diff, "sum", ("TS.ADD", "s", 120, "nan"), ("TS.ADD", "s", 500, 1))
+        assert ref == sub == []
 
 
 class TestReverseLatestAggregationOnDestination:
