@@ -83,7 +83,8 @@ class TestBasics:
         """A refused delta on a missing key leaves no key behind."""
         with pytest.raises(ResponseError):
             diff(counter, "f:val:absent", value, "TIMESTAMP", 1000, "LABELS", "kind", "counter")
-        diff("EXISTS", "f:val:absent")
+        # Parity alone would pass if both engines created the key.
+        assert diff("EXISTS", "f:val:absent") == 0
 
     def test_infinite_delta_is_accepted(self, diff, counter):
         """Unlike TS.ADD, the counter commands take ±inf on both engines."""
