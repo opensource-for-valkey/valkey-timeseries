@@ -253,15 +253,16 @@ fn try_read_byte_slice_exact<'a>(buf: &mut &'a [u8], len: usize) -> PayloadResul
 /// `aux_save2` omit the aux field from the RDB.
 ///
 /// Counts into the shared save counters, which the server process can read after the child
-/// exits. Neither counts a save with nothing to write (persistence off, or no series); a
-/// forkless save counts in `rdb_save_forkless_skips_total` instead.
+/// exits. Neither counts a save with nothing to write (persistence off, or no series). Every
+/// forkless save counts in `rdb_save_forkless_skips_total` instead, `ts-index-persist` on or
+/// off, so that counter is the number of forkless saves.
 pub(crate) fn save_index_to_rdb(rdb: *mut RedisModuleIO) {
-    if !is_index_persist_enabled() {
-        return;
-    }
     if is_forkless_save_in_progress() {
         log_debug("Forkless save: leaving the postings index out of the RDB");
         SAVE_FORKLESS_SKIPS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if !is_index_persist_enabled() {
         return;
     }
     let payload = match build_aux_payload() {

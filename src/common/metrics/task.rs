@@ -279,16 +279,15 @@ mod tests {
 
     #[test]
     fn a_forkless_save_defers_batches_and_counts_them() {
-        use crate::common::forkless::observe_for_test;
-        use valkey_module::server_events::PersistenceSubevent::{Ended, RdbStart};
+        use crate::common::forkless::ForklessSaveForTest;
 
         static TASK: TaskMetrics = TaskMetrics::new("forkless_test", "ts-forkless-test");
         let run = TASK.start();
         assert!(!run.defer_for_forkless_save());
-        observe_for_test(RdbStart);
+        let save = ForklessSaveForTest::start();
         assert!(run.defer_for_forkless_save());
         assert!(run.defer_for_forkless_save());
-        observe_for_test(Ended);
+        drop(save);
         assert!(!run.defer_for_forkless_save());
         assert_eq!(TASK.forkless_deferrals.load(Ordering::Relaxed), 2);
     }

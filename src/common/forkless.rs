@@ -24,10 +24,6 @@
 //! The state records the pid of the process running the forkless save rather than a flag. An
 //! AOF rewrite or slot-migration child can fork while a forkless save runs and inherits a copy
 //! of the state; the pid check stops that child from reporting the parent's save as its own.
-//!
-//! [`server_bgsave_type`] reads the server's own view (`INFO persistence`
-//! `rdb_current_bgsave_type`) for main-thread callers that want it; it is not needed for
-//! [`is_forkless_save_in_progress`].
 
 use crate::common::context::as_module_internal_call;
 use crate::common::metrics::rdb::{
@@ -49,14 +45,6 @@ pub const SAVE_IN_PROGRESS: &str =
 /// (`commands::ts_expedite`). Calling it makes the server's `call()` treat those keys as a
 /// write's keys.
 const EXPEDITE_COMMAND: &str = "TS._EXPEDITE";
-
-/// The kind of background save the server reports, from `rdb_current_bgsave_type`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BgsaveType {
-    None,
-    Fork,
-    Forkless,
-}
 
 /// Process-wide tracker, fed by [`on_persistence_event`].
 static TRACKER: ForklessSaveTracker = ForklessSaveTracker::new();
@@ -110,15 +98,19 @@ pub fn expedite_undeclared_writes(ctx: &Context, keys: &[ValkeyString]) -> Valke
         FORKLESS_REPLICATED_UNGUARDED.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
-    if flags.intersects(ContextFlags::MULTI | ContextFlags::LUA | ContextFlags::DENY_BLOCKING) {
-        FORKLESS_RETRIES.fetch_add(1, Ordering::Relaxed);
-        return Err(ValkeyError::Str(SAVE_IN_PROGRESS));
-    }
-    if expedite(ctx, keys)? {
-        FORKLESS_RETRIES.fetch_add(1, Ordering::Relaxed);
-        return Err(ValkeyError::Str(SAVE_IN_PROGRESS));
+    if flags.intersects(ContextFlags::MULTI | ContextFlags::LUA | ContextFlags::DENY_BLOCKING)
+        || expedite(ctx, keys)?
+    {
+        return Err(refuse_during_forkless_save());
     }
     Ok(())
+}
+
+/// [`SAVE_IN_PROGRESS`], counted in `rdb_forkless_retries_total`: the reply to every write
+/// refused because a forkless save hasn't captured what it would write.
+pub(crate) fn refuse_during_forkless_save() -> ValkeyError {
+    FORKLESS_RETRIES.fetch_add(1, Ordering::Relaxed);
+    ValkeyError::Str(SAVE_IN_PROGRESS)
 }
 
 /// Counts a write the module applied during a forkless save without coordinating it, because
@@ -193,25 +185,24 @@ pub fn on_persistence_event(ctx: &Context, subevent: PersistenceSubevent) {
     }
 }
 
-/// Feeds an event from this process's main thread to the global tracker, for tests of code that
-/// reads [`is_forkless_save_in_progress`].
+/// A forkless save in this process while the guard lives, for tests of code that reads
+/// [`is_forkless_save_in_progress`]. The process-wide tracker is shared with every other test,
+/// so the save ends on drop, also when the test fails midway.
 #[cfg(test)]
-pub(crate) fn observe_for_test(subevent: PersistenceSubevent) {
-    TRACKER.observe(subevent, false, std::process::id());
+pub(crate) struct ForklessSaveForTest(());
+
+#[cfg(test)]
+impl ForklessSaveForTest {
+    pub(crate) fn start() -> Self {
+        TRACKER.observe(PersistenceSubevent::RdbStart, false, std::process::id());
+        Self(())
+    }
 }
 
-/// The server's own report of the running background save type. Main thread only (it builds an
-/// `INFO persistence` section). `None` on servers that don't report the field (before 9.2).
-///
-/// A fork child reports `BgsaveType::None` here even while it saves: the field is set in the
-/// parent after the fork.
-pub fn server_bgsave_type(ctx: &Context) -> Option<BgsaveType> {
-    let info = ctx.server_info("persistence");
-    match info.field_c("rdb_current_bgsave_type")?.trim() {
-        "none" => Some(BgsaveType::None),
-        "fork" => Some(BgsaveType::Fork),
-        "forkless" => Some(BgsaveType::Forkless),
-        _ => None,
+#[cfg(test)]
+impl Drop for ForklessSaveForTest {
+    fn drop(&mut self) {
+        TRACKER.observe(PersistenceSubevent::Ended, false, std::process::id());
     }
 }
 

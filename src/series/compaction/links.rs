@@ -16,7 +16,7 @@ use crate::series::{
 };
 use std::collections::HashSet;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use valkey_module::{
     CallOptionsBuilder, CallResult, Context, Status, ValkeyError, ValkeyResult, ValkeyString,
@@ -287,7 +287,12 @@ static RETRY_ARMED: AtomicBool = AtomicBool::new(false);
 static JOB_QUEUED: AtomicBool = AtomicBool::new(false);
 
 const RELINK_COMMAND: &str = "TS._RELINK";
+/// The first retry's delay, and the delay again after a round that relinked something.
 const RELINK_RETRY: Duration = Duration::from_millis(5);
+/// The longest delay between retries.
+const RELINK_RETRY_MAX: Duration = Duration::from_millis(160);
+/// The delay before the next retry, in milliseconds (see [`next_retry_delay`]).
+static RETRY_DELAY_MS: AtomicU64 = AtomicU64::new(RELINK_RETRY.as_millis() as u64);
 
 /// The key that the series under `partner` should find under `old`, its link to which waits to
 /// be relinked after a rename: the renamed series' new name.
@@ -435,7 +440,19 @@ fn relink_through_call(ctx: &Context, relink: &PendingRelink) -> bool {
 
 fn arm_retry(ctx: &Context) {
     if !RETRY_ARMED.swap(true, Ordering::AcqRel) {
-        ctx.create_timer(RELINK_RETRY, retry_pending_relinks, ());
+        let delay = Duration::from_millis(RETRY_DELAY_MS.load(Ordering::Relaxed));
+        ctx.create_timer(delay, retry_pending_relinks, ());
+    }
+}
+
+/// The delay before the retry after one that waited `delay`. A round calls [`RELINK_COMMAND`]
+/// once per waiting partner, so while the save lets none through, rounds come less often, up
+/// to [`RELINK_RETRY_MAX`]; one that relinked something starts again from [`RELINK_RETRY`].
+fn next_retry_delay(delay: Duration, progressed: bool) -> Duration {
+    if progressed {
+        RELINK_RETRY
+    } else {
+        (delay * 2).min(RELINK_RETRY_MAX)
     }
 }
 
@@ -449,10 +466,13 @@ fn retry_pending_relinks(ctx: &Context, (): ()) {
 /// Tries every pending relink, and arms the retry timer while any still waits.
 fn run_pending_relinks(ctx: &Context) {
     let relinks = std::mem::take(&mut *lock(&PENDING_RELINKS));
+    let tried = relinks.len();
     let waiting: Vec<PendingRelink> = relinks
         .into_iter()
         .filter(|relink| !relink_through_call(ctx, relink))
         .collect();
+    let delay = Duration::from_millis(RETRY_DELAY_MS.load(Ordering::Relaxed));
+    let delay = next_retry_delay(delay, waiting.len() < tried);
     let mut pending = lock(&PENDING_RELINKS);
     // Relinks recorded while this ran were appended behind the ones that still wait.
     let added = std::mem::replace(&mut *pending, waiting);
@@ -460,6 +480,9 @@ fn run_pending_relinks(ctx: &Context) {
     PENDING_COUNT.store(pending.len(), Ordering::Release);
     let more = !pending.is_empty();
     drop(pending);
+    // Nothing left waits: the next save's first retry comes at the shortest delay.
+    let delay = if more { delay } else { RELINK_RETRY };
+    RETRY_DELAY_MS.store(delay.as_millis() as u64, Ordering::Relaxed);
     if more {
         arm_retry(ctx);
     }
@@ -890,6 +913,18 @@ mod tests {
 
         drop(_clear);
         assert_eq!(target(b"p", b"a"), None);
+    }
+
+    #[test]
+    fn the_relink_retry_backs_off_until_a_relink_goes_through() {
+        let mut delay = RELINK_RETRY;
+        let mut delays = Vec::new();
+        for _ in 0..7 {
+            delay = next_retry_delay(delay, false);
+            delays.push(delay.as_millis());
+        }
+        assert_eq!(delays, [10, 20, 40, 80, 160, 160, 160]);
+        assert_eq!(next_retry_delay(delay, true), RELINK_RETRY);
     }
 
     /// Empties the process-wide pending relinks when dropped, so a test that fails midway leaves

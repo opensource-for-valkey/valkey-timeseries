@@ -1,7 +1,7 @@
 use crate::commands::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers_list};
 use crate::commands::fanout_codec::{CountResponse, DateRange, MDelRequest};
 use crate::common::context::is_replica;
-use crate::common::forkless::{SAVE_IN_PROGRESS, is_forkless_save_in_progress};
+use crate::common::forkless::{is_forkless_save_in_progress, refuse_during_forkless_save};
 use crate::common::replies::ReplyContext;
 use crate::error_consts;
 use crate::fanout::FanoutTarget;
@@ -92,7 +92,7 @@ impl FanoutClientCommand for MDelFanoutCommand {
         // its writes (see `expedite_undeclared_writes`). Checked under the lock: a save starts
         // and ends on the main thread, which holds it.
         if is_forkless_save_in_progress() {
-            return Err(ValkeyError::Str(SAVE_IN_PROGRESS));
+            return Err(refuse_during_forkless_save());
         }
 
         // `delete_series_by_selectors` propagates its own effects (`DEL` / `TS.DEL`) to this
