@@ -51,9 +51,13 @@ fn incr_decr(ctx: &Context, args: Vec<ValkeyString>, is_increment: bool) -> Valk
 
     let mut args = args;
     // RTS reports every unusable increment operand — unparseable, empty, NaN —
-    // with one message, distinct from TS.ADD's "invalid value".
+    // with one message, distinct from TS.ADD's "invalid value". NaN is refused here, before a
+    // missing key is created: refusing it later left an empty series (and its replicated
+    // TS.CREATE) behind.
     let delta = parse_value_arg(&args[2])
-        .map_err(|_| ValkeyError::Str(error_consts::INVALID_INCREMENT_VALUE))?;
+        .ok()
+        .filter(|delta| !delta.is_nan())
+        .ok_or(ValkeyError::Str(error_consts::INVALID_INCREMENT_VALUE))?;
     let timestamp = handle_parse_timestamp(&mut args)?;
 
     // Captured for replication before the create path consumes `args`. `TIMESTAMP` has

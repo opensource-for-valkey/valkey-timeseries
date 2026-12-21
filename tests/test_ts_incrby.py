@@ -215,6 +215,12 @@ class TestTimeSeriesIncrby(ValkeyTimeSeriesTestCaseBase):
             self.client, 'TS.INCRBY ts_nan_delta nan',
             "TSDB: invalid increase/decrease value"
         )
+        self.verify_error_response(
+            self.client, 'TS.INCRBY ts_nan_delta nan LABELS kind counter',
+            "TSDB: invalid increase/decrease value"
+        )
+        # Refused before the series is created: nothing is left behind or replicated.
+        assert self.client.execute_command('EXISTS', 'ts_nan_delta') == 0
 
     def test_incrby_rejects_when_last_sample_is_nan(self):
         """TS.INCRBY should reject incrementing when the latest sample value is NaN"""

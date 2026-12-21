@@ -78,6 +78,14 @@ class TestBasics:
             diff(counter, "f:val:bad", value, "TIMESTAMP", 1000)
         diff("TS.RANGE", "f:val:bad", "-", "+")
 
+    @pytest.mark.parametrize("value", ["abc", "", "nan"])
+    def test_rejected_values_create_nothing(self, diff, counter, value):
+        """A refused delta on a missing key leaves no key behind."""
+        with pytest.raises(ResponseError):
+            diff(counter, "f:val:absent", value, "TIMESTAMP", 1000, "LABELS", "kind", "counter")
+        # Parity alone would pass if both engines created the key.
+        assert diff("EXISTS", "f:val:absent") == 0
+
     def test_infinite_delta_is_accepted(self, diff, counter):
         """Unlike TS.ADD, the counter commands take ±inf on both engines."""
         diff(counter, "f:val:inf", "inf", "TIMESTAMP", 1000)
