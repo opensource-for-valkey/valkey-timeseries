@@ -1,0 +1,372 @@
+"""Forkless BGSAVE (Valkey 9.2+) in cluster mode.
+
+`test_ts_forkless_save.py` covers what a running save does to one node's writes. This file
+covers what only a cluster reaches:
+
+- the per-shard part of a fanned-out `TS.MDEL`, which runs outside the server's `call()` and so
+  refuses for as long as that shard's save runs, and how the refusal reaches the client;
+- a `TS.MDEL` whose matches span several hash slots of the saving node: the module asks the save
+  to capture them one slot at a time, since `ValkeyModule_Call` refuses keys of several slots;
+- compaction writes, fanned-out reads, an atomic slot migration and a rename in another database
+  on a node whose save is running. (The server can't start a slot migration's snapshot during a
+  forkless save; the test pins that nothing is lost when it fails, and that a retry works.)
+
+Only shard 0 saves, slowed with `rdb-key-save-delay`, so the other shards answer as usual. Plain
+filler keys on shard 0 make its save last several seconds.
+"""
+import time
+
+import pytest
+from valkey import ResponseError, Valkey, ValkeyCluster
+from valkeytestframework.conftest import resource_port_tracker
+from valkeytestframework.util.waiters import wait_for_equal, wait_for_true
+
+from common import SERVER_VERSION
+from valkey_timeseries_test_case import ValkeyTimeSeriesClusterTestCaseDebugMode
+
+pytestmark = pytest.mark.skipif(
+    SERVER_VERSION != "unstable", reason="forkless saves need Valkey 9.2+ (unstable)"
+)
+
+# The shard whose save runs.
+SAVING = 0
+# A shard that doesn't save, to send fanned-out commands from.
+COORDINATOR = 1
+BUCKET_MS = 10
+# Plain keys on the saving shard, and the per-key delay (µs): the save lasts about 6 s.
+FILLERS = 300
+SAVE_DELAY_US = 20_000
+
+
+def retrying(command, *args, client, timeout=30):
+    """Runs a command, retrying while it replies TRYAGAIN. Returns the reply and the retries."""
+    deadline = time.monotonic() + timeout
+    retries = 0
+    while True:
+        try:
+            return client.execute_command(command, *args), retries
+        except ResponseError as err:
+            if not str(err).startswith("TRYAGAIN") or time.monotonic() > deadline:
+                raise
+            retries += 1
+            time.sleep(0.002)
+
+
+def range_of(client, key):
+    return [[int(t), float(v)] for t, v in client.execute_command("TS.RANGE", key, "-", "+")]
+
+
+def local_index(client, matcher):
+    """The keys one node's own index matches: `TS.QUERYINDEX` fans out to every shard."""
+    return set(client.execute_command("TS._DEBUG", "QUERYINDEX", matcher))
+
+
+def info(client, key):
+    reply = client.execute_command("TS.INFO", key)
+    return dict(zip(reply[::2], reply[1::2]))
+
+
+class TestForklessSaveCluster(ValkeyTimeSeriesClusterTestCaseDebugMode):
+
+    def get_config_file_lines(self, test_dir, port):
+        lines = super().get_config_file_lines(test_dir, port)
+        lines = [
+            line + " ts-forkless-saves yes" if line.startswith("loadmodule ") else line
+            for line in lines
+        ]
+        return lines + [
+            "forkless-infrastructure-enabled yes",
+            "forkless-policy prefer-forkless",
+            'save ""',
+            "cluster-databases 16",
+        ]
+
+    def cluster(self) -> ValkeyCluster:
+        if getattr(self, "_cluster", None) is None:
+            self._cluster = self.new_cluster_client()
+        return self._cluster
+
+    def node(self, shard=SAVING) -> Valkey:
+        return self.client_for_primary(shard)
+
+    def tags_on(self, shard, prefix, count):
+        """`count` hash tags whose slots `shard` owns, each in a slot of its own."""
+        start, end = self._split_range_pairs(0, 16384, self.CLUSTER_SIZE)[shard]
+        tags, slots = [], set()
+        i = 0
+        while len(tags) < count:
+            tag = f"{prefix}{i}"
+            i += 1
+            slot = self.cluster().keyslot(f"{{{tag}}}")
+            if start <= slot < end and slot not in slots:
+                slots.add(slot)
+                tags.append(tag)
+        return tags
+
+    def fill(self):
+        """Plain keys on the saving shard, so its save lasts FILLERS × the per-key delay."""
+        start, end = self._split_range_pairs(0, 16384, self.CLUSTER_SIZE)[SAVING]
+        pipe = self.node().pipeline(transaction=False)
+        added, i = 0, 0
+        while added < FILLERS:
+            key = f"{{fill{i}}}"
+            i += 1
+            if start <= self.cluster().keyslot(key) < end:
+                pipe.set(key, "x")
+                added += 1
+        pipe.execute()
+
+    def metric(self, shard, section, name):
+        flat = self.node(shard).execute_command("TS._DEBUG", "METRICS", section)
+        metrics = {flat[i].decode(): flat[i + 1] for i in range(0, len(flat), 2)}
+        return int(metrics[name])
+
+    def start_slow_save(self):
+        """Start a BGSAVE on the saving shard, slowed per key, and skip unless it is forkless."""
+        client = self.node()
+        client.config_set("rdb-key-save-delay", SAVE_DELAY_US)
+        client.bgsave()
+        wait_for_equal(lambda: client.info("persistence")["rdb_bgsave_in_progress"], 1)
+        save_type = client.info("persistence").get("rdb_current_bgsave_type")
+        if save_type != "forkless":
+            self.finish_save()
+            pytest.skip(f"BGSAVE ran as {save_type!r}: forkless saves need Valkey 9.2+")
+
+    def finish_save(self):
+        self.node().config_set("rdb-key-save-delay", 0)
+        self.get_primary(SAVING).wait_for_save_done()
+
+    def create_rule_pairs(self, client, tags, label):
+        """A source `{tag}:src` with a SUM rule into `{tag}:dst` per tag, holding the closed
+        buckets 0 and 10 and a sample in bucket 20. Returns every key."""
+        keys = []
+        for tag in tags:
+            src, dst = f"{{{tag}}}:src", f"{{{tag}}}:dst"
+            client.execute_command("TS.CREATE", src, "LABELS", "group", label)
+            client.execute_command("TS.CREATE", dst)
+            client.execute_command(
+                "TS.CREATERULE", src, dst, "AGGREGATION", "SUM", BUCKET_MS
+            )
+            for ts in (0, 5, BUCKET_MS, 2 * BUCKET_MS):
+                client.execute_command("TS.ADD", src, ts, 1)
+            keys += [src, dst]
+        return keys
+
+    def test_a_shard_mid_save_refuses_its_mdel_share_with_tryagain(self):
+        """A fanned-out TS.MDEL runs each shard's share outside the server's `call()`, so the
+        saving shard refuses its share for as long as its save runs. The client gets that
+        shard's `TRYAGAIN`, which cluster clients retry, not an aggregate internal error that no
+        client retries. The other shards may already have deleted their matches; a retry after
+        the save deletes the rest, and counts only those."""
+        cluster = self.cluster()
+        keys_on = {}
+        for shard in range(self.CLUSTER_SIZE):
+            keys_on[shard] = [f"{{{tag}}}:del" for tag in self.tags_on(shard, f"d{shard}_", 5)]
+            for key in keys_on[shard]:
+                cluster.execute_command("TS.CREATE", key, "LABELS", "group", "del")
+                cluster.execute_command("TS.ADD", key, 1, 1)
+        self.fill()
+        retries = self.metric(SAVING, "rdb", "rdb_forkless_retries_total")
+        refusals = self.metric(COORDINATOR, "fanout", "fanout_errors_forkless_save_total")
+
+        self.start_slow_save()
+        with pytest.raises(ResponseError) as refused:
+            self.node(COORDINATOR).execute_command("TS.MDEL", "FILTER", "group=del")
+        assert str(refused.value).startswith("TRYAGAIN"), refused.value
+        assert "forkless save" in str(refused.value)
+        assert self.metric(SAVING, "rdb", "rdb_forkless_retries_total") > retries
+        assert self.metric(COORDINATOR, "fanout", "fanout_errors_forkless_save_total") > refusals
+        assert all(cluster.exists(key) for key in keys_on[SAVING])
+        self.finish_save()
+
+        deleted = self.node(COORDINATOR).execute_command("TS.MDEL", "FILTER", "group=del")
+        assert deleted == len(keys_on[SAVING])
+        left = [key for keys in keys_on.values() for key in keys if cluster.exists(key)]
+        assert not left, left
+
+    def test_a_local_mdel_has_each_slot_of_its_matches_captured(self):
+        """`TS.MDEL ... LOCAL` deletes inside the server's `call()`, so it has the save capture
+        everything it writes first, and replies TRYAGAIN until the save has. Its matches and
+        their destinations span many hash slots, and `ValkeyModule_Call` refuses keys of several
+        slots in one call: the module asks once per slot. The snapshot keeps every key as it was
+        when the save started."""
+        client = self.node()
+        tags = self.tags_on(SAVING, "m", 40)
+        keys = self.create_rule_pairs(client, tags, "ranged")
+        self.fill()
+        at_start = {key: range_of(client, key) for key in keys}
+        expedites = self.metric(SAVING, "rdb", "rdb_forkless_expedites_total")
+
+        self.start_slow_save()
+        deleted, retries = retrying(
+            "TS.MDEL", 0, 5, "FILTER", "group=ranged", "LOCAL", client=client
+        )
+        assert deleted == 2 * len(tags)
+        assert retries >= 1, "the save had captured every series already: nothing was checked"
+        # One call per slot on each attempt, so at least one attempt's worth.
+        assert self.metric(SAVING, "rdb", "rdb_forkless_expedites_total") - expedites >= len(tags)
+        for tag in tags:
+            assert range_of(client, f"{{{tag}}}:src") == [[BUCKET_MS, 1.0], [2 * BUCKET_MS, 1.0]]
+        self.finish_save()
+
+        client.execute_command("DEBUG", "RELOAD", "NOSAVE")
+        assert {key: range_of(client, key) for key in keys} == at_start
+
+    def test_compaction_on_the_saving_shard_reaches_its_destinations(self):
+        """A source write that closes a bucket writes the rule's destination, which `TS.ADD`
+        doesn't name: the save captures it first. Every destination gets its bucket, a series
+        auto-created with `ts-compaction-policy` gets its rule, and the snapshot holds every key
+        as it was at the start, without the series created after it."""
+        client = self.node()
+        tags = self.tags_on(SAVING, "c", 30)
+        keys = self.create_rule_pairs(client, tags, "compact")
+        self.fill()
+        at_start = {key: range_of(client, key) for key in keys}
+        client.execute_command("CONFIG", "SET", "ts.ts-compaction-policy", "avg:1M:1d")
+        auto = f"{{{tags[0]}}}:auto"
+
+        self.start_slow_save()
+        for tag in tags:
+            retrying("TS.ADD", f"{{{tag}}}:src", 3 * BUCKET_MS, 1, client=client)
+        retrying("TS.ADD", auto, 1000, 1, client=client)
+        self.finish_save()
+
+        short = [tag for tag in tags if range_of(client, f"{{{tag}}}:dst")[-1][0] != 2 * BUCKET_MS]
+        assert not short, f"{len(short)} of {len(tags)} destinations lack bucket 20"
+        assert [rule[0] for rule in info(client, auto)[b"rules"]] == [f"{auto}_AVG_60000".encode()]
+
+        client.execute_command("DEBUG", "RELOAD", "NOSAVE")
+        assert {key: range_of(client, key) for key in keys} == at_start
+        assert not client.exists(auto)
+
+    def test_fanned_out_reads_answer_during_the_save(self):
+        """Fanned-out reads run each shard's share outside `call()` too, but read only: a shard
+        whose save runs answers them in full, whichever node coordinates."""
+        cluster = self.cluster()
+        for shard in range(self.CLUSTER_SIZE):
+            for tag in self.tags_on(shard, f"r{shard}_", 5):
+                key = f"{{{tag}}}:read"
+                cluster.execute_command("TS.CREATE", key, "LABELS", "group", "read")
+                for ts in range(0, 50, 10):
+                    cluster.execute_command("TS.ADD", key, ts, ts)
+        self.fill()
+        reads = [
+            ("TS.MRANGE", "-", "+", "FILTER", "group=read"),
+            ("TS.MGET", "FILTER", "group=read"),
+            ("TS.QUERYINDEX", "group=read"),
+        ]
+
+        def answers(shard):
+            return [sorted(map(repr, self.node(shard).execute_command(*read))) for read in reads]
+
+        expected = answers(COORDINATOR)
+        assert len(expected[-1]) == 5 * self.CLUSTER_SIZE
+        self.start_slow_save()
+        assert answers(COORDINATOR) == expected
+        assert answers(SAVING) == expected
+        assert self.node().info("persistence")["rdb_bgsave_in_progress"] == 1
+        self.finish_save()
+
+    def slot_job(self, client, slot):
+        """This slot's latest migration job on `client`, as a dict of str to str/int."""
+        jobs = []
+        for entry in client.execute_command("CLUSTER", "GETSLOTMIGRATIONS") or []:
+            job = {
+                k.decode() if isinstance(k, bytes) else k: v.decode() if isinstance(v, bytes) else v
+                for k, v in zip(entry[::2], entry[1::2])
+            }
+            if job.get("slot_ranges") == f"{slot}-{slot}":
+                jobs.append(job)
+        return max(jobs, key=lambda job: job["create_time"], default=None)
+
+    def migrate(self, source, target_id, slot):
+        """Migrate one slot and wait for the job to end. Returns the job."""
+        source.execute_command(
+            "CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", slot, slot, "NODE", target_id
+        )
+        wait_for_true(
+            lambda: (self.slot_job(source, slot) or {}).get("state")
+            in ("success", "failed", "cancelled"),
+            timeout=60,
+        )
+        return self.slot_job(source, slot)
+
+    def test_a_slot_migration_waits_out_the_saving_shard(self):
+        """An atomic slot migration started while the source node's forkless save runs. The
+        server can't fork the migration's snapshot child while any save runs: today the job
+        fails at once ("Failed to start snapshot") rather than waiting, as it does for a forked
+        save. Either way, nothing of the slot is lost or left half-imported: the source keeps
+        serving it, and a migration once the save has ended moves every series intact and
+        indexed. The save also writes the series as they were."""
+        source = self.node()
+        help_reply = " ".join(
+            item.decode() if isinstance(item, bytes) else str(item)
+            for item in source.execute_command("CLUSTER", "HELP")
+        ).upper()
+        if "MIGRATESLOTS" not in help_reply or "GETSLOTMIGRATIONS" not in help_reply:
+            pytest.skip("atomic slot migration isn't available in this server build")
+        tag = self.tags_on(SAVING, "asm", 1)[0]
+        keys = [f"{{{tag}}}:s{i}" for i in range(5)]
+        for i, key in enumerate(keys):
+            source.execute_command("TS.CREATE", key, "LABELS", "group", "migrated", "i", i)
+            for ts in range(0, 100, 10):
+                source.execute_command("TS.ADD", key, ts, ts + i)
+        expected = {key: range_of(source, key) for key in keys}
+        slot = self.cluster().keyslot(f"{{{tag}}}")
+        target = self.node(COORDINATOR)
+        target_id = target.execute_command("CLUSTER", "MYID")
+        target_id = target_id.decode() if isinstance(target_id, bytes) else target_id
+        self.fill()
+
+        self.start_slow_save()
+        job = self.migrate(source, target_id, slot)
+        if job["state"] != "success":
+            assert job["state"] == "failed", job
+            assert source.info("persistence")["rdb_bgsave_in_progress"] == 1
+            assert {key: range_of(source, key) for key in keys} == expected
+            assert target.execute_command("CLUSTER", "COUNTKEYSINSLOT", slot) == 0
+            assert local_index(target, "group=migrated") == set()
+        self.finish_save()
+        if job["state"] != "success":
+            assert self.migrate(source, target_id, slot)["state"] == "success"
+
+        assert {key: range_of(target, key) for key in keys} == expected
+        wait_for_true(
+            lambda: local_index(target, "group=migrated") == {key.encode() for key in keys},
+            timeout=30,
+        )
+        wait_for_true(lambda: local_index(source, "group=migrated") == set(), timeout=30)
+
+    def test_a_rename_in_another_database_relinks_after_the_save(self):
+        """RENAME relinks the renamed series' partners through the module's own `TS._RELINK`
+        call, in the database the rename ran in. While the save holds a partner back, TS.INFO
+        lists the rule under the new name; once it lets the partner through, both ends name
+        each other and the rule compacts."""
+        server = self.get_primary(SAVING)
+        db3 = Valkey(host=server.bind_ip, port=server.port, db=3)
+        tags = self.tags_on(SAVING, "n", 20)
+        self.create_rule_pairs(db3, tags, "renamed")
+        self.fill()
+
+        self.start_slow_save()
+        for tag in tags:
+            db3.execute_command("RENAME", f"{{{tag}}}:src", f"{{{tag}}}:new")
+        listed = [
+            tag for tag in tags
+            if [rule[0] for rule in info(db3, f"{{{tag}}}:new")[b"rules"]]
+            != [f"{{{tag}}}:dst".encode()]
+        ]
+        assert not listed, f"{len(listed)} renamed sources lost their rule in TS.INFO"
+        self.finish_save()
+
+        wait_for_true(
+            lambda: all(
+                info(db3, f"{{{tag}}}:dst")[b"sourceKey"] == f"{{{tag}}}:new".encode()
+                for tag in tags
+            )
+        )
+        for tag in tags:
+            db3.execute_command("TS.ADD", f"{{{tag}}}:new", 3 * BUCKET_MS, 1)
+        short = [tag for tag in tags if range_of(db3, f"{{{tag}}}:dst")[-1][0] != 2 * BUCKET_MS]
+        assert not short, f"{len(short)} of {len(tags)} destinations lack bucket 20"
+        assert self.node().dbsize() == FILLERS

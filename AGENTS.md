@@ -95,7 +95,7 @@ Valkey module (Rust crate) exposing `TS.*` commands via `valkey_module!` in `src
 - Forkless saves (Valkey 9.2+, opt-in `ts-forkless-saves`): `src/common/forkless.rs`. Any write
   to a key its command doesn't declare must go through `expedite_undeclared_writes` (or
   `prepare_compaction_writes`) first, and background tasks that open keys writable must check
-  `TaskRun::defer_for_forkless_save`. Tests: `tests/test_ts_forkless_save.py`; user doc
+  `TaskRun::defer_for_forkless_save`. Tests: `tests/test_ts_forkless_save[_cme].py`; user doc
   `docs/topics/forkless-saves.md`.
 
 ## Conventions
