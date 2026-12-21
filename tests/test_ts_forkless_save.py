@@ -322,6 +322,31 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
         assert accepted == 1
         assert self.range_of("src:0")[-1][0] == 3 * BUCKET_MS
 
+    @pytest.mark.parametrize("via", ["direct", "multi", "script"])
+    def test_expedite_is_refused_to_clients(self, via):
+        """`TS._EXPEDITE` is the module's own (its calls are what the compaction tests above
+        rely on): a client gets an error however it sends it, during a save or not."""
+        client = self.client
+
+        def assert_refused(key):
+            with pytest.raises(ResponseError, match="internal command"):
+                if via == "direct":
+                    client.execute_command("TS._EXPEDITE", key)
+                elif via == "multi":
+                    pipe = client.pipeline(transaction=True)
+                    pipe.execute_command("TS._EXPEDITE", key)
+                    pipe.execute()
+                else:
+                    client.execute_command(
+                        "EVAL", "return redis.call('TS._EXPEDITE', KEYS[1])", 1, key
+                    )
+
+        self.create_rules_and_start_save()
+        assert_refused(f"dst:{SERIES - 1}")
+        client.config_set("rdb-key-save-delay", 0)
+        self.server.wait_for_save_done()
+        assert_refused("dst:0")
+
     def test_a_range_mdel_during_the_save_keeps_every_series(self):
         """TS.MDEL declares no keys and writes every series it matches and their destinations.
         The save captures them all first: the snapshot holds every key as it was at the start."""

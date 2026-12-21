@@ -29,6 +29,7 @@
 //! `rdb_current_bgsave_type`) for main-thread callers that want it; it is not needed for
 //! [`is_forkless_save_in_progress`].
 
+use crate::common::context::as_module_internal_call;
 use crate::common::metrics::rdb::{
     FORKLESS_EXPEDITES, FORKLESS_REPLICATED_UNGUARDED, FORKLESS_RETRIES,
 };
@@ -145,7 +146,8 @@ fn expedite(ctx: &Context, keys: &[ValkeyString]) -> ValkeyResult<bool> {
     let mut must_wait = false;
     for (_, group) in &groups {
         FORKLESS_EXPEDITES.fetch_add(1, Ordering::Relaxed);
-        let reply: CallResult = ctx.call_ext(EXPEDITE_COMMAND, &options, group.as_slice());
+        let reply: CallResult =
+            as_module_internal_call(|| ctx.call_ext(EXPEDITE_COMMAND, &options, group.as_slice()));
         match reply {
             Ok(_) => {}
             Err(err) if is_in_use_reply(err.as_bytes()) => must_wait = true,
