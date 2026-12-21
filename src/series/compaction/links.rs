@@ -1,7 +1,9 @@
 use super::{CompactionRule, rebuild_open_bucket_as_of};
 use crate::aggregators::AggregationHandler;
 use crate::common::Sample;
-use crate::common::context::{create_key_string, get_current_db, set_current_db};
+use crate::common::context::{
+    as_module_internal_call, create_key_string, get_current_db, set_current_db,
+};
 use crate::common::forkless::{
     is_forkless_save_in_progress, is_in_use_reply, note_unguarded_replicated_write,
 };
@@ -369,7 +371,8 @@ fn relink_through_call(ctx: &Context, relink: &PendingRelink) -> bool {
     let saved_db = get_current_db(ctx);
     set_current_db(ctx, relink.db);
     let args: [&[u8]; 3] = [&relink.partner, &relink.old, &relink.new];
-    let reply: CallResult = ctx.call_ext(RELINK_COMMAND, &options, &args);
+    let reply: CallResult =
+        as_module_internal_call(|| ctx.call_ext(RELINK_COMMAND, &options, &args));
     set_current_db(ctx, saved_db);
     match reply {
         Ok(_) => true,
