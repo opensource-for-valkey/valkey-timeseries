@@ -295,9 +295,10 @@ class TestForklessSaveCluster(ValkeyTimeSeriesClusterTestCaseDebugMode):
         """An atomic slot migration started while the source node's forkless save runs. The
         server can't fork the migration's snapshot child while any save runs: today the job
         fails at once ("Failed to start snapshot") rather than waiting, as it does for a forked
-        save. Either way, nothing of the slot is lost or left half-imported: the source keeps
-        serving it, and a migration once the save has ended moves every series intact and
-        indexed. The save also writes the series as they were."""
+        save (https://github.com/valkey-io/valkey/issues/6116). Once that is fixed the job
+        waits and succeeds, which this test accepts too. Either way, nothing of the slot is lost
+        or left half-imported: the source keeps serving it, and a migration once the save has
+        ended moves every series intact and indexed."""
         source = self.node()
         help_reply = " ".join(
             item.decode() if isinstance(item, bytes) else str(item)
