@@ -357,6 +357,25 @@ class TestTsCard(ValkeyTimeSeriesTestCaseBase):
         with pytest.raises(ResponseError):
             self.client.execute_command('TS.CARD', 'FILTER')
 
+    def test_card_rejects_limit(self):
+        """TS.CARD counts every match and takes no LIMIT: as an option it is refused rather than
+        accepted and ignored. After FILTER it is read as a selector like any other word."""
+        self.setup_data()
+
+        for args in (('LIMIT', 1, 'FILTER', 'sensor=temp'), ('LIMIT', 1)):
+            with pytest.raises(ResponseError, match='TSDB: invalid argument'):
+                self.client.execute_command('TS.CARD', *args)
+
+        # `1` is not a selector.
+        with pytest.raises(ResponseError, match='unexpected'):
+            self.client.execute_command('TS.CARD', 'FILTER', 'sensor=temp', 'LIMIT', 1)
+
+        # A bare LIMIT after FILTER is a selector, `__name__="LIMIT"`, ANDed with the others like
+        # any other word there: no error, and no series matches it.
+        assert self.client.execute_command('TS.CARD', 'FILTER', 'sensor=temp', 'LIMIT') == 0
+
+        assert self.client.execute_command('TS.CARD', 'FILTER', 'sensor=temp') == 2
+
     def test_card_with_queryindex(self):
         """Test interaction between TS.CARD and TS.QUERYINDEX"""
 
