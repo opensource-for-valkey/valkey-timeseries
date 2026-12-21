@@ -370,6 +370,10 @@ class TestTsCard(ValkeyTimeSeriesTestCaseBase):
         with pytest.raises(ResponseError, match='unexpected'):
             self.client.execute_command('TS.CARD', 'FILTER', 'sensor=temp', 'LIMIT', 1)
 
+        # A bare LIMIT after FILTER is a selector, `__name__="LIMIT"`, ANDed with the others like
+        # any other word there: no error, and no series matches it.
+        assert self.client.execute_command('TS.CARD', 'FILTER', 'sensor=temp', 'LIMIT') == 0
+
         assert self.client.execute_command('TS.CARD', 'FILTER', 'sensor=temp') == 2
 
     def test_card_with_queryindex(self):
