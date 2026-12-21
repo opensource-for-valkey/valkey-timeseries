@@ -80,7 +80,7 @@ fn queue_destinations(
         }
         // A destination renamed while its relink waits for the save is written under its new
         // name (see `links::pending_rename_target`).
-        if let Some(new_key) = pending_rename_target(db, rule.dest.key())
+        if let Some(new_key) = pending_rename_target(|| db, rule.dest.key())
             && seen.insert(new_key.clone())
         {
             pending.push(create_key_string(ctx, &new_key));
