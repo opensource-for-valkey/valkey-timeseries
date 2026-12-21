@@ -562,7 +562,7 @@ proptest! {
         }
         for chunk in chunks {
             let encoding = chunk.get_encoding();
-            let wire = serialize_chunk(chunk).expect("serialize");
+            let wire = protobuf_round_trip(&serialize_chunk(chunk).expect("serialize"));
             let back = deserialize_chunk(&wire).expect("deserialize");
             prop_assert_eq!(back.get_encoding(), encoding);
             let got: Vec<Sample> = back.iter().collect();
@@ -593,7 +593,7 @@ proptest! {
             data: SeriesResultData::Rows(rows.clone()),
         };
         let wire: SeriesRangeResponse = result.try_into().expect("serialize");
-        let back: MRangeSeriesResult = wire.try_into().expect("deserialize");
+        let back: MRangeSeriesResult = protobuf_round_trip(&wire).try_into().expect("deserialize");
         let SeriesResultData::Rows(got) = back.data else {
             return Err(TestCaseError::fail("expected rows"));
         };
