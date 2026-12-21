@@ -49,8 +49,12 @@ succeeds. Cluster clients already retry `TRYAGAIN`. Writes to series without com
 never get it.
 
 Inside `MULTI`/`EXEC`, a Lua script or another module's call, such a write replies `TRYAGAIN`
-for as long as the save runs. The rest of the transaction still runs. In cluster mode the
-per-shard part of `TS.MDEL` refuses the same way.
+for as long as the save runs. The rest of the transaction still runs.
+
+In cluster mode, a shard running a forkless save refuses its part of a `TS.MDEL` for as long as
+the save runs, and the whole command replies `TRYAGAIN`. The other shards may already have
+deleted their matches by then. Retrying is safe: a retry deletes what is left, and its count
+covers only that.
 
 `RENAME` is never refused. During a save, the renamed series' partners are relinked once the
 save has captured them, usually within milliseconds. Compaction and `LATEST` follow the new name

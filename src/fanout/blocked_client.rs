@@ -1,7 +1,8 @@
+use crate::common::forkless::SAVE_IN_PROGRESS;
 use crate::common::logging::log_error;
 use crate::common::metrics::fanout as metrics;
 use crate::common::replies::{DisconnectHook, DisconnectWatch, ReplyContext, is_resp3_client};
-use crate::fanout::fanout_error::TIMEOUT_ERROR;
+use crate::fanout::fanout_error::{ErrorKind, TIMEOUT_ERROR};
 use crate::fanout::{FanoutClientCommand, FanoutResult};
 use metered::Counter;
 use std::ffi::c_void;
@@ -45,10 +46,14 @@ where
         }
         match self.result.as_ref() {
             Ok(_) => self.op.reply(ctx),
+            // A forkless save's refusal keeps its own error code: cluster clients retry
+            // `TRYAGAIN`, and the blanket conversion below would make it `ERR TRYAGAIN`.
+            Err(err) if err.kind == ErrorKind::ForklessSave => {
+                ctx.reply(Err(ValkeyError::Str(SAVE_IN_PROGRESS)))
+            }
             Err(err) => {
-                let _err: ValkeyError = err.into();
-                // Forward the error using the fanout reply helpers
-                ctx.reply(Err(_err))
+                let err: ValkeyError = err.into();
+                ctx.reply(Err(err))
             }
         }
     }
