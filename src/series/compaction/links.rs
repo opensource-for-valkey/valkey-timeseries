@@ -56,9 +56,7 @@ pub(super) fn rule_may_be_live(ctx: &Context, source_key: &[u8], rule: &Compacti
     }
     let db = || get_current_db(ctx);
     let names_source = |dest_key: &ValkeyString| match try_get_timeseries(ctx, dest_key, None) {
-        Ok(Some(dest)) => dest.src_series.as_ref().is_some_and(|src| {
-            src.points_to(source_key) || is_pending_rename(db, src.key(), source_key)
-        }),
+        Ok(Some(dest)) => links_back(ctx, &dest, source_key),
         Ok(None) => false,
         Err(err) => is_key_in_use(&err),
     };
@@ -66,6 +64,38 @@ pub(super) fn rule_may_be_live(ctx: &Context, source_key: &[u8], rule: &Compacti
         || pending_rename_target(db, rule.dest.key()).is_some_and(|new_key| {
             new_key.as_ref() == source_key || names_source(&create_key_string(ctx, &new_key))
         })
+}
+
+/// The key the rule writes, held by the series under `source_key`: its destination's name, or,
+/// for a destination renamed during a forkless save whose relink is still pending, the new name
+/// the cascade finds it under. `None` when neither names `source_key` as its source.
+pub(crate) fn live_rule_dest(
+    ctx: &Context,
+    source_key: &[u8],
+    rule: &CompactionRule,
+) -> Option<ValkeyString> {
+    let names_source = |dest_key: &ValkeyString| {
+        matches!(
+            try_get_timeseries(ctx, dest_key, None),
+            Ok(Some(dest)) if links_back(ctx, &dest, source_key)
+        )
+    };
+    let direct = rule.dest.to_key_string(ctx);
+    if names_source(&direct) {
+        return Some(direct);
+    }
+    let new_key = pending_rename_target(|| get_current_db(ctx), rule.dest.key())?;
+    let renamed = create_key_string(ctx, &new_key);
+    names_source(&renamed).then_some(renamed)
+}
+
+/// Whether `dest`'s source link names `source_key`: by name, or by the name the source had
+/// before a rename whose relink is still pending. The test the cascade applies before writing.
+pub(super) fn links_back(ctx: &Context, dest: &TimeSeries, source_key: &[u8]) -> bool {
+    dest.src_series.as_ref().is_some_and(|src| {
+        src.points_to(source_key)
+            || is_pending_rename(|| get_current_db(ctx), src.key(), source_key)
+    })
 }
 
 /// The key `series`' source link names: its new name if the source was renamed and the relink
@@ -522,9 +552,12 @@ fn live_rules_besides(
 /// One series as the rule-graph walks see it.
 #[derive(Clone, Debug, Default)]
 struct RuleNode {
-    /// The source its back-link names, if any.
+    /// The source its back-link names, if any: under its new name while a relink after a rename
+    /// is pending.
     source: Option<Vec<u8>>,
-    /// The destination keys of its rules.
+    /// The keys its rules may write: each rule's destination and, while a relink after a rename
+    /// is pending, the destination's new name, which the cascade tries next. A name that doesn't
+    /// link back is no edge to the walks, so naming both is safe.
     dests: Vec<Vec<u8>>,
 }
 
@@ -536,14 +569,30 @@ fn rule_node(ctx: &Context, key: &[u8]) -> ValkeyResult<Option<RuleNode>> {
         Err(ValkeyError::WrongType) => return Ok(None),
         other => other?,
     };
-    Ok(series.map(|series| RuleNode {
-        source: series.src_series.as_ref().map(|link| link.key().to_vec()),
+    Ok(series.map(|series| {
+        node_of(&series, |old| {
+            pending_rename_target(|| get_current_db(ctx), old)
+        })
+    }))
+}
+
+/// `series` as the walks see it. `renamed` gives the new name of a key renamed during a
+/// forkless save while a relink to it is pending ([`pending_rename_target`]).
+fn node_of(series: &TimeSeries, renamed: impl Fn(&[u8]) -> Option<Box<[u8]>>) -> RuleNode {
+    RuleNode {
+        source: series
+            .src_series
+            .as_ref()
+            .map(|link| renamed(link.key()).map_or_else(|| link.key().to_vec(), Vec::from)),
         dests: series
             .rules
             .iter()
-            .map(|rule| rule.dest.key().to_vec())
+            .flat_map(|rule| {
+                let dest = rule.dest.key();
+                std::iter::once(dest.to_vec()).chain(renamed(dest).map(Vec::from))
+            })
             .collect(),
-    }))
+    }
 }
 
 /// What [`walk_downstream`] found below its start.
@@ -1041,6 +1090,67 @@ mod tests {
         assert!(reaches(&["src", "y"], true));
         // Nothing else is drawn in.
         assert!(!reaches(&["src", "other"], true));
+    }
+
+    /// While a relink after a rename is pending, the rule checks see each link under the name the
+    /// cascade follows. By the old names alone, a rule closing a cycle through a renamed
+    /// destination was accepted, and a renamed source fed no chain.
+    #[test]
+    fn the_rule_checks_follow_a_pending_rename() {
+        let renamed = |key: &[u8]| -> Option<Box<[u8]>> {
+            match key {
+                b"dst" => Some(b"ndst".as_slice().into()),
+                b"src" => Some(b"nsrc".as_slice().into()),
+                _ => None,
+            }
+        };
+        let nodes_with = |follow_renames: bool| {
+            let follow = |key: &[u8]| renamed(key).filter(|_| follow_renames);
+            // `top -> src -> dst`; `src` was renamed `nsrc` and `dst` renamed `ndst`, and the
+            // relinks naming them still wait: every link still names the old keys.
+            let mut top = series_at("top");
+            top.rules = vec![rule_to("src")];
+            let mut nsrc = series_at("nsrc");
+            nsrc.src_series = Some(SeriesLink::from_key(b"top"));
+            nsrc.rules = vec![rule_to("dst")];
+            let mut ndst = series_at("ndst");
+            ndst.src_series = Some(SeriesLink::from_key(b"src"));
+            [top, nsrc, ndst]
+                .iter()
+                .map(|series| (series.key.to_vec(), node_of(series, follow)))
+                .collect::<HashMap<_, _>>()
+        };
+
+        let old = nodes_with(false);
+        assert!(
+            !walk_downstream(b"nsrc", b"ndst", lookup(&old))
+                .unwrap()
+                .reaches_target
+        );
+        assert_eq!(chain_above(b"ndst", lookup(&old)).unwrap().rules, 0);
+
+        let nodes = nodes_with(true);
+        // `TS.CREATERULE ndst top` would close top -> nsrc -> ndst -> top.
+        assert!(
+            walk_downstream(b"top", b"ndst", lookup(&nodes))
+                .unwrap()
+                .reaches_target
+        );
+        assert_eq!(
+            chain_above(b"ndst", lookup(&nodes)).unwrap(),
+            Upstream {
+                rules: 2,
+                top: b"top".to_vec()
+            }
+        );
+        assert_eq!(
+            walk_downstream(b"top", b"x", lookup(&nodes)).unwrap().rules,
+            2
+        );
+        assert_eq!(
+            live_rules_besides(b"nsrc", b"x", lookup(&nodes)).unwrap(),
+            1
+        );
     }
 
     /// Far deeper than any thread's stack would allow one frame per rule (a test thread's is

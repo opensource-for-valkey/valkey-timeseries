@@ -1,5 +1,5 @@
 use super::engine::{CompactionContext, CompactionOp, apply_op, feed_open_bucket, is_all_appends};
-use super::links::{is_pending_rename, pending_rename_target};
+use super::links::{links_back, pending_rename_target};
 use super::{
     COMPACTION_FAILURES, COMPACTION_STATE_REBUILDS, CompactionRule, TEMP_VEC_LEN,
     rebuild_open_bucket_as_of,
@@ -829,11 +829,7 @@ fn open_destination<'a>(
             return Resolved::Stale;
         }
     };
-    let links_back = dest.src_series.as_ref().is_some_and(|src| {
-        src.points_to(source_key)
-            || is_pending_rename(|| get_current_db(ctx), src.key(), source_key)
-    });
-    if !links_back {
+    if !links_back(ctx, &dest, source_key) {
         ctx.log_verbose("Compaction destination no longer names this series as its source");
         return Resolved::Stale;
     }

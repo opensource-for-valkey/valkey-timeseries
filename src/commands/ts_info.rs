@@ -4,7 +4,7 @@ use crate::common::replies::is_resp3_client;
 use crate::common::rounding::RoundingStrategy;
 use crate::labels::label_value_reply;
 use crate::series::{
-    TimeSeries, chunks::ChunkOps, get_timeseries, live_source_key, try_get_timeseries,
+    TimeSeries, chunks::ChunkOps, get_timeseries, live_rule_dest, live_source_key,
 };
 use std::collections::HashMap;
 use valkey_module::redisvalue::ValkeyValueKey;
@@ -323,26 +323,20 @@ fn rule_aggregator_name(rule: &crate::series::CompactionRule) -> String {
 /// `[destKey, bucketDuration, aggregator, alignTimestamp]`. That is the RESP2 reply; a RESP3
 /// client gets the same entries as a map, from [`reply_with_rules_map`].
 /// A rule whose destination no longer exists, or no longer names this series as
-/// its source, is dropped from the reply (and logged), in both protocols.
+/// its source, is dropped from the reply (and logged), in both protocols. A destination renamed
+/// during a forkless save is listed under its new name while its relink is pending, as
+/// compaction writes it.
 fn get_rules_info(ctx: &Context, series: &TimeSeries) -> ValkeyValue {
     let resolved = series
         .rules
         .iter()
         .filter_map(|rule| {
-            let dest_key = rule.dest.to_key_string(ctx);
-            let links_back = matches!(
-                try_get_timeseries(ctx, &dest_key, None),
-                Ok(Some(dest)) if dest
-                    .src_series
-                    .as_ref()
-                    .is_some_and(|src| src.points_to(&series.key))
-            );
-            if !links_back {
-                ctx.log_warning("Compaction rule has an invalid destination; omitting it");
-                return None;
-            }
             // The key's own bytes: a lossy conversion turned a binary key into one no command
             // can name.
+            let Some(dest_key) = live_rule_dest(ctx, &series.key, rule) else {
+                ctx.log_warning("Compaction rule has an invalid destination; omitting it");
+                return None;
+            };
             Some((dest_key, rule))
         })
         .collect::<Vec<_>>();

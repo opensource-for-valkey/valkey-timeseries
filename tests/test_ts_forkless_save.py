@@ -461,6 +461,38 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
         for i in range(RENAME_SERIES):
             assert self.info(f"rdst:{i}")["sourceKey"] == f"rsrc:{i}".encode()
 
+    @pytest.mark.parametrize("renamed", ["dst", "src"])
+    def test_info_lists_a_rule_while_its_relink_waits(self, renamed):
+        """While the save holds back the relink of a rule pair one end of which was renamed,
+        one link still names the old key. TS.INFO lists the rule under the names compaction
+        follows instead of dropping it. One transaction renames that end of every pair, so the
+        relinks all wait together, behind the save's per-key delay.
+
+        Only a rule shows its stored name (`rulesState`), so the renamed-destination case
+        checks that relinks were still waiting; the renamed-source case runs the same timing."""
+        client = self.client
+        self.create_rule_pairs("i", RENAME_SERIES)
+        source = (lambda i: f"inew:{i}") if renamed == "src" else (lambda i: f"isrc:{i}")
+        dest = (lambda i: f"inew:{i}") if renamed == "dst" else (lambda i: f"idst:{i}")
+        self.start_slow_forkless_save(RENAME_SAVE_DELAY_US)
+        pipe = client.pipeline(transaction=True)
+        for i in range(RENAME_SERIES):
+            pipe.execute_command("RENAME", f"i{renamed}:{i}", f"inew:{i}")
+        pipe.execute()
+
+        waiting = 0
+        for i in range(RENAME_SERIES):
+            rules = [rule[0] for rule in self.info(source(i))["rules"]]
+            # Read after TS.INFO: a rule still naming the old key now did then too.
+            flat = client.execute_command("TS.INFO", source(i), "DEBUG")
+            stored = [state[0] for state in dict(zip(flat[::2], flat[1::2]))[b"rulesState"]]
+            assert rules == [dest(i).encode()], (i, stored)
+            waiting += stored == [f"idst:{i}".encode()]
+        if renamed == "dst":
+            assert waiting, "every relink had run: the test saw none waiting"
+        client.config_set("rdb-key-save-delay", 0)
+        self.server.wait_for_save_done()
+
     def assert_both_ends_renamed(self, prefix, count):
         """Each `{prefix}nsrc:i` and `{prefix}ndst:i` name each other, and the rule compacts."""
         client = self.client
