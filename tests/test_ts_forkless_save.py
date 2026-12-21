@@ -436,6 +436,61 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
         for i in range(RENAME_SERIES):
             assert self.info(f"rdst:{i}")["sourceKey"] == f"rsrc:{i}".encode()
 
+    def assert_both_ends_renamed(self, prefix, count):
+        """Each `{prefix}nsrc:i` and `{prefix}ndst:i` name each other, and the rule compacts."""
+        client = self.client
+        broken = [
+            i for i in range(count)
+            if self.info(f"{prefix}ndst:{i}")["sourceKey"] != f"{prefix}nsrc:{i}".encode()
+            or [rule[0] for rule in self.info(f"{prefix}nsrc:{i}")["rules"]]
+            != [f"{prefix}ndst:{i}".encode()]
+        ]
+        assert not broken, f"{len(broken)} of {count} renamed pairs lost their link: {broken[:10]}"
+        for i in range(count):
+            client.execute_command("TS.ADD", f"{prefix}nsrc:{i}", 3 * BUCKET_MS, 1)
+        short = [
+            i for i in range(count)
+            if self.range_of(f"{prefix}ndst:{i}")[-1][0] != 2 * BUCKET_MS
+        ]
+        assert not short, f"{len(short)} of {count} destinations lack bucket 20"
+
+    def rename_both_ends_during_the_save(self, prefix, transaction):
+        """Renames both ends of every rule pair while the save runs, the source first in odd
+        pairs and the destination first in even ones, then checks the links and the snapshot."""
+        client = self.client
+        self.create_rule_pairs(prefix, RENAME_SERIES)
+        keys = [f"{prefix}{side}:{i}" for i in range(RENAME_SERIES) for side in ("src", "dst")]
+        at_start = {key: self.range_of(key) for key in keys}
+
+        self.start_slow_forkless_save(RENAME_SAVE_DELAY_US)
+        for i in range(RENAME_SERIES):
+            renames = [(f"{prefix}src:{i}", f"{prefix}nsrc:{i}"),
+                       (f"{prefix}dst:{i}", f"{prefix}ndst:{i}")]
+            pipe = client.pipeline(transaction=transaction)
+            for old, new in renames if i % 2 else reversed(renames):
+                pipe.execute_command("RENAME", old, new)
+            pipe.execute()
+        client.config_set("rdb-key-save-delay", 0)
+        self.server.wait_for_save_done()
+        assert client.info("persistence")["rdb_last_bgsave_type"] == "forkless"
+
+        self.assert_both_ends_renamed(prefix, RENAME_SERIES)
+        client.execute_command("DEBUG", "RELOAD", "NOSAVE")
+        assert {key: self.range_of(key) for key in keys} == at_start
+        for i in range(RENAME_SERIES):
+            assert self.info(f"{prefix}dst:{i}")["sourceKey"] == f"{prefix}src:{i}".encode()
+
+    def test_renaming_both_ends_in_a_transaction_keeps_the_rule(self):
+        """The relinks of a transaction's renames run only after EXEC. By then the first
+        rename's partner has been renamed too, and the second rename found its partner under
+        the old name: each relink has to be brought up to date by the renames after it."""
+        self.rename_both_ends_during_the_save("t", transaction=True)
+
+    def test_renaming_both_ends_back_to_back_keeps_the_rule(self):
+        """Without a transaction, the first rename's relink can still be waiting for the save
+        to release its partner when the second rename moves that partner."""
+        self.rename_both_ends_during_the_save("b", transaction=False)
+
     def test_a_rename_during_a_full_sync_relinks_on_the_replica(self):
         """During a full sync, every destination ends up naming the renamed source on both
         sides. The primary relinks a destination the save holds only once it's sent; the

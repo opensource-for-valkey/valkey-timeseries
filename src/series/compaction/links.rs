@@ -140,6 +140,9 @@ pub(crate) fn get_latest_compaction_sample(ctx: &Context, series: &TimeSeries) -
 /// overwritten by this `RENAME`. It is dropped: re-pointing the live rule beside it would leave two
 /// rules for one destination, both matching its back-link, and the stale one could write to it.
 pub(crate) fn relink_renamed_series(ctx: &Context, series: &mut TimeSeries, old_key: &[u8]) {
+    let db = get_current_db(ctx);
+    // First, so a link a pending relink points at the series itself is dropped below.
+    adopt_pending_relinks(db, series, old_key);
     let new_key: &[u8] = &series.key;
     series.rules.retain(|rule| !rule.dest.points_to(new_key));
     if series
@@ -149,9 +152,6 @@ pub(crate) fn relink_renamed_series(ctx: &Context, series: &mut TimeSeries, old_
     {
         series.src_series = None;
     }
-    let db = get_current_db(ctx);
-    // A relink still waiting for `old_key`'s partners now has to name the newest key.
-    follow_rename_in_pending(db, old_key, new_key);
 
     // No link names the renamed series any more, so none of the partners is the series the
     // caller holds.
@@ -214,14 +214,21 @@ pub(crate) fn relink_partner(partner: &mut TimeSeries, old_key: &[u8], new_key: 
 // RENAME declares only its own two keys, and the relink writes the partners. Written from the
 // rename event, a partner a forkless disk save hasn't reached is marked modified and left out of
 // the snapshot, and one the save holds can't be opened at all. So while a save runs, the event
-// hands the partners to a post-notification job, which relinks each through `TS._RELINK` (its
-// declared key is the partner): the server saves the partner first or replies `-INUSE`, and on
-// a full sync forwards the relink if the replica already has the partner. A partner that must
-// wait goes to `PENDING_RELINKS`, retried from a timer until the save lets it through. Until
-// then compaction resolves the old name through [`pending_rename_target`] and
-// [`is_pending_rename`], so the stale link isn't mistaken for a broken one.
+// records each partner's relink in `PENDING_RELINKS` and queues a post-notification job, which
+// relinks each through `TS._RELINK` (its declared key is the partner): the server saves the
+// partner first or replies `-INUSE`, and on a full sync forwards the relink if the replica
+// already has the partner. A partner that must wait stays recorded, retried from a timer until
+// the save lets it through. Until then compaction resolves the old name through
+// [`pending_rename_target`] and [`is_pending_rename`], so the stale link isn't mistaken for a
+// broken one.
+//
+// A relink is recorded by the event, not by the job, because the job runs only once the whole
+// execution unit has: a `MULTI` or a script can rename the partner, or the renamed series again,
+// before it does. Each rename brings the recorded relinks up to date first
+// ([`adopt_pending_relinks`]).
 
 /// A relink a forkless save made wait: `partner`, in `db`, still names `old` instead of `new`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingRelink {
     db: i32,
     partner: Box<[u8]>,
@@ -234,6 +241,9 @@ static PENDING_RELINKS: Mutex<Vec<PendingRelink>> = Mutex::new(Vec::new());
 static PENDING_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// A retry timer is armed.
 static RETRY_ARMED: AtomicBool = AtomicBool::new(false);
+/// A post-notification job that runs the pending relinks is queued: one per execution unit
+/// does them all.
+static JOB_QUEUED: AtomicBool = AtomicBool::new(false);
 
 const RELINK_COMMAND: &str = "TS._RELINK";
 const RELINK_RETRY: Duration = Duration::from_millis(5);
@@ -267,19 +277,52 @@ pub(crate) fn is_pending_rename(db: impl FnOnce() -> i32, old: &[u8], new: &[u8]
         .any(|p| p.db == db && p.old.as_ref() == old && p.new.as_ref() == new)
 }
 
-fn follow_rename_in_pending(db: i32, old: &[u8], new: &[u8]) {
+/// Brings the pending relinks up to date with `RENAME old_key <series.key>` in `db`, before the
+/// rename's own relinks are recorded.
+fn adopt_pending_relinks(db: i32, series: &mut TimeSeries, old_key: &[u8]) {
     if PENDING_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    for p in lock(&PENDING_RELINKS).iter_mut() {
-        if p.db == db && p.new.as_ref() == old {
-            p.new = new.into();
-        }
-    }
+    let mut pending = lock(&PENDING_RELINKS);
+    adopt_relinks(&mut pending, db, series, old_key);
+    PENDING_COUNT.store(pending.len(), Ordering::Release);
 }
 
-/// Hands the relink of `partners` to a post-notification job. Returns `false` when the server
-/// refuses the job (a read-only replica), and the caller relinks inline.
+/// [`adopt_pending_relinks`] over `pending`. For each relink in `db`:
+///
+/// - one for the series the new key held before is dropped: the rename overwrote it.
+/// - one for the renamed series itself is applied to `series` now, and dropped. The rename
+///   declared its key, so the save has captured it; left to the job, it would name the old key,
+///   which no longer exists.
+/// - one that is to point its partner at `old_key` points it at the new key instead.
+fn adopt_relinks(
+    pending: &mut Vec<PendingRelink>,
+    db: i32,
+    series: &mut TimeSeries,
+    old_key: &[u8],
+) {
+    let new_key: Box<[u8]> = series.key.as_ref().into();
+    pending.retain_mut(|relink| {
+        if relink.db != db {
+            return true;
+        }
+        if relink.partner == new_key {
+            return false;
+        }
+        if relink.partner.as_ref() == old_key {
+            relink_partner(series, &relink.old, &relink.new);
+            return false;
+        }
+        if relink.new.as_ref() == old_key {
+            relink.new = new_key.clone();
+        }
+        true
+    });
+}
+
+/// Records the relink of each of `partners` and has a post-notification job run them. Returns
+/// `false`, recording nothing, when the server refuses the job (a read-only replica), and the
+/// caller relinks inline.
 fn defer_relinks(
     ctx: &Context,
     db: i32,
@@ -287,29 +330,34 @@ fn defer_relinks(
     old_key: &[u8],
     new_key: &[u8],
 ) -> bool {
-    let relinks: Vec<PendingRelink> = partners
-        .iter()
-        .map(|partner| PendingRelink {
+    let recorded = {
+        let mut pending = lock(&PENDING_RELINKS);
+        let recorded = pending.len();
+        pending.extend(partners.iter().map(|partner| PendingRelink {
             db,
             partner: partner.key().into(),
             old: old_key.into(),
             new: new_key.into(),
-        })
-        .collect();
-    let status = ctx.add_post_notification_job(move |ctx| {
-        let waiting: Vec<PendingRelink> = relinks
-            .into_iter()
-            .filter(|relink| !relink_through_call(ctx, relink))
-            .collect();
-        if !waiting.is_empty() {
-            let mut pending = lock(&PENDING_RELINKS);
-            pending.extend(waiting);
-            PENDING_COUNT.store(pending.len(), Ordering::Release);
-            drop(pending);
-            arm_retry(ctx);
-        }
+        }));
+        PENDING_COUNT.store(pending.len(), Ordering::Release);
+        recorded
+    };
+    if JOB_QUEUED.swap(true, Ordering::AcqRel) {
+        return true;
+    }
+    let status = ctx.add_post_notification_job(|ctx| {
+        JOB_QUEUED.store(false, Ordering::Release);
+        run_pending_relinks(ctx);
     });
-    status == Status::Ok
+    if status == Status::Ok {
+        return true;
+    }
+    JOB_QUEUED.store(false, Ordering::Release);
+    // Nothing ran in between: only this call's relinks follow `recorded`.
+    let mut pending = lock(&PENDING_RELINKS);
+    pending.truncate(recorded);
+    PENDING_COUNT.store(pending.len(), Ordering::Release);
+    false
 }
 
 /// Relinks one partner through [`RELINK_COMMAND`]. Returns `false` if the save still holds it.
@@ -342,17 +390,22 @@ fn arm_retry(ctx: &Context) {
     }
 }
 
-/// Timer callback: retries every pending relink, and re-arms while any still waits. Runs as a
-/// top-level call, so each relink goes through the server's checks like a client command.
+/// Timer callback: runs the pending relinks as a top-level call, so each goes through the
+/// server's checks like a client command.
 fn retry_pending_relinks(ctx: &Context, (): ()) {
     RETRY_ARMED.store(false, Ordering::Release);
+    run_pending_relinks(ctx);
+}
+
+/// Tries every pending relink, and arms the retry timer while any still waits.
+fn run_pending_relinks(ctx: &Context) {
     let relinks = std::mem::take(&mut *lock(&PENDING_RELINKS));
     let waiting: Vec<PendingRelink> = relinks
         .into_iter()
         .filter(|relink| !relink_through_call(ctx, relink))
         .collect();
     let mut pending = lock(&PENDING_RELINKS);
-    // Relinks deferred while this ran were appended behind the ones that still wait.
+    // Relinks recorded while this ran were appended behind the ones that still wait.
     let added = std::mem::replace(&mut *pending, waiting);
     pending.extend(added);
     PENDING_COUNT.store(pending.len(), Ordering::Release);
@@ -728,7 +781,7 @@ mod tests {
         assert!(!is_pending_rename(|| 3, b"b", b"a"));
 
         // `RENAME b c` before the relink ran: the partner must end up naming `c`.
-        follow_rename_in_pending(3, b"b", b"c");
+        adopt_pending_relinks(3, &mut series_at("c"), b"b");
         assert_eq!(
             pending_rename_target(|| 3, b"a").as_deref(),
             Some(b"c".as_slice())
@@ -741,6 +794,72 @@ mod tests {
         PENDING_COUNT.store(0, Ordering::Release);
         drop(pending);
         assert_eq!(pending_rename_target(|| 3, b"a"), None);
+    }
+
+    fn series_at(key: &str) -> TimeSeries {
+        let mut series = TimeSeries::new();
+        series.key = key.as_bytes().into();
+        series
+    }
+
+    fn pending(db: i32, partner: &str, old: &str, new: &str) -> PendingRelink {
+        PendingRelink {
+            db,
+            partner: partner.as_bytes().into(),
+            old: old.as_bytes().into(),
+            new: new.as_bytes().into(),
+        }
+    }
+
+    /// `MULTI; RENAME src nsrc; RENAME dst ndst; EXEC`, or the second rename after the first
+    /// relink found `dst` held by the save: the relink of `dst` waits when `dst` is renamed.
+    /// It is applied to the renamed series, and the second rename's relink names the source's
+    /// new key, so the job relinks `nsrc` and not the `src` that no longer exists.
+    #[test]
+    fn renaming_both_ends_relinks_each_end_under_its_new_name() {
+        // RENAME src nsrc: the destination's relink waits.
+        let mut relinks = vec![pending(0, "dst", "src", "nsrc")];
+
+        // RENAME dst ndst: the series it moves still names `src`.
+        let mut dest = series_at("ndst");
+        dest.src_series = Some(SeriesLink::from_key(b"src"));
+        adopt_relinks(&mut relinks, 0, &mut dest, b"dst");
+        assert!(dest.src_series.as_ref().unwrap().points_to(b"nsrc"));
+        assert!(relinks.is_empty(), "{relinks:?}");
+
+        // In the other order: RENAME dst ndst first, then RENAME src nsrc.
+        let mut relinks = vec![pending(0, "src", "dst", "ndst")];
+        let mut source = series_at("nsrc");
+        source.rules = vec![rule_to("dst")];
+        adopt_relinks(&mut relinks, 0, &mut source, b"src");
+        let dests: Vec<&[u8]> = source.rules.iter().map(|r| r.dest.key()).collect();
+        assert_eq!(dests, [b"ndst".as_slice()]);
+        assert!(relinks.is_empty(), "{relinks:?}");
+    }
+
+    #[test]
+    fn a_rename_updates_only_the_relinks_it_affects() {
+        let mut relinks = vec![
+            // Points `p` at `b`, which is renamed again: it must name `c`.
+            pending(0, "p", "a", "b"),
+            // The series `c` held before the rename overwrote it.
+            pending(0, "c", "x", "y"),
+            // Another db.
+            pending(1, "b", "a", "b"),
+            pending(1, "c", "x", "y"),
+            // Unrelated.
+            pending(0, "q", "x", "y"),
+        ];
+        adopt_relinks(&mut relinks, 0, &mut series_at("c"), b"b");
+        assert_eq!(
+            relinks,
+            [
+                pending(0, "p", "a", "c"),
+                pending(1, "b", "a", "b"),
+                pending(1, "c", "x", "y"),
+                pending(0, "q", "x", "y"),
+            ]
+        );
     }
 
     /// A rule graph from `source -> dest` edges, every key with a live back-link to its source.
