@@ -69,7 +69,7 @@ static TRACKER: ForklessSaveTracker = ForklessSaveTracker::new();
 /// From the persistence start event to its end event, so it also covers the last moments of a
 /// save that has been asked to cancel and has not yet stopped.
 pub fn is_forkless_save_in_progress() -> bool {
-    TRACKER.in_progress(std::process::id())
+    TRACKER.in_progress(std::process::id)
 }
 
 /// Before a command writes series it does not declare, has the running forkless save capture
@@ -226,9 +226,12 @@ impl ForklessSaveTracker {
         }
     }
 
-    fn in_progress(&self, current_pid: u32) -> bool {
+    /// `current_pid` is asked only while a save is recorded: outside one this is a single load.
+    /// `getpid` is a system call on Linux (glibc no longer caches it), and every write command
+    /// asks this once.
+    fn in_progress(&self, current_pid: impl FnOnce() -> u32) -> bool {
         let pid = self.save_pid.load(Ordering::Acquire);
-        pid != 0 && pid == current_pid
+        pid != 0 && pid == current_pid()
     }
 
     /// Events arrive one at a time from the server's main thread, so `sync_save_open` needs no
@@ -265,6 +268,12 @@ mod tests {
     const CHILD_PID: u32 = 4343;
 
     #[test]
+    fn no_save_recorded_does_not_ask_for_the_pid() {
+        let tracker = ForklessSaveTracker::new();
+        assert!(!tracker.in_progress(|| panic!("the pid was asked with no save recorded")));
+    }
+
+    #[test]
     fn the_in_use_reply_is_recognized_with_or_without_its_dash() {
         assert!(is_in_use_reply(b"-INUSE Key is being processed"));
         assert!(is_in_use_reply(b"INUSE Key is being processed"));
@@ -276,11 +285,11 @@ mod tests {
     fn forkless_save_is_tracked_from_start_to_end() {
         for end in [Ended, Failed] {
             let tracker = ForklessSaveTracker::new();
-            assert!(!tracker.in_progress(PID));
+            assert!(!tracker.in_progress(|| PID));
             tracker.observe(RdbStart, false, PID);
-            assert!(tracker.in_progress(PID));
+            assert!(tracker.in_progress(|| PID));
             tracker.observe(end, false, PID);
-            assert!(!tracker.in_progress(PID));
+            assert!(!tracker.in_progress(|| PID));
         }
     }
 
@@ -288,8 +297,8 @@ mod tests {
     fn fork_child_events_are_ignored() {
         let tracker = ForklessSaveTracker::new();
         tracker.observe(RdbStart, true, CHILD_PID);
-        assert!(!tracker.in_progress(CHILD_PID));
-        assert!(!tracker.in_progress(PID));
+        assert!(!tracker.in_progress(|| CHILD_PID));
+        assert!(!tracker.in_progress(|| PID));
     }
 
     #[test]
@@ -297,8 +306,8 @@ mod tests {
         let tracker = ForklessSaveTracker::new();
         tracker.observe(RdbStart, false, PID);
         // The child's copy of the state names the parent's pid.
-        assert!(!tracker.in_progress(CHILD_PID));
-        assert!(tracker.in_progress(PID));
+        assert!(!tracker.in_progress(|| CHILD_PID));
+        assert!(tracker.in_progress(|| PID));
     }
 
     #[test]
@@ -306,9 +315,9 @@ mod tests {
         for start in [SyncRdbStart, SyncAofStart] {
             let tracker = ForklessSaveTracker::new();
             tracker.observe(start, false, PID);
-            assert!(!tracker.in_progress(PID));
+            assert!(!tracker.in_progress(|| PID));
             tracker.observe(Ended, false, PID);
-            assert!(!tracker.in_progress(PID));
+            assert!(!tracker.in_progress(|| PID));
         }
     }
 
@@ -319,8 +328,8 @@ mod tests {
         tracker.observe(RdbStart, false, PID);
         tracker.observe(SyncRdbStart, false, PID);
         tracker.observe(Ended, false, PID);
-        assert!(tracker.in_progress(PID));
+        assert!(tracker.in_progress(|| PID));
         tracker.observe(Failed, false, PID);
-        assert!(!tracker.in_progress(PID));
+        assert!(!tracker.in_progress(|| PID));
     }
 }

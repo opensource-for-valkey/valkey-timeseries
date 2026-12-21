@@ -794,18 +794,18 @@ fn resolve_destination<'a>(
         return Resolved::Stale;
     }
 
-    let db = get_current_db(ctx);
-    let resolved = open_destination(ctx, db, source_key, rule.dest.to_key_string(ctx));
+    let resolved = open_destination(ctx, source_key, rule.dest.to_key_string(ctx));
     if !matches!(resolved, Resolved::Stale) {
         return resolved;
     }
     // The destination was renamed during a forkless save, which is holding back the relink of
-    // this rule (see `links::defer_relinks`): the rule still names the old key.
-    if let Some(new_key) = pending_rename_target(db, dest_bytes) {
+    // this rule (see `links::defer_relinks`): the rule still names the old key. Only a stale
+    // destination asks, so the live path never looks up the selected db.
+    if let Some(new_key) = pending_rename_target(get_current_db(ctx), dest_bytes) {
         if new_key.as_ref() == source_key || visited.contains(&new_key) {
             return Resolved::Skip;
         }
-        return open_destination(ctx, db, source_key, create_key_string(ctx, &new_key));
+        return open_destination(ctx, source_key, create_key_string(ctx, &new_key));
     }
     resolved
 }
@@ -814,7 +814,6 @@ fn resolve_destination<'a>(
 /// names that series as its source (or its old name, while a relink after a rename is pending).
 fn open_destination<'a>(
     ctx: &'a Context,
-    db: i32,
     source_key: &[u8],
     dest_key: ValkeyString,
 ) -> Resolved<'a> {
@@ -831,7 +830,7 @@ fn open_destination<'a>(
         }
     };
     let links_back = dest.src_series.as_ref().is_some_and(|src| {
-        src.points_to(source_key) || is_pending_rename(db, src.key(), source_key)
+        src.points_to(source_key) || is_pending_rename(get_current_db(ctx), src.key(), source_key)
     });
     if !links_back {
         ctx.log_verbose("Compaction destination no longer names this series as its source");
