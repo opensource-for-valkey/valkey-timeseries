@@ -75,7 +75,8 @@ Return an error reply in the following cases:
 - `FILTER` with no selector, or only negative or otherwise unbounded selectors:
   `TSDB: please provide at least one matcher`.
 - `LOCAL` and `HASHTAG` both given: `TSDB: LOCAL and HASHTAG are mutually exclusive`.
-- An unknown argument: `TSDB: invalid argument`.
+- An unknown argument, including `LIMIT` (a count is never capped): `TSDB: invalid argument`. After `FILTER`,
+  every argument up to the next option is read as a selector.
 
 #### Examples
 

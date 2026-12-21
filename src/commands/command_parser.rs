@@ -1506,15 +1506,13 @@ pub(crate) fn parse_metadata_command_args(
     args: &mut CommandArgIterator,
     require_matchers: bool,
 ) -> ValkeyResult<(MatchFilterOptions, Vec<String>, bool)> {
-    const ARG_TOKENS: [CommandArgToken; 4] = [
+    const ARG_TOKENS: [CommandArgToken; 3] = [
         CommandArgToken::FilterByRange,
-        CommandArgToken::Limit,
         CommandArgToken::HashTag,
         CommandArgToken::Local,
     ];
 
     let mut matchers = Vec::with_capacity(4);
-    let mut limit: Option<usize> = None;
     let mut date_range: Option<MetaDateRangeFilter> = None;
     let mut tags = Vec::new();
     let mut local = false;
@@ -1529,18 +1527,14 @@ pub(crate) fn parse_metadata_command_args(
                 let m = parse_series_selector_list(args, &ARG_TOKENS)?;
                 matchers.extend(m);
             }
-            CommandArgToken::Limit => {
-                let next = args
-                    .next_str()
-                    .map_err(|_| ValkeyError::Str(error_consts::MISSING_LIMIT_VALUE))?;
-                limit = parse_limit_value(next)?;
-            }
             CommandArgToken::HashTag => {
                 tags = parse_hash_tags(args)?;
             }
             CommandArgToken::Local => {
                 local = true;
             }
+            // Includes `LIMIT`: a count has nothing to cap, and accepting it silently implied it
+            // did.
             _ => {
                 let msg = "TSDB: invalid argument";
                 return Err(ValkeyError::Str(msg));
@@ -1557,7 +1551,7 @@ pub(crate) fn parse_metadata_command_args(
     Ok((
         MatchFilterOptions {
             matchers,
-            limit,
+            limit: None,
             date_range,
         },
         tags,
