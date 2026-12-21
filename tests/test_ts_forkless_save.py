@@ -15,6 +15,8 @@ hold off until the save ends.
 The module declares `VALKEYMODULE_OPTIONS_HANDLE_FORKLESS` only with `ts-forkless-saves yes`,
 which these tests load it with. On a server before 9.2 the save forks and the tests skip.
 """
+import os
+import shutil
 import time
 
 import pytest
@@ -620,3 +622,206 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
         assert client.info("debug")["forkless_fallbacks_missing_inband_repl"] == before + 1
         assert replica_client.dbsize() == SERIES
 
+
+
+# The replica's own save: enough pairs, slowed enough, that the primary's writes run through
+# most of it (about 6 s).
+REPLICA_SERIES = 300
+REPLICA_SAVE_DELAY_US = 10_000
+
+
+class TestForklessSaveOnReplica(ValkeyTimeSeriesTestCaseBase):
+    """A replica that runs its own forkless save (`docs/topics/forkless-saves.md`, "Replicas").
+
+    The server coordinates the keys a replicated command declares: the primary's link waits
+    while the save holds one. The module's writes to keys the command doesn't declare can't be
+    coordinated there, since a replica can neither refuse nor delay its primary's writes. They
+    are applied as they come: a series the save hasn't reached takes the write and drops out of
+    the snapshot, and one the save holds at that moment misses it. These tests pin that the
+    replica keeps up, that what it misses is exactly what it counts and logs, and that its
+    snapshot holds every series it does hold as it was when the save started.
+
+    The primary doesn't take part in forkless saves, so the replica's full sync forks."""
+
+    @pytest.fixture(autouse=True)
+    def setup_test(self, request):
+        self.server, self.client = self.create_server(
+            testdir=self.testdir,
+            server_path=VALKEY_SERVER_PATH,
+            args={
+                "enable-debug-command": "yes",
+                "loadmodule": f"{self.resolve_module_path()} debug-mode yes",
+                "save": "",
+            },
+        )
+        self.replica, self.replica_client = self.create_server(
+            testdir=self.testdir,
+            server_path=VALKEY_SERVER_PATH,
+            args={
+                "enable-debug-command": "yes",
+                "loadmodule": f"{self.resolve_module_path()} debug-mode yes ts-forkless-saves yes",
+                "forkless-infrastructure-enabled": "yes",
+                "forkless-policy": "prefer-forkless",
+                "save": "",
+                "dbfilename": "replica-own.rdb",
+            },
+        )
+
+    def info(self, key, client):
+        reply = client.execute_command("TS.INFO", key)
+        return {reply[i].decode(): reply[i + 1] for i in range(0, len(reply), 2)}
+
+    def metric(self, section, name):
+        flat = self.replica_client.execute_command("TS._DEBUG", "METRICS", section)
+        return int({flat[i].decode(): flat[i + 1] for i in range(0, len(flat), 2)}[name])
+
+    def replica_log(self):
+        with open(os.path.join(self.replica.cwd, self.replica.args["logfile"])) as log:
+            return log.read()
+
+    def create_pairs_and_sync(self):
+        """REPLICA_SERIES sources `src:i`, each with a SUM rule into `dst:i` holding the closed
+        buckets 0 and 10, then a replica that has them all."""
+        pipe = self.client.pipeline(transaction=False)
+        for i in range(REPLICA_SERIES):
+            pipe.execute_command("TS.CREATE", f"src:{i}")
+            pipe.execute_command("TS.CREATE", f"dst:{i}")
+            pipe.execute_command(
+                "TS.CREATERULE", f"src:{i}", f"dst:{i}", "AGGREGATION", "SUM", BUCKET_MS
+            )
+            for ts in (0, BUCKET_MS, 2 * BUCKET_MS):
+                pipe.execute_command("TS.ADD", f"src:{i}", ts, 1)
+        pipe.execute()
+        self.replica_client.execute_command("REPLICAOF", self.server.bind_ip, self.server.port)
+        wait_for_equal(
+            lambda: self.replica_client.info("replication")["master_link_status"], "up",
+            timeout=30,
+        )
+        assert self.client.execute_command("WAIT", 1, 10_000) == 1
+
+    def start_replica_save(self):
+        """Starts the replica's own BGSAVE, slowed per key, and skips unless it is forkless."""
+        replica = self.replica_client
+        replica.config_set("rdb-key-save-delay", REPLICA_SAVE_DELAY_US)
+        replica.bgsave()
+        wait_for_equal(lambda: replica.info("persistence")["rdb_bgsave_in_progress"], 1)
+        save_type = replica.info("persistence").get("rdb_current_bgsave_type")
+        if save_type != "forkless":
+            replica.config_set("rdb-key-save-delay", 0)
+            self.replica.wait_for_save_done()
+            pytest.skip(f"BGSAVE ran as {save_type!r}: forkless saves need Valkey 9.2+")
+        assert "a forkless save started on a replica" in self.replica_log()
+
+    def finish_replica_save(self):
+        self.replica_client.config_set("rdb-key-save-delay", 0)
+        self.replica.wait_for_save_done()
+        assert self.replica_client.info("persistence")["rdb_last_bgsave_type"] == "forkless"
+        assert self.client.execute_command("WAIT", 1, 10_000) == 1
+
+    def load_replica_snapshot(self):
+        """A client of a fresh server loaded from the file the replica's save wrote."""
+        snapshot = os.path.join(self.replica.cwd, "replica-own-copy.rdb")
+        shutil.copyfile(os.path.join(self.replica.cwd, "replica-own.rdb"), snapshot)
+        _, client = self.create_server(
+            testdir=self.testdir,
+            server_path=VALKEY_SERVER_PATH,
+            args={
+                "loadmodule": f"{self.resolve_module_path()} debug-mode yes",
+                "save": "",
+                "dbfilename": "replica-own-copy.rdb",
+            },
+        )
+        return client
+
+    def test_compaction_on_a_replica_counts_every_bucket_it_misses(self):
+        """While the replica's save runs, the primary closes a bucket on every source, round
+        after round. The replica takes every source write. A destination the save holds at that
+        moment misses the bucket for good, and each one missed is one compaction failure: the
+        replica's destinations hold the primary's buckets less exactly that many. The snapshot
+        holds every source as it was when the save started; a destination is there as it was,
+        or left out, since the module wrote it before the save reached it."""
+        self.create_pairs_and_sync()
+        replica = self.replica_client
+        sources = [f"src:{i}" for i in range(REPLICA_SERIES)]
+        dests = [f"dst:{i}" for i in range(REPLICA_SERIES)]
+        at_start = {key: range_of(replica, key) for key in sources + dests}
+        failures = self.metric("compaction", "compaction_failures_total")
+        unguarded = self.metric("rdb", "rdb_forkless_replicated_unguarded_total")
+
+        self.start_replica_save()
+        ts = 3 * BUCKET_MS
+        while replica.info("persistence")["rdb_bgsave_in_progress"] == 1 and ts < 2000 * BUCKET_MS:
+            pipe = self.client.pipeline(transaction=False)
+            for key in sources:
+                pipe.execute_command("TS.ADD", key, ts, 1)
+            pipe.execute()
+            ts += BUCKET_MS
+            time.sleep(0.005)
+        assert ts > 4 * BUCKET_MS, "the save ended before the primary wrote"
+        self.finish_replica_save()
+
+        assert self.metric("rdb", "rdb_forkless_replicated_unguarded_total") > unguarded
+        lagging = [key for key in sources if range_of(replica, key) != range_of(self.client, key)]
+        assert not lagging, f"{len(lagging)} replica sources differ from the primary's"
+        missed = 0
+        for key in dests:
+            primary_buckets = range_of(self.client, key)
+            replica_buckets = range_of(replica, key)
+            extra = [bucket for bucket in replica_buckets if bucket not in primary_buckets]
+            assert not extra, f"{key} holds buckets the primary's doesn't: {extra[:5]}"
+            missed += len(primary_buckets) - len(replica_buckets)
+        failed = self.metric("compaction", "compaction_failures_total") - failures
+        assert missed == failed, f"missed {missed} buckets, counted {failed} failures"
+
+        snapshot = self.load_replica_snapshot()
+        for key in sources:
+            assert range_of(snapshot, key) == at_start[key], key
+        for key in dests:
+            if snapshot.exists(key):
+                assert range_of(snapshot, key) == at_start[key], key
+
+    def test_a_rename_on_a_replica_relinks_or_warns(self):
+        """The primary renames every source while the replica's save runs. A replica runs no
+        post-notification jobs, so it relinks each destination at once: one the save holds at
+        that moment keeps naming the old source, with a warning naming it, and loses the rule.
+        Every other pair is linked both ways. After the save, each relinked destination gets
+        the next bucket its source closes, and each one left stale doesn't."""
+        self.create_pairs_and_sync()
+        replica = self.replica_client
+        unguarded = self.metric("rdb", "rdb_forkless_replicated_unguarded_total")
+
+        self.start_replica_save()
+        pipe = self.client.pipeline(transaction=False)
+        for i in range(REPLICA_SERIES):
+            pipe.execute_command("RENAME", f"src:{i}", f"new:{i}")
+        pipe.execute()
+        self.finish_replica_save()
+
+        assert (
+            self.metric("rdb", "rdb_forkless_replicated_unguarded_total") - unguarded
+            >= REPLICA_SERIES
+        )
+        log = self.replica_log()
+        stale = []
+        for i in range(REPLICA_SERIES):
+            linked = self.info(f"dst:{i}", replica)["sourceKey"] == f"new:{i}".encode()
+            rules = [rule[0] for rule in self.info(f"new:{i}", replica)["rules"]]
+            # TS.INFO lists a rule only while its destination names the source back.
+            assert rules == ([f"dst:{i}".encode()] if linked else []), (i, rules)
+            warned = f"could not relink 'dst:{i}' after a rename" in log
+            assert linked != warned, (i, linked, warned)
+            if not linked:
+                stale.append(i)
+
+        for i in range(REPLICA_SERIES):
+            self.client.execute_command("TS.ADD", f"new:{i}", 3 * BUCKET_MS, 1)
+        assert self.client.execute_command("WAIT", 1, 10_000) == 1
+        compacted = [
+            i for i in range(REPLICA_SERIES)
+            if range_of(replica, f"dst:{i}")[-1][0] == 2 * BUCKET_MS
+        ]
+        assert sorted(set(range(REPLICA_SERIES)) - set(compacted)) == stale
+
+
+def range_of(client, key):
+    return [[int(t), float(v)] for t, v in client.execute_command("TS.RANGE", key, "-", "+")]
