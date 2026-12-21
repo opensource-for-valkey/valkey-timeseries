@@ -801,7 +801,7 @@ fn resolve_destination<'a>(
     // The destination was renamed during a forkless save, which is holding back the relink of
     // this rule (see `links::defer_relinks`): the rule still names the old key. Only a stale
     // destination asks, so the live path never looks up the selected db.
-    if let Some(new_key) = pending_rename_target(|| get_current_db(ctx), dest_bytes) {
+    if let Some(new_key) = pending_rename_target(|| get_current_db(ctx), source_key, dest_bytes) {
         if new_key.as_ref() == source_key || visited.contains(&new_key) {
             return Resolved::Skip;
         }
