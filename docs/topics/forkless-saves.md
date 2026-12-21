@@ -21,8 +21,8 @@ setting, every save falls back to a fork, and the server counts it in
 
 **On replicas:** load the module with `ts-forkless-saves yes` too. Otherwise the replica doesn't
 advertise inline replication, and the primary forks to feed its full sync
-(`forkless_fallbacks_missing_inband_repl` in the primary's `INFO debug`). But keep the replica's
-own `forkless-policy` at `require-fork`. See [Replicas](#replicas) for why.
+(`forkless_fallbacks_missing_inband_repl` in the primary's `INFO debug`). But set the replica's
+own `forkless-policy` to `require-fork`. See [Replicas](#replicas) for why.
 
 On servers before 9.2 the setting has no effect.
 
@@ -62,12 +62,25 @@ index from the series (slower on very large datasets; see `ts-index-persist`).
 
 ## Replicas
 
-A replica can't refuse or delay what its primary sends. If a replica runs a forkless save of its
-own (a `BGSAVE` on the replica, or a full sync it feeds to a sub-replica), the writes it receives
-can touch series that save hasn't captured. The module applies them anyway, so the replica's
-data stays right, but its snapshot can miss a series. Each such write is counted in
-`rdb_forkless_replicated_unguarded_total`, and the module logs a warning when a forkless save
-starts on a replica. Keep `forkless-policy` at `require-fork` on replicas.
+Set `forkless-policy` to `require-fork` on every replica. The module can't make a replica's own
+forkless save (a `BGSAVE` on the replica, or a full sync it feeds to a sub-replica) safe, and
+the replica's live data, not only its snapshot, can come to differ from its primary's.
+
+A replica can't refuse or delay what its primary sends, so it applies the writes without
+coordinating with its own save. Some of them reach series their command doesn't name:
+compaction destinations, and the partners of a renamed series. For each such series:
+
+- **If the save hasn't captured it yet**, the write is applied, and the snapshot can leave the
+  series out.
+- **If the save holds it at that moment**, the write can't be applied:
+  - A compaction rule skips the bucket it was writing. The replica's destination misses that
+    bucket for good, while the primary's has it. Each skip is counted in
+    `ts_compaction_failures_total`.
+  - A renamed series' partner keeps naming the old key. The replica loses that compaction rule
+    and logs a warning naming the partner.
+
+Writes applied this way are counted in `rdb_forkless_replicated_unguarded_total`, and the
+module logs a warning when a forkless save starts on a replica.
 
 ## Metrics
 

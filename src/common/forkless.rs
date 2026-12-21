@@ -96,9 +96,11 @@ pub fn is_forkless_save_in_progress() -> bool {
 /// - Replicated from the primary (a replica running its own forkless save): applied as is, and
 ///   counted in `rdb_forkless_replicated_unguarded_total`. A replica can neither refuse nor
 ///   wait, and expediting would make things worse: a queued key is held by the save, so the
-///   write that follows would be refused and the live series would lose it. Unexpedited, the
-///   live data is right and only the replica's own snapshot can miss a series. Hence the
-///   advice to keep `forkless-policy` at `require-fork` on replicas.
+///   write that follows would be refused. Unexpedited, a series the save hasn't reached takes
+///   the write and only the snapshot can miss it, but one the save holds at that moment still
+///   refuses it, and this replica loses the write for good: a compaction bucket, or a relink
+///   after a rename and with it the rule. Hence `forkless-policy` `require-fork` on replicas
+///   (`docs/topics/forkless-saves.md`).
 pub fn expedite_undeclared_writes(ctx: &Context, keys: &[ValkeyString]) -> ValkeyResult<()> {
     if keys.is_empty() || !is_forkless_save_in_progress() {
         return Ok(());
@@ -182,9 +184,11 @@ pub fn on_persistence_event(ctx: &Context, subevent: PersistenceSubevent) {
         ctx.log_warning(
             "TSDB: a forkless save started on a replica. Writes from the primary that reach \
              series their command doesn't name (compaction destinations, renamed series' \
-             partners) are applied without coordinating with it, so this replica's snapshot \
-             can miss series (rdb_forkless_replicated_unguarded_total). Set forkless-policy \
-             to require-fork on replicas.",
+             partners) are applied without coordinating with it \
+             (rdb_forkless_replicated_unguarded_total): this replica's snapshot can miss those \
+             series, and one the save holds at that moment misses the write, so this \
+             replica's compaction output and rules can come to differ from its primary's. \
+             Set forkless-policy to require-fork on replicas.",
         );
     }
 }

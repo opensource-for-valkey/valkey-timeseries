@@ -2,7 +2,7 @@ use super::{CompactionRule, rebuild_open_bucket_as_of};
 use crate::aggregators::AggregationHandler;
 use crate::common::Sample;
 use crate::common::context::{
-    as_module_internal_call, create_key_string, get_current_db, set_current_db,
+    as_module_internal_call, create_key_string, get_current_db, key_for_display, set_current_db,
 };
 use crate::common::forkless::{
     is_forkless_save_in_progress, is_in_use_reply, note_unguarded_replicated_write,
@@ -203,10 +203,19 @@ pub(crate) fn relink_renamed_series(ctx: &Context, series: &mut TimeSeries, old_
         note_unguarded_replicated_write();
     }
     for partner in partners {
-        if let Ok(Some(mut partner)) =
-            try_get_timeseries_mut(ctx, &partner.to_key_string(ctx), None)
-        {
-            relink_partner(&mut partner, old_key, new_key);
+        match try_get_timeseries_mut(ctx, &partner.to_key_string(ctx), None) {
+            Ok(Some(mut partner)) => {
+                relink_partner(&mut partner, old_key, new_key);
+            }
+            // Only a replica's own forkless save holds a partner here, and the primary's write
+            // can't wait for it: the link stays stale and compaction drops the rule.
+            Err(err) if is_key_in_use(&err) => log_warning(format!(
+                "TSDB: could not relink '{}' after a rename: this replica's forkless save holds \
+                 it, so its compaction rule with '{}' is lost on this replica",
+                key_for_display(partner.key()),
+                key_for_display(new_key),
+            )),
+            Ok(None) | Err(_) => {}
         }
     }
 }
