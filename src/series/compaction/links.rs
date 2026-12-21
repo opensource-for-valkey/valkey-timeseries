@@ -637,12 +637,28 @@ fn walk_below(
 /// guards already held, and opening one would alias its guard. Only series outside the batch
 /// are looked up. A failed lookup counts as reaching a member, since the sequential path is
 /// correct for any batch. Iterative, like [`walk_downstream`].
+///
+/// A rule naming a key renamed during a forkless save, whose relink is still pending, writes the
+/// key under its new name: the cascade tries the old name, then `renamed`'s answer
+/// ([`pending_rename_target`]). Every rule therefore stands for both names here. Missing the new
+/// one let a batch holding the renamed destination take the parallel path, where the source's
+/// cascade opened it a second time.
 fn rules_reach_a_member<'k>(
     dests: impl IntoIterator<Item = &'k [u8]>,
     is_member: impl Fn(&[u8]) -> bool,
     node: impl Fn(&[u8]) -> ValkeyResult<Option<RuleNode>>,
+    renamed: impl Fn(&[u8]) -> Option<Box<[u8]>>,
 ) -> bool {
-    let mut stack: Vec<Vec<u8>> = dests.into_iter().map(<[u8]>::to_vec).collect();
+    let mut stack: Vec<Vec<u8>> = Vec::new();
+    let push = |stack: &mut Vec<Vec<u8>>, key: Vec<u8>| {
+        if let Some(new_key) = renamed(&key) {
+            stack.push(new_key.into_vec());
+        }
+        stack.push(key);
+    };
+    for key in dests {
+        push(&mut stack, key.to_vec());
+    }
     let mut visited: HashSet<Vec<u8>> = HashSet::new();
     while let Some(key) = stack.pop() {
         if is_member(&key) {
@@ -652,7 +668,11 @@ fn rules_reach_a_member<'k>(
             continue;
         }
         match node(&key) {
-            Ok(Some(series)) => stack.extend(series.dests),
+            Ok(Some(series)) => {
+                for dest in series.dests {
+                    push(&mut stack, dest);
+                }
+            }
             Ok(None) => {}
             Err(_) => return true,
         }
@@ -671,7 +691,13 @@ pub(crate) fn batch_feeds_itself<'a>(
         .into_iter()
         .flat_map(|series| series.rules.iter().map(|rule| rule.dest.key()))
         .collect();
-    !dests.is_empty() && rules_reach_a_member(dests, is_member, |key| rule_node(ctx, key))
+    !dests.is_empty()
+        && rules_reach_a_member(
+            dests,
+            is_member,
+            |key| rule_node(ctx, key),
+            |key| pending_rename_target(|| get_current_db(ctx), key),
+        )
 }
 
 /// What [`chain_above`] found above its start.
@@ -906,12 +932,14 @@ mod tests {
         };
         let members =
             |set: &'static [&'static str]| move |k: &[u8]| set.iter().any(|m| m.as_bytes() == k);
+        let no_renames = |_: &[u8]| None;
 
         // a's rule writes b, a member.
         assert!(rules_reach_a_member(
             [&b"b"[..]],
             members(&["a", "b"]),
-            node
+            node,
+            no_renames
         ));
         // Checked before the later cases, which open b legitimately.
         assert!(
@@ -923,23 +951,27 @@ mod tests {
         assert!(rules_reach_a_member(
             [&b"b"[..]],
             members(&["a", "c"]),
-            node
+            node,
+            no_renames
         ));
         // Unrelated members, or a chain that stays outside the batch.
         assert!(!rules_reach_a_member(
             [&b"b"[..]],
             members(&["a", "x"]),
-            node
+            node,
+            no_renames
         ));
         assert!(!rules_reach_a_member(
             [&b"y"[..]],
             members(&["x", "a"]),
-            node
+            node,
+            no_renames
         ));
         assert!(!rules_reach_a_member(
             std::iter::empty::<&[u8]>(),
             members(&["a"]),
-            node
+            node,
+            no_renames
         ));
         assert!(
             opened.borrow().iter().all(|k| k != b"a" && k != b"x"),
@@ -948,7 +980,67 @@ mod tests {
         );
         // A lookup failure counts as entangled: the safe answer is the sequential path.
         let failing = |_: &[u8]| Err(ValkeyError::Str("boom"));
-        assert!(rules_reach_a_member([&b"b"[..]], members(&["a"]), failing));
+        assert!(rules_reach_a_member(
+            [&b"b"[..]],
+            members(&["a"]),
+            failing,
+            no_renames
+        ));
+    }
+
+    /// A rule still naming a destination renamed during a forkless save, its relink pending,
+    /// writes that destination under its new name. The walk has to reach a member by that name,
+    /// at any depth, and still without opening it.
+    #[test]
+    fn a_batch_is_entangled_through_a_pending_rename() {
+        let series = |source: Option<&str>, dests: &[&str]| RuleNode {
+            source: source.map(|s| s.as_bytes().to_vec()),
+            dests: dests.iter().map(|d| d.as_bytes().to_vec()).collect(),
+        };
+        let mut nodes: HashMap<Vec<u8>, RuleNode> = HashMap::new();
+        // `dst` was renamed to `dst2`, and `src`'s rule still names `dst`.
+        nodes.insert(b"src".to_vec(), series(None, &["dst", "mid"]));
+        nodes.insert(b"dst2".to_vec(), series(Some("src"), &[]));
+        // Below `mid`, outside the batch: `x` was renamed to `y`, and `mid`'s rule names `x`.
+        nodes.insert(b"mid".to_vec(), series(Some("src"), &["x"]));
+        nodes.insert(b"y".to_vec(), series(Some("mid"), &[]));
+        let renamed = |key: &[u8]| -> Option<Box<[u8]>> {
+            match key {
+                b"dst" => Some(b"dst2".as_slice().into()),
+                b"x" => Some(b"y".as_slice().into()),
+                _ => None,
+            }
+        };
+        // Whether `src`'s rules reach one of `members`, with or without the rename lookup; a
+        // member must never be opened.
+        let reaches = |members: &[&str], follow_renames: bool| {
+            let opened = std::cell::RefCell::new(Vec::new());
+            let node = |key: &[u8]| {
+                opened.borrow_mut().push(key.to_vec());
+                lookup(&nodes)(key)
+            };
+            let is_member = |k: &[u8]| members.iter().any(|m| m.as_bytes() == k);
+            let found = rules_reach_a_member(
+                [&b"dst"[..], &b"mid"[..]],
+                is_member,
+                node,
+                |key: &[u8]| renamed(key).filter(|_| follow_renames),
+            );
+            let opened = opened.into_inner();
+            assert!(
+                !opened.iter().any(|k| is_member(k)),
+                "a member of {members:?} was opened: {opened:?}"
+            );
+            found
+        };
+
+        // By the old names alone, neither member is reached: the parallel path, whose cascade
+        // from `src` then opens a member a second time.
+        assert!(!reaches(&["src", "dst2"], false));
+        assert!(reaches(&["src", "dst2"], true));
+        assert!(reaches(&["src", "y"], true));
+        // Nothing else is drawn in.
+        assert!(!reaches(&["src", "other"], true));
     }
 
     /// Far deeper than any thread's stack would allow one frame per rule (a test thread's is
