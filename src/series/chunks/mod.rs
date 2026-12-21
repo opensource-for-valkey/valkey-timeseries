@@ -7,6 +7,8 @@ mod gorilla;
 mod load_validation_tests;
 mod merge;
 #[cfg(test)]
+mod model_oracle_tests;
+#[cfg(test)]
 mod proptest_roundtrip;
 mod range_iter;
 #[cfg(test)]

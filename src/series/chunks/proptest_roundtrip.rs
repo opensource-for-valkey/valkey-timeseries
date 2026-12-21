@@ -5,7 +5,8 @@
 //! decoded chunk yields the same samples the encoder accepted and compares equal
 //! to the original. This complements the example-based serialization tests in
 //! `timeseries_chunk_tests.rs` with randomized coverage of timestamp deltas and
-//! value magnitudes (normal, subnormal, and zero, of both signs).
+//! values: every class of `f64`, NaN (with payloads) and the infinities included,
+//! compared bit for bit. `model_oracle_tests.rs` covers the write paths.
 
 use crate::common::Sample;
 use crate::series::chunks::{Chunk, ChunkEncoding, ChunkOps, TimeSeriesChunk};
@@ -29,19 +30,24 @@ const CHUNK_SIZE: usize = 8192;
 /// encoding while still exercising multi-sample encode paths.
 const MAX_SAMPLES: usize = 200;
 
-/// Strategy producing a run of samples with strictly increasing timestamps and
-/// finite values. Timestamps are built by prefix-summing positive gaps from a
-/// random start, which guarantees strict monotonicity (required by the
-/// append-only compressed encoders) without risking `i64` overflow. Values cover
-/// normal, subnormal, and zero magnitudes of both signs; NaN and infinity are
-/// excluded so the property is about encode/decode fidelity rather than the
-/// codecs' handling of non-finite inputs.
+/// Strategy producing a run of samples with strictly increasing timestamps.
+/// Timestamps are built by prefix-summing positive gaps from a random start,
+/// which guarantees strict monotonicity (required by the append-only compressed
+/// encoders) without risking `i64` overflow. Values cover every class of `f64`:
+/// normal, subnormal and zero of both signs, the infinities, and NaN, including
+/// arbitrary bit patterns so NaN payloads and signaling NaNs appear too.
 fn samples_strategy() -> impl Strategy<Value = Vec<Sample>> {
-    let value = prop::num::f64::POSITIVE
-        | prop::num::f64::NEGATIVE
-        | prop::num::f64::NORMAL
-        | prop::num::f64::SUBNORMAL
-        | prop::num::f64::ZERO;
+    let value = prop_oneof![
+        8 => prop::num::f64::POSITIVE
+            | prop::num::f64::NEGATIVE
+            | prop::num::f64::NORMAL
+            | prop::num::f64::SUBNORMAL
+            | prop::num::f64::ZERO
+            | prop::num::f64::INFINITE
+            | prop::num::f64::QUIET_NAN
+            | prop::num::f64::SIGNALING_NAN,
+        2 => any::<u64>().prop_map(f64::from_bits),
+    ];
     let gap = 1i64..1_000_000i64;
     let start = 1i64..1_000_000_000i64;
     (start, prop::collection::vec((gap, value), 0..MAX_SAMPLES)).prop_map(|(start, pairs)| {
@@ -88,10 +94,18 @@ fn assert_roundtrip(encoding: ChunkEncoding, samples: &[Sample]) -> Result<(), T
         .get_range(0, i64::MAX)
         .map_err(|e| TestCaseError::fail(format!("{encoding}: get_range failed: {e:?}")))?;
 
+    // `Sample`'s `PartialEq` uses `==` and treats every NaN as equal, so compare
+    // bit patterns: a sign flip on zero or a rewritten NaN payload must fail.
+    let bits = |samples: &[Sample]| -> Vec<(i64, u64)> {
+        samples
+            .iter()
+            .map(|s| (s.timestamp, s.value.to_bits()))
+            .collect()
+    };
     // The encoder must reproduce exactly the samples it accepted...
-    prop_assert_eq!(&original, &accepted);
+    prop_assert_eq!(bits(&original), bits(&accepted), "{}: encode", encoding);
     // ...and those samples must survive the serialize/deserialize round-trip.
-    prop_assert_eq!(&decoded, &accepted);
+    prop_assert_eq!(bits(&decoded), bits(&accepted), "{}: round trip", encoding);
     // Structural equality is the strongest statement of round-trip fidelity: the
     // decoded chunk (including any internal append/writer state) matches the original.
     prop_assert_eq!(chunk, restored);

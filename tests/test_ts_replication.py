@@ -140,6 +140,45 @@ class TestTimeSeriesReplication(ReplicationTestCase):
             assert ts == timestamps[i]
             assert float(val) == values[i]
 
+    def test_negative_zero_replicates_with_its_sign(self):
+        """`-0.0` reaches the replica as `-0.0`, through a write, a duplicate-policy
+        rewrite and a compaction rule. `-0.0 == 0.0`, so the sign itself is compared."""
+        import math
+
+        client = self.client
+        for enc in ("UNCOMPRESSED", "GORILLA", "CHIMP"):
+            client.execute_command(
+                "TS.CREATE", f"z:{enc}", "ENCODING", enc, "DUPLICATE_POLICY", "LAST"
+            )
+            client.execute_command("TS.CREATE", f"z:{enc}:last", "ENCODING", enc)
+            client.execute_command(
+                "TS.CREATERULE", f"z:{enc}", f"z:{enc}:last", "AGGREGATION", "last", 100
+            )
+            for ts, v in [(0, "-0.0"), (50, "0"), (100, "-0"), (150, "-0.0"), (200, "1")]:
+                client.execute_command("TS.ADD", f"z:{enc}", ts, v)
+            # Rewrites that change only the sign, by a single write and by a batch.
+            client.execute_command("TS.ADD", f"z:{enc}", 50, "-0.0")
+            client.execute_command("TS.MADD", f"z:{enc}", 0, "0")
+
+        self.wait_for_replication()
+
+        def signs(rows):
+            return [
+                (ts, int(math.copysign(1, float(v))) if float(v) == 0 else None)
+                for ts, v in rows
+            ]
+
+        replica = self.replicas[0].client
+        for enc in ("UNCOMPRESSED", "GORILLA", "CHIMP"):
+            for key, expected in [
+                (f"z:{enc}", [(0, 1), (50, -1), (100, -1), (150, -1), (200, None)]),
+                (f"z:{enc}:last", [(0, -1), (100, -1)]),
+            ]:
+                primary_rows = client.execute_command("TS.RANGE", key, "-", "+")
+                assert signs(primary_rows) == expected, f"primary {key}"
+                assert signs(replica.execute_command("TS.RANGE", key, "-", "+")) == expected, \
+                    f"replica {key}"
+
     def test_swapdb_full_sync_loads_synchronously(self):
         """The series loader tells the server's own data from a client's RESTORE by the load
         window, which only works if no client command runs during a load. A
