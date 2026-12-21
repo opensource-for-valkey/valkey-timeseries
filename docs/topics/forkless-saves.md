@@ -60,6 +60,22 @@ covers only that.
 save has captured them, usually within milliseconds. Compaction and `LATEST` follow the new name
 in the meantime.
 
+While a forkless save streams a full sync to a replica, a write that would create a series
+(`TS.ADD`, `TS.INCRBY`, `TS.DECRBY` or `TS.ADDBULK` on a missing key) replies
+
+```text
+-TRYAGAIN TSDB: a write can't create a series while a forkless full sync is in progress; create it with TS.CREATE, or retry once the sync ends
+```
+
+and creates nothing. This lasts until the sync ends, not just for a moment. Writes to existing
+series, and `TS.CREATE`, aren't affected. The server aborts if a command that creates a key
+propagates more than one command during such a sync
+([valkey-io/valkey#6001](https://github.com/valkey-io/valkey/issues/6001)), and creating a series
+propagates at least two: its `TS.CREATE` and the write, plus a rule and a destination for each
+compaction policy. The module can't tell a sync to a replica from a disk save, so it refuses
+while a forkless save runs and any replica waits for a full sync. A forkless `BGSAVE` with no
+replica syncing never refuses.
+
 Retention trimming and the post-load index repair pause while a forkless save runs. A forkless
 save also writes the RDB without the persisted postings index, so the next load rebuilds the
 index from the series (slower on very large datasets; see `ts-index-persist`).
@@ -95,6 +111,7 @@ In `INFO ts_rdb` (and `TS._DEBUG METRICS rdb`):
 | `ts_rdb_save_forkless_skips_total` | Forkless saves, which leave the postings index out of the RDB |
 | `ts_rdb_forkless_expedites_total` | Requests that the save capture the series a write touches, one per hash slot |
 | `ts_rdb_forkless_retries_total` | Writes refused with `TRYAGAIN` |
+| `ts_rdb_forkless_create_refusals_total` | Writes refused with `TRYAGAIN` because they would create a series during a forkless full sync |
 | `ts_rdb_forkless_replicated_unguarded_total` | Writes from the primary applied during this node's own forkless save without coordinating with it |
 
 Retention trimming and the index repair count their pauses in

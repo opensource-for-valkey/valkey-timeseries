@@ -3,6 +3,7 @@ use crate::common::constants::METRIC_NAME_LABEL;
 use crate::common::context::{
     create_key_string, get_current_db, is_real_user_client, notify_keyspace_event,
 };
+use crate::common::forkless::refuse_auto_create_during_forkless_full_sync;
 use crate::common::rounding::{NO_ROUNDING_KEYWORD, RoundingStrategy};
 use crate::error_consts;
 use crate::fanout::{calculate_hash_slot, is_clustered};
@@ -239,6 +240,11 @@ pub fn create_and_store_series<'a>(
     explicit_create: bool,
     add_compactions: bool,
 ) -> ValkeyResult<SeriesGuardMut<'a>> {
+    if !explicit_create {
+        // An auto-create propagates several commands, which aborts a primary feeding a forkless
+        // full sync. Refuse before anything is created or queued.
+        refuse_auto_create_during_forkless_full_sync(ctx)?;
+    }
     create_and_store_internal(ctx, key, options, explicit_create)?;
 
     let mut series = get_timeseries_mut(ctx, key, None)?;

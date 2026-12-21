@@ -577,6 +577,70 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
         ]
         assert not stale, f"{len(stale)} of {SYNC_SERIES} replica destinations name the old source"
 
+    def rdb_metric(self, name):
+        flat = self.client.execute_command("TS._DEBUG", "METRICS", "rdb")
+        return int({flat[i].decode(): flat[i + 1] for i in range(0, len(flat), 2)}[name])
+
+    AUTO_CREATES = [
+        ("TS.ADD", "auto:add", 1000, 1),
+        ("TS.INCRBY", "auto:incr", 1, "TIMESTAMP", 1000),
+        ("TS.ADDBULK", "auto:bulk", '{"values":[1],"timestamps":[1000]}'),
+    ]
+
+    def test_a_full_sync_refuses_writes_that_create_a_series(self):
+        """Creating a series propagates several commands (the resolved TS.CREATE, the write, and
+        a TS.CREATE and TS.CREATERULE for each policy destination). During a diskless forkless
+        full sync the server re-checks the keys a command created on every one of them and
+        aborts (valkey-io/valkey#6001). So for as long as the sync runs, a write that would
+        create a series replies TRYAGAIN, and creates nothing. TS.CREATE propagates once and
+        writes to existing series aren't affected. Once the sync ends, the same writes create
+        their series, policy destinations included, on both sides."""
+        client = self.client
+        keys = [f"have:{i}" for i in range(SYNC_SERIES)]
+        pipe = client.pipeline(transaction=False)
+        for key in keys:
+            pipe.execute_command("TS.ADD", key, 1, 1)
+        pipe.execute()
+        client.execute_command("CONFIG", "SET", "ts.ts-compaction-policy", "avg:1M:1d")
+        refusals = self.rdb_metric("rdb_forkless_create_refusals_total")
+        replica_client = self.start_slow_full_sync()
+
+        for command, key, *args in self.AUTO_CREATES:
+            with pytest.raises(ResponseError) as refused:
+                client.execute_command(command, key, *args)
+            assert str(refused.value).startswith("TRYAGAIN"), (command, refused.value)
+            assert "full sync" in str(refused.value)
+            assert not client.exists(key)
+        assert client.execute_command("TS.ADD", keys[0], 2, 2) == 2
+        assert client.execute_command("TS.CREATE", "explicit") == b"OK"
+        assert client.info("persistence")["rdb_bgsave_in_progress"] == 1
+        assert self.rdb_metric("rdb_forkless_create_refusals_total") == refusals + 3
+        self.finish_full_sync(replica_client)
+
+        for command, key, *args in self.AUTO_CREATES:
+            client.execute_command(command, key, *args)
+            assert [rule[0] for rule in self.info(key)["rules"]] == [f"{key}_AVG_60000".encode()]
+        assert client.execute_command("WAIT", 1, 10_000) == 1
+        for command, key, *args in self.AUTO_CREATES:
+            assert replica_client.execute_command("TS.RANGE", key, "-", "+") == [[1000, b"1"]]
+            assert replica_client.exists(f"{key}_AVG_60000")
+        assert replica_client.exists("explicit")
+
+    def test_a_disk_save_lets_writes_create_series(self):
+        """A forkless disk save keeps the snapshot consistent another way and doesn't trip that
+        check: with no replica waiting for a full sync, a write creates its series as usual."""
+        client = self.client
+        for i in range(SERIES):
+            client.execute_command("TS.ADD", f"have:{i}", 1, 1)
+        refusals = self.rdb_metric("rdb_forkless_create_refusals_total")
+        self.start_slow_forkless_save()
+        for command, key, *args in self.AUTO_CREATES:
+            client.execute_command(command, key, *args)
+            assert client.exists(key), command
+        assert self.rdb_metric("rdb_forkless_create_refusals_total") == refusals
+        self.client.config_set("rdb-key-save-delay", 0)
+        self.server.wait_for_save_done()
+
     def server_without_forkless_saves(self, dbfilename):
         """A second server that loads the module without `ts-forkless-saves`."""
         return self.create_server(

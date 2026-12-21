@@ -26,6 +26,9 @@ pub static LOAD_FAILURE: AtomicU64 = AtomicU64::new(0);
 /// forkless save runs in the server process, so a plain atomic is enough.
 pub static SAVE_FORKLESS_SKIPS: AtomicU64 = AtomicU64::new(0);
 
+/// Writes refused with `TRYAGAIN` because they would create a series while a forkless full sync
+/// runs (see `common::forkless::refuse_auto_create_during_forkless_full_sync`).
+pub static FORKLESS_CREATE_REFUSALS: AtomicU64 = AtomicU64::new(0);
 /// `TS._EXPEDITE` calls made during a forkless save, one per hash slot per command (see
 /// `common::forkless::expedite_undeclared_writes`).
 pub static FORKLESS_EXPEDITES: AtomicU64 = AtomicU64::new(0);
@@ -174,6 +177,11 @@ pub(super) fn register(registry: &mut Registry<'static>) {
             counter("save_forkless_skips")
                 .source(&SAVE_FORKLESS_SKIPS)
                 .help("Forkless saves that left the index aux field out (the loader indexes key by key); not in rdb_saves_total"),
+        )
+        .register(
+            counter("forkless_create_refusals")
+                .source(&FORKLESS_CREATE_REFUSALS)
+                .help("Writes refused with TRYAGAIN because they would create a series while a forkless full sync runs"),
         )
         .register(
             counter("forkless_expedites")

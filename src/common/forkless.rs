@@ -27,7 +27,7 @@
 
 use crate::common::context::as_module_internal_call;
 use crate::common::metrics::rdb::{
-    FORKLESS_EXPEDITES, FORKLESS_REPLICATED_UNGUARDED, FORKLESS_RETRIES,
+    FORKLESS_CREATE_REFUSALS, FORKLESS_EXPEDITES, FORKLESS_REPLICATED_UNGUARDED, FORKLESS_RETRIES,
 };
 use crate::fanout::{calculate_hash_slot, is_clustered};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -40,6 +40,11 @@ use valkey_module::{
 /// write. `TRYAGAIN`, so clients that already retry it (cluster clients do) retry this too.
 pub const SAVE_IN_PROGRESS: &str =
     "TRYAGAIN TSDB: a forkless save has not yet captured the series this command writes; retry";
+
+/// The reply to a write that would create a series while a forkless full sync runs (see
+/// [`refuse_auto_create_during_forkless_full_sync`]). `TRYAGAIN`, like [`SAVE_IN_PROGRESS`].
+pub const FULL_SYNC_IN_PROGRESS: &str = "TRYAGAIN TSDB: a write can't create a series while a \
+     forkless full sync is in progress; create it with TS.CREATE, or retry once the sync ends";
 
 /// The internal command whose declared keys are every argument and whose body does nothing
 /// (`commands::ts_expedite`). Calling it makes the server's `call()` treat those keys as a
@@ -104,6 +109,53 @@ pub fn expedite_undeclared_writes(ctx: &Context, keys: &[ValkeyString]) -> Valke
         return Err(refuse_during_forkless_save());
     }
     Ok(())
+}
+
+/// Refuses a write that would create a series (`TS.ADD`, `TS.INCRBY`/`TS.DECRBY`, `TS.ADDBULK`
+/// on a missing key) while a forkless full sync streams to a replica. Main thread, inside the
+/// command, before anything is created or replicated.
+///
+/// Creating a series propagates at least two commands: the resolved `TS.CREATE`, then the
+/// write, and a `TS.CREATERULE` and `TS.CREATE` for each destination a compaction policy adds.
+/// During a diskless forkless full sync the server re-checks the command's keys that were
+/// missing before it ran on *every* propagation, and adding a created key a second time trips
+/// `serverAssert(wasAdded)` in `bgiteration.c` and aborts the primary
+/// (<https://github.com/valkey-io/valkey/issues/6001>). An explicit `TS.CREATE` propagates once
+/// and is unaffected, and so are a forkless disk save and writes to existing series.
+///
+/// The server doesn't say whether a forkless save streams to a replica. A replica stays in
+/// `wait_bgsave` for as long as a full sync it takes runs, so this refuses while a forkless save
+/// runs and any replica waits for one. That also refuses during a disk-based forkless full sync,
+/// which is safe, and while a replica waits for a plain `BGSAVE` to end: both needlessly, and
+/// only until the save ends.
+///
+/// Writes from the primary aren't refused: a replica never creates a series from them (the
+/// resolved `TS.CREATE` runs first). Counted in `rdb_forkless_create_refusals_total`.
+pub fn refuse_auto_create_during_forkless_full_sync(ctx: &Context) -> ValkeyResult<()> {
+    if !is_forkless_save_in_progress()
+        || ctx.get_flags().contains(ContextFlags::REPLICATED)
+        || !a_replica_waits_for_a_full_sync(ctx)
+    {
+        return Ok(());
+    }
+    FORKLESS_CREATE_REFUSALS.fetch_add(1, Ordering::Relaxed);
+    Err(ValkeyError::Str(FULL_SYNC_IN_PROGRESS))
+}
+
+/// Whether `INFO replication` lists a replica in `wait_bgsave` (`slaveN:ip=…,state=wait_bgsave,…`).
+fn a_replica_waits_for_a_full_sync(ctx: &Context) -> bool {
+    let info = ctx.server_info("replication");
+    let replicas = info.field_signed("connected_slaves").unwrap_or(0);
+    (0..replicas).any(|i| {
+        info.field_c(&format!("slave{i}"))
+            .is_some_and(replica_waits_for_a_full_sync)
+    })
+}
+
+/// Whether a replica's `INFO replication` line (`ip=…,port=…,state=…,…`) says it waits for a
+/// full sync.
+fn replica_waits_for_a_full_sync(line: &str) -> bool {
+    line.split(',').any(|field| field == "state=wait_bgsave")
 }
 
 /// [`SAVE_IN_PROGRESS`], counted in `rdb_forkless_retries_total`: the reply to every write
@@ -268,6 +320,18 @@ mod tests {
     fn no_save_recorded_does_not_ask_for_the_pid() {
         let tracker = ForklessSaveTracker::new();
         assert!(!tracker.in_progress(|| panic!("the pid was asked with no save recorded")));
+    }
+
+    #[test]
+    fn a_replica_waiting_for_a_full_sync_is_recognized_by_its_state() {
+        let line = |state: &str| {
+            format!("ip=127.0.0.1,port=7322,state={state},offset=0,lag=0,type=replica")
+        };
+        assert!(replica_waits_for_a_full_sync(&line("wait_bgsave")));
+        for state in ["online", "send_bulk", "wait_bgsave_end", "bg_rdb_load"] {
+            assert!(!replica_waits_for_a_full_sync(&line(state)), "{state}");
+        }
+        assert!(!replica_waits_for_a_full_sync(""));
     }
 
     #[test]
