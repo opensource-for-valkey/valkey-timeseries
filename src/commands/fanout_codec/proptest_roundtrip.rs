@@ -22,6 +22,7 @@
 //! the totality properties deliberately do not.
 
 use super::chunks::{deserialize_chunk, serialize_chunk};
+use super::generated::SeriesRangeResponse;
 use super::generated::{
     AggregationOptions as FanoutAggregationOptions, AggregationType as FanoutAggregationType,
     AggregatorConfig as FanoutAggregatorConfig, BucketAlignmentType, BucketTimestampType,
@@ -30,13 +31,14 @@ use super::generated::{
     ValueComparisonFilter as FanoutValueComparisonFilter,
 };
 use crate::aggregators::{BucketAlignment, BucketTimestamp, PartialState};
-use crate::common::Sample;
 use crate::common::binop::ComparisonOperator;
+use crate::common::{MultiSample, Sample};
 use crate::labels::Label;
 use crate::series::TimestampRange;
-use crate::series::chunks::{ChunkEncoding, samples_to_chunk_lossless};
+use crate::series::chunks::{ChunkEncoding, ChunkOps, TimeSeriesChunk, samples_to_chunk_lossless};
 use crate::series::request_types::{
-    AggregationOptions, AggregationType, AggregatorConfig, MAX_AGGREGATIONS, ValueComparisonFilter,
+    AggregationOptions, AggregationType, AggregatorConfig, MAX_AGGREGATIONS, MRangeSeriesResult,
+    SeriesResultData, ValueComparisonFilter,
 };
 use proptest::prelude::*;
 use smallvec::SmallVec;
@@ -266,6 +268,61 @@ fn any_value() -> impl Strategy<Value = f64> {
     ]
 }
 
+/// Any `f64` bit pattern: every NaN payload, both zeros, the infinities and
+/// subnormals. The wire carries values from shards to the coordinator, so it must
+/// return each one bit for bit, whatever a client stored.
+fn any_bits_value() -> impl Strategy<Value = f64> {
+    prop_oneof![
+        3 => any::<u64>().prop_map(f64::from_bits),
+        2 => prop::sample::select(vec![
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            -f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_0001),
+            f64::from_bits(0x7ff0_0000_0000_0001),
+            f64::from_bits(1),
+        ]),
+        1 => (0i32..16).prop_map(f64::from),
+    ]
+}
+
+/// Strictly increasing timestamps carrying [`any_bits_value`]s, on both sides of
+/// `WIRE_COMPRESSION_MIN_SAMPLES` so both wire encodings are exercised.
+fn any_bits_samples() -> impl Strategy<Value = Vec<Sample>> {
+    (
+        0i64..1_000_000_000i64,
+        prop::collection::vec((1i64..100_000i64, any_bits_value()), 0..64),
+    )
+        .prop_map(|(start, pairs)| {
+            let mut ts = start;
+            pairs
+                .into_iter()
+                .map(|(gap, value)| {
+                    ts += gap;
+                    Sample {
+                        timestamp: ts,
+                        value,
+                    }
+                })
+                .collect()
+        })
+}
+
+/// `message` encoded to bytes and decoded again, as it crosses the cluster bus.
+fn protobuf_round_trip<M: prost::Message + Default>(message: &M) -> M {
+    M::decode(message.encode_to_vec().as_slice()).expect("decode what was just encoded")
+}
+
+fn sample_bits(samples: &[Sample]) -> Vec<(i64, u64)> {
+    samples
+        .iter()
+        .map(|s| (s.timestamp, s.value.to_bits()))
+        .collect()
+}
+
 fn any_comparison_operator() -> impl Strategy<Value = ComparisonOperator> {
     prop::sample::select(ALL_COMPARISON_OPERATORS.as_slice())
 }
@@ -400,13 +457,16 @@ proptest! {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn sample_round_trips(timestamp in any::<i64>(), value in any_value()) {
+    fn sample_round_trips(timestamp in any::<i64>(), value in any_bits_value()) {
         let local = Sample { timestamp, value };
         let wire: FanoutSample = local.into();
-        let back: Sample = wire.into();
-        // `Sample`'s `PartialEq` treats NaN as equal to NaN, which is the
-        // intended semantics for "the same sample came back".
-        prop_assert_eq!(local, back);
+        // Through the encoded bytes, as a peer receives it: proto3 omits a plain
+        // `double` that compares equal to 0, which `-0.0` does.
+        let back: Sample = protobuf_round_trip(&wire).into();
+        // Bit for bit: `Sample`'s `PartialEq` calls `-0.0` equal to `0.0` and every
+        // NaN equal to every other, so it cannot see a value the wire rewrote.
+        prop_assert_eq!(local.timestamp, back.timestamp);
+        prop_assert_eq!(local.value.to_bits(), back.value.to_bits());
     }
 
     #[test]
@@ -470,17 +530,79 @@ proptest! {
     #[test]
     fn partial_state_round_trips(
         count in any::<u64>(),
-        acc1 in any_value(),
-        acc2 in any_value(),
-        acc1_c in any_value(),
+        acc1 in any_bits_value(),
+        acc2 in any_bits_value(),
+        acc1_c in any_bits_value(),
     ) {
         let local = PartialState { count, acc1, acc2, acc1_c };
         let wire: ReducePartialState = local.into();
-        let back: PartialState = (&wire).into();
+        let back: PartialState = (&protobuf_round_trip(&wire)).into();
         prop_assert_eq!(local.count, back.count);
         for (l, b) in [(local.acc1, back.acc1), (local.acc2, back.acc2), (local.acc1_c, back.acc1_c)] {
-            prop_assert!(l == b || (l.is_nan() && b.is_nan()), "{} != {}", l, b);
+            prop_assert_eq!(l.to_bits(), b.to_bits(), "{} != {}", l, b);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Bit-exact sample data: what a shard sends is what the coordinator reads
+    // -----------------------------------------------------------------------
+
+    /// A chunk of any encoding, carrying any `f64` bit patterns, decodes on the
+    /// coordinator to the same samples, bit for bit. The chunk is built both as a
+    /// shard builds a reply (`samples_to_chunk_lossless`) and in each encoding
+    /// directly, so the encoding the wire policy does not pick is covered too.
+    #[test]
+    fn chunk_wire_round_trip_is_bit_exact(samples in any_bits_samples()) {
+        let expected = sample_bits(&samples);
+        let mut chunks = vec![samples_to_chunk_lossless(samples.clone())];
+        for &encoding in ALL_CHUNK_ENCODINGS.iter() {
+            let mut chunk = TimeSeriesChunk::new(encoding, 1 << 20);
+            chunk.set_data(&samples).expect("set_data");
+            chunks.push(chunk);
+        }
+        for chunk in chunks {
+            let encoding = chunk.get_encoding();
+            let wire = serialize_chunk(chunk).expect("serialize");
+            let back = deserialize_chunk(&wire).expect("deserialize");
+            prop_assert_eq!(back.get_encoding(), encoding);
+            let got: Vec<Sample> = back.iter().collect();
+            prop_assert_eq!(sample_bits(&got), expected.clone(), "{}", encoding);
+        }
+    }
+
+    /// Multi-aggregation rows travel as one chunk per column; every value comes
+    /// back bit for bit, on both sides of `WIRE_COMPRESSION_MIN_SAMPLES`.
+    #[test]
+    fn multi_column_rows_round_trip_bit_exact(
+        rows in prop::collection::vec(prop::collection::vec(any_bits_value(), 3), 1..48),
+        start in 0i64..1_000_000,
+    ) {
+        let rows: Vec<MultiSample> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, values)| MultiSample {
+                timestamp: start + 60 * i as i64,
+                values: values.into_iter().collect(),
+            })
+            .collect();
+        let result = MRangeSeriesResult {
+            key: b"k".to_vec(),
+            group_label_value: None,
+            labels: Default::default(),
+            sources: Vec::new(),
+            data: SeriesResultData::Rows(rows.clone()),
+        };
+        let wire: SeriesRangeResponse = result.try_into().expect("serialize");
+        let back: MRangeSeriesResult = wire.try_into().expect("deserialize");
+        let SeriesResultData::Rows(got) = back.data else {
+            return Err(TestCaseError::fail("expected rows"));
+        };
+        let row_bits = |rows: &[MultiSample]| -> Vec<(i64, Vec<u64>)> {
+            rows.iter()
+                .map(|r| (r.timestamp, r.values.iter().map(|v| v.to_bits()).collect()))
+                .collect()
+        };
+        prop_assert_eq!(row_bits(&got), row_bits(&rows));
     }
 
     // -----------------------------------------------------------------------

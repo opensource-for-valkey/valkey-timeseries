@@ -7,3 +7,5 @@
 cc 14740353abcf0c7687f9361b5138478b86fa53352700bd6161dcddf9983dbbf3 # shrinks to operator = 0, value = 0.0
 cc f70d2ac411ac4522e4c07ee7136ce436cea47fcdeeebb441fbbfc38c0f527c8d # shrinks to aggregator_type = 0, operator = 0, value = 0.0, has_filter = false
 cc b69268f762ef67c8c0bedda091e8ccde609501363c1a71e913d9d0c230ba8585 # shrinks to aggregator_types = [0], bucket_duration = 0, alignment_timestamp = 0, bucket_timestamp_type = 0, bucket_alignment = 0, report_empty = false
+cc 09b2b1d6ffecf4d294b9032fe8b00f40c3e6c07fe3d9033f4241f8fe76d49e91 # shrinks to timestamp = 0, value = -0.0
+cc fe1d6786212cb63f32bfb06c93447722f31d6bca225a704cacc03ddba3819aba # shrinks to count = 0, acc1 = 0.0, acc2 = -0.0, acc1_c = 0.0

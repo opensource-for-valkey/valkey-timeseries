@@ -193,7 +193,10 @@ pub(super) fn reply_with_mget_values(ctx: &ReplyContext<'_>, values: &[MGetValue
                 .iter()
                 .map(|label| (label.name.as_str(), label.value.as_str())),
         );
-        let sample = value.sample.as_ref().map(|s| (s.timestamp, s.value));
+        let sample = value
+            .sample
+            .as_ref()
+            .map(|s| (s.timestamp, s.value.unwrap_or_default()));
         (value.key.as_slice(), sample)
     })
 }
