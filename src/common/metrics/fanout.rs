@@ -249,7 +249,7 @@ static COUNTERS: &[(&str, &AtomicU64, &str)] = &[
     (
         "cancels_sent",
         &FANOUT_CANCELS_SENT,
-        "Cancel messages sent to shares still outstanding when an RPC's timer fired or its fanout completed early",
+        "Cancel messages sent to shares still outstanding when an RPC reached its command deadline, when a fanout was aborted (a probe failure, say) or when it completed early",
     ),
     (
         "cancel_send_failures",
@@ -304,7 +304,7 @@ static COUNTERS: &[(&str, &AtomicU64, &str)] = &[
     (
         "rpc_timeouts",
         &FANOUT_RPC_TIMEOUTS,
-        "Fanout RPCs whose timer fired with remote shares outstanding",
+        "Fanout RPCs that reached their command deadline with remote shares outstanding (a probe failure is not counted here)",
     ),
     (
         "aborts",

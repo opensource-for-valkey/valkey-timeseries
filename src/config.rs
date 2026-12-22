@@ -300,7 +300,7 @@ pub fn num_threads() -> usize {
 
 pub const DEFAULT_FANOUT_COMMAND_TIMEOUT_MS: u64 = 5000;
 pub const DEFAULT_FANOUT_PROBE_INTERVAL_MS: u64 = 250;
-pub const DEFAULT_FANOUT_PROBE_TIMEOUT_MS: u64 = 1000;
+pub const DEFAULT_FANOUT_PROBE_TIMEOUT_MS: u64 = 1750;
 
 /// Rounding applied to sample values (`ts-decimal-digits` / `ts-significant-digits`).
 ///
@@ -1390,7 +1390,7 @@ mod tests {
         ("ts-num-threads", "4"),
         ("ts-fanout-command-timeout", "5000"),
         ("ts-fanout-probe-interval", "250"),
-        ("ts-fanout-probe-timeout", "1000"),
+        ("ts-fanout-probe-timeout", "1750"),
         ("ts-cluster-map-expiration-ms", "750"),
         ("ts-outliers-max-samples", "1000000"),
         ("ts-index-persist", "yes"),

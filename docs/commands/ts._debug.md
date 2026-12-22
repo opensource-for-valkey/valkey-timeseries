@@ -309,7 +309,9 @@ it still has the request. The read fails when a probe goes unanswered for
 `ts-fanout-probe-timeout`, or when the target says it no longer tracks the request (see
 [Configuration Parameters](#configuration-parameters)). `TS.MDEL` is not cancellable and is never
 probed; `TS._DEBUG METRICS RESET` is cancellable, so it is. The `fanout_probe*` metrics count
-probes and their replies; neither is part of `fanout_*_sent_bytes_total`.
+probes and their replies. Probes and probe replies are not counted in any of the on-the-wire
+message or byte counters below (`fanout_requests_sent_total`, `fanout_responses_sent_total`,
+`fanout_error_responses_sent_total` and their `*_sent_bytes_total` counterparts).
 
 As coordinator:
 
@@ -327,7 +329,7 @@ As coordinator:
 | `fanout_client_timeouts_total` | counter | Blocked clients answered with the timeout error |
 | `fanout_client_disconnects_total` | counter | Operations ended early because their client disconnected: the local share stops, the remote shares are sent cancels (reads only; a write runs to the end) |
 | `fanout_rpc_timeouts_total` | counter | RPCs whose command timeout passed with remote shares outstanding (an RPC ended by a failed probe is not counted) |
-| `fanout_cancels_sent_total` | counter | Cancel messages the cluster bus accepted, sent to shares still outstanding when an RPC's timer fired, a probe failed or its fanout completed early |
+| `fanout_cancels_sent_total` | counter | Cancel messages the cluster bus accepted, sent to shares still outstanding when an RPC reached its command deadline, when a fan-out was aborted (a probe failure, say) or when it completed early |
 | `fanout_cancel_send_failures_total` | counter | Cancel messages the cluster bus refused to send; the share is left to run out its own time budget |
 | `fanout_probes_sent_total` | counter | Liveness probes the cluster bus accepted, for targets of this node's fan-outs |
 | `fanout_probe_replies_received_total` | counter | Well-formed probe replies received, stale ones included (not those refused for unsupported envelope features) |
@@ -834,7 +836,7 @@ TS._DEBUG LIST_CONFIGS [VERBOSE]
 | `ts-num-threads`               | integer  | 4               | Number of worker threads for parallel query processing (1–16; startup only)             |
 | `ts-fanout-command-timeout`    | duration | 5000 ms         | Timeout (ms) for fanout (cluster scatter/gather) commands                               |
 | `ts-fanout-probe-interval`     | duration | 250 ms          | How often (ms) a coordinator probes the nodes still owing a fanout answer (0 = off; otherwise 50-5000) |
-| `ts-fanout-probe-timeout`      | duration | 1000 ms         | How long (ms) a probed node may stay silent before the fanout fails (100-60000)         |
+| `ts-fanout-probe-timeout`      | duration | 1750 ms         | How long (ms) a probed node may stay silent before the fanout fails (100-60000)         |
 | `ts-cluster-map-expiration-ms` | duration | 750 ms          | How long (ms) cluster slot-map entries are cached; `0` disables caching                 |
 | `ts-outliers-max-samples`      | integer  | 1000000         | Most samples one `TS.OUTLIERS` request may read (minimum 1000) |
 | `ts-index-persist`             | boolean  | `yes`           | Persist the postings index as an RDB aux field instead of rebuilding it on load         |
@@ -843,8 +845,8 @@ TS._DEBUG LIST_CONFIGS [VERBOSE]
 The probe settings are read when a fan-out starts: a `CONFIG SET` applies to fan-outs started after
 it. A fan-out is probed only if it is cancellable (a read, not `TS.MDEL`) and
 `ts-fanout-probe-interval + ts-fanout-probe-timeout` is less than `ts-fanout-command-timeout`,
-which is 1250 ms against 5000 ms with the defaults: a command timeout of 1250 ms or less is never
-probed.
+which is 2000 ms against 5000 ms with the defaults: with the defaults, a command timeout of 2000 ms
+or less is never probed.
 
 ### Examples
 
