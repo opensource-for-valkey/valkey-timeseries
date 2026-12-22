@@ -1,6 +1,6 @@
 //! Parsing of `CLUSTER NODES` reply lines. Pure, so it is tested without a server.
 
-use super::node::{NodeId, NodeLocation, SocketAddress};
+use super::node::{NodeHealth, NodeId, NodeLocation, SocketAddress};
 use smallvec::SmallVec;
 use std::net::{IpAddr, Ipv4Addr};
 use valkey_module::VALKEYMODULE_NODE_ID_LEN;
@@ -17,8 +17,8 @@ pub(super) struct ParsedNodeLine {
     pub(super) socket_address: Option<SocketAddress>,
     pub(super) is_master: bool,
     pub(super) is_local: bool,
-    /// Not flagged `fail`/`fail?`, and (for a remote node) its link is `connected`.
-    pub(super) is_healthy: bool,
+    /// From the `fail`/`fail?` flags and, for a remote node, the link state.
+    pub(super) health: NodeHealth,
     /// The master is importing at least one slot (`[slot-<-id]`).
     pub(super) imports_slots: bool,
     /// True when this replica has a resolvable master id.
@@ -66,13 +66,15 @@ pub(super) fn parse_node_line(line: &str, my_node_id: &NodeId) -> Option<ParsedN
     let mut is_myself = false;
     let mut noaddr = false;
     let mut failed = false;
+    let mut possibly_failed = false;
     for flag in flags_field.split(',') {
         match flag {
             "master" => is_master = true,
             "slave" | "replica" => is_replica = true,
             "myself" => is_myself = true,
             "noaddr" => noaddr = true,
-            "fail" | "fail?" => failed = true,
+            "fail" => failed = true,
+            "fail?" => possibly_failed = true,
             _ => {}
         }
     }
@@ -82,7 +84,11 @@ pub(super) fn parse_node_line(line: &str, my_node_id: &NodeId) -> Option<ParsedN
     }
     let is_local = is_myself || &id == my_node_id;
     // The local node is reachable by definition; a remote one only over a live link.
-    let is_healthy = !failed && (is_local || link_state == "connected");
+    let health = NodeHealth::from_flags(
+        failed,
+        possibly_failed,
+        is_local || link_state == "connected",
+    );
 
     let socket_address = parse_node_address(addr_field, noaddr, is_local);
 
@@ -117,7 +123,7 @@ pub(super) fn parse_node_line(line: &str, my_node_id: &NodeId) -> Option<ParsedN
         socket_address,
         is_master,
         is_local,
-        is_healthy,
+        health,
         imports_slots,
         has_master,
         master_id,
@@ -197,5 +203,37 @@ mod tests {
         // No clear role flag.
         let line = format!("{M1} 127.0.0.1:7001@17001 handshake - 0 0 1 connected");
         assert!(parse_node_line(&line, &id(M2)).is_none());
+    }
+
+    /// A flag outranks the link state, `fail` outranks `fail?`, and the local node is
+    /// reachable whatever its (absent) link says.
+    #[test]
+    fn test_node_health_from_flags_and_link() {
+        let health = |flags: &str, link: &str, me: &str| {
+            let line = format!("{M1} 127.0.0.1:7001@17001 {flags} - 0 0 1 {link} 0-16383");
+            parse_node_line(&line, &id(me)).unwrap().health
+        };
+        assert_eq!(health("master", "connected", M2), NodeHealth::Healthy);
+        assert_eq!(
+            health("master", "disconnected", M2),
+            NodeHealth::Disconnected
+        );
+        assert_eq!(
+            health("master,fail?", "connected", M2),
+            NodeHealth::PossiblyFailed
+        );
+        assert_eq!(
+            health("master,fail?", "disconnected", M2),
+            NodeHealth::PossiblyFailed
+        );
+        assert_eq!(health("master,fail", "connected", M2), NodeHealth::Failed);
+        assert_eq!(
+            health("master,fail,fail?", "disconnected", M2),
+            NodeHealth::Failed
+        );
+        assert_eq!(
+            health("myself,master", "disconnected", M1),
+            NodeHealth::Healthy
+        );
     }
 }

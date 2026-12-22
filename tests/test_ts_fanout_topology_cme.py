@@ -6,11 +6,15 @@
   selected on every multi-shard command and each one failed with the generic aggregate error.
 * HASHTAG routing used to pick a node per *slot*, so two tags on one shard could select its
   primary and its replica and count that shard twice.
+* A shard with no reachable node used to be sent its share anyway, so every fanout waited out the
+  whole timeout for as long as the shard stayed down.
 """
 import os
 import signal
+import time
 
-from valkey import Valkey
+import pytest
+from valkey import Valkey, ResponseError
 from valkeytestframework.conftest import resource_port_tracker
 from valkeytestframework.util.waiters import wait_for_true
 from valkey_timeseries_test_case import ValkeyTimeSeriesClusterTestCaseDebugMode
@@ -179,3 +183,65 @@ class TestTsFanoutTopology(ValkeyTimeSeriesClusterTestCaseDebugMode):
                 assert client.execute_command("TS.CARD", "FILTER", "suite=failover") == 3
             reply = client.execute_command("TS.MGET", "FILTER", "suite=failover")
             assert len(reply) == 3
+
+    def _card_or_error(self, client: Valkey, suite: str):
+        try:
+            return client.execute_command("TS.CARD", "FILTER", f"suite={suite}")
+        except ResponseError as e:
+            return str(e)
+
+    def test_a_shard_with_no_reachable_node_fails_at_once(self):
+        cluster = self.new_cluster_client()
+        probe = self.client_for_primary(0)
+        for shard_index in range(self.CLUSTER_SIZE):
+            tag = self._hash_tag_for_shard(probe, shard_index)
+            cluster.execute_command("TS.CREATE", f"unreachable:{{{tag}}}", "LABELS", "suite", "unreachable")
+        for rg in self.replication_groups:
+            rg.wait_for_replica_offset_to_sync_up(0)
+
+        # Pause both nodes of shard 2, so no failover can stand in for them. A paused node keeps
+        # its bus link `connected`: only the cluster's fail flags show it is gone.
+        down = self.replication_groups[2]
+        paused = [down.primary.server] + [r.server for r in down.replicas]
+        paused_ids = []
+        for conn in [down.get_primary_connection()] + [
+            down.get_replica_connection(i) for i in range(len(down.replicas))
+        ]:
+            node_id = conn.execute_command("CLUSTER MYID")
+            paused_ids.append(node_id.decode() if isinstance(node_id, bytes) else node_id)
+        coordinator = self.new_client_for_primary(0)
+        try:
+            for server in paused:
+                os.kill(server.pid(), signal.SIGSTOP)
+            wait_for_true(
+                lambda: all(
+                    any(nid == paused_id and "fail" in flags for nid, flags, _ in self._nodes(coordinator))
+                    for paused_id in paused_ids
+                ),
+                timeout=30,
+            )
+
+            # Every multi-shard command now fails at once, naming the paused primary, instead of
+            # waiting out the fanout timeout (5 s). That holds for a write too, which leaves the
+            # live shards untouched rather than deleting there and timing out.
+            for command in (
+                ["TS.CARD", "FILTER", "suite=unreachable"],
+                ["TS.MGET", "FILTER", "suite=unreachable"],
+                ["TS.MDEL", "FILTER", "suite=unreachable"],
+            ):
+                started = time.monotonic()
+                with pytest.raises(ResponseError) as failure:
+                    coordinator.execute_command(*command)
+                elapsed = time.monotonic() - started
+                message = str(failure.value)
+                assert "a shard has no reachable node" in message, (command, message)
+                assert f":{down.primary.server.port} " in message, (command, message)
+                assert elapsed < 1.0, (command, elapsed)
+        finally:
+            for server in paused:
+                os.kill(server.pid(), signal.SIGCONT)
+
+        # Once the shard is back, the coordinator sees it without being told to refresh, and no
+        # series was deleted while it was away.
+        wait_for_true(lambda: self._card_or_error(coordinator, "unreachable") == 3, timeout=30)
+

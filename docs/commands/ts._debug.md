@@ -321,9 +321,9 @@ As coordinator:
 | `fanout_rpc_timeouts_total` | counter | RPCs whose timer fired with remote shares outstanding |
 | `fanout_cancels_sent_total` | counter | Cancel messages sent to shares still outstanding when an RPC's timer fired or its fanout completed early |
 | `fanout_early_completions_total` | counter | Fanout RPCs abandoned with remote shares outstanding because the fanout had already completed: a share's error, or the client disconnected |
-| `fanout_setup_failures_total` | counter | Operations that failed before any remote request was sent |
+| `fanout_setup_failures_total` | counter | Operations that failed before any remote request was sent, including those refused because a shard had no reachable node (also counted in `fanout_errors_node_unreachable_total`) |
 | `fanout_blocking_denied_total` | counter | Commands refused because the client could not be blocked (MULTI, a script, a module call) |
-| `fanout_send_failures_total` | counter | Requests the cluster bus refused to send |
+| `fanout_send_failures_total` | counter | Requests the cluster bus refused to send, for want of a link to the node; each fails its operation at once |
 | `fanout_local_share_busy_total` | counter | Local shares refused because the fan-out lane's queue was full |
 | `fanout_local_share_expired_total` | counter | Local shares that waited in the queue past the deadline |
 | `fanout_reply_expired_total` | counter | Replies the `ts-fanout-reply` lane did not build because the client's deadline had passed (left to the main thread, which skips a client already timed out) |

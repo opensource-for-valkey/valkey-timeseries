@@ -147,8 +147,17 @@ where
     let fanout_user = caller_user_name(ctx)?;
     let op = command;
     let deadline = started + timeout;
-    let (targets, cluster_fingerprint) = get_fanout_targets(ctx, targets);
     metrics::FANOUT_OPERATIONS.incr();
+    let (targets, cluster_fingerprint) = match get_fanout_targets(ctx, &targets) {
+        Ok(selected) => selected,
+        Err(e) => {
+            // A shard no node can reach: fail now instead of waiting out the timeout.
+            metrics::record_error(e.kind);
+            metrics::FANOUT_SETUP_FAILURES.incr();
+            metrics::FANOUT_DURATION.observe_duration(started.elapsed());
+            return Err(e);
+        }
+    };
     metrics::FANOUT_TARGETS.incr_by(targets.len() as u64);
 
     let req = op.generate_request();
@@ -231,10 +240,13 @@ where
     // The local share is spawned only once the RPC is set up, so a setup
     // failure above leaves the state `Pending` with no callback able to run.
     // A send that failed synchronously inside `invoke_rpc` may already have
-    // completed the fanout, though; the share then sees it completed and, if
-    // cancellable, skips its work, while a write still runs and its answer is
-    // ignored.
-    if let Some(local) = local_node {
+    // completed the fanout with `NodeUnreachable`, and then the local share is
+    // not started at all: the client has its error, and a write (`TS.MDEL`)
+    // must not then change this shard behind it. Shares already sent to other
+    // shards run to the end, as on any abort.
+    if let Some(local) = local_node
+        && !state.is_completed()
+    {
         let local_state = Arc::clone(&state);
         let spawned = spawn_local_request(
             local_state,
@@ -322,7 +334,9 @@ where
     /// Explicit lifecycle for drop/completion handling.
     lifecycle: FanoutLifecycleState,
     outstanding: usize,
-    timed_out: bool,
+    /// The deadline passed: the error to reply with, which may name the shards
+    /// that did not answer.
+    timeout: Option<FanoutError>,
     error_count: usize,
     /// The first error that did not abort the fanout, with the share it came
     /// from, for the generic error reply.
@@ -388,7 +402,7 @@ where
         }
         self.error_count += 1;
         if error.kind == ErrorKind::Timeout {
-            self.timed_out = true;
+            self.timeout = Some(error);
             // Zero out outstanding so that any late-arriving responses become
             // no-ops — rpc_done saturates at 0 and won't retrigger completion.
             self.outstanding = 0;
@@ -397,8 +411,12 @@ where
         }
         // A cluster-map mismatch means the topology moved underneath us; the
         // aggregate result is unreliable, so abort the whole fanout immediately
-        // and surface the mismatch error to the client.
-        if error.kind == ErrorKind::ClusterMapMismatch {
+        // and surface the mismatch error to the client. A shard that could not
+        // be sent its request will never answer: say which, and stop waiting.
+        if matches!(
+            error.kind,
+            ErrorKind::ClusterMapMismatch | ErrorKind::NodeUnreachable
+        ) {
             self.abort_error = Some(error);
             self.on_completion();
             return;
@@ -441,7 +459,7 @@ where
         self.activate();
 
         // Treat an error from the operation as a per-shard error, with the same
-        // bookkeeping (error_count, timed_out handling, logging).
+        // bookkeeping (error_count, timeout handling, logging).
         match self.operation.on_response(resp, target) {
             Ok(()) => self.rpc_done(),
             Err(err) => self.on_error(err, target),
@@ -480,8 +498,8 @@ where
         } else if let Some(err) = self.abort_error.take() {
             metrics::FANOUT_ABORTS.incr();
             Err(err)
-        } else if self.timed_out {
-            Err(FanoutError::timeout())
+        } else if let Some(err) = self.timeout.take() {
+            Err(err)
         } else if self.error_count > 0 {
             metrics::FANOUT_GENERIC_ERROR_REPLIES.incr();
             Err(generic_error_reply(OP::name(), self.first_error.as_ref()))
@@ -566,7 +584,7 @@ where
                 outstanding,
                 lifecycle: FanoutLifecycleState::Pending,
                 error_count: 0,
-                timed_out: false,
+                timeout: None,
                 first_error: None,
                 abort_error: None,
                 client_gone: false,
@@ -717,7 +735,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fanout::cluster_map::{NodeLocation, NodeRole, SocketAddress};
+    use crate::fanout::cluster_map::{NodeHealth, NodeLocation, NodeRole, SocketAddress};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::mpsc::{self, Receiver};
 
@@ -770,7 +788,7 @@ mod tests {
             },
             role: NodeRole::Primary,
             location: NodeLocation::Remote,
-            healthy: true,
+            health: NodeHealth::Healthy,
         }
     }
 
@@ -923,6 +941,45 @@ mod tests {
         let err = rx.try_recv().unwrap().1.unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidDb);
         assert_eq!(err.to_string(), ErrorKind::InvalidDb.as_str());
+    }
+
+    /// A share whose request could not be sent ends the fan-out at once, and the client is
+    /// told which node it was rather than getting the generic aggregate error.
+    #[test]
+    fn test_unreachable_node_aborts_with_its_own_error() {
+        let (state, rx) = fanout(3);
+        state.on_response(answer(1), &node(1));
+        let unreachable = node(2);
+        state.on_error(
+            FanoutError::node_unreachable(&unreachable, NodeHealth::Disconnected),
+            &unreachable,
+        );
+        let err = rx.try_recv().unwrap().1.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NodeUnreachable);
+        assert_eq!(
+            err.to_string(),
+            "TSDB: a multi-shard command failed because a shard has no reachable node: \
+             node 127.0.0.1:2 has no cluster bus link"
+        );
+        state.on_response(answer(1), &node(3));
+        drop(state);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The deadline's error reaches the client as delivered, naming the silent shards.
+    #[test]
+    fn test_timeout_reply_names_the_silent_shards() {
+        let (state, rx) = fanout(3);
+        state.on_response(answer(1), &node(1));
+        let silent = ["127.0.0.1:2".to_string(), "127.0.0.1:3".to_string()];
+        state.on_error(FanoutError::timeout_waiting_for(&silent), &node(0));
+        let err = rx.try_recv().unwrap().1.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Timeout);
+        assert!(
+            err.to_string()
+                .ends_with("No reply from 127.0.0.1:2, 127.0.0.1:3"),
+            "{err}"
+        );
     }
 
     /// Like [`Sum`], but a write: it runs to the end on every shard.

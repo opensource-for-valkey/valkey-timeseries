@@ -14,7 +14,7 @@ use crate::common::sync::lock;
 use crate::common::threads::LockGil;
 use crate::config::FANOUT_COMMAND_TIMEOUT;
 use crate::error_consts;
-use crate::fanout::cluster_map::{CURRENT_NODE_ID, NodeId, NodeRole, SocketAddress};
+use crate::fanout::cluster_map::{CURRENT_NODE_ID, NodeHealth, NodeId, NodeRole, SocketAddress};
 use crate::fanout::fanout_command::FanoutResponseCallback;
 use crate::fanout::fanout_context::FanoutContext;
 use crate::fanout::registry::{RegisteredOperation, get_fanout_request_handler};
@@ -74,6 +74,9 @@ struct InFlightRequest {
     /// answers once: anything more from it, or anything from a node that is not a remote
     /// target, is dropped rather than counted.
     responded: Mutex<HashSet<NodeId>>,
+    /// Remote targets the request was never sent to: a send failure ended the fan-out before
+    /// the send loop reached them. They get no cancel. Empty unless a send failed.
+    unsent: Mutex<HashSet<NodeId>>,
 }
 
 impl InFlightRequest {
@@ -162,7 +165,35 @@ impl InFlightRequest {
     /// blocked-client timeout. A timeout ends the whole fanout regardless of the
     /// node it is reported against.
     fn deliver_timeout(&self) {
-        let _ = (self.response_handler)(Err(FanoutError::timeout()), &placeholder_node());
+        let err = FanoutError::timeout_waiting_for(&self.silent_targets());
+        let _ = (self.response_handler)(Err(err), &placeholder_node());
+    }
+
+    /// The remote targets that were sent the request and have not answered: the ones a cancel
+    /// is for.
+    fn cancel_targets(&self) -> Vec<NodeId> {
+        let answered = lock(&self.responded);
+        let unsent = lock(&self.unsent);
+        self.targets
+            .iter()
+            .filter(|node| {
+                !node.is_local() && !answered.contains(&node.id) && !unsent.contains(&node.id)
+            })
+            .map(|node| node.id)
+            .collect()
+    }
+
+    /// The addresses of the remote targets that have not answered, sorted.
+    fn silent_targets(&self) -> Vec<String> {
+        let answered = lock(&self.responded);
+        let mut silent: Vec<String> = self
+            .targets
+            .iter()
+            .filter(|node| !node.is_local() && !answered.contains(&node.id))
+            .map(|node| node.socket_address.to_string())
+            .collect();
+        silent.sort_unstable();
+        silent
     }
 }
 
@@ -187,7 +218,7 @@ fn placeholder_node() -> NodeInfo {
         },
         role: NodeRole::Primary,
         location: Default::default(),
-        healthy: true,
+        health: NodeHealth::Healthy,
     }
 }
 
@@ -299,6 +330,9 @@ fn request_timed_out(ctx: &Context, id: u64) {
         }
 
         metrics::FANOUT_RPC_TIMEOUTS.incr();
+        // A shard that went quiet may be one the cluster has since flagged as
+        // failed: look again before the next fan-out picks it.
+        mark_cluster_map_stale();
         request.deliver_timeout();
         send_cancels(ctx, request);
 
@@ -316,17 +350,13 @@ fn send_cancels(ctx: &Context, request: &InFlightRequest) {
     if !get_fanout_request_handler(request.command).is_some_and(|op| op.cancellable) {
         return;
     }
-    let answered = lock(&request.responded);
-    for node in request.targets.iter() {
-        if node.is_local() || answered.contains(&node.id) {
-            continue;
-        }
+    for node in request.cancel_targets() {
         let sent = send_message_internal(
             ctx,
             FANOUT_CANCEL_MESSAGE,
             request.id,
             0,
-            node.id.raw_ptr(),
+            node.raw_ptr(),
             "",
             &[],
         );
@@ -336,11 +366,16 @@ fn send_cancels(ctx: &Context, request: &InFlightRequest) {
     }
 }
 
-fn dispatch_send_failure(ctx: &Context, request_id: u64, target_node_id: *const c_char) {
+/// A request could not be sent to `node`: the server has no link to it. That fails the
+/// fan-out at once ([`ErrorKind::NodeUnreachable`] aborts it) rather than leaving it to wait out
+/// its timeout, and the cluster map, which may still call the node healthy, is looked at again
+/// before the next fan-out.
+fn dispatch_send_failure(ctx: &Context, request_id: u64, node: &NodeInfo) {
     metrics::FANOUT_SEND_FAILURES.incr();
+    mark_cluster_map_stale();
     with_inflight_request(ctx, request_id, |request| {
-        let err = FanoutError::custom("Failed to send fanout request to target node");
-        request.handle_response(Err(err), target_node_id)
+        let err = FanoutError::node_unreachable(node, NodeHealth::Disconnected);
+        request.handle_response(Err(err), node.id.raw_ptr())
     });
 }
 
@@ -480,6 +515,7 @@ pub(super) fn send_cluster_request(
         fanout_done: AtomicBool::new(false),
         targets: targets.clone(),
         responded: Mutex::new(HashSet::default()),
+        unsent: Mutex::new(HashSet::default()),
     };
 
     {
@@ -487,7 +523,8 @@ pub(super) fn send_cluster_request(
         map.insert(id, request);
     }
 
-    for node in targets.iter().filter(|node| !node.is_local()) {
+    let mut remotes = targets.iter().filter(|node| !node.is_local());
+    while let Some(node) = remotes.next() {
         let target_id = node.id.raw_ptr();
         let status = send_cluster_message(ctx, target_id, FANOUT_REQUEST_MESSAGE, buf.as_slice());
         if status == Status::Err {
@@ -500,7 +537,17 @@ pub(super) fn send_cluster_request(
                 target_id
             );
             log_warning(msg);
-            dispatch_send_failure(ctx, id, target_id);
+            // Recorded before the failure is delivered: it ends the fan-out, and the cancels
+            // that go out then are only for the targets that have the request.
+            if let Some(request) = INFLIGHT_REQUESTS.pin().get(&id) {
+                lock(&request.unsent).extend(remotes.clone().map(|node| node.id));
+            }
+            dispatch_send_failure(ctx, id, node);
+            // The failure ended the fan-out (see `dispatch_send_failure`): the
+            // shares not yet sent are no longer wanted.
+            if !INFLIGHT_REQUESTS.pin().contains_key(&id) {
+                break;
+            }
         }
     }
     Ok(id)
@@ -1309,6 +1356,7 @@ mod tests {
             timed_out: AtomicBool::new(false),
             fanout_done: AtomicBool::new(false),
             responded: Mutex::new(HashSet::default()),
+            unsent: Mutex::new(HashSet::default()),
         };
 
         // Counted as the node's answer, delivered as an error.
@@ -1316,6 +1364,41 @@ mod tests {
         assert_eq!(lock(&errors).len(), 1);
         // A second answer from the same node is still a duplicate.
         assert!(!request.handle_response(Ok(&[]), sender.raw_ptr()));
+    }
+
+    /// A send failure ends the fan-out before the send loop reaches the targets after it: those
+    /// never had the request, so they get no cancel, and neither does a target that answered.
+    #[test]
+    fn cancels_go_only_to_targets_sent_the_request() {
+        let remote = |digit| NodeInfo {
+            id: node_id(digit),
+            shard_id: node_id(digit),
+            location: crate::fanout::cluster_map::NodeLocation::Remote,
+            ..placeholder_node()
+        };
+        let local = NodeInfo {
+            id: node_id(b'0'),
+            shard_id: node_id(b'0'),
+            ..placeholder_node()
+        };
+        let (waiting, answered, unsent) = (remote(b'1'), remote(b'2'), remote(b'3'));
+        let request = InFlightRequest {
+            id: 1,
+            command: "test",
+            db: 0,
+            started: Instant::now(),
+            remote_targets: 3,
+            targets: Arc::new(HashSet::from_iter([local, waiting, answered, unsent])),
+            response_handler: Box::new(|_, _| true),
+            outstanding: AtomicU64::new(3),
+            timer_id: 0,
+            timed_out: AtomicBool::new(false),
+            fanout_done: AtomicBool::new(false),
+            responded: Mutex::new(HashSet::from_iter([answered.id])),
+            unsent: Mutex::new(HashSet::from_iter([unsent.id])),
+        };
+
+        assert_eq!(request.cancel_targets(), vec![waiting.id]);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use crate::commands::fanout_codec::EnvelopeError;
 use crate::error_consts;
+use crate::fanout::cluster_map::{NodeHealth, NodeInfo};
 use prost::Message;
 use valkey_module::{ValkeyError, ValkeyResult};
 
@@ -138,6 +139,8 @@ pub(super) const SERIALIZATION_ERROR: &str = "Serialization error";
 pub(super) const BAD_REQUEST_ID_ERROR: &str = "Bad request id";
 pub(super) const TIMEOUT_ERROR: &str = "A multi-shard command failed because at least one shard did not reply within the given timeframe.";
 pub(super) const NODE_UNREACHABLE_ERROR: &str = "Cluster node unreachable";
+/// How many unanswered shards a timeout reply names.
+const MAX_NAMED_SILENT_NODES: usize = 3;
 /// Refusal to fan out from inside MULTI or a script: the command would have to block.
 pub(super) const FANOUT_BLOCKING_DENIED: &str = "Cannot execute in MULTI or Lua context";
 pub(super) const INTERNAL_ERROR: &str = "Internal error";
@@ -193,6 +196,25 @@ impl FanoutError {
         ErrorKind::Timeout.into()
     }
 
+    /// The deadline passed with the remote shares at `silent` (addresses) still unanswered.
+    /// At most [`MAX_NAMED_SILENT_NODES`] are named, so a reply stays short on a large cluster.
+    pub fn timeout_waiting_for(silent: &[String]) -> FanoutError {
+        if silent.is_empty() {
+            return Self::timeout();
+        }
+        let named = silent[..silent.len().min(MAX_NAMED_SILENT_NODES)].join(", ");
+        let more = silent.len().saturating_sub(MAX_NAMED_SILENT_NODES);
+        let message = if more > 0 {
+            format!("{TIMEOUT_ERROR} No reply from {named} and {more} more")
+        } else {
+            format!("{TIMEOUT_ERROR} No reply from {named}")
+        };
+        Self {
+            kind: ErrorKind::Timeout,
+            message,
+        }
+    }
+
     pub fn serialization<S: Into<String>>(description: S) -> Self {
         Self {
             message: description.into(),
@@ -226,6 +248,20 @@ impl FanoutError {
 
     pub fn busy() -> Self {
         ErrorKind::Busy.into()
+    }
+
+    /// `node` cannot be reached, because of `health` (which may be worse than the cluster
+    /// map's view of it: a send that failed means the link is down, whatever the map says).
+    pub fn node_unreachable(node: &NodeInfo, health: NodeHealth) -> Self {
+        Self {
+            kind: ErrorKind::NodeUnreachable,
+            message: format!(
+                "{}: node {} {}",
+                error_consts::FANOUT_SHARD_UNREACHABLE,
+                node.socket_address,
+                health.reason()
+            ),
+        }
     }
 
     pub fn custom<S: Into<String>>(description: S) -> Self {
@@ -380,6 +416,11 @@ fn convert_from_string(err: &str) -> FanoutError {
         },
         error_consts::COMMAND_DESERIALIZATION_ERROR => ErrorKind::Serialization.into(),
         error_consts::NO_CLUSTER_NODES_AVAILABLE => ErrorKind::NodeUnreachable.into(),
+        // Names the node, so matched by prefix; the text is kept.
+        _ if err.starts_with(error_consts::FANOUT_SHARD_UNREACHABLE) => FanoutError {
+            kind: ErrorKind::NodeUnreachable,
+            message: err.to_string(),
+        },
         error_consts::KEY_READ_PERMISSION_ERROR => ErrorKind::KeyPermissions.into(),
         // A read-permission denial for one of the matched keys. Keep the detailed
         // message so the client sees *why* the multi-shard command failed closed
@@ -735,6 +776,69 @@ mod tests {
             assert_eq!(error.kind, ErrorKind::Timeout);
             assert_eq!(error.to_string(), message);
         }
+    }
+
+    fn remote(port: u16, health: NodeHealth) -> NodeInfo {
+        use crate::fanout::cluster_map::{NodeLocation, NodeRole, SocketAddress};
+        use std::net::{IpAddr, Ipv4Addr};
+        NodeInfo {
+            id: Default::default(),
+            shard_id: Default::default(),
+            socket_address: SocketAddress {
+                primary_endpoint: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)),
+                port,
+            },
+            role: NodeRole::Primary,
+            location: NodeLocation::Remote,
+            health,
+        }
+    }
+
+    /// The reply names the node and why it cannot be reached, and keeps its kind if it is
+    /// ever turned into a string and back (it is matched by prefix, since it names the node).
+    #[test]
+    fn an_unreachable_shard_names_its_node() {
+        let node = remote(7002, NodeHealth::PossiblyFailed);
+        let error = FanoutError::node_unreachable(&node, node.health);
+        assert_eq!(error.kind, ErrorKind::NodeUnreachable);
+        assert_eq!(
+            error.to_string(),
+            "TSDB: a multi-shard command failed because a shard has no reachable node: \
+             node 10.0.0.7:7002 is not answering (flagged fail?)"
+        );
+        for text in [error.to_string(), format!("ERR {error}")] {
+            let parsed = convert_from_string(&text);
+            assert_eq!(parsed.kind, ErrorKind::NodeUnreachable);
+            assert_eq!(parsed.to_string(), error.to_string());
+        }
+        let failed = FanoutError::node_unreachable(&node, NodeHealth::Failed);
+        assert!(
+            failed
+                .to_string()
+                .ends_with("node 10.0.0.7:7002 has failed (flagged fail)")
+        );
+    }
+
+    #[test]
+    fn a_timeout_names_at_most_three_silent_shards() {
+        assert_eq!(
+            FanoutError::timeout_waiting_for(&[]),
+            FanoutError::timeout()
+        );
+        let silent: Vec<String> = (1..=5).map(|i| format!("10.0.0.{i}:7000")).collect();
+        let one = FanoutError::timeout_waiting_for(&silent[..1]);
+        assert_eq!(one.kind, ErrorKind::Timeout);
+        assert_eq!(
+            one.to_string(),
+            format!("{TIMEOUT_ERROR} No reply from 10.0.0.1:7000")
+        );
+        let five = FanoutError::timeout_waiting_for(&silent);
+        assert_eq!(
+            five.to_string(),
+            format!(
+                "{TIMEOUT_ERROR} No reply from 10.0.0.1:7000, 10.0.0.2:7000, 10.0.0.3:7000 and 2 more"
+            )
+        );
     }
 
     #[test]

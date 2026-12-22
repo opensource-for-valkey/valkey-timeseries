@@ -39,7 +39,7 @@ pub(crate) use cluster_map::CURRENT_NODE_ID;
 pub(crate) use cluster_map::NUM_SLOTS;
 pub use cluster_map::{ClusterMap, ClusterNodesSource, FanoutTarget, NodeInfo};
 #[cfg(test)]
-pub(crate) use cluster_map::{NodeRole, SocketAddress};
+pub(crate) use cluster_map::{NodeHealth, NodeRole, SocketAddress};
 pub(crate) use registry::{
     FANOUT_OPERATIONS, RegisteredOperation, fanout_operation, registered_operation,
     validate_fanout_operations,
@@ -138,21 +138,43 @@ fn take_cluster_map_stale() -> bool {
 /// used to detect topology changes on remote nodes, which may reject requests
 /// with a mismatch error. The caller should mark the local map as stale when
 /// that happens, so the next fanout is built from up-to-date topology.
-pub fn get_fanout_targets(ctx: &Context, mode: FanoutTarget) -> (Arc<HashSet<NodeInfo>>, u64) {
-    let current_map = CLUSTER_MAP.load();
-    // Check if we need to refresh. A stale flag is set when a peer rejected one
-    // of our requests due to a topology mismatch.
-    let stale = take_cluster_map_stale();
-    if !needs_refresh(&current_map, stale) {
-        return (
-            current_map.get_targets(mode),
-            current_map.cluster_slots_fingerprint(),
-        );
+///
+/// Fails with [`ErrorKind::NodeUnreachable`] when a shard has no node this node
+/// can reach (see [`cluster_map::first_unreachable`]): a request to it would
+/// wait out the whole timeout. The map's view of health can be as old as its
+/// refresh interval, so before refusing, a map older than the configured
+/// floor is rebuilt once and the targets chosen again. The floor also bounds
+/// how often an outage makes fan-outs pay for that rebuild.
+pub fn get_fanout_targets(
+    ctx: &Context,
+    mode: &FanoutTarget,
+) -> FanoutResult<(Arc<HashSet<NodeInfo>>, u64)> {
+    let (map, refreshed) = current_or_refreshed_cluster_map(ctx);
+    let targets = map.get_targets(mode);
+    let Some(mut unreachable) = cluster_map::first_unreachable(&targets) else {
+        return Ok((targets, map.cluster_slots_fingerprint()));
+    };
+    if !refreshed
+        && health_view_is_old()
+        && let Some(map) = refresh_cluster_map(ctx).into_map()
+    {
+        let targets = map.get_targets(mode);
+        match cluster_map::first_unreachable(&targets) {
+            None => return Ok((targets, map.cluster_slots_fingerprint())),
+            Some(node) => unreachable = node,
+        }
     }
-    drop(current_map);
-    // Take targets and fingerprint from the snapshot the refresh produced, not a reload.
-    let map = refresh_after_trigger(ctx, stale);
-    (map.get_targets(mode), map.cluster_slots_fingerprint())
+    Err(FanoutError::node_unreachable(
+        &unreachable,
+        unreachable.health,
+    ))
+}
+
+/// Whether the published map's view of node health is older than the configured
+/// refresh floor, or there has been no refresh yet.
+fn health_view_is_old() -> bool {
+    let floor = Duration::from_millis(CLUSTER_MAP_EXPIRATION_MS.load(Ordering::Relaxed));
+    cluster_map_age().is_none_or(|age| age >= floor)
 }
 
 /// Whether the published map must be rebuilt before use: it expired, or a peer
