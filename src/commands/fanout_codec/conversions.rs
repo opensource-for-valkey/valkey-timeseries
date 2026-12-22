@@ -315,7 +315,7 @@ impl From<Sample> for FanoutSample {
     fn from(value: Sample) -> Self {
         FanoutSample {
             timestamp: value.timestamp,
-            value: value.value,
+            value: Some(value.value),
         }
     }
 }
@@ -324,7 +324,7 @@ impl From<FanoutSample> for Sample {
     fn from(value: FanoutSample) -> Self {
         Sample {
             timestamp: value.timestamp,
-            value: value.value,
+            value: value.value.unwrap_or_default(),
         }
     }
 }
@@ -333,7 +333,7 @@ impl From<FanoutSample> for ValkeyValue {
     fn from(value: FanoutSample) -> Self {
         let row = vec![
             ValkeyValue::from(value.timestamp),
-            ValkeyValue::from(value.value),
+            ValkeyValue::from(value.value.unwrap_or_default()),
         ];
         ValkeyValue::from(row)
     }
@@ -690,9 +690,9 @@ impl From<&ReducePartialState> for PartialState {
     fn from(value: &ReducePartialState) -> Self {
         Self {
             count: value.count,
-            acc1: value.acc1,
-            acc2: value.acc2,
-            acc1_c: value.acc1_compensation,
+            acc1: value.acc1.unwrap_or_default(),
+            acc2: value.acc2.unwrap_or_default(),
+            acc1_c: value.acc1_compensation.unwrap_or_default(),
         }
     }
 }
@@ -701,9 +701,9 @@ impl From<PartialState> for ReducePartialState {
     fn from(value: PartialState) -> Self {
         Self {
             count: value.count,
-            acc1: value.acc1,
-            acc2: value.acc2,
-            acc1_compensation: value.acc1_c,
+            acc1: Some(value.acc1),
+            acc2: Some(value.acc2),
+            acc1_compensation: Some(value.acc1_c),
         }
     }
 }

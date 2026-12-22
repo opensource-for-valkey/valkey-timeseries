@@ -76,8 +76,11 @@ pub struct Label {
 pub struct Sample {
     #[prost(int64, tag = "1")]
     pub timestamp: i64,
-    #[prost(double, tag = "2")]
-    pub value: f64,
+    /// `optional` so `-0.0` is sent: proto3 omits a plain `double` that compares
+    /// equal to its default 0, which `-0.0` does, and the peer then reads `+0.0`.
+    /// Always set by the sender; absent decodes as `+0.0`.
+    #[prost(double, optional, tag = "2")]
+    pub value: ::core::option::Option<f64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SampleData {
@@ -857,12 +860,13 @@ pub struct CountResponse {
 pub struct ReducePartialState {
     #[prost(uint64, tag = "1")]
     pub count: u64,
-    #[prost(double, tag = "2")]
-    pub acc1: f64,
-    #[prost(double, tag = "3")]
-    pub acc2: f64,
-    #[prost(double, tag = "5")]
-    pub acc1_compensation: f64,
+    /// The accumulators are `optional` so `-0.0` is sent (see `Sample.value`).
+    #[prost(double, optional, tag = "2")]
+    pub acc1: ::core::option::Option<f64>,
+    #[prost(double, optional, tag = "3")]
+    pub acc2: ::core::option::Option<f64>,
+    #[prost(double, optional, tag = "5")]
+    pub acc1_compensation: ::core::option::Option<f64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GroupPartialSeries {

@@ -116,7 +116,10 @@ message Label {
 
 message Sample {
   int64 timestamp = 1;
-  double value = 2;
+  // `optional` so `-0.0` is sent: proto3 omits a plain `double` that compares
+  // equal to its default 0, which `-0.0` does, and the peer then reads `+0.0`.
+  // Always set by the sender; absent decodes as `+0.0`.
+  optional double value = 2;
 }
 
 enum CompressionType {
