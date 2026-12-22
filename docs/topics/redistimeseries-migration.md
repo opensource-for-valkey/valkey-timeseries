@@ -157,8 +157,10 @@ What actually changes operationally:
   /path/to/libvalkey_timeseries.so ts-fanout-probe-interval 0`), so there is no moment at which
   it probes an older peer. Once every node runs the new build, run `CONFIG SET
   ts.ts-fanout-probe-interval 250ms` on every node, and drop the argument so a restart does not
-  turn probing off again. Downgrading is the reverse: run `CONFIG SET ts.ts-fanout-probe-interval
-  0` on every node before the first node is downgraded.
+  turn probing off again. Downgrading is the reverse: before the first node is downgraded, run
+  `CONFIG SET ts.ts-fanout-probe-interval 0` on every node, put the `ts-fanout-probe-interval 0`
+  argument back on every node so a node restarted on the new build does not probe again, and wait
+  one `ts-fanout-command-timeout` so reads that started with probing on have finished.
 
 What stays the same in both engines, and still needs hash tags:
 
