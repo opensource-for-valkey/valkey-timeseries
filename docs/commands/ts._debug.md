@@ -848,6 +848,17 @@ it. A fan-out is probed only if it is cancellable (a read, not `TS.MDEL`) and
 which is 2000 ms against 5000 ms with the defaults: with the defaults, a command timeout of 2000 ms
 or less is never probed.
 
+Probing trades a late failure for a possible false one. A node whose main thread is held for longer
+than `ts-fanout-probe-timeout` (heavy reads, a long Lua script, a large `DEL`, a slow `fork()` for
+`BGSAVE` or an AOF rewrite on a large dataset) cannot answer a probe and is reported unreachable,
+although it would have answered within the command timeout. A coordinator whose own main thread
+stalls that long can fail its reads the same way, since a probe's expiry is measured on the
+coordinator. A node's probe reply also travels behind its own answer on the same cluster-bus link,
+so if a large answer takes longer than `ts-fanout-probe-interval + ts-fanout-probe-timeout` to
+arrive (a multi-MB reply on a slow link, or a node whose busy main thread drains its link slowly),
+the read fails as if the node were silent. Raising `ts-fanout-probe-timeout`, or setting
+`ts-fanout-probe-interval` to `0`, avoids both.
+
 ### Examples
 
 List all config parameter names:

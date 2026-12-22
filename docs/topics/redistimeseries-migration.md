@@ -139,9 +139,15 @@ What actually changes operationally:
   command timeout, so with the defaults a command timeout of 2000 ms or less is never probed), a
   `CONFIG SET` of either applies to reads started after it, and writes such as `TS.MDEL` are not
   probed. The cost is a false failure: a node whose main thread is held for longer than the
-  probe timeout (heavy reads, a long Lua script, a large `DEL`) cannot answer, so it is reported
-  unreachable although it would have answered within the command timeout. Raise
-  `ts-fanout-probe-timeout`, or set `ts-fanout-probe-interval` to `0`, if that happens.
+  probe timeout (heavy reads, a long Lua script, a large `DEL`, a slow `fork()` for `BGSAVE` or an
+  AOF rewrite on a large dataset) cannot answer, so it is reported unreachable although it would
+  have answered within the command timeout. A coordinator whose own main thread stalls that long
+  can fail its reads the same way, since a probe's expiry is measured on the coordinator. A
+  node's probe reply also travels behind its own answer on the same cluster-bus link, so if a large
+  answer takes longer than the probe interval plus the probe timeout to arrive (a multi-MB reply
+  on a slow link, or a node whose busy main thread drains its link slowly), the read fails as if
+  the node were silent. Raise `ts-fanout-probe-timeout`, or set `ts-fanout-probe-interval` to `0`,
+  if that happens.
 - **Upgrade a cluster to the first build that probes with probing off.** A node without probing
   drops a probe unanswered, which looks like silence. An upgraded node sends a probe for any read
   whose share an older peer takes longer than the probe interval (250 ms by default) to answer,
@@ -151,7 +157,8 @@ What actually changes operationally:
   /path/to/libvalkey_timeseries.so ts-fanout-probe-interval 0`), so there is no moment at which
   it probes an older peer. Once every node runs the new build, run `CONFIG SET
   ts.ts-fanout-probe-interval 250ms` on every node, and drop the argument so a restart does not
-  turn probing off again.
+  turn probing off again. Downgrading is the reverse: run `CONFIG SET ts.ts-fanout-probe-interval
+  0` on every node before the first node is downgraded.
 
 What stays the same in both engines, and still needs hash tags:
 

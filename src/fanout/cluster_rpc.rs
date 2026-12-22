@@ -879,11 +879,18 @@ pub(super) fn send_cluster_request(
     // same instant. A first probe's expiry is then strictly before the deadline.
     let host = ContextHost(ctx);
     let now = Instant::now();
-    let probing = probing_snapshot(
-        fanout_probe_settings(),
-        cancellable,
-        deadline.saturating_duration_since(now),
-    );
+    let remaining = deadline.saturating_duration_since(now);
+    let probe_settings = fanout_probe_settings();
+    let probing = probing_snapshot(probe_settings, cancellable, remaining);
+    if cancellable && probing.is_none() && !probe_settings.0.is_zero() {
+        // Probing was asked for (a non-zero interval) but cannot fire before the deadline.
+        log_debug(format!(
+            "fanout request {id}: probing off: interval {} ms + probe timeout {} ms >= remaining {} ms",
+            probe_settings.0.as_millis(),
+            probe_settings.1.as_millis(),
+            remaining.as_millis()
+        ));
+    }
     let wake_at = first_wake(now, deadline, probing.as_ref());
     let timer_id = host.arm_timer(remaining_until(wake_at, now), id);
 
@@ -2917,6 +2924,46 @@ mod tests {
             crate::fanout::cluster_map::NodeLocation::Remote
         );
         assert_ne!(*node, placeholder_node());
+    }
+
+    /// A well-formed reply that reaches a probed target's request at or after its command
+    /// deadline runs the ordinary timeout's tail, not the answer-lost one: the armed timer is
+    /// stopped through the host and not re-armed, the request is forgotten, the timeout is
+    /// counted and delivered once.
+    #[test]
+    fn reply_after_deadline_runs_the_timeout_tail() {
+        let _g = lifecycle_lock();
+        let a = remote(b'1');
+        let mut request = probed_request(&[a], &[]);
+        let seen = record_deliveries(&mut request);
+        request.deadline = Instant::now();
+        request.timer_id.store(7, Ordering::Relaxed);
+        set_probe(
+            &request,
+            a.id,
+            ProbeState::Outstanding {
+                sent_at: Instant::now() - ms(500),
+            },
+        );
+        let deadline = request.deadline;
+        let id = register(0x7000_0200, request);
+        let host = FakeHost::default();
+        let timeouts = count(&metrics::FANOUT_RPC_TIMEOUTS);
+        let unknown = count(&metrics::FANOUT_PROBE_FAILURES_UNKNOWN);
+
+        probe_reply_received(&host, a.id, id, 0, &[1], deadline);
+
+        assert_eq!(host.stops(), vec![7], "calls: {:?}", host.calls());
+        assert!(arms(&host).is_empty(), "calls: {:?}", host.calls());
+        assert!(!in_flight(id));
+        assert_eq!(count(&metrics::FANOUT_RPC_TIMEOUTS), timeouts + 1);
+        assert_eq!(count(&metrics::FANOUT_PROBE_FAILURES_UNKNOWN), unknown);
+        let seen = lock(&seen);
+        assert_eq!(seen.len(), 1, "delivered once: {seen:?}");
+        assert_eq!(
+            seen[0].0.as_ref().map(|(kind, _)| *kind),
+            Some(ErrorKind::Timeout)
+        );
     }
 
     /// A request built for the decision tests: started at `t0`, its deadline at `t0 + 5 s`, its

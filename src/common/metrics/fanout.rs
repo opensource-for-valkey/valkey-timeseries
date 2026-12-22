@@ -74,7 +74,7 @@ pub static FANOUT_TIMER_STOP_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// share's error aborted it, or its client disconnected).
 pub static FANOUT_EARLY_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
 /// Operations ended early by an error returned to the client as it is (a cluster-map mismatch,
-/// a permission denial, a busy shard).
+/// a permission denial, a busy shard, an unreachable or silent node, a lost answer).
 pub static FANOUT_ABORTS: AtomicU64 = AtomicU64::new(0);
 /// Operations answered with the generic "Internal error in fanout operation" reply, because at
 /// least one shard failed with a kind that is not returned as it is.
@@ -309,7 +309,7 @@ static COUNTERS: &[(&str, &AtomicU64, &str)] = &[
     (
         "aborts",
         &FANOUT_ABORTS,
-        "Fanout operations ended early by an error returned as it is (cluster-map mismatch, permission denial, busy shard)",
+        "Fanout operations ended early by an error returned as it is (cluster-map mismatch, permission denial, busy shard, unreachable or silent node, lost answer)",
     ),
     (
         "generic_error_replies",
