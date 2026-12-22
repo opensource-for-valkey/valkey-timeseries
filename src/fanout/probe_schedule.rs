@@ -3,7 +3,6 @@
 //! Everything here is a pure function over `Instant`s and durations: no I/O, no timers, no
 //! globals. The request timer's callback asks [`plan_tick`] what to do and acts on the answer, so
 //! the rules below are testable without a server.
-#![allow(dead_code)] // first caller: Task 8
 
 use super::cluster_map::NodeId;
 use std::collections::HashMap;
@@ -473,8 +472,8 @@ mod tests {
 
     #[test]
     fn unprobed_when_probe_window_exceeds_budget() {
-        // Task 8's `disabled_probing_rearms_for_the_deadline` covers the same case through the
-        // real timer path.
+        // `cluster_rpc`'s `disabled_probing_rearms_for_the_deadline` covers the same case
+        // through the real timer path.
         assert_eq!(probing_for(true, ms(250), ms(1000), ms(1250)), None);
         assert_eq!(
             probing_for(true, ms(250), ms(1000), ms(1251)),

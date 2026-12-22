@@ -58,6 +58,15 @@ pub static FANOUT_PROBE_FAILURES_SILENT: AtomicU64 = AtomicU64::new(0);
 pub static FANOUT_PROBE_FAILURES_UNKNOWN: AtomicU64 = AtomicU64::new(0);
 /// RPCs aborted because the cluster bus refused to send a liveness probe.
 pub static FANOUT_PROBE_SEND_FAILURES: AtomicU64 = AtomicU64::new(0);
+/// Liveness probes the cluster bus accepted, as coordinator.
+pub static FANOUT_PROBES_SENT: AtomicU64 = AtomicU64::new(0);
+/// Well-formed probe replies, stale ones included (not those refused by the feature gate).
+pub static FANOUT_PROBE_REPLIES_RECEIVED: AtomicU64 = AtomicU64::new(0);
+/// Probe replies dropped because no probe they could answer is outstanding: the request is
+/// gone, the sender is not one of its remote targets, has answered, or has no probe in flight.
+pub static FANOUT_PROBE_REPLIES_STALE: AtomicU64 = AtomicU64::new(0);
+/// Probe replies dropped unread because their envelope or one-byte payload did not parse.
+pub static FANOUT_PROBE_REPLIES_MALFORMED: AtomicU64 = AtomicU64::new(0);
 /// Request timers that could not be stopped though the RPC believed one armed: a broken
 /// invariant, logged when it happens.
 pub static FANOUT_TIMER_STOP_FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -261,6 +270,26 @@ static COUNTERS: &[(&str, &AtomicU64, &str)] = &[
         "probe_send_failures",
         &FANOUT_PROBE_SEND_FAILURES,
         "Fanout RPCs aborted because the cluster bus refused to send a liveness probe",
+    ),
+    (
+        "probes_sent",
+        &FANOUT_PROBES_SENT,
+        "Liveness probes the cluster bus accepted for targets of this node's fanout RPCs",
+    ),
+    (
+        "probe_replies_received",
+        &FANOUT_PROBE_REPLIES_RECEIVED,
+        "Well-formed liveness probe replies received, stale ones included",
+    ),
+    (
+        "probe_replies_stale",
+        &FANOUT_PROBE_REPLIES_STALE,
+        "Liveness probe replies dropped because no probe they could answer was outstanding",
+    ),
+    (
+        "probe_replies_malformed",
+        &FANOUT_PROBE_REPLIES_MALFORMED,
+        "Liveness probe replies dropped unread because they did not parse",
     ),
     (
         "timer_stop_failures",

@@ -276,7 +276,6 @@ impl FanoutError {
 
     /// `node` is flagged healthy by the cluster map but did not answer a liveness probe within
     /// `timeout`: it is as good as unreachable, so this has that kind and its prefix.
-    #[allow(dead_code)] // first caller: Task 7
     pub fn node_silent(node: &NodeInfo, timeout: Duration) -> Self {
         Self {
             kind: ErrorKind::NodeUnreachable,
@@ -291,7 +290,6 @@ impl FanoutError {
 
     /// `node` answered a liveness probe saying it no longer tracks the request, and the answer
     /// to its share never arrived.
-    #[allow(dead_code)] // first caller: Task 8
     pub fn answer_lost(node: &NodeInfo) -> Self {
         Self {
             kind: ErrorKind::AnswerLost,

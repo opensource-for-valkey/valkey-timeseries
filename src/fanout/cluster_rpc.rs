@@ -2,6 +2,9 @@ use super::fanout_error::{ErrorKind, FANOUT_BLOCKING_DENIED, FanoutError};
 use super::fanout_message::{
     FanoutMessage, FanoutMessageHeader, has_unsupported_features, serialize_request_message,
 };
+use super::probe_schedule::{
+    ProbeConfig, ProbeState, TickPlan, first_wake, plan_tick, probing_for, rearm_after_present,
+};
 use super::utils::{is_clustered, is_multi_or_lua};
 use crate::common::acl::caller_user_name;
 use crate::common::context::{get_current_db, set_current_db};
@@ -12,7 +15,7 @@ use crate::common::metrics::fanout::{self as metrics, WireCounters};
 use crate::common::pool::get_pooled_buffer;
 use crate::common::sync::lock;
 use crate::common::threads::LockGil;
-use crate::config::FANOUT_COMMAND_TIMEOUT;
+use crate::config::{FANOUT_COMMAND_TIMEOUT, fanout_probe_settings};
 use crate::error_consts;
 use crate::fanout::cluster_map::{CURRENT_NODE_ID, NodeHealth, NodeId, NodeRole, SocketAddress};
 use crate::fanout::fanout_command::FanoutResponseCallback;
@@ -28,6 +31,7 @@ use ahash::HashSet;
 use core::time::Duration;
 use metered::Counter;
 use papaya::HashMap;
+use std::collections::HashMap as StdHashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::raw::{c_char, c_int, c_uchar};
@@ -73,8 +77,10 @@ struct InFlightRequest {
     started: Instant,
     /// When the command that issued the request gives up. The request's timer is armed for
     /// the time left to it, so a timer that is re-armed counts toward the same deadline.
-    #[allow(dead_code)] // first caller: Task 8
     deadline: Instant,
+    /// The probe settings snapshotted when the request was created, or `None` when it is never
+    /// probed (a write, an interval of 0, or too little time left for a probe to act).
+    probing: Option<ProbeConfig>,
     /// How many remote targets the request was sent to.
     remote_targets: usize,
     targets: Arc<HashSet<NodeInfo>>,
@@ -83,6 +89,11 @@ struct InFlightRequest {
     /// The request's armed timer, or [`NO_TIMER`]. Read and written only under the GIL: the
     /// atomic is for the shared reference the map hands out, not for ordering.
     timer_id: AtomicU64,
+    /// The instant the armed timer was armed for, recorded with `timer_id` (see [`arm`]).
+    wake_at: Mutex<Instant>,
+    /// Probe state per remote target, filled as targets are probed. A target with no entry has
+    /// never been probed: its first probe is due at `started + interval`.
+    probes: Mutex<StdHashMap<NodeId, ProbeState>>,
     /// The request has been claimed by the one path that ends it (its timer, an abort, or the
     /// fan-out completing early); every other path leaves it alone.
     timed_out: AtomicBool,
@@ -230,6 +241,23 @@ impl InFlightRequest {
             .collect()
     }
 
+    /// The targets a tick probes or finds silent: remote, not answered and sent the request.
+    /// This walks every target, so only the timer's tick calls it, never a probe reply.
+    fn eligible_targets(&self) -> Vec<NodeId> {
+        #[cfg(test)]
+        ELIGIBLE_SCANS.with(|scans| scans.set(scans.get() + 1));
+        self.cancel_targets()
+    }
+
+    /// The target with id `id`, which the caller took from this request's own targets. The
+    /// stand-in is unreachable, and only keeps a broken caller from leaving the request behind.
+    fn target_node(&self, id: &NodeId) -> NodeInfo {
+        self.targets
+            .get(id)
+            .copied()
+            .unwrap_or_else(placeholder_node)
+    }
+
     /// The addresses of the remote targets that have not answered, sorted.
     fn silent_targets(&self) -> Vec<String> {
         let answered = lock(&self.responded);
@@ -278,7 +306,7 @@ pub(super) trait RpcHost {
     /// returns its id.
     fn arm_timer(&self, period: Duration, request_id: u64) -> u64;
     /// Sends `payload` to `to` in a message of `msg_type` for `request_id`. `false`: the bus
-    /// refused it.
+    /// refused it. An empty `to` is refused: a message to no node would go to every node.
     fn send(&self, msg_type: u8, request_id: u64, to: &NodeId, payload: &[u8]) -> bool;
     /// Records that timer `id` could not be stopped though the request believed it armed.
     fn report_stop_failure(&self, id: u64);
@@ -424,6 +452,11 @@ fn on_request_timeout(ctx: &Context, id: u64) {
 /// Request `id`'s timer has fired. The firing timer is forgotten before anything else, so
 /// nothing this callback goes on to do can stop it (see [`on_request_timeout`]): every path from
 /// here that ends the request stops the request's timer, and finds [`NO_TIMER`].
+///
+/// Then, in order: the command deadline wins; an unprobed request (whose timer can only fire
+/// early by accident) is re-armed for its deadline; otherwise the tick's plan is carried out:
+/// a silent target aborts the read, or the probes due are sent and the timer is re-armed for
+/// the earliest of the deadline, the next probe due and the earliest probe expiry.
 fn request_timer_fired(host: &impl RpcHost, id: u64) {
     let map = INFLIGHT_REQUESTS.pin();
     let Some(request) = map.get(&id) else {
@@ -431,7 +464,182 @@ fn request_timer_fired(host: &impl RpcHost, id: u64) {
         return;
     };
     request.timer_id.store(NO_TIMER, Ordering::Relaxed);
-    request_timed_out(host, request);
+
+    let now = Instant::now();
+    if now >= request.deadline {
+        request_timed_out(host, request);
+        return;
+    }
+    let Some(cfg) = request.probing else {
+        arm(host, request, request.deadline);
+        return;
+    };
+
+    let eligible = request.eligible_targets();
+    let plan = plan_tick(
+        now,
+        request.deadline,
+        request.started,
+        &cfg,
+        &eligible,
+        &lock(&request.probes),
+    );
+    match plan {
+        TickPlan::Timeout => request_timed_out(host, request),
+        TickPlan::Silent(silent) => {
+            let node = request.target_node(&silent);
+            let err = FanoutError::node_silent(&node, cfg.timeout);
+            if abort_rpc(host, request, err, &node) {
+                metrics::FANOUT_PROBE_FAILURES_SILENT.incr();
+            }
+        }
+        TickPlan::Continue { probe, wake_at } => {
+            for target in probe {
+                if !host.send(FANOUT_PROBE_MESSAGE, request.id, &target, &[]) {
+                    // The server has no link to the node: fail the read now rather than wait
+                    // for a probe that never left. Not the target's answer (invariant 1), so
+                    // it stays a cancel target.
+                    metrics::FANOUT_PROBE_SEND_FAILURES.incr();
+                    let node = request.target_node(&target);
+                    let err = FanoutError::node_unreachable(&node, NodeHealth::Disconnected);
+                    abort_rpc(host, request, err, &node);
+                    return;
+                }
+                lock(&request.probes).insert(target, ProbeState::Outstanding { sent_at: now });
+                metrics::FANOUT_PROBES_SENT.incr();
+            }
+            arm(host, request, wake_at);
+        }
+    }
+}
+
+/// Arms the request's timer for `wake_at` and records the new timer and `wake_at` together.
+/// The caller has stopped the previous timer, or is that timer's own callback.
+fn arm(host: &impl RpcHost, request: &InFlightRequest, wake_at: Instant) {
+    let timer_id = host.arm_timer(remaining_until(wake_at, Instant::now()), request.id);
+    request.timer_id.store(timer_id, Ordering::Relaxed);
+    *lock(&request.wake_at) = wake_at;
+}
+
+/// Moves the request's timer to `wake_at`, outside the timer's own callback. A stop that fails
+/// is a broken invariant, but the new timer is armed and recorded anyway, and only then is the
+/// failure reported: whatever the report does, the request is never left without a timer.
+fn rearm(host: &impl RpcHost, request: &InFlightRequest, wake_at: Instant) {
+    let failed = request.stop_current_timer(host);
+    arm(host, request, wake_at);
+    if let Some(id) = failed {
+        host.report_stop_failure(id);
+    }
+}
+
+/// What a well-formed probe reply from one of the request's remote targets means.
+#[derive(Debug, PartialEq)]
+enum ProbeReplyOutcome {
+    /// It answers no outstanding probe (the target has answered, or has none in flight).
+    Stale,
+    /// The command deadline has passed: the ordinary timeout, whatever the reply says.
+    TimedOut,
+    /// The target still has the request; re-arm the timer for `rearm`, if any.
+    Kept { rearm: Option<Instant> },
+    /// The target no longer tracks the request and its answer never arrived.
+    Lost,
+}
+
+/// Decides what a probe reply from `sender`, a remote target of `request`, means at `now`, and
+/// updates its probe state for a "present" reply. Makes no server call and counts nothing, and
+/// never walks the targets: a round of replies stays linear in the number of targets.
+///
+/// A reply to a probe that has expired but that the timer has not yet acted on still counts:
+/// both waited behind this node's own main thread, so the peer did answer in time.
+fn decide_probe_reply(
+    request: &InFlightRequest,
+    sender: &NodeId,
+    present: bool,
+    now: Instant,
+) -> ProbeReplyOutcome {
+    let Some(cfg) = request.probing else {
+        return ProbeReplyOutcome::Stale;
+    };
+    if lock(&request.responded).contains(sender) {
+        return ProbeReplyOutcome::Stale;
+    }
+    let mut probes = lock(&request.probes);
+    let Some(state) = probes.get_mut(sender) else {
+        return ProbeReplyOutcome::Stale;
+    };
+    if !matches!(state, ProbeState::Outstanding { .. }) {
+        return ProbeReplyOutcome::Stale;
+    }
+    if now >= request.deadline {
+        return ProbeReplyOutcome::TimedOut;
+    }
+    if !present {
+        return ProbeReplyOutcome::Lost;
+    }
+    *state = ProbeState::Idle {
+        next_at: now + cfg.interval,
+    };
+    let rearm = rearm_after_present(now, cfg.interval, *lock(&request.wake_at));
+    ProbeReplyOutcome::Kept { rearm }
+}
+
+/// A probe reply from `sender` for request `request_id`, received at `now`. The only place the
+/// reply counters move.
+///
+/// A reply demanding envelope features this node lacks is not interpreted at all: it cannot
+/// keep a target alive nor end the read, and the probe it answers, if any, simply expires.
+fn probe_reply_received(
+    host: &impl RpcHost,
+    sender: NodeId,
+    request_id: u64,
+    required_features: u64,
+    payload: &[u8],
+    now: Instant,
+) {
+    if has_unsupported_features(required_features) {
+        metrics::FANOUT_REJECTED_UNSUPPORTED_FEATURES.incr();
+        log_debug(format!(
+            "Ignoring probe reply {request_id} from node {sender}: unsupported required_features {required_features:#06x}"
+        ));
+        return;
+    }
+    let Some(present) = parse_probe_reply(payload) else {
+        metrics::FANOUT_PROBE_REPLIES_MALFORMED.incr();
+        log_debug(format!(
+            "Ignoring malformed probe reply {request_id} from node {sender}"
+        ));
+        return;
+    };
+    metrics::FANOUT_PROBE_REPLIES_RECEIVED.incr();
+
+    let map = INFLIGHT_REQUESTS.pin();
+    // Resolved against the request's own targets, as answers are: only a remote target can
+    // answer its probe, and the failure is reported against the node the request was sent to.
+    let Some((request, node)) = map.get(&request_id).and_then(|request| {
+        let node = request
+            .targets
+            .get(&sender)
+            .filter(|node| !node.is_local())?;
+        Some((request, *node))
+    }) else {
+        metrics::FANOUT_PROBE_REPLIES_STALE.incr();
+        return;
+    };
+
+    match decide_probe_reply(request, &sender, present, now) {
+        ProbeReplyOutcome::Stale => metrics::FANOUT_PROBE_REPLIES_STALE.incr(),
+        ProbeReplyOutcome::Kept {
+            rearm: Some(wake_at),
+        } => rearm(host, request, wake_at),
+        ProbeReplyOutcome::Kept { rearm: None } => {}
+        ProbeReplyOutcome::Lost => {
+            if abort_rpc(host, request, FanoutError::answer_lost(&node), &node) {
+                metrics::FANOUT_PROBE_FAILURES_UNKNOWN.incr();
+            }
+        }
+        // Not the timer's callback: the timeout's tail stops the armed timer for real.
+        ProbeReplyOutcome::TimedOut => request_timed_out(host, request),
+    }
 }
 
 /// The command's deadline has passed with remote shares outstanding: fail the fan-out with the
@@ -450,7 +658,6 @@ fn request_timed_out(host: &impl RpcHost, request: &InFlightRequest) {
 /// answered "unknown" or could not be sent): `err` is delivered against `target` and the
 /// request is ended as a timeout ends it. `responded` and `outstanding` are left as they are.
 /// Returns whether this call claimed the request; a request already claimed is left alone.
-#[allow(dead_code)] // first caller: Task 8
 fn abort_rpc(
     host: &impl RpcHost,
     request: &InFlightRequest,
@@ -530,8 +737,9 @@ fn finish_inflight_request(host: &impl RpcHost, request: &InFlightRequest) {
 /// a second call a no-op.
 ///
 /// Runs under the GIL, from a message callback, a local share or a client's disconnect
-/// callback, never from the timer's own callback, so stopping the timer here is safe (see
-/// [`InFlightRequest::stop_current_timer`]).
+/// callback. Stopping the timer here never stops a firing one: a request whose timer has fired
+/// is either claimed already (`timed_out`, so this returns at once) or, mid-tick, has `timer_id`
+/// at [`NO_TIMER`], which [`InFlightRequest::stop_current_timer`] skips.
 fn abandon_remaining_shares(host: &impl RpcHost, request: &InFlightRequest) {
     if request.timed_out.swap(true, Ordering::AcqRel) {
         return;
@@ -611,6 +819,16 @@ pub fn invoke_rpc<Request: Serializable>(
     )
 }
 
+/// A new request's probe configuration, from the `(interval, timeout)` settings read once when
+/// it is created: later config changes never reach a request in flight.
+fn probing_snapshot(
+    (interval, timeout): (Duration, Duration),
+    cancellable: bool,
+    remaining: Duration,
+) -> Option<ProbeConfig> {
+    probing_for(cancellable, interval, timeout, remaining)
+}
+
 /// `deadline` is when the command that issued the request gives up; `None` is the cluster
 /// command timeout from now, for a request that has no command behind it.
 pub(super) fn send_cluster_request(
@@ -650,11 +868,21 @@ pub(super) fn send_cluster_request(
         return Err(ValkeyError::Str(error_consts::NO_CLUSTER_NODES_AVAILABLE));
     }
 
-    // The one clock reading after serialization: the request starts, and its timer is armed
-    // for what is left to the deadline, from this same instant.
+    // A write is never probed: like a cancel, a probe failure would abandon it part-way.
+    let cancellable = get_fanout_request_handler(handler).is_some_and(|op| op.cancellable);
+
+    // The one clock reading after serialization: the request starts, its probe settings are
+    // decided against what is left to the deadline, and its first timer is armed, all from this
+    // same instant. A first probe's expiry is then strictly before the deadline.
     let host = ContextHost(ctx);
     let now = Instant::now();
-    let timer_id = host.arm_timer(remaining_until(deadline, now), id);
+    let probing = probing_snapshot(
+        fanout_probe_settings(),
+        cancellable,
+        deadline.saturating_duration_since(now),
+    );
+    let wake_at = first_wake(now, deadline, probing.as_ref());
+    let timer_id = host.arm_timer(remaining_until(wake_at, now), id);
 
     let request = InFlightRequest {
         id,
@@ -662,9 +890,12 @@ pub(super) fn send_cluster_request(
         db,
         started: now,
         deadline,
+        probing,
         remote_targets: node_count,
         response_handler,
         timer_id: AtomicU64::new(timer_id),
+        wake_at: Mutex::new(wake_at),
+        probes: Mutex::new(StdHashMap::new()),
         outstanding: AtomicU64::new(node_count as u64),
         timed_out: AtomicBool::new(false),
         fanout_done: AtomicBool::new(false),
@@ -1228,7 +1459,6 @@ fn peer_has_request(sender: NodeId, request_id: u64) -> bool {
 
 /// The one-byte payload of a probe reply: `Some(true)` for `[1]` (the peer still tracks the
 /// request), `Some(false)` for `[0]` (it does not), anything else `None`.
-#[allow(dead_code)] // first caller: Task 8
 fn parse_probe_reply(buf: &[u8]) -> Option<bool> {
     match buf {
         [1] => Some(true),
@@ -1294,6 +1524,31 @@ extern "C" fn on_probe_received(
                 "Failed to send probe reply {request_id} to node {sender}"
             ));
         }
+    });
+}
+
+/// A peer's answer to one of this node's probes. Runs on the main thread, like the timer.
+extern "C" fn on_probe_reply_received(
+    ctx: *mut ValkeyModuleCtx,
+    sender_id: *const c_char,
+    _type: u8,
+    payload: *const c_uchar,
+    len: u32,
+) {
+    guard_callback("fanout probe reply intake", || {
+        let Some(message) = parse_fanout_message(sender_id, payload, len) else {
+            metrics::FANOUT_PROBE_REPLIES_MALFORMED.incr();
+            return;
+        };
+        let ctx = Context::new(ctx as *mut RedisModuleCtx);
+        probe_reply_received(
+            &ContextHost(&ctx),
+            node_id_of(sender_id),
+            message.header.request_id,
+            message.header.required_features,
+            message.buf,
+            Instant::now(),
+        );
     });
 }
 
@@ -1455,12 +1710,29 @@ pub fn register_cluster_message_handlers(ctx: &Context) {
     register_message_receiver(ctx, FANOUT_ERROR_MESSAGE, Some(on_error_received));
     register_message_receiver(ctx, FANOUT_CANCEL_MESSAGE, Some(on_cancel_received));
     register_message_receiver(ctx, FANOUT_PROBE_MESSAGE, Some(on_probe_received));
+    register_message_receiver(
+        ctx,
+        FANOUT_PROBE_REPLY_MESSAGE,
+        Some(on_probe_reply_received),
+    );
 }
 
 /// Held by every test that drives a probe or request-lifecycle function or asserts a fan-out
 /// counter: cargo runs tests concurrently and the counters are process-global.
 #[cfg(test)]
 static FANOUT_LIFECYCLE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread walked a request's targets for a tick (see
+    /// [`InFlightRequest::eligible_targets`]).
+    static ELIGIBLE_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn eligible_scans() -> u64 {
+    ELIGIBLE_SCANS.with(std::cell::Cell::get)
+}
 
 #[cfg(test)]
 mod tests {
@@ -1615,6 +1887,9 @@ mod tests {
             }),
             outstanding: AtomicU64::new(1),
             timer_id: AtomicU64::new(NO_TIMER),
+            wake_at: Mutex::new(Instant::now()),
+            probing: None,
+            probes: Mutex::new(StdHashMap::new()),
             timed_out: AtomicBool::new(false),
             fanout_done: AtomicBool::new(false),
             responded: Mutex::new(HashSet::default()),
@@ -1655,6 +1930,9 @@ mod tests {
             response_handler: Box::new(|_, _| true),
             outstanding: AtomicU64::new(3),
             timer_id: AtomicU64::new(NO_TIMER),
+            wake_at: Mutex::new(Instant::now()),
+            probing: None,
+            probes: Mutex::new(StdHashMap::new()),
             timed_out: AtomicBool::new(false),
             fanout_done: AtomicBool::new(false),
             responded: Mutex::new(HashSet::from_iter([answered.id])),
@@ -1917,6 +2195,8 @@ mod tests {
     struct FakeHost {
         calls: std::cell::RefCell<Vec<HostCall>>,
         refuse_sends: bool,
+        /// Refuses liveness probes only; every other message is accepted.
+        refuse_probes: bool,
         missing_timers: HashSet<u64>,
         next_timer: AtomicU64,
     }
@@ -1974,7 +2254,7 @@ mod tests {
                 request_id,
                 to: *to,
             });
-            !self.refuse_sends
+            !(self.refuse_sends || (self.refuse_probes && msg_type == FANOUT_PROBE_MESSAGE))
         }
 
         fn report_stop_failure(&self, id: u64) {
@@ -2020,6 +2300,9 @@ mod tests {
             response_handler: Box::new(|_, _| true),
             outstanding: AtomicU64::new((remote_targets - responded.len()) as u64),
             timer_id: AtomicU64::new(NO_TIMER),
+            wake_at: Mutex::new(Instant::now()),
+            probing: None,
+            probes: Mutex::new(StdHashMap::new()),
             timed_out: AtomicBool::new(false),
             fanout_done: AtomicBool::new(false),
             responded: Mutex::new(responded.iter().copied().collect()),
@@ -2279,5 +2562,818 @@ mod tests {
 
         assert_eq!(request.stop_current_timer(&host), Some(7));
         assert_eq!(host.calls(), vec![HostCall::StopTimer(7)]);
+    }
+
+    // --- liveness probes: ticks, replies and re-arming ----------------------------------------
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn probe_cfg(interval_ms: u64, timeout_ms: u64) -> ProbeConfig {
+        ProbeConfig {
+            interval: ms(interval_ms),
+            timeout: ms(timeout_ms),
+        }
+    }
+
+    fn local(digit: u8) -> NodeInfo {
+        NodeInfo {
+            id: node_id(digit),
+            shard_id: node_id(digit),
+            ..placeholder_node()
+        }
+    }
+
+    fn count(counter: &AtomicU64) -> u64 {
+        counter.load(Ordering::Relaxed)
+    }
+
+    /// A cancellable read probed every 250 ms with a 1000 ms probe timeout, started a second
+    /// ago, its deadline ten seconds away and its timer armed for that deadline.
+    fn probed_request(targets: &[NodeInfo], responded: &[NodeId]) -> InFlightRequest {
+        let mut request = test_request("cmd:card", targets, responded);
+        request.deadline = Instant::now() + Duration::from_secs(10);
+        request.probing = Some(probe_cfg(250, 1000));
+        request.wake_at = Mutex::new(request.deadline);
+        request
+    }
+
+    fn set_probe(request: &InFlightRequest, node: NodeId, state: ProbeState) {
+        lock(&request.probes).insert(node, state);
+    }
+
+    fn probe_of(id: u64, node: NodeId) -> Option<ProbeState> {
+        let map = INFLIGHT_REQUESTS.pin();
+        map.get(&id)
+            .and_then(|request| lock(&request.probes).get(&node).copied())
+    }
+
+    fn reply(host: &FakeHost, sender: NodeId, id: u64, payload: &[u8]) {
+        probe_reply_received(host, sender, id, 0, payload, Instant::now());
+    }
+
+    type Deliveries = Arc<Mutex<Vec<(Option<(ErrorKind, String)>, NodeInfo)>>>;
+
+    /// Records everything the response handler is handed.
+    fn record_deliveries(request: &mut InFlightRequest) -> Deliveries {
+        let seen: Deliveries = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        request.response_handler = Box::new(move |res, node| {
+            let err = res.err().map(|e| (e.kind, e.to_string()));
+            lock(&record).push((err, *node));
+            true
+        });
+        seen
+    }
+
+    fn probes_sent_to(host: &FakeHost) -> Vec<NodeId> {
+        host.calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                HostCall::Send {
+                    msg_type: FANOUT_PROBE_MESSAGE,
+                    to,
+                    ..
+                } => Some(to),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn arms(host: &FakeHost) -> Vec<Duration> {
+        host.calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                HostCall::ArmTimer(period, _) => Some(period),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every stale reply is counted as received and as stale, and makes no server call.
+    fn assert_stale(host: &FakeHost, sender: NodeId, id: u64, payload: &[u8]) {
+        let received = count(&metrics::FANOUT_PROBE_REPLIES_RECEIVED);
+        let stale = count(&metrics::FANOUT_PROBE_REPLIES_STALE);
+        reply(host, sender, id, payload);
+        assert_eq!(count(&metrics::FANOUT_PROBE_REPLIES_RECEIVED), received + 1);
+        assert_eq!(count(&metrics::FANOUT_PROBE_REPLIES_STALE), stale + 1);
+        assert!(host.calls().is_empty(), "calls: {:?}", host.calls());
+    }
+
+    #[test]
+    fn reply_without_outstanding_probe_is_stale() {
+        let _g = lifecycle_lock();
+        let a = remote(b'1');
+        let id = register(0x7000_0100, probed_request(&[a], &[]));
+        let host = FakeHost::default();
+
+        assert_stale(&host, a.id, id, &[1]);
+        assert_eq!(
+            probe_of(id, a.id),
+            None,
+            "a stale reply sets no probe state"
+        );
+        assert!(in_flight(id));
+    }
+
+    #[test]
+    fn reply_from_a_responded_target_is_stale() {
+        let _g = lifecycle_lock();
+        let (a, b) = (remote(b'1'), remote(b'2'));
+        let request = probed_request(&[a, b], &[a.id]);
+        let sent_at = Instant::now();
+        set_probe(&request, a.id, ProbeState::Outstanding { sent_at });
+        let id = register(0x7000_0101, request);
+        let host = FakeHost::default();
+
+        assert_stale(&host, a.id, id, &[0]);
+        assert_eq!(
+            probe_of(id, a.id),
+            Some(ProbeState::Outstanding { sent_at })
+        );
+        assert!(
+            in_flight(id),
+            "an answered target's \"unknown\" is not an answer lost"
+        );
+    }
+
+    #[test]
+    fn reply_for_a_gone_request_is_stale() {
+        let _g = lifecycle_lock();
+        let host = FakeHost::default();
+        assert_stale(&host, node_id(b'1'), 0x7000_0102, &[1]);
+    }
+
+    /// Only the request's own remote targets can answer its probes: a reply from any other node,
+    /// or from the local target, changes nothing, even where that node has a probe outstanding.
+    #[test]
+    fn reply_from_a_node_outside_the_targets_is_stale() {
+        let _g = lifecycle_lock();
+        let (a, me) = (remote(b'1'), local(b'0'));
+        let request = probed_request(&[a, me], &[]);
+        let sent_at = Instant::now();
+        set_probe(&request, a.id, ProbeState::Outstanding { sent_at });
+        set_probe(&request, me.id, ProbeState::Outstanding { sent_at });
+        let wake_at = *lock(&request.wake_at);
+        let id = register(0x7000_0103, request);
+        let host = FakeHost::default();
+
+        assert_stale(&host, node_id(b'9'), id, &[1]);
+        assert_stale(&host, me.id, id, &[1]);
+
+        let map = INFLIGHT_REQUESTS.pin();
+        let request = map.get(&id).unwrap();
+        assert_eq!(
+            *lock(&request.probes),
+            std::collections::HashMap::from([
+                (a.id, ProbeState::Outstanding { sent_at }),
+                (me.id, ProbeState::Outstanding { sent_at }),
+            ])
+        );
+        assert_eq!(*lock(&request.wake_at), wake_at);
+    }
+
+    #[test]
+    fn silent_tick_counts_once() {
+        let _g = lifecycle_lock();
+        let a = remote(b'1');
+        let mut request = probed_request(&[a], &[]);
+        let seen = record_deliveries(&mut request);
+        let sent_at = Instant::now() - ms(1500);
+        set_probe(&request, a.id, ProbeState::Outstanding { sent_at });
+        let id = register(0x7000_0104, request);
+        let host = FakeHost::default();
+        let silent_before = count(&metrics::FANOUT_PROBE_FAILURES_SILENT);
+
+        request_timer_fired(&host, id);
+        assert_eq!(
+            count(&metrics::FANOUT_PROBE_FAILURES_SILENT),
+            silent_before + 1
+        );
+        assert!(!in_flight(id));
+        let seen_now = lock(&seen).clone();
+        assert_eq!(seen_now.len(), 1);
+        let (err, node) = &seen_now[0];
+        assert_eq!(
+            err.as_ref().map(|(_, text)| text.clone()),
+            Some(FanoutError::node_silent(&a, ms(1000)).to_string())
+        );
+        assert_eq!(*node, a);
+
+        request_timer_fired(&host, id);
+        assert_eq!(
+            count(&metrics::FANOUT_PROBE_FAILURES_SILENT),
+            silent_before + 1
+        );
+        assert_eq!(lock(&seen).len(), 1);
+    }
+
+    #[test]
+    fn unknown_reply_counts_once() {
+        let _g = lifecycle_lock();
+        let a = remote(b'1');
+        let request = probed_request(&[a], &[]);
+        set_probe(
+            &request,
+            a.id,
+            ProbeState::Outstanding {
+                sent_at: Instant::now(),
+            },
+        );
+        let id = register(0x7000_0105, request);
+        let host = FakeHost::default();
+        let unknown = count(&metrics::FANOUT_PROBE_FAILURES_UNKNOWN);
+        let stale = count(&metrics::FANOUT_PROBE_REPLIES_STALE);
+
+        reply(&host, a.id, id, &[0]);
+        assert_eq!(count(&metrics::FANOUT_PROBE_FAILURES_UNKNOWN), unknown + 1);
+        assert_eq!(count(&metrics::FANOUT_PROBE_REPLIES_STALE), stale);
+        assert!(!in_flight(id));
+
+        reply(&host, a.id, id, &[0]);
+        assert_eq!(count(&metrics::FANOUT_PROBE_FAILURES_UNKNOWN), unknown + 1);
+        assert_eq!(count(&metrics::FANOUT_PROBE_REPLIES_STALE), stale + 1);
+    }
+
+    #[test]
+    fn malformed_reply_is_counted_and_ignored() {
+        let _g = lifecycle_lock();
+        let a = remote(b'1');
+        let request = probed_request(&[a], &[]);
+        let sent_at = Instant::now();
+        set_probe(&request, a.id, ProbeState::Outstanding { sent_at });
+        let id = register(0x7000_0106, request);
+        let host = FakeHost::default();
+
+        for payload in [&[2][..], &[], &[1, 1]] {
+            let malformed = count(&metrics::FANOUT_PROBE_REPLIES_MALFORMED);
+            let received = count(&metrics::FANOUT_PROBE_REPLIES_RECEIVED);
+            reply(&host, a.id, id, payload);
+            assert_eq!(
+                count(&metrics::FANOUT_PROBE_REPLIES_MALFORMED),
+                malformed + 1,
+                "payload {payload:?}"
+            );
+            assert_eq!(count(&metrics::FANOUT_PROBE_REPLIES_RECEIVED), received);
+        }
+        assert!(host.calls().is_empty(), "calls: {:?}", host.calls());
+        assert_eq!(
+            probe_of(id, a.id),
+            Some(ProbeState::Outstanding { sent_at })
+        );
+    }
+
+    /// A reply demanding envelope features this node lacks is never interpreted: it can neither
+    /// keep a target alive nor end the read.
+    #[test]
+    fn unsupported_reply_is_ignored() {
+        let _g = lifecycle_lock();
+        let a = remote(b'1');
+        let mut request = probed_request(&[a], &[]);
+        let seen = record_deliveries(&mut request);
+        let sent_at = Instant::now();
+        set_probe(&request, a.id, ProbeState::Outstanding { sent_at });
+        let id = register(0x7000_0107, request);
+        let host = FakeHost::default();
+
+        for payload in [[1], [0]] {
+            let rejected = count(&metrics::FANOUT_REJECTED_UNSUPPORTED_FEATURES);
+            let received = count(&metrics::FANOUT_PROBE_REPLIES_RECEIVED);
+            let malformed = count(&metrics::FANOUT_PROBE_REPLIES_MALFORMED);
+            let stale = count(&metrics::FANOUT_PROBE_REPLIES_STALE);
+            probe_reply_received(&host, a.id, id, 1 << 63, &payload, Instant::now());
+            assert_eq!(
+                count(&metrics::FANOUT_REJECTED_UNSUPPORTED_FEATURES),
+                rejected + 1
+            );
+            assert_eq!(count(&metrics::FANOUT_PROBE_REPLIES_RECEIVED), received);
+            assert_eq!(count(&metrics::FANOUT_PROBE_REPLIES_MALFORMED), malformed);
+            assert_eq!(count(&metrics::FANOUT_PROBE_REPLIES_STALE), stale);
+            assert_eq!(
+                probe_of(id, a.id),
+                Some(ProbeState::Outstanding { sent_at })
+            );
+            assert!(host.calls().is_empty(), "calls: {:?}", host.calls());
+            assert!(in_flight(id));
+            assert!(lock(&seen).is_empty(), "nothing delivered, no answer lost");
+        }
+    }
+
+    #[test]
+    fn answer_lost_delivers_the_resolved_target() {
+        let _g = lifecycle_lock();
+        let a = remote(b'1');
+        let mut request = probed_request(&[a, local(b'0')], &[]);
+        let seen = record_deliveries(&mut request);
+        set_probe(
+            &request,
+            a.id,
+            ProbeState::Outstanding {
+                sent_at: Instant::now(),
+            },
+        );
+        let id = register(0x7000_0108, request);
+        let host = FakeHost::default();
+
+        reply(&host, a.id, id, &[0]);
+
+        let seen = lock(&seen);
+        assert_eq!(seen.len(), 1);
+        let (err, node) = &seen[0];
+        assert_eq!(
+            err.as_ref().map(|(kind, text)| (*kind, text.clone())),
+            Some((
+                ErrorKind::AnswerLost,
+                FanoutError::answer_lost(&a).to_string()
+            ))
+        );
+        assert_eq!(*node, a);
+        assert_eq!(
+            node.location,
+            crate::fanout::cluster_map::NodeLocation::Remote
+        );
+        assert_ne!(*node, placeholder_node());
+    }
+
+    /// A request built for the decision tests: started at `t0`, its deadline at `t0 + 5 s`, its
+    /// timer armed for `wake_at`, probed with `cfg`; never registered.
+    fn decided_request(
+        t0: Instant,
+        targets: &[NodeInfo],
+        cfg: ProbeConfig,
+        wake_at: Instant,
+    ) -> InFlightRequest {
+        let mut request = test_request("cmd:card", targets, &[]);
+        request.started = t0;
+        request.deadline = t0 + ms(5000);
+        request.probing = Some(cfg);
+        request.wake_at = Mutex::new(wake_at);
+        request
+    }
+
+    #[test]
+    fn reply_after_deadline_is_a_timeout() {
+        let t0 = Instant::now();
+        let a = remote(b'1');
+        let request = decided_request(t0, &[a], probe_cfg(250, 1000), t0 + ms(5000));
+        for now in [request.deadline, request.deadline + ms(1)] {
+            for present in [true, false] {
+                set_probe(
+                    &request,
+                    a.id,
+                    ProbeState::Outstanding {
+                        sent_at: t0 + ms(4500),
+                    },
+                );
+                assert_eq!(
+                    decide_probe_reply(&request, &a.id, present, now),
+                    ProbeReplyOutcome::TimedOut,
+                    "present {present}"
+                );
+            }
+        }
+    }
+
+    /// A reply processed after its probe expired, but before the timer acted on the expiry,
+    /// still keeps the target alive.
+    #[test]
+    fn late_present_reply_after_expiry_is_accepted() {
+        let t0 = Instant::now();
+        let a = remote(b'1');
+        let request = decided_request(t0, &[a], probe_cfg(250, 1000), t0 + ms(1250));
+        set_probe(
+            &request,
+            a.id,
+            ProbeState::Outstanding {
+                sent_at: t0 + ms(250),
+            },
+        );
+
+        let outcome = decide_probe_reply(&request, &a.id, true, t0 + ms(1300));
+
+        assert!(
+            matches!(outcome, ProbeReplyOutcome::Kept { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            lock(&request.probes).get(&a.id),
+            Some(&ProbeState::Idle {
+                next_at: t0 + ms(1550)
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_reply_is_answer_lost() {
+        let t0 = Instant::now();
+        let a = remote(b'1');
+        let request = decided_request(t0, &[a], probe_cfg(250, 1000), t0 + ms(1250));
+        set_probe(
+            &request,
+            a.id,
+            ProbeState::Outstanding {
+                sent_at: t0 + ms(250),
+            },
+        );
+
+        assert_eq!(
+            decide_probe_reply(&request, &a.id, false, t0 + ms(400)),
+            ProbeReplyOutcome::Lost
+        );
+    }
+
+    #[test]
+    fn present_reply_rearms_only_when_earlier() {
+        let t0 = Instant::now();
+        let a = remote(b'1');
+        let now = t0 + ms(300);
+
+        let request = decided_request(t0, &[a], probe_cfg(250, 1000), t0 + ms(2000));
+        set_probe(
+            &request,
+            a.id,
+            ProbeState::Outstanding {
+                sent_at: t0 + ms(250),
+            },
+        );
+        assert_eq!(
+            decide_probe_reply(&request, &a.id, true, now),
+            ProbeReplyOutcome::Kept {
+                rearm: Some(now + ms(250))
+            }
+        );
+
+        let request = decided_request(t0, &[a], probe_cfg(250, 1000), t0 + ms(400));
+        set_probe(
+            &request,
+            a.id,
+            ProbeState::Outstanding {
+                sent_at: t0 + ms(250),
+            },
+        );
+        assert_eq!(
+            decide_probe_reply(&request, &a.id, true, now),
+            ProbeReplyOutcome::Kept { rearm: None }
+        );
+    }
+
+    /// A node id of 40 hex digits spelling `n`.
+    fn numbered_node(n: usize) -> NodeInfo {
+        let mut buf = format!("{n:040x}").into_bytes();
+        buf.push(0);
+        let id = node_id_of(buf.as_ptr().cast());
+        NodeInfo {
+            id,
+            shard_id: id,
+            location: crate::fanout::cluster_map::NodeLocation::Remote,
+            ..placeholder_node()
+        }
+    }
+
+    /// A "present" reply is O(1): it never walks the request's targets (that would make a
+    /// round of replies O(N²)).
+    #[test]
+    fn present_reply_does_not_scan_targets() {
+        let t0 = Instant::now();
+        let targets: Vec<NodeInfo> = (1..=1000).map(numbered_node).collect();
+        let request = decided_request(t0, &targets, probe_cfg(250, 1000), t0 + ms(1250));
+        let sender = targets[500].id;
+        set_probe(
+            &request,
+            sender,
+            ProbeState::Outstanding {
+                sent_at: t0 + ms(250),
+            },
+        );
+
+        // The seam counts: one scan finds every target eligible.
+        let before = eligible_scans();
+        assert_eq!(request.eligible_targets().len(), 1000);
+        assert_eq!(eligible_scans(), before + 1);
+
+        let before = eligible_scans();
+        let outcome = decide_probe_reply(&request, &sender, true, t0 + ms(300));
+        assert!(
+            matches!(outcome, ProbeReplyOutcome::Kept { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(eligible_scans(), before);
+    }
+
+    /// A re-arm leaves exactly one timer to stop: the disconnect stops the new one, not the old
+    /// one a second time.
+    #[test]
+    fn disconnect_after_rearm_stops_current_timer() {
+        let _g = lifecycle_lock();
+        let a = remote(b'1');
+        let request = probed_request(&[a], &[]);
+        set_probe(
+            &request,
+            a.id,
+            ProbeState::Outstanding {
+                sent_at: Instant::now(),
+            },
+        );
+        let id = register(0x7000_0109, request);
+        let host = FakeHost::default();
+
+        let x = {
+            let map = INFLIGHT_REQUESTS.pin();
+            let request = map.get(&id).unwrap();
+            arm(&host, request, Instant::now() + Duration::from_secs(5));
+            request.timer_id.load(Ordering::Relaxed)
+        };
+        reply(&host, a.id, id, &[1]);
+        let y = INFLIGHT_REQUESTS
+            .pin()
+            .get(&id)
+            .unwrap()
+            .timer_id
+            .load(Ordering::Relaxed);
+        assert_ne!(x, y);
+
+        abandon_inflight_request_with_host(&host, id);
+
+        assert_eq!(host.stops(), vec![x, y]);
+        assert!(!in_flight(id));
+    }
+
+    #[test]
+    fn unknown_reply_stops_timer_removes_request_and_ignores_the_late_answer() {
+        let _g = lifecycle_lock();
+        let a = remote(b'1');
+        let mut request = probed_request(&[a], &[]);
+        let seen = record_deliveries(&mut request);
+        request.timer_id.store(7, Ordering::Relaxed);
+        set_probe(
+            &request,
+            a.id,
+            ProbeState::Outstanding {
+                sent_at: Instant::now(),
+            },
+        );
+        let id = register(0x7000_010a, request);
+        let host = FakeHost::default();
+
+        reply(&host, a.id, id, &[0]);
+
+        assert_eq!(host.stops(), vec![7]);
+        assert!(!in_flight(id));
+        assert_eq!(lock(&seen).len(), 1);
+        assert_eq!(
+            lock(&seen)[0].0.as_ref().map(|(kind, _)| *kind),
+            Some(ErrorKind::AnswerLost)
+        );
+
+        let ignored = count(&metrics::FANOUT_IGNORED_UNKNOWN_REQUEST);
+        with_inflight_request(&host, id, |_| panic!("the request is gone"));
+        assert_eq!(count(&metrics::FANOUT_IGNORED_UNKNOWN_REQUEST), ignored + 1);
+        assert_eq!(lock(&seen).len(), 1);
+    }
+
+    /// An answer and a probe expiry racing for the same target complete the fan-out once,
+    /// whichever the main thread runs first.
+    #[test]
+    fn answer_and_expiry_in_either_order_complete_once() {
+        let _g = lifecycle_lock();
+        let a = remote(b'1');
+        let answer_for = |id: u64| {
+            let mut buf = Vec::new();
+            serialize_request_message(&mut buf, id, 0, "", None, 0, None, &[]);
+            buf
+        };
+        let expired_request = || {
+            let mut request = probed_request(&[a], &[]);
+            let seen = record_deliveries(&mut request);
+            let sent_at = Instant::now() - ms(1500);
+            set_probe(&request, a.id, ProbeState::Outstanding { sent_at });
+            (request, seen)
+        };
+
+        // (a) The answer first, then the tick past the probe's expiry.
+        let (request, seen) = expired_request();
+        let id = register(0x7000_010b, request);
+        let host = FakeHost::default();
+        let msg = answer_for(id);
+        response_received(&host, a.id.raw_ptr(), msg.as_ptr(), msg.len() as u32);
+        assert!(!in_flight(id));
+        request_timer_fired(&host, id);
+        assert_eq!(lock(&seen).len(), 1);
+        assert!(lock(&seen)[0].0.is_none(), "the answer, not a failure");
+
+        // (b) The tick first (silent), then the answer.
+        let (request, seen) = expired_request();
+        let id = register(0x7000_010c, request);
+        let host = FakeHost::default();
+        request_timer_fired(&host, id);
+        assert!(!in_flight(id));
+        let msg = answer_for(id);
+        response_received(&host, a.id.raw_ptr(), msg.as_ptr(), msg.len() as u32);
+        assert_eq!(lock(&seen).len(), 1);
+        assert_eq!(
+            lock(&seen)[0].0.as_ref().map(|(kind, _)| *kind),
+            Some(ErrorKind::NodeUnreachable)
+        );
+    }
+
+    /// A probe the bus refuses ends the read at once with the no-link error, without counting as
+    /// the target's answer, so the target still gets a cancel.
+    #[test]
+    fn refused_probe_send_aborts_at_once_and_keeps_the_target_cancellable() {
+        let _g = lifecycle_lock();
+        let (a, b) = (remote(b'1'), remote(b'2'));
+        let mut request = probed_request(&[a, b], &[]);
+        let seen = record_deliveries(&mut request);
+        let id = register(0x7000_010d, request);
+        let host = FakeHost {
+            refuse_probes: true,
+            ..FakeHost::default()
+        };
+        let failures = count(&metrics::FANOUT_PROBE_SEND_FAILURES);
+        let sent = count(&metrics::FANOUT_PROBES_SENT);
+
+        let map = INFLIGHT_REQUESTS.pin();
+        let request = map.get(&id).unwrap();
+        request_timer_fired(&host, id);
+
+        let probed = probes_sent_to(&host);
+        assert_eq!(probed.len(), 1, "no further probe: {:?}", host.calls());
+        let refused = if probed[0] == a.id { a } else { b };
+        assert_eq!(count(&metrics::FANOUT_PROBE_SEND_FAILURES), failures + 1);
+        assert_eq!(count(&metrics::FANOUT_PROBES_SENT), sent);
+        assert!(!in_flight(id));
+        assert!(arms(&host).is_empty(), "calls: {:?}", host.calls());
+        assert!(lock(&request.responded).is_empty());
+        assert!(host.cancelled().contains(&refused.id));
+        let seen = lock(&seen);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].0.as_ref().map(|(_, text)| text.clone()),
+            Some(FanoutError::node_unreachable(&refused, NodeHealth::Disconnected).to_string())
+        );
+        assert_eq!(seen[0].1, refused);
+    }
+
+    /// An unprobed request's timer that fires early is simply re-armed for the deadline.
+    #[test]
+    fn disabled_probing_rearms_for_the_deadline() {
+        let _g = lifecycle_lock();
+        let mut request = probed_request(&[remote(b'1')], &[]);
+        request.probing = None;
+        request.deadline = Instant::now() + ms(5000);
+        let deadline = request.deadline;
+        let id = register(0x7000_010e, request);
+        let host = FakeHost::default();
+
+        request_timer_fired(&host, id);
+
+        assert!(probes_sent_to(&host).is_empty());
+        let periods = arms(&host);
+        assert_eq!(periods.len(), 1, "calls: {:?}", host.calls());
+        assert!(
+            periods[0] <= ms(5000) && periods[0] > ms(4000),
+            "{periods:?}"
+        );
+        assert_eq!(host.calls().len(), 1, "calls: {:?}", host.calls());
+        let map = INFLIGHT_REQUESTS.pin();
+        let request = map.get(&id).expect("the request is kept");
+        assert_eq!(request.timer_id.load(Ordering::Relaxed), 1000);
+        assert_eq!(*lock(&request.wake_at), deadline);
+        INFLIGHT_REQUESTS.pin().remove(&id);
+    }
+
+    /// The tick uses the request's own snapshot of the probe settings, never the live config.
+    #[test]
+    fn snapshot_ignores_later_config_changes() {
+        let _g = lifecycle_lock();
+        let snapshot = probing_snapshot((ms(250), ms(1000)), true, Duration::from_secs(5));
+        assert_eq!(snapshot, Some(probe_cfg(250, 1000)));
+        assert_eq!(
+            probing_snapshot((ms(250), ms(1000)), false, Duration::from_secs(5)),
+            None
+        );
+
+        let a = remote(b'1');
+        // Started 300 ms ago: the snapshot's 250 ms interval has passed, so `a` is probed and
+        // the next wake is that probe's expiry.
+        let mut request = probed_request(&[a], &[]);
+        request.started = Instant::now() - ms(300);
+        request.probing = snapshot;
+        let id = register(0x7000_010f, request);
+        let host = FakeHost::default();
+        request_timer_fired(&host, id);
+        assert_eq!(probes_sent_to(&host), vec![a.id]);
+        assert!(matches!(
+            probe_of(id, a.id),
+            Some(ProbeState::Outstanding { .. })
+        ));
+        let periods = arms(&host);
+        assert_eq!(periods.len(), 1, "calls: {:?}", host.calls());
+        assert!(
+            periods[0] <= ms(1000) && periods[0] > ms(900),
+            "{periods:?}"
+        );
+        INFLIGHT_REQUESTS.pin().remove(&id);
+
+        // A snapshot with a 2 s interval leaves the same target alone at 300 ms, whatever the
+        // live setting is.
+        let mut request = probed_request(&[a], &[]);
+        request.started = Instant::now() - ms(300);
+        request.probing = probing_snapshot((ms(2000), ms(1000)), true, Duration::from_secs(5));
+        let id = register(0x7000_0110, request);
+        let host = FakeHost::default();
+        request_timer_fired(&host, id);
+        assert!(
+            probes_sent_to(&host).is_empty(),
+            "calls: {:?}",
+            host.calls()
+        );
+        let periods = arms(&host);
+        assert_eq!(periods.len(), 1, "calls: {:?}", host.calls());
+        assert!(
+            periods[0] <= ms(1700) && periods[0] > ms(1600),
+            "{periods:?}"
+        );
+        INFLIGHT_REQUESTS.pin().remove(&id);
+    }
+
+    /// A stop that fails is reported only after the new timer is armed and recorded, so the
+    /// request is never left without one.
+    #[test]
+    fn failed_stop_still_arms() {
+        let _g = lifecycle_lock();
+        let a = remote(b'1');
+        let request = probed_request(&[a], &[]);
+        request.timer_id.store(7, Ordering::Relaxed);
+        set_probe(
+            &request,
+            a.id,
+            ProbeState::Outstanding {
+                sent_at: Instant::now(),
+            },
+        );
+        let id = register(0x7000_0111, request);
+        let host = FakeHost {
+            missing_timers: HashSet::from_iter([7]),
+            ..FakeHost::default()
+        };
+
+        let now = Instant::now();
+        probe_reply_received(&host, a.id, id, 0, &[1], now);
+
+        let calls = host.calls();
+        assert_eq!(calls.len(), 3, "calls: {calls:?}");
+        assert_eq!(calls[0], HostCall::StopTimer(7));
+        assert!(
+            matches!(calls[1], HostCall::ArmTimer(_, rid) if rid == id),
+            "calls: {calls:?}"
+        );
+        assert_eq!(calls[2], HostCall::ReportStopFailure(7));
+        let map = INFLIGHT_REQUESTS.pin();
+        let request = map.get(&id).unwrap();
+        assert_eq!(request.timer_id.load(Ordering::Relaxed), 1000);
+        assert_eq!(*lock(&request.wake_at), now + ms(250));
+        INFLIGHT_REQUESTS.pin().remove(&id);
+    }
+
+    /// A "present" reply that removes the earliest expiry leaves the armed timer early: it
+    /// fires once, finds nothing due, and only re-arms.
+    #[test]
+    fn interval_longer_than_timeout_fires_early_timer_once() {
+        let t0 = Instant::now();
+        let a = remote(b'1');
+        let cfg = probe_cfg(1000, 300);
+        // Probed at 1000, so the timer is armed for that probe's expiry at 1300.
+        let old_wake = t0 + ms(1300);
+        let request = decided_request(t0, &[a], cfg, old_wake);
+        set_probe(
+            &request,
+            a.id,
+            ProbeState::Outstanding {
+                sent_at: t0 + ms(1000),
+            },
+        );
+
+        assert_eq!(
+            decide_probe_reply(&request, &a.id, true, t0 + ms(1100)),
+            ProbeReplyOutcome::Kept { rearm: None }
+        );
+
+        let plan = plan_tick(
+            old_wake,
+            request.deadline,
+            request.started,
+            &cfg,
+            &request.eligible_targets(),
+            &lock(&request.probes),
+        );
+        assert_eq!(
+            plan,
+            TickPlan::Continue {
+                probe: vec![],
+                wake_at: t0 + ms(2100)
+            }
+        );
     }
 }
