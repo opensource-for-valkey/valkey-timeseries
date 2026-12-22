@@ -59,6 +59,11 @@ const FANOUT_RPC_BUFFER_SIZE: usize = 512;
 /// Default buffer size for serializing fanout response messages (header + response payload).
 const FANOUT_RPC_RESPONSE_BUFFER_SIZE: usize = 1024;
 
+/// A request's `timer_id` when no timer of its own is armed: while its timer's callback runs (the
+/// server is consuming that timer, which must never be stopped), and once its timer is stopped.
+/// The server never hands out 0 as a timer id.
+const NO_TIMER: u64 = 0;
+
 struct InFlightRequest {
     id: u64,
     /// The fanout operation's name, for `TS._DEBUG INFLIGHT`.
@@ -68,14 +73,18 @@ struct InFlightRequest {
     started: Instant,
     /// When the command that issued the request gives up. The request's timer is armed for
     /// the time left to it, so a timer that is re-armed counts toward the same deadline.
-    #[allow(dead_code)] // first caller: Task 7
+    #[allow(dead_code)] // first caller: Task 8
     deadline: Instant,
     /// How many remote targets the request was sent to.
     remote_targets: usize,
     targets: Arc<HashSet<NodeInfo>>,
     response_handler: FanoutResponseCallback,
     outstanding: AtomicU64,
-    timer_id: u64,
+    /// The request's armed timer, or [`NO_TIMER`]. Read and written only under the GIL: the
+    /// atomic is for the shared reference the map hands out, not for ordering.
+    timer_id: AtomicU64,
+    /// The request has been claimed by the one path that ends it (its timer, an abort, or the
+    /// fan-out completing early); every other path leaves it alone.
     timed_out: AtomicBool,
     /// The fanout completed before every remote target answered (a share's error
     /// aborted it); the rest are no longer wanted.
@@ -98,16 +107,28 @@ impl InFlightRequest {
             })
     }
 
-    /// Stop the pending timeout timer. Only for a timer that has *not* fired:
-    /// the firing timer is consumed by `on_request_timeout` itself, and stopping
-    /// it from inside its own callback double-frees its data (see there).
+    /// Stops the request's armed timer, if it has one, and returns its id if the stop failed.
+    /// Reports nothing: a caller that arms a new timer reports the failure after arming it (see
+    /// [`Self::cancel_timer`] for one that does not).
     ///
-    /// `stop_timer::<u64>` reclaims the callback data with `u64`'s layout. That
-    /// is exact here because the timer was created with a fn item (a ZST) as
-    /// the callback, so the wrapper's `CallbackData` is one `u64`; a closure
-    /// with captures would make this free with the wrong layout.
-    fn cancel_timer(&self, ctx: &Context) {
-        let _ = ctx.stop_timer::<u64>(self.timer_id);
+    /// Inside the timer's own callback `timer_id` is [`NO_TIMER`], so this never stops the
+    /// firing timer, which the server is consuming: stopping it there double-frees its data
+    /// (see [`on_request_timeout`]).
+    fn stop_current_timer(&self, host: &impl RpcHost) -> Option<u64> {
+        let id = self.timer_id.swap(NO_TIMER, Ordering::Relaxed);
+        if id == NO_TIMER || host.stop_timer(id) {
+            return None;
+        }
+        Some(id)
+    }
+
+    /// Stops the request's armed timer for good, on a path that ends the request. A failed stop
+    /// means a timer the request believed armed was not: under the GIL that cannot happen, so it
+    /// is reported at once.
+    fn cancel_timer(&self, host: &impl RpcHost) {
+        if let Some(id) = self.stop_current_timer(host) {
+            host.report_stop_failure(id);
+        }
     }
 
     fn get_target_node_opt(&self, sender_id: *const c_char) -> Option<&NodeInfo> {
@@ -176,7 +197,23 @@ impl InFlightRequest {
     /// node it is reported against.
     fn deliver_timeout(&self) {
         let err = FanoutError::timeout_waiting_for(&self.silent_targets());
-        let _ = (self.response_handler)(Err(err), &placeholder_node());
+        self.deliver_error(err, &placeholder_node());
+    }
+
+    /// Hands `err`, reported against `target`, straight to the response handler, on a path that
+    /// ends the request. Bypasses [`Self::handle_response`]: the error is not `target`'s answer,
+    /// so it never enters `responded` nor counts toward `outstanding`. A panic in the handler is
+    /// logged and contained, so the caller always goes on to clean the request up.
+    fn deliver_error(&self, err: FanoutError, target: &NodeInfo) {
+        let handled = panic::catch_unwind(AssertUnwindSafe(|| {
+            (self.response_handler)(Err(err), target)
+        }));
+        if handled.is_err() {
+            log_error(format!(
+                "cluster rpc: ending {} request {} panicked in its response handler",
+                self.command, self.id
+            ));
+        }
     }
 
     /// The remote targets that were sent the request and have not answered: the ones a cancel
@@ -229,6 +266,54 @@ fn placeholder_node() -> NodeInfo {
         role: NodeRole::Primary,
         location: Default::default(),
         health: NodeHealth::Healthy,
+    }
+}
+
+/// The server calls a request's lifecycle makes: its timer and its messages. Production code
+/// goes through [`ContextHost`]; tests substitute a fake that records the calls in order.
+pub(super) trait RpcHost {
+    /// Stops timer `id`. `false`: there is no such timer.
+    fn stop_timer(&self, id: u64) -> bool;
+    /// Arms a timer that runs [`on_request_timeout`] for `request_id` after `period`, and
+    /// returns its id.
+    fn arm_timer(&self, period: Duration, request_id: u64) -> u64;
+    /// Sends `payload` to `to` in a message of `msg_type` for `request_id`. `false`: the bus
+    /// refused it.
+    fn send(&self, msg_type: u8, request_id: u64, to: &NodeId, payload: &[u8]) -> bool;
+    /// Records that timer `id` could not be stopped though the request believed it armed.
+    fn report_stop_failure(&self, id: u64);
+}
+
+/// The server, through the context of the callback or command at hand.
+struct ContextHost<'a>(&'a Context);
+
+impl RpcHost for ContextHost<'_> {
+    /// `stop_timer::<u64>` reclaims the callback data with `u64`'s layout. That is exact because
+    /// [`Self::arm_timer`] creates every request timer with a fn item (a ZST) as the callback,
+    /// so the wrapper's `CallbackData` is one `u64`; a closure with captures would make this
+    /// free with the wrong layout.
+    fn stop_timer(&self, id: u64) -> bool {
+        self.0.stop_timer::<u64>(id).is_ok()
+    }
+
+    fn arm_timer(&self, period: Duration, request_id: u64) -> u64 {
+        self.0.create_timer(period, on_request_timeout, request_id)
+    }
+
+    fn send(&self, msg_type: u8, request_id: u64, to: &NodeId, payload: &[u8]) -> bool {
+        // A send to no node would go to every node on the bus.
+        if to.is_empty() {
+            return false;
+        }
+        send_message_internal(self.0, msg_type, request_id, 0, to.raw_ptr(), "", payload)
+            == Status::Ok
+    }
+
+    fn report_stop_failure(&self, id: u64) {
+        metrics::FANOUT_TIMER_STOP_FAILURES.incr();
+        log_warning(format!(
+            "cluster rpc: request timer {id} could not be stopped though it was believed armed"
+        ));
     }
 }
 
@@ -327,51 +412,87 @@ fn next_id(counter: &AtomicU64) -> u64 {
 /// with it; observed on the first fanout timeout of a large cluster range
 /// read). The server removes and frees the firing timer itself once this
 /// returns.
+///
+/// It must stay a plain fn item: [`ContextHost::stop_timer`] frees a request
+/// timer's callback data assuming that layout.
 fn on_request_timeout(ctx: &Context, id: u64) {
-    guard_callback("fanout request timer", || request_timed_out(ctx, id));
+    guard_callback("fanout request timer", || {
+        request_timer_fired(&ContextHost(ctx), id)
+    });
 }
 
-fn request_timed_out(ctx: &Context, id: u64) {
+/// Request `id`'s timer has fired. The firing timer is forgotten before anything else, so
+/// nothing this callback goes on to do can stop it (see [`on_request_timeout`]): every path from
+/// here that ends the request stops the request's timer, and finds [`NO_TIMER`].
+fn request_timer_fired(host: &impl RpcHost, id: u64) {
     let map = INFLIGHT_REQUESTS.pin();
-    if let Some(request) = map.get(&id) {
-        // Timeout can race with responses; only one path should complete the request.
-        if request.timed_out.swap(true, Ordering::AcqRel) {
-            return;
-        }
+    let Some(request) = map.get(&id) else {
+        // Ended already, by an answer or an abort: a timer left behind is a no-op.
+        return;
+    };
+    request.timer_id.store(NO_TIMER, Ordering::Relaxed);
+    request_timed_out(host, request);
+}
 
-        metrics::FANOUT_RPC_TIMEOUTS.incr();
-        // A shard that went quiet may be one the cluster has since flagged as
-        // failed: look again before the next fan-out picks it.
-        mark_cluster_map_stale();
-        request.deliver_timeout();
-        send_cancels(ctx, request);
-
-        map.remove(&id);
+/// The command's deadline has passed with remote shares outstanding: fail the fan-out with the
+/// timeout and end the request.
+fn request_timed_out(host: &impl RpcHost, request: &InFlightRequest) {
+    // Timeout can race with responses; only one path should complete the request.
+    if request.timed_out.swap(true, Ordering::AcqRel) {
+        return;
     }
+    metrics::FANOUT_RPC_TIMEOUTS.incr();
+    request.deliver_timeout();
+    end_rpc(host, request);
+}
+
+/// Ends the RPC on a failure that is not any target's answer (a probe that went unanswered, was
+/// answered "unknown" or could not be sent): `err` is delivered against `target` and the
+/// request is ended as a timeout ends it. `responded` and `outstanding` are left as they are.
+/// Returns whether this call claimed the request; a request already claimed is left alone.
+#[allow(dead_code)] // first caller: Task 8
+fn abort_rpc(
+    host: &impl RpcHost,
+    request: &InFlightRequest,
+    err: FanoutError,
+    target: &NodeInfo,
+) -> bool {
+    if request.timed_out.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    request.deliver_error(err, target);
+    end_rpc(host, request);
+    true
+}
+
+/// The tail of every path that ends a request on a failure, after the failure is delivered: the
+/// cluster map is looked at again, the shares still running are cancelled, the timer is stopped
+/// and the request forgotten, so late answers are dropped unread.
+fn end_rpc(host: &impl RpcHost, request: &InFlightRequest) {
+    // A shard that went quiet may be one the cluster has since flagged as
+    // failed: look again before the next fan-out picks it.
+    mark_cluster_map_stale();
+    send_cancels(host, request);
+    request.cancel_timer(host);
+    INFLIGHT_REQUESTS.pin().remove(&request.id);
 }
 
 /// Tells the targets yet to answer that nobody is waiting any more. A peer's time budget counts
 /// from when it reads the request, so a peer whose main thread stalled would otherwise give it a
 /// full budget after the requester has gone. This reaches it behind the request, on the same
-/// link. A lost message only leaves that budget in place, so a failed send is not an error.
+/// link. A lost message only leaves that budget in place, so a failed send is not an error, only
+/// counted.
 ///
 /// A write always runs to the end on the shards that received it, so it gets no cancel.
-fn send_cancels(ctx: &Context, request: &InFlightRequest) {
+fn send_cancels(host: &impl RpcHost, request: &InFlightRequest) {
     if !get_fanout_request_handler(request.command).is_some_and(|op| op.cancellable) {
         return;
     }
     for node in request.cancel_targets() {
-        let sent = send_message_internal(
-            ctx,
-            FANOUT_CANCEL_MESSAGE,
-            request.id,
-            0,
-            node.raw_ptr(),
-            "",
-            &[],
-        );
-        if sent == Status::Ok {
+        if host.send(FANOUT_CANCEL_MESSAGE, request.id, &node, &[]) {
             metrics::FANOUT_CANCELS_SENT.incr();
+        } else {
+            metrics::FANOUT_CANCEL_SEND_FAILURES.incr();
         }
     }
 }
@@ -380,27 +501,26 @@ fn send_cancels(ctx: &Context, request: &InFlightRequest) {
 /// fan-out at once ([`ErrorKind::NodeUnreachable`] aborts it) rather than leaving it to wait out
 /// its timeout, and the cluster map, which may still call the node healthy, is looked at again
 /// before the next fan-out.
-fn dispatch_send_failure(ctx: &Context, request_id: u64, node: &NodeInfo) {
+fn dispatch_send_failure(host: &impl RpcHost, request_id: u64, node: &NodeInfo) {
     metrics::FANOUT_SEND_FAILURES.incr();
     mark_cluster_map_stale();
-    with_inflight_request(ctx, request_id, |request| {
+    with_inflight_request(host, request_id, |request| {
         let err = FanoutError::node_unreachable(node, NodeHealth::Disconnected);
         request.handle_response(Err(err), node.id.raw_ptr())
     });
 }
 
-fn finish_inflight_request(ctx: &Context, request: &InFlightRequest) {
+fn finish_inflight_request(host: &impl RpcHost, request: &InFlightRequest) {
     let last = matches!(request.rpc_done(), Ok(1));
     if last {
-        // Every shard answered before the deadline: the timer is still pending
-        // and this is one of the two places it is stopped.
-        request.cancel_timer(ctx);
+        // Every shard answered before the deadline: the timer is still pending.
+        request.cancel_timer(host);
         INFLIGHT_REQUESTS.pin().remove(&request.id);
         return;
     }
     // The fanout completed early (a share's error aborted it).
     if request.fanout_done.load(Ordering::Relaxed) {
-        abandon_remaining_shares(ctx, request);
+        abandon_remaining_shares(host, request);
     }
 }
 
@@ -411,14 +531,14 @@ fn finish_inflight_request(ctx: &Context, request: &InFlightRequest) {
 ///
 /// Runs under the GIL, from a message callback, a local share or a client's disconnect
 /// callback, never from the timer's own callback, so stopping the timer here is safe (see
-/// [`InFlightRequest::cancel_timer`]).
-fn abandon_remaining_shares(ctx: &Context, request: &InFlightRequest) {
+/// [`InFlightRequest::stop_current_timer`]).
+fn abandon_remaining_shares(host: &impl RpcHost, request: &InFlightRequest) {
     if request.timed_out.swap(true, Ordering::AcqRel) {
         return;
     }
     metrics::FANOUT_EARLY_COMPLETIONS.incr();
-    send_cancels(ctx, request);
-    request.cancel_timer(ctx);
+    send_cancels(host, request);
+    request.cancel_timer(host);
     INFLIGHT_REQUESTS.pin().remove(&request.id);
 }
 
@@ -428,9 +548,13 @@ fn abandon_remaining_shares(ctx: &Context, request: &InFlightRequest) {
 /// until another answer or the timer arrived. A request that is already gone (every remote target
 /// answered, or the timer fired) is left alone.
 pub(super) fn abandon_inflight_request(ctx: &Context, id: u64) {
+    abandon_inflight_request_with_host(&ContextHost(ctx), id);
+}
+
+fn abandon_inflight_request_with_host(host: &impl RpcHost, id: u64) {
     if let Some(request) = INFLIGHT_REQUESTS.pin().get(&id) {
         request.fanout_done.store(true, Ordering::Relaxed);
-        abandon_remaining_shares(ctx, request);
+        abandon_remaining_shares(host, request);
     }
 }
 
@@ -528,8 +652,9 @@ pub(super) fn send_cluster_request(
 
     // The one clock reading after serialization: the request starts, and its timer is armed
     // for what is left to the deadline, from this same instant.
+    let host = ContextHost(ctx);
     let now = Instant::now();
-    let timer_id = ctx.create_timer(remaining_until(deadline, now), on_request_timeout, id);
+    let timer_id = host.arm_timer(remaining_until(deadline, now), id);
 
     let request = InFlightRequest {
         id,
@@ -539,7 +664,7 @@ pub(super) fn send_cluster_request(
         deadline,
         remote_targets: node_count,
         response_handler,
-        timer_id,
+        timer_id: AtomicU64::new(timer_id),
         outstanding: AtomicU64::new(node_count as u64),
         timed_out: AtomicBool::new(false),
         fanout_done: AtomicBool::new(false),
@@ -572,7 +697,7 @@ pub(super) fn send_cluster_request(
             if let Some(request) = INFLIGHT_REQUESTS.pin().get(&id) {
                 lock(&request.unsent).extend(remotes.clone().map(|node| node.id));
             }
-            dispatch_send_failure(ctx, id, node);
+            dispatch_send_failure(&host, id, node);
             // The failure ended the fan-out (see `dispatch_send_failure`): the
             // shares not yet sent are no longer wanted.
             if !INFLIGHT_REQUESTS.pin().contains_key(&id) {
@@ -1175,7 +1300,7 @@ extern "C" fn on_probe_received(
 /// Runs `f` against an in-flight request. `f` reports whether it delivered an answer that
 /// counts (see [`InFlightRequest::handle_response`]); only then is the request's outstanding
 /// count decremented.
-fn with_inflight_request<F>(ctx: &Context, request_id: u64, f: F)
+fn with_inflight_request<F>(host: &impl RpcHost, request_id: u64, f: F)
 where
     F: FnOnce(&InFlightRequest) -> bool,
 {
@@ -1190,7 +1315,7 @@ where
     };
 
     if f(request) {
-        finish_inflight_request(ctx, request);
+        finish_inflight_request(host, request);
     }
 }
 
@@ -1204,23 +1329,22 @@ extern "C" fn on_response_received(
     len: u32,
 ) {
     guard_callback("fanout response intake", || {
-        response_received(ctx, sender_id, payload, len)
+        let ctx = Context::new(ctx as *mut RedisModuleCtx);
+        response_received(&ContextHost(&ctx), sender_id, payload, len)
     });
 }
 
 fn response_received(
-    ctx: *mut ValkeyModuleCtx,
+    host: &impl RpcHost,
     sender_id: *const c_char,
     payload: *const c_uchar,
     len: u32,
 ) {
-    let ctx = Context::new(ctx as *mut RedisModuleCtx);
-
     let Some(message) = parse_fanout_message(sender_id, payload, len) else {
         return;
     };
 
-    with_inflight_request(&ctx, message.header.request_id, |request| {
+    with_inflight_request(host, message.header.request_id, |request| {
         // Feature gate: a newer peer's response may demand envelope features
         // (e.g., a payload encoding) we cannot decode; fail this node's slice
         // of the request instead of misinterpreting the payload.
@@ -1240,23 +1364,22 @@ extern "C" fn on_error_received(
     len: u32,
 ) {
     guard_callback("fanout error intake", || {
-        error_received(ctx, sender_id, payload, len)
+        let ctx = Context::new(ctx as *mut RedisModuleCtx);
+        error_received(&ContextHost(&ctx), sender_id, payload, len)
     });
 }
 
 fn error_received(
-    ctx: *mut ValkeyModuleCtx,
+    host: &impl RpcHost,
     sender_id: *const c_char,
     payload: *const c_uchar,
     len: u32,
 ) {
-    let ctx = Context::new(ctx as *mut RedisModuleCtx);
-
     let Some(message) = parse_fanout_message(sender_id, payload, len) else {
         return;
     };
 
-    with_inflight_request(&ctx, message.header.request_id, |request| {
+    with_inflight_request(host, message.header.request_id, |request| {
         // Feature gate: mirror the response path — an error payload we cannot
         // decode per the demanded features still fails this node's slice.
         if has_unsupported_features(message.header.required_features) {
@@ -1491,7 +1614,7 @@ mod tests {
                 }
             }),
             outstanding: AtomicU64::new(1),
-            timer_id: 0,
+            timer_id: AtomicU64::new(NO_TIMER),
             timed_out: AtomicBool::new(false),
             fanout_done: AtomicBool::new(false),
             responded: Mutex::new(HashSet::default()),
@@ -1531,7 +1654,7 @@ mod tests {
             targets: Arc::new(HashSet::from_iter([local, waiting, answered, unsent])),
             response_handler: Box::new(|_, _| true),
             outstanding: AtomicU64::new(3),
-            timer_id: 0,
+            timer_id: AtomicU64::new(NO_TIMER),
             timed_out: AtomicBool::new(false),
             fanout_done: AtomicBool::new(false),
             responded: Mutex::new(HashSet::from_iter([answered.id])),
@@ -1771,5 +1894,390 @@ mod tests {
             metrics::FANOUT_SERVED_ERRORS.load(Ordering::Relaxed),
             failed
         );
+    }
+
+    // --- request lifecycle, through a fake host -------------------------------------------
+
+    /// One server call the request lifecycle made, in the order it made them.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum HostCall {
+        StopTimer(u64),
+        ArmTimer(Duration, u64),
+        Send {
+            msg_type: u8,
+            request_id: u64,
+            to: NodeId,
+        },
+        ReportStopFailure(u64),
+    }
+
+    /// Records every server call instead of making it. Sends succeed and stops find their timer
+    /// unless told otherwise.
+    #[derive(Default)]
+    struct FakeHost {
+        calls: std::cell::RefCell<Vec<HostCall>>,
+        refuse_sends: bool,
+        missing_timers: HashSet<u64>,
+        next_timer: AtomicU64,
+    }
+
+    impl FakeHost {
+        fn calls(&self) -> Vec<HostCall> {
+            self.calls.borrow().clone()
+        }
+
+        /// The nodes sent a cancel, sorted.
+        fn cancelled(&self) -> Vec<NodeId> {
+            let mut nodes: Vec<NodeId> = self
+                .calls()
+                .into_iter()
+                .filter_map(|call| match call {
+                    HostCall::Send {
+                        msg_type: FANOUT_CANCEL_MESSAGE,
+                        to,
+                        ..
+                    } => Some(to),
+                    _ => None,
+                })
+                .collect();
+            nodes.sort_unstable_by_key(|node| node.to_string());
+            nodes
+        }
+
+        fn stops(&self) -> Vec<u64> {
+            self.calls()
+                .into_iter()
+                .filter_map(|call| match call {
+                    HostCall::StopTimer(id) => Some(id),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    impl RpcHost for FakeHost {
+        fn stop_timer(&self, id: u64) -> bool {
+            self.calls.borrow_mut().push(HostCall::StopTimer(id));
+            !self.missing_timers.contains(&id)
+        }
+
+        fn arm_timer(&self, period: Duration, request_id: u64) -> u64 {
+            self.calls
+                .borrow_mut()
+                .push(HostCall::ArmTimer(period, request_id));
+            1000 + self.next_timer.fetch_add(1, Ordering::Relaxed)
+        }
+
+        fn send(&self, msg_type: u8, request_id: u64, to: &NodeId, _payload: &[u8]) -> bool {
+            self.calls.borrow_mut().push(HostCall::Send {
+                msg_type,
+                request_id,
+                to: *to,
+            });
+            !self.refuse_sends
+        }
+
+        fn report_stop_failure(&self, id: u64) {
+            self.calls
+                .borrow_mut()
+                .push(HostCall::ReportStopFailure(id));
+        }
+    }
+
+    fn lifecycle_lock() -> std::sync::MutexGuard<'static, ()> {
+        FANOUT_LIFECYCLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn remote(digit: u8) -> NodeInfo {
+        NodeInfo {
+            id: node_id(digit),
+            shard_id: node_id(digit),
+            location: crate::fanout::cluster_map::NodeLocation::Remote,
+            ..placeholder_node()
+        }
+    }
+
+    /// A request for the registered operation `command` (`"cmd:card"` is cancellable,
+    /// `"cmd:mdel"` a write), past its deadline, with no timer and a handler that accepts
+    /// anything. Its id is set by [`register`].
+    fn test_request(
+        command: &'static str,
+        targets: &[NodeInfo],
+        responded: &[NodeId],
+    ) -> InFlightRequest {
+        let remote_targets = targets.iter().filter(|node| !node.is_local()).count();
+        let now = Instant::now();
+        InFlightRequest {
+            id: 0,
+            command,
+            db: 0,
+            started: now - Duration::from_secs(1),
+            deadline: now,
+            remote_targets,
+            targets: Arc::new(targets.iter().copied().collect()),
+            response_handler: Box::new(|_, _| true),
+            outstanding: AtomicU64::new((remote_targets - responded.len()) as u64),
+            timer_id: AtomicU64::new(NO_TIMER),
+            timed_out: AtomicBool::new(false),
+            fanout_done: AtomicBool::new(false),
+            responded: Mutex::new(responded.iter().copied().collect()),
+            unsent: Mutex::new(HashSet::default()),
+        }
+    }
+
+    /// Puts `request` in flight as `id`, which must be unique across the test binary: tests run
+    /// concurrently against the one global map.
+    fn register(id: u64, mut request: InFlightRequest) -> u64 {
+        request.id = id;
+        INFLIGHT_REQUESTS.pin().insert(id, request);
+        id
+    }
+
+    fn in_flight(id: u64) -> bool {
+        INFLIGHT_REQUESTS.pin().contains_key(&id)
+    }
+
+    fn silent(target: &NodeInfo) -> FanoutError {
+        FanoutError::node_silent(target, Duration::from_millis(1000))
+    }
+
+    /// The firing timer is consumed by the server: its callback never stops it, whatever the
+    /// path it takes, and the rest of the timeout runs as before.
+    #[test]
+    fn timeout_never_stops_its_own_firing_timer() {
+        let _g = lifecycle_lock();
+        let (a, b, answered) = (remote(b'1'), remote(b'2'), remote(b'3'));
+        let request = test_request("cmd:card", &[a, b, answered], &[answered.id]);
+        request.timer_id.store(7, Ordering::Relaxed);
+        let id = register(0x7000_0001, request);
+        let host = FakeHost::default();
+
+        request_timer_fired(&host, id);
+
+        assert!(host.stops().is_empty(), "calls: {:?}", host.calls());
+        assert!(!in_flight(id));
+        assert_eq!(host.cancelled(), vec![a.id, b.id]);
+    }
+
+    /// An abort cancels the silent target's share too, stops the armed timer and forgets the
+    /// request, without counting the failure as that target's answer.
+    #[test]
+    fn abort_sends_a_cancel_to_the_silent_target_and_removes_the_request() {
+        let _g = lifecycle_lock();
+        let target = remote(b'4');
+        let request = test_request("cmd:card", &[target], &[]);
+        request.timer_id.store(9, Ordering::Relaxed);
+        let id = register(0x7000_0002, request);
+        let host = FakeHost::default();
+
+        let map = INFLIGHT_REQUESTS.pin();
+        let request = map.get(&id).unwrap();
+        assert!(abort_rpc(&host, request, silent(&target), &target));
+
+        assert_eq!(
+            host.calls(),
+            vec![
+                HostCall::Send {
+                    msg_type: FANOUT_CANCEL_MESSAGE,
+                    request_id: id,
+                    to: target.id,
+                },
+                HostCall::StopTimer(9),
+            ]
+        );
+        assert!(lock(&request.responded).is_empty());
+        assert_eq!(request.outstanding.load(Ordering::Relaxed), 1);
+        assert!(!map.contains_key(&id));
+    }
+
+    /// The handler is told which node failed, not the local stand-in the timeout uses.
+    #[test]
+    fn abort_delivers_the_real_node() {
+        let _g = lifecycle_lock();
+        let target = remote(b'5');
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let mut request = test_request("cmd:card", &[target], &[]);
+        request.response_handler = Box::new(move |res, node| {
+            lock(&record).push((res.err().map(|e| e.kind), *node));
+            false
+        });
+        let id = register(0x7000_0003, request);
+        let host = FakeHost::default();
+
+        let map = INFLIGHT_REQUESTS.pin();
+        abort_rpc(&host, map.get(&id).unwrap(), silent(&target), &target);
+
+        let seen = lock(&seen);
+        assert_eq!(seen.len(), 1);
+        let (kind, node) = seen[0];
+        assert_eq!(kind, Some(ErrorKind::NodeUnreachable));
+        assert_eq!(node, target);
+        assert_eq!(
+            node.location,
+            crate::fanout::cluster_map::NodeLocation::Remote
+        );
+        assert_ne!(node, placeholder_node());
+    }
+
+    /// A handler that panics while the abort is delivered must not leave the request claimed
+    /// but still registered, its shares running and its timer armed.
+    #[test]
+    fn a_panicking_handler_during_abort_still_runs_the_whole_tail() {
+        let _g = lifecycle_lock();
+        let target = remote(b'6');
+        let mut request = test_request("cmd:card", &[target], &[]);
+        request.response_handler = Box::new(|_, _| panic!("command code panicked"));
+        request.timer_id.store(11, Ordering::Relaxed);
+        let id = register(0x7000_0004, request);
+        let host = FakeHost::default();
+
+        let map = INFLIGHT_REQUESTS.pin();
+        let request = map.get(&id).unwrap();
+        assert!(abort_rpc(&host, request, silent(&target), &target));
+
+        assert_eq!(host.cancelled(), vec![target.id]);
+        assert_eq!(host.stops(), vec![11]);
+        assert!(!map.contains_key(&id));
+        assert!(request.timed_out.load(Ordering::Relaxed));
+    }
+
+    /// Only the first abort of a request does anything.
+    #[test]
+    fn abort_is_claimed_once() {
+        let _g = lifecycle_lock();
+        let target = remote(b'8');
+        let delivered = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&delivered);
+        let mut request = test_request("cmd:card", &[target], &[]);
+        request.response_handler = Box::new(move |_, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        request.timer_id.store(12, Ordering::Relaxed);
+        let id = register(0x7000_0005, request);
+        let host = FakeHost::default();
+
+        let map = INFLIGHT_REQUESTS.pin();
+        let request = map.get(&id).unwrap();
+        assert!(abort_rpc(&host, request, silent(&target), &target));
+        let after_first = host.calls();
+
+        assert!(!abort_rpc(&host, request, silent(&target), &target));
+
+        assert_eq!(delivered.load(Ordering::Relaxed), 1);
+        assert_eq!(host.calls(), after_first);
+    }
+
+    /// A cancel the bus refuses is counted apart from the ones it accepts.
+    #[test]
+    fn a_refused_cancel_is_counted() {
+        let _g = lifecycle_lock();
+        let target = remote(b'a');
+        let id = register(0x7000_0006, test_request("cmd:card", &[target], &[]));
+        let host = FakeHost {
+            refuse_sends: true,
+            ..FakeHost::default()
+        };
+        let failures = metrics::FANOUT_CANCEL_SEND_FAILURES.load(Ordering::Relaxed);
+        let sent = metrics::FANOUT_CANCELS_SENT.load(Ordering::Relaxed);
+
+        let map = INFLIGHT_REQUESTS.pin();
+        abort_rpc(&host, map.get(&id).unwrap(), silent(&target), &target);
+
+        assert_eq!(
+            host.cancelled(),
+            vec![target.id],
+            "the cancel was attempted"
+        );
+        assert_eq!(
+            metrics::FANOUT_CANCEL_SEND_FAILURES.load(Ordering::Relaxed),
+            failures + 1
+        );
+        assert_eq!(metrics::FANOUT_CANCELS_SENT.load(Ordering::Relaxed), sent);
+    }
+
+    /// No timer, nothing to stop: inside the timer's own callback this is what keeps cleanup
+    /// from stopping the firing timer.
+    #[test]
+    fn cancel_timer_skips_no_timer() {
+        let _g = lifecycle_lock();
+        let target = remote(b'b');
+        let id = register(0x7000_0007, test_request("cmd:card", &[target], &[]));
+        let host = FakeHost::default();
+
+        let map = INFLIGHT_REQUESTS.pin();
+        let request = map.get(&id).unwrap();
+        request.cancel_timer(&host);
+        assert!(host.calls().is_empty());
+
+        abort_rpc(&host, request, silent(&target), &target);
+        assert!(host.stops().is_empty(), "calls: {:?}", host.calls());
+        assert!(!map.contains_key(&id));
+    }
+
+    /// A write runs to the end on the shards that have it: its timeout sends no cancel.
+    #[test]
+    fn a_write_gets_no_cancel() {
+        let _g = lifecycle_lock();
+        let id = register(
+            0x7000_0008,
+            test_request("cmd:mdel", &[remote(b'c'), remote(b'd')], &[]),
+        );
+        let host = FakeHost::default();
+
+        request_timer_fired(&host, id);
+
+        assert!(host.cancelled().is_empty(), "calls: {:?}", host.calls());
+        assert!(!in_flight(id));
+    }
+
+    /// A cleanup stop that finds no timer still forgets the request, and is reported once,
+    /// after the stop.
+    #[test]
+    fn a_failed_stop_on_cleanup_is_reported() {
+        let _g = lifecycle_lock();
+        let target = remote(b'e');
+        let request = test_request("cmd:card", &[target], &[]);
+        request.timer_id.store(7, Ordering::Relaxed);
+        let id = register(0x7000_0009, request);
+        let host = FakeHost {
+            missing_timers: HashSet::from_iter([7]),
+            ..FakeHost::default()
+        };
+
+        let map = INFLIGHT_REQUESTS.pin();
+        abort_rpc(&host, map.get(&id).unwrap(), silent(&target), &target);
+
+        assert!(!map.contains_key(&id));
+        let calls = host.calls();
+        let reports: Vec<usize> = (0..calls.len())
+            .filter(|&i| calls[i] == HostCall::ReportStopFailure(7))
+            .collect();
+        assert_eq!(reports.len(), 1, "calls: {calls:?}");
+        let stop = calls
+            .iter()
+            .position(|call| *call == HostCall::StopTimer(7));
+        assert!(
+            stop.is_some_and(|stop| stop < reports[0]),
+            "calls: {calls:?}"
+        );
+    }
+
+    /// Stopping alone reports nothing: a caller that arms a new timer reports after the arm.
+    #[test]
+    fn stopping_the_current_timer_leaves_the_report_to_the_caller() {
+        let _g = lifecycle_lock();
+        let request = test_request("cmd:card", &[remote(b'f')], &[]);
+        request.timer_id.store(7, Ordering::Relaxed);
+        let host = FakeHost {
+            missing_timers: HashSet::from_iter([7]),
+            ..FakeHost::default()
+        };
+
+        assert_eq!(request.stop_current_timer(&host), Some(7));
+        assert_eq!(host.calls(), vec![HostCall::StopTimer(7)]);
     }
 }

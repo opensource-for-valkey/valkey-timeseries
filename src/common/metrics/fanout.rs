@@ -48,6 +48,19 @@ pub static FANOUT_RPC_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 /// Cancel messages sent to shares still outstanding when an RPC's timer fired or the fanout
 /// completed early.
 pub static FANOUT_CANCELS_SENT: AtomicU64 = AtomicU64::new(0);
+/// Cancel messages the cluster bus refused to send. A cancel is only ever attempted: a refused
+/// one leaves the share to run out its time budget.
+pub static FANOUT_CANCEL_SEND_FAILURES: AtomicU64 = AtomicU64::new(0);
+/// RPCs aborted because a target did not answer a liveness probe in time.
+pub static FANOUT_PROBE_FAILURES_SILENT: AtomicU64 = AtomicU64::new(0);
+/// RPCs aborted because a target answered a liveness probe saying it no longer tracks the
+/// request, and its answer never arrived.
+pub static FANOUT_PROBE_FAILURES_UNKNOWN: AtomicU64 = AtomicU64::new(0);
+/// RPCs aborted because the cluster bus refused to send a liveness probe.
+pub static FANOUT_PROBE_SEND_FAILURES: AtomicU64 = AtomicU64::new(0);
+/// Request timers that could not be stopped though the RPC believed one armed: a broken
+/// invariant, logged when it happens.
+pub static FANOUT_TIMER_STOP_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// RPCs abandoned with remote shares outstanding because the fanout had already completed (a
 /// share's error aborted it, or its client disconnected).
 pub static FANOUT_EARLY_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
@@ -228,6 +241,31 @@ static COUNTERS: &[(&str, &AtomicU64, &str)] = &[
         "cancels_sent",
         &FANOUT_CANCELS_SENT,
         "Cancel messages sent to shares still outstanding when an RPC's timer fired or its fanout completed early",
+    ),
+    (
+        "cancel_send_failures",
+        &FANOUT_CANCEL_SEND_FAILURES,
+        "Cancel messages the cluster bus refused to send",
+    ),
+    (
+        "probe_failures_silent",
+        &FANOUT_PROBE_FAILURES_SILENT,
+        "Fanout RPCs aborted because a target did not answer a liveness probe in time",
+    ),
+    (
+        "probe_failures_unknown",
+        &FANOUT_PROBE_FAILURES_UNKNOWN,
+        "Fanout RPCs aborted because a target no longer tracked the request and its answer never arrived",
+    ),
+    (
+        "probe_send_failures",
+        &FANOUT_PROBE_SEND_FAILURES,
+        "Fanout RPCs aborted because the cluster bus refused to send a liveness probe",
+    ),
+    (
+        "timer_stop_failures",
+        &FANOUT_TIMER_STOP_FAILURES,
+        "Fanout RPC timers that could not be stopped though one was believed armed (a broken invariant)",
     ),
     (
         "early_completions",
