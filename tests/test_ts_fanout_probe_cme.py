@@ -160,6 +160,17 @@ class TestFanoutLivenessProbe(ValkeyTimeSeriesClusterTestCaseDebugMode):
                      'fanout_probe_send_failures_total'):
             assert after[name] - before[name] == 0, name
 
+    def test_turning_debug_mode_off_ends_the_share_delay(self):
+        """Debug mode off ends the delay, not only access to the command that sets it: a 60 s
+        delay left in place would otherwise hold the read past the 3 s command timeout."""
+        self.set_share_delay(60000)
+        try:
+            self.peer.execute_command('CONFIG', 'SET', 'ts.debug-mode', 'no')
+            assert self.coord.execute_command('TS.CARD', 'FILTER', 'suite=probe') == 3
+        finally:
+            self.peer.execute_command('CONFIG', 'SET', 'ts.debug-mode', 'yes')
+            self.set_share_delay(0)
+
     def test_fast_fanout_sends_no_probe(self):
         # 1000 + 300 < 3000, so probing stays on, but even a slow CI fan-out ends before the
         # first probe is due.
@@ -190,9 +201,9 @@ class TestFanoutLivenessProbe(ValkeyTimeSeriesClusterTestCaseDebugMode):
                     lambda: self.coord_metric('fanout_probes_sent_total') > probes_before)
                 self.coord.execute_command('CONFIG', 'SET', PROBE_INTERVAL, '0')
                 after = self.coord_metric('fanout_probes_sent_total')
+                # Probing went on after the change: only the read already running can still
+                # send a probe once the interval is 0.
                 wait_for_true(lambda: self.coord_metric('fanout_probes_sent_total') > after)
-                # Probing went on after the change, for the read already running.
-                assert reader.is_alive()
             finally:
                 reader.join()
             assert result == {'reply': 3}, result

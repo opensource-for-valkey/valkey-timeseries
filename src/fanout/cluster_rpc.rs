@@ -552,8 +552,10 @@ enum ProbeReplyOutcome {
 /// updates its probe state for a "present" reply. Makes no server call and counts nothing, and
 /// never walks the targets: a round of replies stays linear in the number of targets.
 ///
-/// A reply to a probe that has expired but that the timer has not yet acted on still counts:
-/// both waited behind this node's own main thread, so the peer did answer in time.
+/// A "present" reply that arrives before the command deadline keeps the target alive, even if
+/// its probe has expired and the timer has not yet acted on that: the peer is answering. The
+/// delay may be this node's (a reply waiting behind its own busy main thread is read before
+/// the timer fires) or the peer's; this node cannot tell which, and does not need to.
 fn decide_probe_reply(
     request: &InFlightRequest,
     sender: &NodeId,
@@ -1068,7 +1070,8 @@ fn cluster_fingerprint_matches(ctx: &DetachedContext, expected: u64) -> bool {
 }
 
 /// Test hook, set by `TS._DEBUG FANOUT_SHARE_DELAY <ms>` (debug mode only): every peer share this
-/// node serves sleeps that long on its worker before running, off the GIL. `0` turns it off.
+/// node serves sleeps that long on its worker before running, off the GIL. `0` turns it off, and
+/// so does turning debug mode off (see [`current_share_delay`]).
 pub(crate) static FANOUT_SHARE_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 
 /// The longest share delay `TS._DEBUG FANOUT_SHARE_DELAY` accepts, the probe timeout's own
@@ -1081,6 +1084,15 @@ const SHARE_DELAY_SLICE: Duration = Duration::from_millis(10);
 /// The pause [`FANOUT_SHARE_DELAY_MS`] asks for, if any.
 fn share_delay(ms: u64) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// The share delay in force now: none while debug mode is off, whatever the hook was set to,
+/// so turning debug mode off ends the delay as well as access to the command that sets it.
+fn current_share_delay() -> Option<Duration> {
+    if !crate::config::is_debug_mode_enabled() {
+        return None;
+    }
+    share_delay(FANOUT_SHARE_DELAY_MS.load(Ordering::Relaxed))
 }
 
 /// Sleeps a delayed share from `started` until the delay `current` reports has passed, in
@@ -1149,11 +1161,7 @@ fn process_request_message(
     }
     // Test hook (`TS._DEBUG FANOUT_SHARE_DELAY`): a slow share. A worker thread, before the
     // first GIL take, so the node keeps answering probes and commands meanwhile.
-    sleep_share_delay(
-        Instant::now(),
-        || share_delay(FANOUT_SHARE_DELAY_MS.load(Ordering::Relaxed)),
-        || fanout_ctx.expired(),
-    );
+    sleep_share_delay(Instant::now(), current_share_delay, || fanout_ctx.expired());
     if fanout_ctx.expired() {
         // Cancelled, or past a deadline which, counted from arrival, is never earlier than the
         // requester's. Either way the requester has already given up: any answer, an error

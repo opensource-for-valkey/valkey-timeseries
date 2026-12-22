@@ -164,6 +164,7 @@ fn local_query_index(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResu
 /// before it runs; `0` turns the delay off. A test hook: it stands in for a slow but healthy peer,
 /// which keeps answering liveness probes meanwhile. At most `MAX_FANOUT_SHARE_DELAY_MS`; a
 /// sleeping share wakes early when it is cancelled, runs out of time, or the delay is lowered.
+/// Turning debug mode off ends the delay too, without changing the stored value.
 ///
 /// TS._DEBUG FANOUT_SHARE_DELAY <ms>
 fn fanout_share_delay(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
