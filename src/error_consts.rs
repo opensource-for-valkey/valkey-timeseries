@@ -166,6 +166,12 @@ pub const NO_CLUSTER_NODES_AVAILABLE: &str = "TSDB: no cluster nodes available";
 /// this prefix.
 pub const FANOUT_SHARD_UNREACHABLE: &str =
     "TSDB: a multi-shard command failed because a shard has no reachable node";
+/// A node told a liveness probe it no longer tracks the request, and its share's answer never
+/// arrived (`ErrorKind::AnswerLost`). The reply goes on to name the node:
+/// `<this>: node <ip:port> no longer tracks the request and its answer never arrived`.
+/// Classified by this prefix.
+pub const FANOUT_ANSWER_LOST: &str =
+    "TSDB: a multi-shard command failed because a node lost track of its share";
 /// The ACL user a request (or a peer's share of one) runs as was deleted or disabled. A fixed
 /// text, so the fanout can classify it as a permission failure on the shard that raised it.
 pub const ACL_USER_UNAVAILABLE: &str =

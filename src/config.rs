@@ -36,6 +36,13 @@ const ONE_YEAR_MS: i64 = 365 * ONE_DAY_MS;
 pub(crate) const FANOUT_COMMAND_TIMEOUT_MIN: i64 = 500;
 pub(crate) const FANOUT_COMMAND_TIMEOUT_MAX: i64 = 10000;
 
+/// `ts-fanout-probe-interval`: `0` turns probing off, otherwise `[MIN, MAX]` ms. The gap between
+/// `0` and `MIN` is refused rather than clamped, so a typo cannot silently disable probing.
+pub(crate) const FANOUT_PROBE_INTERVAL_MIN: i64 = 50;
+pub(crate) const FANOUT_PROBE_INTERVAL_MAX: i64 = 5000;
+pub(crate) const FANOUT_PROBE_TIMEOUT_MIN: i64 = 100;
+pub(crate) const FANOUT_PROBE_TIMEOUT_MAX: i64 = 60_000;
+
 // Matches both RTS's config range [48, 1MiB] and our own TS.CREATE
 // validation (chunk.rs MIN_CHUNK_SIZE); the multiple-of-8 rule is enforced
 // by the set-callback.
@@ -292,6 +299,8 @@ pub fn num_threads() -> usize {
 }
 
 pub const DEFAULT_FANOUT_COMMAND_TIMEOUT_MS: u64 = 5000;
+pub const DEFAULT_FANOUT_PROBE_INTERVAL_MS: u64 = 250;
+pub const DEFAULT_FANOUT_PROBE_TIMEOUT_MS: u64 = 1750;
 
 /// Rounding applied to sample values (`ts-decimal-digits` / `ts-significant-digits`).
 ///
@@ -378,6 +387,21 @@ pub fn ignore_max_time_diff() -> u64 {
 /// `ts-fanout-command-timeout`, in milliseconds.
 pub static FANOUT_COMMAND_TIMEOUT: AtomicU64 = AtomicU64::new(DEFAULT_FANOUT_COMMAND_TIMEOUT_MS);
 
+/// `ts-fanout-probe-interval`, in milliseconds; `0` turns liveness probing off.
+pub static FANOUT_PROBE_INTERVAL: AtomicU64 = AtomicU64::new(DEFAULT_FANOUT_PROBE_INTERVAL_MS);
+
+/// `ts-fanout-probe-timeout`, in milliseconds.
+pub static FANOUT_PROBE_TIMEOUT: AtomicU64 = AtomicU64::new(DEFAULT_FANOUT_PROBE_TIMEOUT_MS);
+
+/// The probe `(interval, timeout)` for one fan-out request. Read once when the request is
+/// created, so a `CONFIG SET` never changes the settings of a request already in flight.
+pub fn fanout_probe_settings() -> (Duration, Duration) {
+    (
+        Duration::from_millis(FANOUT_PROBE_INTERVAL.load(Ordering::Relaxed)),
+        Duration::from_millis(FANOUT_PROBE_TIMEOUT.load(Ordering::Relaxed)),
+    )
+}
+
 /// `ts-cluster-map-expiration-ms`. Read as raw milliseconds by the cluster-map backoff
 /// arithmetic in `fanout`, so it is not wrapped in a `Duration` accessor.
 pub static CLUSTER_MAP_EXPIRATION_MS: AtomicU64 = AtomicU64::new(CLUSTER_MAP_EXPIRATION_MS_DEFAULT);
@@ -444,6 +468,10 @@ static SIGNIFICANT_DIGITS_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
     LazyLock::new(|| default_string_cell("ts-significant-digits"));
 static FANOUT_COMMAND_TIMEOUT_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
     LazyLock::new(|| default_string_cell("ts-fanout-command-timeout"));
+static FANOUT_PROBE_INTERVAL_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
+    LazyLock::new(|| default_string_cell("ts-fanout-probe-interval"));
+static FANOUT_PROBE_TIMEOUT_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
+    LazyLock::new(|| default_string_cell("ts-fanout-probe-timeout"));
 static CLUSTER_MAP_EXPIRATION_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
     LazyLock::new(|| default_string_cell("ts-cluster-map-expiration-ms"));
 
@@ -596,6 +624,56 @@ fn update_fanout_command_timeout(val: &str) -> ValkeyResult<()> {
         FANOUT_COMMAND_TIMEOUT_MAX,
     )?;
     FANOUT_COMMAND_TIMEOUT.store(duration as u64, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Checks a `ts-fanout-probe-interval` value and returns it in milliseconds. Touches no state.
+///
+/// `0` is the off switch, so it must be the literal `0`: a value that merely parses to zero
+/// (`0ms`, `0.4ms`) is refused, and so is a negative one that rounds to zero (`-0.4ms`), which
+/// is reported as negative rather than as off. The `[1, 49]` gap gets its own message.
+fn validate_probe_interval(val: &str) -> ValkeyResult<u64> {
+    const NAME: &str = "ts-fanout-probe-interval";
+    let value = val.trim();
+    // Only the lower bound here: both ends of the accepted range are reported together below.
+    let duration = parse_duration_in_range(NAME, value, 0, i64::MAX)?;
+    if value.starts_with('-') {
+        return Err(ValkeyError::String(format!(
+            "Invalid duration value ({value}) for \"{NAME}\". Must be positive",
+        )));
+    }
+    let off = value == "0";
+    if duration > FANOUT_PROBE_INTERVAL_MAX || (!off && duration < FANOUT_PROBE_INTERVAL_MIN) {
+        return Err(ValkeyError::String(format!(
+            "Invalid value ({value}) for \"{NAME}\": 0 turns probing off; otherwise it must be \
+             in the range [{}, {}]",
+            humanize_duration_ms(FANOUT_PROBE_INTERVAL_MIN),
+            humanize_duration_ms(FANOUT_PROBE_INTERVAL_MAX),
+        )));
+    }
+    Ok(duration as u64)
+}
+
+/// Checks a `ts-fanout-probe-timeout` value and returns it in milliseconds. Touches no state.
+fn validate_probe_timeout(val: &str) -> ValkeyResult<u64> {
+    let duration = parse_duration_in_range(
+        "ts-fanout-probe-timeout",
+        val,
+        FANOUT_PROBE_TIMEOUT_MIN,
+        FANOUT_PROBE_TIMEOUT_MAX,
+    )?;
+    Ok(duration as u64)
+}
+
+fn update_fanout_probe_interval(val: &str) -> ValkeyResult<()> {
+    let ms = validate_probe_interval(val)?;
+    FANOUT_PROBE_INTERVAL.store(ms, Ordering::SeqCst);
+    Ok(())
+}
+
+fn update_fanout_probe_timeout(val: &str) -> ValkeyResult<()> {
+    let ms = validate_probe_timeout(val)?;
+    FANOUT_PROBE_TIMEOUT.store(ms, Ordering::SeqCst);
     Ok(())
 }
 
@@ -783,6 +861,14 @@ fn read_num_threads() -> ConfigValue {
 
 fn read_fanout_command_timeout() -> ConfigValue {
     ConfigValue::DurationMs(FANOUT_COMMAND_TIMEOUT.load(Ordering::Relaxed) as i64)
+}
+
+fn read_fanout_probe_interval() -> ConfigValue {
+    ConfigValue::DurationMs(FANOUT_PROBE_INTERVAL.load(Ordering::Relaxed) as i64)
+}
+
+fn read_fanout_probe_timeout() -> ConfigValue {
+    ConfigValue::DurationMs(FANOUT_PROBE_TIMEOUT.load(Ordering::Relaxed) as i64)
 }
 
 fn read_cluster_map_expiration() -> ConfigValue {
@@ -1019,6 +1105,37 @@ pub static CONFIGS: &[ConfigDesc] = &[
         storage: ConfigStorage::Str {
             cell: || &FANOUT_COMMAND_TIMEOUT_STRING,
             apply: update_fanout_command_timeout,
+        },
+    },
+    ConfigDesc {
+        name: "ts-fanout-probe-interval",
+        read: read_fanout_probe_interval,
+        kind: ConfigType::Duration,
+        default: ConfigValue::DurationMs(DEFAULT_FANOUT_PROBE_INTERVAL_MS as i64),
+        // `0` (off) or [50, 5000]: the registry records the outer bounds, and the apply
+        // function refuses the gap between them.
+        min: Some(ConfigValue::DurationMs(0)),
+        max: Some(ConfigValue::DurationMs(FANOUT_PROBE_INTERVAL_MAX)),
+        flags: ConfigurationFlags::DEFAULT,
+        description: "How often (ms) a coordinator probes the nodes still owing a fanout answer \
+                      (0 = off; otherwise 50-5000)",
+        storage: ConfigStorage::Str {
+            cell: || &FANOUT_PROBE_INTERVAL_STRING,
+            apply: update_fanout_probe_interval,
+        },
+    },
+    ConfigDesc {
+        name: "ts-fanout-probe-timeout",
+        read: read_fanout_probe_timeout,
+        kind: ConfigType::Duration,
+        default: ConfigValue::DurationMs(DEFAULT_FANOUT_PROBE_TIMEOUT_MS as i64),
+        min: Some(ConfigValue::DurationMs(FANOUT_PROBE_TIMEOUT_MIN)),
+        max: Some(ConfigValue::DurationMs(FANOUT_PROBE_TIMEOUT_MAX)),
+        flags: ConfigurationFlags::DEFAULT,
+        description: "How long (ms) a probed node may stay silent before the fanout fails",
+        storage: ConfigStorage::Str {
+            cell: || &FANOUT_PROBE_TIMEOUT_STRING,
+            apply: update_fanout_probe_timeout,
         },
     },
     ConfigDesc {
@@ -1273,6 +1390,8 @@ mod tests {
         ("ts-ignore-max-val-diff", "0"),
         ("ts-num-threads", "4"),
         ("ts-fanout-command-timeout", "5000"),
+        ("ts-fanout-probe-interval", "250"),
+        ("ts-fanout-probe-timeout", "1750"),
         ("ts-cluster-map-expiration-ms", "750"),
         ("ts-outliers-max-samples", "1000000"),
         ("ts-index-persist", "yes"),
@@ -1308,6 +1427,67 @@ mod tests {
             EXPECTED_REGISTRATION_DEFAULTS.len(),
             "a parameter was added or removed without updating this test"
         );
+    }
+
+    #[test]
+    fn probe_interval_accepts_zero_and_range() {
+        for (v, ms) in [
+            ("0", 0),
+            ("50", 50),
+            ("250", 250),
+            ("5000", 5000),
+            ("1s", 1000),
+        ] {
+            assert_eq!(validate_probe_interval(v).unwrap(), ms, "{v}");
+        }
+    }
+
+    #[test]
+    fn probe_interval_rejects_the_gap_with_its_own_message() {
+        for v in ["1", "49", "0.4ms"] {
+            let e = validate_probe_interval(v).unwrap_err().to_string();
+            assert!(
+                e.contains("0 turns probing off; otherwise it must be in the range [50ms, 5s]"),
+                "{v}: {e}"
+            );
+        }
+    }
+
+    /// Only the literal `0` turns probing off; a duration that merely parses to zero is
+    /// refused rather than read as "off".
+    #[test]
+    fn probe_interval_zero_must_be_the_literal() {
+        let e = validate_probe_interval("0ms").unwrap_err().to_string();
+        assert!(e.contains("0 turns probing off"), "{e}");
+    }
+
+    /// Above the maximum, the error names the whole accepted range, not `[0, 5s]`, which
+    /// would suggest that 1-49 ms are accepted.
+    #[test]
+    fn probe_interval_above_range_names_the_accepted_range() {
+        for v in ["5001", "6s"] {
+            let e = validate_probe_interval(v).unwrap_err().to_string();
+            assert!(
+                e.contains("0 turns probing off; otherwise it must be in the range [50ms, 5s]"),
+                "{v}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn negative_probe_interval_is_negative_not_off() {
+        for v in ["-1", "-0.4ms"] {
+            let e = validate_probe_interval(v).unwrap_err().to_string();
+            assert!(e.contains("Must be positive"), "{v}: {e}");
+        }
+    }
+
+    #[test]
+    fn probe_timeout_range() {
+        assert_eq!(validate_probe_timeout("100").unwrap(), 100);
+        assert_eq!(validate_probe_timeout("60000").unwrap(), 60000);
+        assert!(validate_probe_timeout("99").is_err());
+        assert!(validate_probe_timeout("60001").is_err());
     }
 
     #[test]

@@ -262,6 +262,8 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
             'ts-ignore-max-val-diff',
             'ts-num-threads',
             'ts-fanout-command-timeout',
+            'ts-fanout-probe-interval',
+            'ts-fanout-probe-timeout',
             'ts-cluster-map-expiration-ms',
             'ts-outliers-max-samples',
             'ts-index-persist',
@@ -1173,10 +1175,11 @@ class TestDebugMetrics(ValkeyTimeSeriesTestCaseDebugMode):
         stats = self.debug_metrics('fanout')
         errors = [n for n in stats
                   if n.startswith('fanout_errors_') and n != 'fanout_errors_total']
-        assert len(errors) == 15, errors
+        assert len(errors) == 16, errors
         assert stats['fanout_errors_total'] == sum(stats[n] for n in errors)
         assert 'fanout_errors_timeout_total' in errors
         assert 'fanout_errors_database_swapped_total' in errors
+        assert 'fanout_errors_answer_lost_total' in errors
         assert 'fanout_errors_key_permissions_total' in errors
 
     def test_asm_section(self):
@@ -1374,3 +1377,12 @@ class TestDebugMetrics(ValkeyTimeSeriesTestCaseDebugMode):
     def test_inflight_takes_no_arguments(self):
         with pytest.raises(ResponseError):
             self.client.execute_command('TS._DEBUG', 'INFLIGHT', 'extra')
+
+    def test_fanout_share_delay_is_capped(self):
+        """A sleeping share holds a fan-out worker, so the hook refuses a delay past 60 s."""
+        with pytest.raises(ResponseError, match="at most 60000 ms"):
+            self.client.execute_command('TS._DEBUG', 'FANOUT_SHARE_DELAY', 60001)
+        try:
+            assert self.client.execute_command('TS._DEBUG', 'FANOUT_SHARE_DELAY', 60000) == b'OK'
+        finally:
+            assert self.client.execute_command('TS._DEBUG', 'FANOUT_SHARE_DELAY', 0) == b'OK'

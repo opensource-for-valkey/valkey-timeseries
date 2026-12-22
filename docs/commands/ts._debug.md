@@ -303,6 +303,16 @@ coordinator; `served_*` and `rejected_*` on the peer answering it; message and b
 the sender. A fan-out whose only target is the coordinator itself is an operation (and
 `local_only`) but sends nothing.
 
+A cancellable fan-out (a read) is also probed: a target that has not answered within
+`ts-fanout-probe-interval` is sent a liveness probe, and again that long after each reply saying
+it still has the request. The read fails when a probe goes unanswered for
+`ts-fanout-probe-timeout`, or when the target says it no longer tracks the request (see
+[Configuration Parameters](#configuration-parameters)). `TS.MDEL` is not cancellable and is never
+probed; `TS._DEBUG METRICS RESET` is cancellable, so it is. The `fanout_probe*` metrics count
+probes and their replies. Probes and probe replies are not counted in any of the on-the-wire
+message or byte counters below (`fanout_requests_sent_total`, `fanout_responses_sent_total`,
+`fanout_error_responses_sent_total` and their `*_sent_bytes_total` counterparts).
+
 As coordinator:
 
 | Name | Kind | Description |
@@ -313,13 +323,22 @@ As coordinator:
 | `fanout_duration_seconds` | histogram | Time from the start of an operation to its result |
 | `fanout_inflight` | gauge | RPCs with remote shares outstanding (see `TS._DEBUG INFLIGHT`) |
 | `fanout_errors_total` | counter | Shard errors of every kind, the local share included: the sum of the `fanout_errors_<kind>_total` counters |
-| `fanout_errors_<kind>_total` | counter | Shard errors by kind, the local share included. Kinds: `invalid_message`, `node_unreachable`, `timeout`, `unknown_message_type`, `permissions`, `key_permissions`, `serialization`, `bad_request_id`, `internal`, `cluster_map_mismatch`, `unsupported_features`, `invalid_db`, `busy`, `database_swapped`, `custom` |
-| `fanout_aborts_total` | counter | Operations ended early by an error returned as it is: a cluster-map mismatch, a permission denial, a busy shard |
+| `fanout_errors_<kind>_total` | counter | Shard errors by kind, the local share included. Kinds: `invalid_message`, `node_unreachable`, `timeout`, `unknown_message_type`, `permissions`, `key_permissions`, `serialization`, `bad_request_id`, `internal`, `cluster_map_mismatch`, `unsupported_features`, `invalid_db`, `busy`, `database_swapped`, `answer_lost`, `custom` |
+| `fanout_aborts_total` | counter | Operations ended early by an error returned as it is: a cluster-map mismatch, a permission denial, a busy shard, a node that stopped answering probes or lost track of its share |
 | `fanout_generic_error_replies_total` | counter | Operations answered with the generic "Internal error in fanout operation" reply after a shard failed with another kind |
 | `fanout_client_timeouts_total` | counter | Blocked clients answered with the timeout error |
 | `fanout_client_disconnects_total` | counter | Operations ended early because their client disconnected: the local share stops, the remote shares are sent cancels (reads only; a write runs to the end) |
-| `fanout_rpc_timeouts_total` | counter | RPCs whose timer fired with remote shares outstanding |
-| `fanout_cancels_sent_total` | counter | Cancel messages sent to shares still outstanding when an RPC's timer fired or its fanout completed early |
+| `fanout_rpc_timeouts_total` | counter | RPCs whose command timeout passed with remote shares outstanding (an RPC ended by a failed probe is not counted) |
+| `fanout_cancels_sent_total` | counter | Cancel messages the cluster bus accepted, sent to shares still outstanding when an RPC reached its command deadline, when a fan-out was aborted (a probe failure, say) or when it completed early |
+| `fanout_cancel_send_failures_total` | counter | Cancel messages the cluster bus refused to send; the share is left to run out its own time budget |
+| `fanout_probes_sent_total` | counter | Liveness probes the cluster bus accepted, for targets of this node's fan-outs |
+| `fanout_probe_replies_received_total` | counter | Well-formed probe replies received, stale ones included (not those refused for unsupported envelope features) |
+| `fanout_probe_replies_stale_total` | counter | Probe replies dropped because no probe they could answer was outstanding: the request is gone, the sender is not one of its remote targets, has answered, or has no probe in flight |
+| `fanout_probe_replies_malformed_total` | counter | Probe replies dropped unread because their envelope or one-byte payload did not parse |
+| `fanout_probe_failures_silent_total` | counter | RPCs aborted because a target left a liveness probe unanswered for `ts-fanout-probe-timeout`; the shard error is a `node_unreachable` |
+| `fanout_probe_failures_unknown_total` | counter | RPCs aborted because a target answered a probe saying it no longer tracks the request and its answer never arrived; the shard error is an `answer_lost` |
+| `fanout_probe_send_failures_total` | counter | RPCs aborted because the cluster bus refused to send a liveness probe; the shard error is a `node_unreachable` |
+| `fanout_timer_stop_failures_total` | counter | Request timers that could not be stopped though the RPC believed one armed: a broken invariant, logged when it happens, so it should stay 0 |
 | `fanout_early_completions_total` | counter | Fanout RPCs abandoned with remote shares outstanding because the fanout had already completed: a share's error, or the client disconnected |
 | `fanout_setup_failures_total` | counter | Operations that failed before any remote request was sent, including those refused because a shard had no reachable node (also counted in `fanout_errors_node_unreachable_total`) |
 | `fanout_blocking_denied_total` | counter | Commands refused because the client could not be blocked (MULTI, a script, a module call) |
@@ -347,10 +366,11 @@ As a peer serving a coordinator:
 | `fanout_served_errors_total` | counter | Requests whose handler failed (answered with an error response), not counting reads abandoned at their time budget |
 | `fanout_reply_send_failures_total` | counter | Successful answers the cluster bus refused to send back |
 | `fanout_rejected_parse_total` | counter | Requests that could not be parsed |
-| `fanout_rejected_unsupported_features_total` | counter | Requests demanding envelope features this node lacks |
+| `fanout_rejected_unsupported_features_total` | counter | Fan-out requests, probes and probe replies demanding envelope features this node lacks (a probe reply is counted on the coordinator that receives it) |
 | `fanout_rejected_no_handler_total` | counter | Requests for an operation this node has no handler for |
 | `fanout_rejected_busy_total` | counter | Requests refused because the fan-out lane's queue was full |
 | `fanout_cancels_received_total` | counter | Cancel messages received from requesters that stopped waiting |
+| `fanout_probes_answered_total` | counter | Liveness probes from requesters that this node answered, with a reply the cluster bus accepted |
 | `fanout_dropped_expired_total` | counter | Requests dropped unrun because they were cancelled or waited in the queue past their time budget (no reply is sent: the requester has already given up) |
 | `fanout_abandoned_expired_total` | counter | Requests whose read was cancelled or ran past its time budget and stopped part-way (no reply is sent: the requester has already given up) |
 | `fanout_answers_discarded_total` | counter | Requests whose read finished after a cancel, so the answer was discarded instead of sent |
@@ -592,7 +612,7 @@ An array with one map of 6 fields per request:
 
 Node-local: a request is in flight only on the node coordinating it. A fan-out whose only target
 is this node never appears (it has no remote request), and a request leaves the list as soon as
-its timeout fires. On a standalone server the list is always empty.
+its timeout fires or a probe fails it. On a standalone server the list is always empty.
 
 ---
 
@@ -815,10 +835,29 @@ TS._DEBUG LIST_CONFIGS [VERBOSE]
 | `ts-ignore-max-val-diff`     | float    | 0.0             | Max value delta for which a duplicate sample is silently ignored                        |
 | `ts-num-threads`               | integer  | 4               | Number of worker threads for parallel query processing (1–16; startup only)             |
 | `ts-fanout-command-timeout`    | duration | 5000 ms         | Timeout (ms) for fanout (cluster scatter/gather) commands                               |
+| `ts-fanout-probe-interval`     | duration | 250 ms          | How often (ms) a coordinator probes the nodes still owing a fanout answer (0 = off; otherwise 50-5000) |
+| `ts-fanout-probe-timeout`      | duration | 1750 ms         | How long (ms) a probed node may stay silent before the fanout fails (100-60000)         |
 | `ts-cluster-map-expiration-ms` | duration | 750 ms          | How long (ms) cluster slot-map entries are cached; `0` disables caching                 |
 | `ts-outliers-max-samples`      | integer  | 1000000         | Most samples one `TS.OUTLIERS` request may read (minimum 1000) |
 | `ts-index-persist`             | boolean  | `yes`           | Persist the postings index as an RDB aux field instead of rebuilding it on load         |
 | `debug-mode`                   | boolean  | `no`            | Enable the `TS._DEBUG` command surface                                                   |
+
+The probe settings are read when a fan-out starts: a `CONFIG SET` applies to fan-outs started after
+it. A fan-out is probed only if it is cancellable (a read, not `TS.MDEL`) and
+`ts-fanout-probe-interval + ts-fanout-probe-timeout` is less than `ts-fanout-command-timeout`,
+which is 2000 ms against 5000 ms with the defaults: with the defaults, a command timeout of 2000 ms
+or less is never probed.
+
+Probing trades a late failure for a possible false one. A node whose main thread is held for longer
+than `ts-fanout-probe-timeout` (heavy reads, a long Lua script, a large `DEL`, a slow `fork()` for
+`BGSAVE` or an AOF rewrite on a large dataset) cannot answer a probe and is reported unreachable,
+although it would have answered within the command timeout. A coordinator whose own main thread
+stalls that long can fail its reads the same way, since a probe's expiry is measured on the
+coordinator. A node's probe reply also travels behind its own answer on the same cluster-bus link,
+so if a large answer takes longer than `ts-fanout-probe-interval + ts-fanout-probe-timeout` to
+arrive (a multi-MB reply on a slow link, or a node whose busy main thread drains its link slowly),
+the read fails as if the node were silent. Raising `ts-fanout-probe-timeout`, or setting
+`ts-fanout-probe-interval` to `0`, avoids both.
 
 ### Examples
 

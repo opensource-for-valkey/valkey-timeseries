@@ -2,6 +2,7 @@ use crate::commands::fanout_codec::EnvelopeError;
 use crate::error_consts;
 use crate::fanout::cluster_map::{NodeHealth, NodeInfo};
 use prost::Message;
+use std::time::Duration;
 use valkey_module::{ValkeyError, ValkeyResult};
 
 /// Fanout error. Designed mostly for compactness since it's sent over the wire.
@@ -65,12 +66,17 @@ pub enum ErrorKind {
     /// invalid message.
     DatabaseSwapped = 13,
 
+    /// A node answered a liveness probe by saying it no longer tracks the request, and its
+    /// share's answer never arrived. The share is gone, so waiting for it any longer is
+    /// pointless. A peer too old to know this kind reports it as an invalid message.
+    AnswerLost = 14,
+
     Custom = 255,
 }
 
 impl ErrorKind {
     /// Every kind, in the order `TS._DEBUG METRICS fanout` reports `fanout_errors_<kind>_total`.
-    pub(crate) const ALL: [ErrorKind; 15] = [
+    pub(crate) const ALL: [ErrorKind; 16] = [
         ErrorKind::InvalidMessage,
         ErrorKind::NodeUnreachable,
         ErrorKind::Timeout,
@@ -85,6 +91,7 @@ impl ErrorKind {
         ErrorKind::InvalidDb,
         ErrorKind::Busy,
         ErrorKind::DatabaseSwapped,
+        ErrorKind::AnswerLost,
         ErrorKind::Custom,
     ];
 
@@ -106,7 +113,8 @@ impl ErrorKind {
             ErrorKind::InvalidDb => 11,
             ErrorKind::Busy => 12,
             ErrorKind::DatabaseSwapped => 13,
-            ErrorKind::Custom => 14,
+            ErrorKind::AnswerLost => 14,
+            ErrorKind::Custom => 15,
         }
     }
 
@@ -127,6 +135,7 @@ impl ErrorKind {
             ErrorKind::InvalidDb => "invalid_db",
             ErrorKind::Busy => "busy",
             ErrorKind::DatabaseSwapped => "database_swapped",
+            ErrorKind::AnswerLost => "answer_lost",
             ErrorKind::Custom => "custom",
         }
     }
@@ -184,6 +193,7 @@ impl ErrorKind {
             Self::InvalidDb => INVALID_DB_ERROR,
             Self::Busy => BUSY_ERROR,
             Self::DatabaseSwapped => error_consts::DATABASE_SWAPPED_DURING_READ,
+            Self::AnswerLost => error_consts::FANOUT_ANSWER_LOST,
             Self::Custom => "Custom error",
         }
     }
@@ -264,6 +274,33 @@ impl FanoutError {
         }
     }
 
+    /// `node` is flagged healthy by the cluster map but did not answer a liveness probe within
+    /// `timeout`: it is as good as unreachable, so this has that kind and its prefix.
+    pub fn node_silent(node: &NodeInfo, timeout: Duration) -> Self {
+        Self {
+            kind: ErrorKind::NodeUnreachable,
+            message: format!(
+                "{}: node {} did not answer a liveness probe within {} ms",
+                error_consts::FANOUT_SHARD_UNREACHABLE,
+                node.socket_address,
+                timeout.as_millis()
+            ),
+        }
+    }
+
+    /// `node` answered a liveness probe saying it no longer tracks the request, and the answer
+    /// to its share never arrived.
+    pub fn answer_lost(node: &NodeInfo) -> Self {
+        Self {
+            kind: ErrorKind::AnswerLost,
+            message: format!(
+                "{}: node {} no longer tracks the request and its answer never arrived",
+                error_consts::FANOUT_ANSWER_LOST,
+                node.socket_address
+            ),
+        }
+    }
+
     pub fn custom<S: Into<String>>(description: S) -> Self {
         Self {
             message: description.into(),
@@ -317,6 +354,7 @@ impl TryFrom<u8> for ErrorKind {
             11 => Ok(ErrorKind::InvalidDb),
             12 => Ok(ErrorKind::Busy),
             13 => Ok(ErrorKind::DatabaseSwapped),
+            14 => Ok(ErrorKind::AnswerLost),
             255 => Ok(ErrorKind::Custom),
             _ => {
                 let msg = format!("Invalid error kind: {value}");
@@ -419,6 +457,11 @@ fn convert_from_string(err: &str) -> FanoutError {
         // Names the node, so matched by prefix; the text is kept.
         _ if err.starts_with(error_consts::FANOUT_SHARD_UNREACHABLE) => FanoutError {
             kind: ErrorKind::NodeUnreachable,
+            message: err.to_string(),
+        },
+        // Names the node too: matched by prefix, text kept.
+        _ if err.starts_with(error_consts::FANOUT_ANSWER_LOST) => FanoutError {
+            kind: ErrorKind::AnswerLost,
             message: err.to_string(),
         },
         error_consts::KEY_READ_PERMISSION_ERROR => ErrorKind::KeyPermissions.into(),
@@ -597,6 +640,7 @@ mod tests {
             ErrorKind::InvalidDb,
             ErrorKind::Busy,
             ErrorKind::DatabaseSwapped,
+            ErrorKind::AnswerLost,
             ErrorKind::Custom,
         ];
 
@@ -637,7 +681,7 @@ mod tests {
     /// not `Permissions`.
     #[test]
     fn test_unknown_kind_keeps_message() {
-        for kind in [14, 151, 254, 256, (1 << 32) + 4, u64::MAX] {
+        for kind in [15, 151, 254, 256, (1 << 32) + 4, u64::MAX] {
             let error = FanoutError::deserialize(&encode_raw_error(kind, b"text")).unwrap();
             assert_eq!(error.kind, ErrorKind::InvalidMessage, "kind {kind}");
             assert_eq!(error.message, "text");
@@ -819,6 +863,60 @@ mod tests {
         );
     }
 
+    fn node_at(port: u16) -> NodeInfo {
+        remote(port, NodeHealth::Healthy)
+    }
+
+    /// A node that stopped answering probes is unreachable, whatever the cluster map says of
+    /// it, and the reply says how long it was given.
+    #[test]
+    fn silent_node_text() {
+        let e = FanoutError::node_silent(&node_at(7002), Duration::from_millis(1000));
+        assert_eq!(e.kind, ErrorKind::NodeUnreachable);
+        assert!(
+            e.message
+                .starts_with(error_consts::FANOUT_SHARD_UNREACHABLE)
+        );
+        assert!(
+            e.message
+                .ends_with(":7002 did not answer a liveness probe within 1000 ms")
+        );
+        // It keeps its kind and text if it goes through a string and back.
+        for text in [e.to_string(), format!("ERR {e}")] {
+            let parsed = convert_from_string(&text);
+            assert_eq!(parsed.kind, ErrorKind::NodeUnreachable);
+            assert_eq!(parsed.message, e.message);
+        }
+    }
+
+    /// A node that lost track of its share says so, and the text is kept when it comes back
+    /// from a shard as a string, since it names the node.
+    #[test]
+    fn answer_lost_text_and_round_trip() {
+        let e = FanoutError::answer_lost(&node_at(7002));
+        assert_eq!(e.kind, ErrorKind::AnswerLost);
+        assert!(e.message.starts_with(error_consts::FANOUT_ANSWER_LOST));
+        assert!(
+            e.message
+                .ends_with(":7002 no longer tracks the request and its answer never arrived")
+        );
+        assert_eq!(
+            e.message,
+            "TSDB: a multi-shard command failed because a node lost track of its share: \
+             node 10.0.0.7:7002 no longer tracks the request and its answer never arrived"
+        );
+        let parsed = FanoutError::from(e.message.as_str());
+        assert_eq!(parsed.kind, ErrorKind::AnswerLost);
+        assert_eq!(parsed.message, e.message); // prefix parse keeps text
+        assert_eq!(FanoutError::from(format!("ERR {e}")), e);
+        assert_eq!(ErrorKind::try_from(14u8).unwrap(), ErrorKind::AnswerLost);
+        assert!(!ErrorKind::AnswerLost.is_client_visible());
+        assert_eq!(ErrorKind::AnswerLost.metric_name(), "answer_lost");
+        assert_eq!(ErrorKind::AnswerLost.metric_index(), 14);
+        assert_eq!(ErrorKind::Custom.metric_index(), 15);
+        assert_eq!(ErrorKind::ALL.len(), 16);
+    }
+
     #[test]
     fn a_timeout_names_at_most_three_silent_shards() {
         assert_eq!(
@@ -858,6 +956,7 @@ mod tests {
         assert_eq!(ErrorKind::InvalidDb as u8, 11);
         assert_eq!(ErrorKind::Busy as u8, 12);
         assert_eq!(ErrorKind::DatabaseSwapped as u8, 13);
+        assert_eq!(ErrorKind::AnswerLost as u8, 14);
         assert_eq!(ErrorKind::Custom as u8, 255);
     }
 }

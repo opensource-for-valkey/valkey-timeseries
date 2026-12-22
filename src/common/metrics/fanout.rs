@@ -48,11 +48,33 @@ pub static FANOUT_RPC_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 /// Cancel messages sent to shares still outstanding when an RPC's timer fired or the fanout
 /// completed early.
 pub static FANOUT_CANCELS_SENT: AtomicU64 = AtomicU64::new(0);
+/// Cancel messages the cluster bus refused to send. A cancel is only ever attempted: a refused
+/// one leaves the share to run out its time budget.
+pub static FANOUT_CANCEL_SEND_FAILURES: AtomicU64 = AtomicU64::new(0);
+/// RPCs aborted because a target did not answer a liveness probe in time.
+pub static FANOUT_PROBE_FAILURES_SILENT: AtomicU64 = AtomicU64::new(0);
+/// RPCs aborted because a target answered a liveness probe saying it no longer tracks the
+/// request, and its answer never arrived.
+pub static FANOUT_PROBE_FAILURES_UNKNOWN: AtomicU64 = AtomicU64::new(0);
+/// RPCs aborted because the cluster bus refused to send a liveness probe.
+pub static FANOUT_PROBE_SEND_FAILURES: AtomicU64 = AtomicU64::new(0);
+/// Liveness probes the cluster bus accepted, as coordinator.
+pub static FANOUT_PROBES_SENT: AtomicU64 = AtomicU64::new(0);
+/// Well-formed probe replies, stale ones included (not those refused by the feature gate).
+pub static FANOUT_PROBE_REPLIES_RECEIVED: AtomicU64 = AtomicU64::new(0);
+/// Probe replies dropped because no probe they could answer is outstanding: the request is
+/// gone, the sender is not one of its remote targets, has answered, or has no probe in flight.
+pub static FANOUT_PROBE_REPLIES_STALE: AtomicU64 = AtomicU64::new(0);
+/// Probe replies dropped unread because their envelope or one-byte payload did not parse.
+pub static FANOUT_PROBE_REPLIES_MALFORMED: AtomicU64 = AtomicU64::new(0);
+/// Request timers that could not be stopped though the RPC believed one armed: a broken
+/// invariant, logged when it happens.
+pub static FANOUT_TIMER_STOP_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// RPCs abandoned with remote shares outstanding because the fanout had already completed (a
 /// share's error aborted it, or its client disconnected).
 pub static FANOUT_EARLY_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
 /// Operations ended early by an error returned to the client as it is (a cluster-map mismatch,
-/// a permission denial, a busy shard).
+/// a permission denial, a busy shard, an unreachable or silent node, a lost answer).
 pub static FANOUT_ABORTS: AtomicU64 = AtomicU64::new(0);
 /// Operations answered with the generic "Internal error in fanout operation" reply, because at
 /// least one shard failed with a kind that is not returned as it is.
@@ -101,7 +123,7 @@ pub static FANOUT_SERVED_ERRORS: AtomicU64 = AtomicU64::new(0);
 pub static FANOUT_REPLY_SEND_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// Peer requests that could not be parsed.
 pub static FANOUT_REJECTED_PARSE: AtomicU64 = AtomicU64::new(0);
-/// Peer requests demanding envelope features this node lacks.
+/// Peer requests, probes and probe replies demanding envelope features this node lacks.
 pub static FANOUT_REJECTED_UNSUPPORTED_FEATURES: AtomicU64 = AtomicU64::new(0);
 /// Peer requests for an operation this node has no handler for.
 pub static FANOUT_REJECTED_NO_HANDLER: AtomicU64 = AtomicU64::new(0);
@@ -109,6 +131,8 @@ pub static FANOUT_REJECTED_NO_HANDLER: AtomicU64 = AtomicU64::new(0);
 pub static FANOUT_REJECTED_BUSY: AtomicU64 = AtomicU64::new(0);
 /// Cancel messages received from requesters that stopped waiting.
 pub static FANOUT_CANCELS_RECEIVED: AtomicU64 = AtomicU64::new(0);
+/// Liveness probes from requesters that this node answered, with a reply the cluster bus accepted.
+pub static FANOUT_PROBES_ANSWERED: AtomicU64 = AtomicU64::new(0);
 /// Peer requests that were cancelled or waited in the queue past their time budget, dropped unrun.
 pub static FANOUT_DROPPED_EXPIRED: AtomicU64 = AtomicU64::new(0);
 /// Peer requests whose read was cancelled or ran past its time budget, stopped part-way, unanswered.
@@ -225,7 +249,52 @@ static COUNTERS: &[(&str, &AtomicU64, &str)] = &[
     (
         "cancels_sent",
         &FANOUT_CANCELS_SENT,
-        "Cancel messages sent to shares still outstanding when an RPC's timer fired or its fanout completed early",
+        "Cancel messages sent to shares still outstanding when an RPC reached its command deadline, when a fanout was aborted (a probe failure, say) or when it completed early",
+    ),
+    (
+        "cancel_send_failures",
+        &FANOUT_CANCEL_SEND_FAILURES,
+        "Cancel messages the cluster bus refused to send",
+    ),
+    (
+        "probe_failures_silent",
+        &FANOUT_PROBE_FAILURES_SILENT,
+        "Fanout RPCs aborted because a target did not answer a liveness probe in time",
+    ),
+    (
+        "probe_failures_unknown",
+        &FANOUT_PROBE_FAILURES_UNKNOWN,
+        "Fanout RPCs aborted because a target no longer tracked the request and its answer never arrived",
+    ),
+    (
+        "probe_send_failures",
+        &FANOUT_PROBE_SEND_FAILURES,
+        "Fanout RPCs aborted because the cluster bus refused to send a liveness probe",
+    ),
+    (
+        "probes_sent",
+        &FANOUT_PROBES_SENT,
+        "Liveness probes the cluster bus accepted for targets of this node's fanout RPCs",
+    ),
+    (
+        "probe_replies_received",
+        &FANOUT_PROBE_REPLIES_RECEIVED,
+        "Well-formed liveness probe replies received, stale ones included",
+    ),
+    (
+        "probe_replies_stale",
+        &FANOUT_PROBE_REPLIES_STALE,
+        "Liveness probe replies dropped because no probe they could answer was outstanding",
+    ),
+    (
+        "probe_replies_malformed",
+        &FANOUT_PROBE_REPLIES_MALFORMED,
+        "Liveness probe replies dropped unread because they did not parse",
+    ),
+    (
+        "timer_stop_failures",
+        &FANOUT_TIMER_STOP_FAILURES,
+        "Fanout RPC timers that could not be stopped though one was believed armed (a broken invariant)",
     ),
     (
         "early_completions",
@@ -235,12 +304,12 @@ static COUNTERS: &[(&str, &AtomicU64, &str)] = &[
     (
         "rpc_timeouts",
         &FANOUT_RPC_TIMEOUTS,
-        "Fanout RPCs whose timer fired with remote shares outstanding",
+        "Fanout RPCs that reached their command deadline with remote shares outstanding (a probe failure is not counted here)",
     ),
     (
         "aborts",
         &FANOUT_ABORTS,
-        "Fanout operations ended early by an error returned as it is (cluster-map mismatch, permission denial, busy shard)",
+        "Fanout operations ended early by an error returned as it is (cluster-map mismatch, permission denial, busy shard, unreachable or silent node, lost answer)",
     ),
     (
         "generic_error_replies",
@@ -295,7 +364,7 @@ static COUNTERS: &[(&str, &AtomicU64, &str)] = &[
     (
         "rejected_unsupported_features",
         &FANOUT_REJECTED_UNSUPPORTED_FEATURES,
-        "Peer fanout requests rejected for demanding envelope features this node lacks",
+        "Fan-out requests, probes and probe replies demanding envelope features this node lacks",
     ),
     (
         "rejected_no_handler",
@@ -311,6 +380,11 @@ static COUNTERS: &[(&str, &AtomicU64, &str)] = &[
         "cancels_received",
         &FANOUT_CANCELS_RECEIVED,
         "Cancel messages received from requesters that stopped waiting",
+    ),
+    (
+        "probes_answered",
+        &FANOUT_PROBES_ANSWERED,
+        "Liveness probes from requesters this node answered",
     ),
     (
         "dropped_expired",
