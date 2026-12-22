@@ -6,6 +6,7 @@ mod fanout_command;
 mod fanout_context;
 mod fanout_error;
 mod fanout_message;
+mod probe_schedule;
 mod registry;
 pub mod serialization;
 mod utils;
