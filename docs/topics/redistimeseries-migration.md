@@ -125,6 +125,31 @@ What actually changes operationally:
   `TS.MDEL` refused this way deletes nothing on any shard. A link that drops while the
   request is being sent returns the same error at once; a `TS.MDEL` then deletes only on the
   shards it was already sent to, not on the coordinator's own shard or the rest.
+- **A node that stops answering fails a read early.** A cross-shard read probes the nodes it
+  is waiting on: a node that has not answered within `ts-fanout-probe-interval` (250 ms by
+  default; `0` turns probing off, otherwise 50 ms to 5 s) is sent a liveness probe, and the read
+  fails if the probe goes unanswered for `ts-fanout-probe-timeout` (1000 ms by default; 100 ms to
+  60 s): `TSDB: a multi-shard command failed because a shard has no reachable node: node
+  <ip:port> did not answer a liveness probe within <timeout> ms`. A node that answers that it no
+  longer tracks the request fails the read at once: `TSDB: a multi-shard command failed because
+  a node lost track of its share: node <ip:port> no longer tracks the request and its answer
+  never arrived`. Handle both as you handle the timeout, and do not read either as proof that the
+  node did or did not run its share. Probing is effective only while the two settings sum to
+  less than `ts-fanout-command-timeout` (1250 ms against the 5000 ms default, so a command
+  timeout of 1250 ms or less is never probed), a `CONFIG SET` of either applies to reads started
+  after it, and writes such as `TS.MDEL` are not probed. The cost is a false failure: a node
+  whose main thread is held for longer than the probe timeout (heavy reads, a long Lua script, a
+  large `DEL`) cannot answer, so it is reported unreachable although it would have answered
+  within the command timeout. Raise `ts-fanout-probe-timeout`, or set
+  `ts-fanout-probe-interval` to `0`, if that happens.
+- **Upgrade a cluster to the first build that probes with probing off.** A node without probing
+  drops a probe unanswered, which looks like silence, so an upgraded node that probed an older
+  peer would fail its reads after about 1.25 s. Start each upgraded node with
+  `ts-fanout-probe-interval 0` as a module load argument (`loadmodule
+  /path/to/libvalkey_timeseries.so ts-fanout-probe-interval 0`), so there is no moment at which
+  it probes an older peer. Once every node runs the new build, run `CONFIG SET
+  ts.ts-fanout-probe-interval 250ms` on every node, and drop the argument so a restart does not
+  turn probing off again.
 
 What stays the same in both engines, and still needs hash tags:
 
