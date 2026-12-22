@@ -47,6 +47,12 @@ const FANOUT_ERROR_MESSAGE: u8 = 0x03;
 /// The requester has stopped waiting for a request's answer. A node without a receiver for this
 /// type drops the message, and its share then ends at its time budget instead.
 const FANOUT_CANCEL_MESSAGE: u8 = 0x04;
+/// The requester asks whether a peer still tracks one of its requests. A node without a receiver
+/// for this type drops the message, and the requester's probe then expires and reports silence.
+const FANOUT_PROBE_MESSAGE: u8 = 0x05;
+/// A peer's answer to a probe: a payload of exactly one byte, `1` if it still tracks the request
+/// and `0` if it does not.
+const FANOUT_PROBE_REPLY_MESSAGE: u8 = 0x06;
 
 /// Default buffer size for serializing fanout request messages (header + small protobuf payload).
 const FANOUT_RPC_BUFFER_SIZE: usize = 512;
@@ -1089,6 +1095,83 @@ extern "C" fn on_cancel_received(
     });
 }
 
+/// Whether this node is still serving `request_id` for `sender`, queued or running. Writes count:
+/// the probe asks only whether the share is alive, not whether it could be cancelled.
+fn peer_has_request(sender: NodeId, request_id: u64) -> bool {
+    PEER_REQUESTS.pin().contains_key(&(sender, request_id))
+}
+
+/// The one-byte payload of a probe reply: `Some(true)` for `[1]` (the peer still tracks the
+/// request), `Some(false)` for `[0]` (it does not), anything else `None`.
+#[allow(dead_code)] // first caller: Task 8
+fn parse_probe_reply(buf: &[u8]) -> Option<bool> {
+    match buf {
+        [1] => Some(true),
+        [0] => Some(false),
+        _ => None,
+    }
+}
+
+/// The byte answering a probe for `sender`'s request `request_id`, or `None` for no reply.
+///
+/// A probe demanding envelope features this node lacks is not interpreted: a one-byte reply has
+/// no error form, and answering would mean acting on a message whose semantics are unknown. The
+/// requester's probe then expires and reports silence.
+fn probe_answer(sender: NodeId, request_id: u64, required_features: u64) -> Option<u8> {
+    if has_unsupported_features(required_features) {
+        metrics::FANOUT_REJECTED_UNSUPPORTED_FEATURES.incr();
+        log_debug(format!(
+            "Ignoring fanout probe {request_id} from node {sender}: unsupported required_features {required_features:#06x}"
+        ));
+        return None;
+    }
+    Some(u8::from(peer_has_request(sender, request_id)))
+}
+
+/// Answers a requester's probe from [`PEER_REQUESTS`]. It runs on the main thread: a map lookup
+/// and one bus send, nothing that blocks.
+extern "C" fn on_probe_received(
+    ctx: *mut ValkeyModuleCtx,
+    sender_id: *const c_char,
+    _type: u8,
+    payload: *const c_uchar,
+    len: u32,
+) {
+    guard_callback("fanout probe intake", || {
+        let Some(message) = parse_fanout_message(sender_id, payload, len) else {
+            return;
+        };
+        let sender = node_id_of(sender_id);
+        // A send to no node would go to every node on the bus.
+        if sender.is_empty() {
+            return;
+        }
+        let request_id = message.header.request_id;
+        let Some(present) = probe_answer(sender, request_id, message.header.required_features)
+        else {
+            return;
+        };
+        let ctx = Context::new(ctx as *mut RedisModuleCtx);
+        let sent = send_message_internal(
+            &ctx,
+            FANOUT_PROBE_REPLY_MESSAGE,
+            request_id,
+            0,
+            sender_id,
+            "",
+            &[present],
+        );
+        // A failed send is not an error here: the requester's probe expires and reports it.
+        if sent == Status::Ok {
+            metrics::FANOUT_PROBES_ANSWERED.incr();
+        } else {
+            log_debug(format!(
+                "Failed to send probe reply {request_id} to node {sender}"
+            ));
+        }
+    });
+}
+
 /// Runs `f` against an in-flight request. `f` reports whether it delivered an answer that
 /// counts (see [`InFlightRequest::handle_response`]); only then is the request's outstanding
 /// count decremented.
@@ -1248,7 +1331,13 @@ pub fn register_cluster_message_handlers(ctx: &Context) {
     register_message_receiver(ctx, FANOUT_RESPONSE_MESSAGE, Some(on_response_received));
     register_message_receiver(ctx, FANOUT_ERROR_MESSAGE, Some(on_error_received));
     register_message_receiver(ctx, FANOUT_CANCEL_MESSAGE, Some(on_cancel_received));
+    register_message_receiver(ctx, FANOUT_PROBE_MESSAGE, Some(on_probe_received));
 }
+
+/// Held by every test that drives a probe or request-lifecycle function or asserts a fan-out
+/// counter: cargo runs tests concurrently and the counters are process-global.
+#[cfg(test)]
+static FANOUT_LIFECYCLE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -1560,6 +1649,43 @@ mod tests {
 
         assert!(!PEER_REQUESTS.pin().contains_key(&(sender, 9)));
         cancel_peer_request(sender, 9);
+    }
+
+    /// A probe finds the request while this node is serving it, queued or running, and not after.
+    #[test]
+    fn a_probe_finds_a_registered_request_until_it_is_dropped() {
+        let sender = node_id(b'7');
+        let reg = register_read(sender, 21);
+        assert!(peer_has_request(sender, 21));
+        drop(reg);
+        assert!(!peer_has_request(sender, 21));
+    }
+
+    #[test]
+    fn probe_reply_payload_is_exactly_one_byte() {
+        assert_eq!(parse_probe_reply(&[1]), Some(true));
+        assert_eq!(parse_probe_reply(&[0]), Some(false));
+        for bad in [&[][..], &[2], &[1, 0]] {
+            assert_eq!(parse_probe_reply(bad), None);
+        }
+    }
+
+    /// A probe demanding features this node lacks is not interpreted, so it gets no reply
+    /// at all, even though the request it names is present.
+    #[test]
+    fn probe_with_unsupported_features_gets_no_answer() {
+        let _g = FANOUT_LIFECYCLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sender = node_id(b'9');
+        let _reg = register_read(sender, 22);
+        let before = metrics::FANOUT_REJECTED_UNSUPPORTED_FEATURES.load(Ordering::Relaxed);
+        assert_eq!(probe_answer(sender, 22, 1 << 63), None);
+        assert_eq!(
+            metrics::FANOUT_REJECTED_UNSUPPORTED_FEATURES.load(Ordering::Relaxed),
+            before + 1
+        );
+        assert_eq!(probe_answer(sender, 22, 0), Some(1));
     }
 
     /// A request cancelled while it waited in the queue is dropped unrun, with its budget intact.

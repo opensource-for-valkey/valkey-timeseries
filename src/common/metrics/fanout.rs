@@ -101,7 +101,7 @@ pub static FANOUT_SERVED_ERRORS: AtomicU64 = AtomicU64::new(0);
 pub static FANOUT_REPLY_SEND_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// Peer requests that could not be parsed.
 pub static FANOUT_REJECTED_PARSE: AtomicU64 = AtomicU64::new(0);
-/// Peer requests demanding envelope features this node lacks.
+/// Peer requests, probes and probe replies demanding envelope features this node lacks.
 pub static FANOUT_REJECTED_UNSUPPORTED_FEATURES: AtomicU64 = AtomicU64::new(0);
 /// Peer requests for an operation this node has no handler for.
 pub static FANOUT_REJECTED_NO_HANDLER: AtomicU64 = AtomicU64::new(0);
@@ -109,6 +109,8 @@ pub static FANOUT_REJECTED_NO_HANDLER: AtomicU64 = AtomicU64::new(0);
 pub static FANOUT_REJECTED_BUSY: AtomicU64 = AtomicU64::new(0);
 /// Cancel messages received from requesters that stopped waiting.
 pub static FANOUT_CANCELS_RECEIVED: AtomicU64 = AtomicU64::new(0);
+/// Liveness probes from requesters that this node answered, with a reply the cluster bus accepted.
+pub static FANOUT_PROBES_ANSWERED: AtomicU64 = AtomicU64::new(0);
 /// Peer requests that were cancelled or waited in the queue past their time budget, dropped unrun.
 pub static FANOUT_DROPPED_EXPIRED: AtomicU64 = AtomicU64::new(0);
 /// Peer requests whose read was cancelled or ran past its time budget, stopped part-way, unanswered.
@@ -295,7 +297,7 @@ static COUNTERS: &[(&str, &AtomicU64, &str)] = &[
     (
         "rejected_unsupported_features",
         &FANOUT_REJECTED_UNSUPPORTED_FEATURES,
-        "Peer fanout requests rejected for demanding envelope features this node lacks",
+        "Fan-out requests, probes and probe replies demanding envelope features this node lacks",
     ),
     (
         "rejected_no_handler",
@@ -311,6 +313,11 @@ static COUNTERS: &[(&str, &AtomicU64, &str)] = &[
         "cancels_received",
         &FANOUT_CANCELS_RECEIVED,
         "Cancel messages received from requesters that stopped waiting",
+    ),
+    (
+        "probes_answered",
+        &FANOUT_PROBES_ANSWERED,
+        "Liveness probes from requesters this node answered",
     ),
     (
         "dropped_expired",
