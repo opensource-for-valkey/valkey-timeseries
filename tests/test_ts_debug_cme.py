@@ -349,6 +349,13 @@ def debug_metrics(client, *sections):
     return {flat[i].decode(): flat[i + 1] for i in range(0, len(flat), 2)}
 
 
+def disable_probing(coordinator):
+    """Turn off the coordinator's fan-out liveness probe. A peer in DEBUG SLEEP answers no probe,
+    so the probe would fail the fan-out (after the probe timeout) before what the test waits for
+    happens. Every test starts its own servers, so nothing turns it back on."""
+    assert coordinator.execute_command('CONFIG', 'SET', 'ts.ts-fanout-probe-interval', '0') == b'OK'
+
+
 def histogram_count(value):
     return {value[i].decode(): value[i + 1] for i in range(0, len(value), 2)}['count']
 
@@ -478,6 +485,7 @@ class TestFanoutStatsCME(ValkeyTimeSeriesClusterTestCaseDebugMode):
                                    f'~fo:{{{tags[0]}}}:*', f'~fo:{{{tags[1]}}}:*', '+@all')
         self.reset_all()
         coordinator, sleeping, denying = self.primaries()
+        disable_probing(coordinator)
         limited = self.new_client_for_primary(0)
         limited.execute_command('AUTH', 'fo_partial', 'any')
 
@@ -512,6 +520,7 @@ class TestFanoutStatsCME(ValkeyTimeSeriesClusterTestCaseDebugMode):
             client.execute_command('ACL', 'SETUSER', 'fo_remote', 'on', 'nopass',
                                    *(f'~fo:{{{tag}}}:*' for tag in tags[1:]), '+@all')
         self.reset_all()
+        disable_probing(coordinator)
         limited = self.new_client_for_primary(0)
         limited.execute_command('AUTH', 'fo_remote', 'any')
 
@@ -606,6 +615,7 @@ class TestFanoutStatsCME(ValkeyTimeSeriesClusterTestCaseDebugMode):
         which is in DEBUG SLEEP. `while_asleep` runs once the server has dropped the client,
         before the peer wakes."""
         coordinator = self.primaries()[0]
+        disable_probing(coordinator)
         server = self.get_primary(0)
         leaver = Valkey(host=server.bind_ip, port=server.port, single_connection_client=True)
         leaver.client_setname('leaver')
@@ -691,6 +701,7 @@ class TestFanoutStatsCME(ValkeyTimeSeriesClusterTestCaseDebugMode):
     def test_inflight_lists_a_request_waiting_on_a_peer(self):
         self.populate()
         coordinator = self.primaries()[0]
+        disable_probing(coordinator)
         sleeper = threading.Thread(
             target=lambda: self.new_client_for_primary(1).execute_command('DEBUG', 'SLEEP', 1))
         result = {}
@@ -1001,6 +1012,7 @@ class TestIndexMemoryMultiDbCME(ValkeyTimeSeriesClusterTestCaseDebugMode):
         """A fan-out waiting on a peer is listed with the database its client selected."""
         self.populate()
         coordinator = self.client_for_primary(0)
+        disable_probing(coordinator)
         # A read may go to shard 1's primary or its replica, so both sleep. Connected up front,
         # so a thread only has the command left to send.
         group = self.get_replication_group(1)

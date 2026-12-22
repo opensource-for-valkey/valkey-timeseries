@@ -8,10 +8,11 @@ use crate::commands::analysis_runner::panic_next_analysis_job;
 use crate::commands::command_parser::parse_query_index_command_args;
 use crate::common::replies::*;
 use crate::fanout::{
-    ClusterMapRefresh, inflight_requests, is_clustered, peer_request_count, peer_requests,
-    refresh_cluster_map,
+    ClusterMapRefresh, FANOUT_SHARE_DELAY_MS, inflight_requests, is_clustered, peer_request_count,
+    peer_requests, refresh_cluster_map,
 };
 use crate::series::index::series_keys_by_selectors;
+use std::sync::atomic::Ordering;
 use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 /// Lists this node's fanout RPCs that still have remote shares outstanding, oldest first: one
@@ -159,6 +160,19 @@ fn local_query_index(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResu
     Ok(())
 }
 
+/// Makes every peer share this node serves from now on sleep `ms` on its worker, off the GIL,
+/// before it runs; `0` turns the delay off. A test hook: it stands in for a slow but healthy peer,
+/// which keeps answering liveness probes meanwhile.
+///
+/// TS._DEBUG FANOUT_SHARE_DELAY <ms>
+fn fanout_share_delay(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
+    let ms = args.next_u64()?;
+    args.done()?;
+    FANOUT_SHARE_DELAY_MS.store(ms, Ordering::Relaxed);
+    reply_with_str(ctx, "OK");
+    Ok(())
+}
+
 /// Displays help text for the TS._DEBUG command.
 fn help_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
     args.done()?;
@@ -191,6 +205,10 @@ fn help_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
         (
             "TS._DEBUG REFRESH_CLUSTERMAP",
             "Rebuild this node's cluster map from CLUSTER NODES now and report the result (cluster mode only)",
+        ),
+        (
+            "TS._DEBUG FANOUT_SHARE_DELAY <ms>",
+            "Make every peer share this node serves sleep <ms> off the GIL before running; 0 turns it off (tests slow shards)",
         ),
         (
             "TS._DEBUG QUERYINDEX <filter> [<filter> ...]",
@@ -243,6 +261,7 @@ pub fn ts_debug_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         "PEER_REQUESTS" => peer_requests_cmd(ctx, &mut itr),
         "QUERYINDEX" => local_query_index(ctx, &mut itr),
         "REFRESH_CLUSTERMAP" => refresh_clustermap(ctx, &mut itr),
+        "FANOUT_SHARE_DELAY" => fanout_share_delay(ctx, &mut itr),
         "HELP" => help_cmd(ctx, &mut itr),
         "LIST_CONFIGS" => list_configs_cmd(ctx, &mut itr),
         "PANIC_NEXT_ANALYSIS_JOB" => {

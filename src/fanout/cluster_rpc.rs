@@ -252,10 +252,13 @@ impl InFlightRequest {
     /// The target with id `id`, which the caller took from this request's own targets. The
     /// stand-in is unreachable, and only keeps a broken caller from leaving the request behind.
     fn target_node(&self, id: &NodeId) -> NodeInfo {
-        self.targets
-            .get(id)
-            .copied()
-            .unwrap_or_else(placeholder_node)
+        self.targets.get(id).copied().unwrap_or_else(|| {
+            log_error(format!(
+                "cluster rpc: request {}: node {id} is not one of its targets; reporting a placeholder node",
+                self.id
+            ));
+            placeholder_node()
+        })
     }
 
     /// The addresses of the remote targets that have not answered, sorted.
@@ -1057,6 +1060,15 @@ fn cluster_fingerprint_matches(ctx: &DetachedContext, expected: u64) -> bool {
         == expected
 }
 
+/// Test hook, set by `TS._DEBUG FANOUT_SHARE_DELAY <ms>` (debug mode only): every peer share this
+/// node serves sleeps that long on its worker before running, off the GIL. `0` turns it off.
+pub(crate) static FANOUT_SHARE_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The pause [`FANOUT_SHARE_DELAY_MS`] asks for, if any.
+fn share_delay(ms: u64) -> Option<Duration> {
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
 /// When a peer's request stops being worth running: `budget` after it `received` it, for an
 /// operation that may be abandoned (`FanoutCommand::cancellable`). `None` never expires — no
 /// budget, a write, or a budget past what `Instant` can represent.
@@ -1102,6 +1114,11 @@ fn process_request_message(
         if operation.cancellable {
             fanout_ctx.set_cancel_flag(registration.entry.cancelled.clone());
         }
+    }
+    if let Some(delay) = share_delay(FANOUT_SHARE_DELAY_MS.load(Ordering::Relaxed)) {
+        // Test hook (`TS._DEBUG FANOUT_SHARE_DELAY`): a slow share. A worker thread, before
+        // the first GIL take, so the node keeps answering probes and commands meanwhile.
+        std::thread::sleep(delay);
     }
     if fanout_ctx.expired() {
         // Cancelled, or past a deadline which, counted from arrival, is never earlier than the
@@ -2609,6 +2626,12 @@ mod tests {
             .and_then(|request| lock(&request.probes).get(&node).copied())
     }
 
+    fn wake_at_of(id: u64) -> Instant {
+        let map = INFLIGHT_REQUESTS.pin();
+        let request = map.get(&id).expect("request is registered");
+        *lock(&request.wake_at)
+    }
+
     fn reply(host: &FakeHost, sender: NodeId, id: u64, payload: &[u8]) {
         probe_reply_received(host, sender, id, 0, payload, Instant::now());
     }
@@ -3243,6 +3266,13 @@ mod tests {
         INFLIGHT_REQUESTS.pin().remove(&id);
     }
 
+    /// The share-delay hook is off at 0, so a share runs without sleeping.
+    #[test]
+    fn share_delay_zero_does_not_sleep() {
+        assert_eq!(share_delay(0), None);
+        assert_eq!(share_delay(1200), Some(ms(1200)));
+    }
+
     /// The tick uses the request's own snapshot of the probe settings, never the live config.
     #[test]
     fn snapshot_ignores_later_config_changes() {
@@ -3264,22 +3294,20 @@ mod tests {
         let host = FakeHost::default();
         request_timer_fired(&host, id);
         assert_eq!(probes_sent_to(&host), vec![a.id]);
-        assert!(matches!(
-            probe_of(id, a.id),
-            Some(ProbeState::Outstanding { .. })
-        ));
-        let periods = arms(&host);
-        assert_eq!(periods.len(), 1, "calls: {:?}", host.calls());
-        assert!(
-            periods[0] <= ms(1000) && periods[0] > ms(900),
-            "{periods:?}"
-        );
+        let Some(ProbeState::Outstanding { sent_at }) = probe_of(id, a.id) else {
+            panic!("no outstanding probe: {:?}", probe_of(id, a.id));
+        };
+        assert_eq!(arms(&host).len(), 1, "calls: {:?}", host.calls());
+        // Compared on the stored instant, not the armed period, so a slow test thread
+        // cannot fail it.
+        assert_eq!(wake_at_of(id), sent_at + ms(1000));
         INFLIGHT_REQUESTS.pin().remove(&id);
 
         // A snapshot with a 2 s interval leaves the same target alone at 300 ms, whatever the
         // live setting is.
         let mut request = probed_request(&[a], &[]);
-        request.started = Instant::now() - ms(300);
+        let started = Instant::now() - ms(300);
+        request.started = started;
         request.probing = probing_snapshot((ms(2000), ms(1000)), true, Duration::from_secs(5));
         let id = register(0x7000_0110, request);
         let host = FakeHost::default();
@@ -3289,12 +3317,8 @@ mod tests {
             "calls: {:?}",
             host.calls()
         );
-        let periods = arms(&host);
-        assert_eq!(periods.len(), 1, "calls: {:?}", host.calls());
-        assert!(
-            periods[0] <= ms(1700) && periods[0] > ms(1600),
-            "{periods:?}"
-        );
+        assert_eq!(arms(&host).len(), 1, "calls: {:?}", host.calls());
+        assert_eq!(wake_at_of(id), started + ms(2000));
         INFLIGHT_REQUESTS.pin().remove(&id);
     }
 
