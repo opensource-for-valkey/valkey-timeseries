@@ -262,6 +262,8 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
             'ts-ignore-max-val-diff',
             'ts-num-threads',
             'ts-fanout-command-timeout',
+            'ts-fanout-probe-interval',
+            'ts-fanout-probe-timeout',
             'ts-cluster-map-expiration-ms',
             'ts-outliers-max-samples',
             'ts-index-persist',
