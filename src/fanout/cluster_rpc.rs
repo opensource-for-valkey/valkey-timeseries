@@ -1073,7 +1073,7 @@ pub(crate) static FANOUT_SHARE_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 
 /// The longest share delay `TS._DEBUG FANOUT_SHARE_DELAY` accepts, the probe timeout's own
 /// ceiling: a sleeping share holds one of the few fan-out workers.
-pub(crate) const MAX_FANOUT_SHARE_DELAY_MS: u64 = 60_000;
+pub(crate) const MAX_FANOUT_SHARE_DELAY_MS: u64 = crate::config::FANOUT_PROBE_TIMEOUT_MAX as u64;
 
 /// How often a delayed share wakes to check whether to stop sleeping.
 const SHARE_DELAY_SLICE: Duration = Duration::from_millis(10);

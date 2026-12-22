@@ -635,14 +635,15 @@ fn update_fanout_command_timeout(val: &str) -> ValkeyResult<()> {
 fn validate_probe_interval(val: &str) -> ValkeyResult<u64> {
     const NAME: &str = "ts-fanout-probe-interval";
     let value = val.trim();
-    let duration = parse_duration_in_range(NAME, value, 0, FANOUT_PROBE_INTERVAL_MAX)?;
+    // Only the lower bound here: both ends of the accepted range are reported together below.
+    let duration = parse_duration_in_range(NAME, value, 0, i64::MAX)?;
     if value.starts_with('-') {
         return Err(ValkeyError::String(format!(
             "Invalid duration value ({value}) for \"{NAME}\". Must be positive",
         )));
     }
     let off = value == "0";
-    if !off && duration < FANOUT_PROBE_INTERVAL_MIN {
+    if duration > FANOUT_PROBE_INTERVAL_MAX || (!off && duration < FANOUT_PROBE_INTERVAL_MIN) {
         return Err(ValkeyError::String(format!(
             "Invalid value ({value}) for \"{NAME}\": 0 turns probing off; otherwise it must be \
              in the range [{}, {}]",
@@ -1460,10 +1461,17 @@ mod tests {
         assert!(e.contains("0 turns probing off"), "{e}");
     }
 
+    /// Above the maximum, the error names the whole accepted range, not `[0, 5s]`, which
+    /// would suggest that 1-49 ms are accepted.
     #[test]
-    fn probe_interval_above_range_uses_the_range_message() {
-        let e = validate_probe_interval("5001").unwrap_err().to_string();
-        assert!(e.contains("Must be in the range"), "{e}");
+    fn probe_interval_above_range_names_the_accepted_range() {
+        for v in ["5001", "6s"] {
+            let e = validate_probe_interval(v).unwrap_err().to_string();
+            assert!(
+                e.contains("0 turns probing off; otherwise it must be in the range [50ms, 5s]"),
+                "{v}: {e}"
+            );
+        }
     }
 
     #[test]
