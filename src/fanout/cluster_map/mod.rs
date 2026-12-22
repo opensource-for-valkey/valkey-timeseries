@@ -24,7 +24,7 @@ mod parse;
 #[cfg(test)]
 pub use node::NodeLocation;
 pub use node::{
-    CURRENT_NODE_ID, NodeId, NodeInfo, NodeRole, ShardInfo, SlotRangeSet, SocketAddress,
+    CURRENT_NODE_ID, NodeHealth, NodeId, NodeInfo, NodeRole, ShardInfo, SlotRangeSet, SocketAddress,
 };
 use parse::{ParsedNodeLine, SlotRangeBuf, parse_node_line};
 
@@ -87,6 +87,21 @@ pub enum FanoutTarget {
     HashTags(Vec<String>),
     /// Select the primary node for each slot corresponding to the hash tags provided
     HashTagsPrimary(Vec<String>),
+}
+
+/// The selected node a fan-out cannot reach, if any: a remote node that is not healthy.
+///
+/// Selection keeps an unhealthy node only when its shard has nothing better: no healthy node
+/// at all, or, for a primary-only mode, an unhealthy primary (a replica never stands in for
+/// one). A request to it would at best fail to send and at worst wait out the whole timeout,
+/// so the fan-out fails on it before sending anything. The lowest id is reported, so a
+/// repeated failure names the same node.
+pub fn first_unreachable(targets: &HashSet<NodeInfo>) -> Option<NodeInfo> {
+    targets
+        .iter()
+        .filter(|node| !node.is_local() && !node.is_healthy())
+        .min_by_key(|node| node.id)
+        .copied()
 }
 
 /// Helper describing a parsed slot range before building the slot -> shard map.
@@ -160,13 +175,13 @@ impl ClusterMap {
     }
 
     /// Helper function to refresh targets in CreateNewClusterMap
-    pub fn get_targets(&self, target_mode: FanoutTarget) -> Arc<HashSet<NodeInfo>> {
+    pub fn get_targets(&self, target_mode: &FanoutTarget) -> Arc<HashSet<NodeInfo>> {
         match target_mode {
             FanoutTarget::Primary => self.primary_targets(),
             FanoutTarget::All => self.all_targets(),
             FanoutTarget::ReplicaPerShard => self.random_one_replica_per_shard(),
             FanoutTarget::Random => self.random_one_per_shard(),
-            FanoutTarget::Slots(slots) => self.targets_for_slots(slots, false),
+            FanoutTarget::Slots(slots) => self.targets_for_slots(slots.iter().copied(), false),
             FanoutTarget::HashTags(hash_tags) => {
                 let slots = hash_tags
                     .iter()
@@ -417,7 +432,7 @@ impl ClusterMap {
                 socket_address,
                 role: NodeRole::Primary,
                 location: rec.location(),
-                healthy: rec.is_healthy,
+                health: rec.health,
             };
 
             let shard = shard_map.entry(rec.id).or_insert_with(|| ShardInfo {
@@ -462,7 +477,7 @@ impl ClusterMap {
                 socket_address,
                 role: NodeRole::Replica,
                 location: rec.location(),
-                healthy: rec.is_healthy,
+                health: rec.health,
             });
             if rec.is_local {
                 shard.is_local = true;
@@ -881,7 +896,7 @@ mod tests {
     fn selected_ids(map: &ClusterMap, mode: FanoutTarget, draws: usize) -> BTreeSet<NodeId> {
         (0..draws)
             .flat_map(|_| {
-                map.get_targets(mode.clone())
+                map.get_targets(&mode)
                     .iter()
                     .map(|n| n.id)
                     .collect::<Vec<_>>()
@@ -993,7 +1008,7 @@ mod tests {
     }
 
     #[test]
-    fn test_shard_with_no_healthy_node_still_targets_its_primary() {
+    fn test_shard_with_no_healthy_node_targets_and_reports_its_primary() {
         // Omitting the shard would silently drop its data; failing is correct.
         let text = format!(
             "\
@@ -1010,6 +1025,84 @@ mod tests {
             selected_ids(&map, FanoutTarget::ReplicaPerShard, 50),
             ids(&[M1, M2])
         );
+        // ...and the fan-out fails on it before sending anything.
+        for mode in [
+            FanoutTarget::Random,
+            FanoutTarget::ReplicaPerShard,
+            FanoutTarget::Primary,
+            FanoutTarget::All,
+        ] {
+            let unreachable = first_unreachable(&map.get_targets(&mode)).unwrap();
+            assert_eq!(unreachable.id, id(M2), "{mode:?}");
+            assert_eq!(unreachable.health, NodeHealth::PossiblyFailed, "{mode:?}");
+        }
+    }
+
+    /// A paused or cut-off node keeps its link `connected`; only the flag gives it away.
+    #[test]
+    fn test_failed_node_with_a_connected_link_is_unreachable() {
+        let text = format!(
+            "\
+{M1} 127.0.0.1:7001@17001 myself,master - 0 0 1 connected 0-8191\n\
+{M2} 127.0.0.1:7002@17002 master,fail - 0 0 2 connected 8192-16383\n"
+        );
+        let map = ClusterMap::from_cluster_nodes(&text, &id(M1));
+        let unreachable = first_unreachable(&map.get_targets(&FanoutTarget::Primary)).unwrap();
+        assert_eq!(unreachable.id, id(M2));
+        assert_eq!(unreachable.health, NodeHealth::Failed);
+    }
+
+    #[test]
+    fn test_healthy_selection_has_nothing_unreachable() {
+        let map = ClusterMap::from_cluster_nodes(&three_shard_nodes(), &id(M1));
+        for mode in [
+            FanoutTarget::Random,
+            FanoutTarget::ReplicaPerShard,
+            FanoutTarget::Primary,
+            FanoutTarget::All,
+        ] {
+            assert_eq!(first_unreachable(&map.get_targets(&mode)), None, "{mode:?}");
+        }
+    }
+
+    /// A shard with a healthy replica still serves a replica-eligible read, but a
+    /// primary-only one (a client without READONLY, or a write) is refused rather than
+    /// sent to a primary that cannot answer.
+    #[test]
+    fn test_failed_primary_is_unreachable_only_to_primary_routing() {
+        let text = format!(
+            "\
+{M1} 127.0.0.1:7001@17001 myself,master - 0 0 1 connected 0-8191\n\
+{M2} 127.0.0.1:7002@17002 master,fail? - 0 0 2 connected 8192-16383\n\
+{R2} 127.0.0.1:7102@17102 slave {M2} 0 0 2 connected\n"
+        );
+        let map = ClusterMap::from_cluster_nodes(&text, &id(M1));
+        for _ in 0..50 {
+            assert_eq!(
+                first_unreachable(&map.get_targets(&FanoutTarget::Random)),
+                None
+            );
+        }
+        let primaries = map.get_targets(&FanoutTarget::Primary);
+        assert_eq!(first_unreachable(&primaries).map(|n| n.id), Some(id(M2)));
+    }
+
+    /// Of several unreachable shards the lowest node id is named, so a repeated failure
+    /// reports the same node.
+    #[test]
+    fn test_first_unreachable_is_the_lowest_id() {
+        let text = format!(
+            "\
+{M1} 127.0.0.1:7001@17001 myself,master - 0 0 1 connected 0-5460\n\
+{M3} 127.0.0.1:7003@17003 master,fail - 0 0 3 connected 10923-16383\n\
+{M2} 127.0.0.1:7002@17002 master - 0 0 2 disconnected 5461-10922\n"
+        );
+        let map = ClusterMap::from_cluster_nodes(&text, &id(M1));
+        for _ in 0..20 {
+            let unreachable = first_unreachable(&map.get_targets(&FanoutTarget::Primary)).unwrap();
+            assert_eq!(unreachable.id, id(M2));
+            assert_eq!(unreachable.health, NodeHealth::Disconnected);
+        }
     }
 
     #[test]
@@ -1056,7 +1149,7 @@ mod tests {
         tags.push(tags[0].clone());
         let mut seen = BTreeSet::new();
         for _ in 0..200 {
-            let targets = map.get_targets(FanoutTarget::HashTags(tags.clone()));
+            let targets = map.get_targets(&FanoutTarget::HashTags(tags.clone()));
             assert_eq!(targets.len(), 1);
             seen.extend(targets.iter().map(|n| n.id));
         }
@@ -1070,12 +1163,12 @@ mod tests {
         let mut tags = tags_in(0..=5460, 3);
         tags.extend(tags_in(10923..=16383, 2));
         for _ in 0..100 {
-            let targets = map.get_targets(FanoutTarget::HashTags(tags.clone()));
+            let targets = map.get_targets(&FanoutTarget::HashTags(tags.clone()));
             let shards: BTreeSet<_> = targets.iter().map(|n| n.shard_id).collect();
             assert_eq!(targets.len(), 2);
             assert_eq!(shards, ids(&[M1, M3]));
         }
-        let primaries = map.get_targets(FanoutTarget::HashTagsPrimary(tags));
+        let primaries = map.get_targets(&FanoutTarget::HashTagsPrimary(tags));
         let primaries: BTreeSet<_> = primaries.iter().map(|n| n.id).collect();
         assert_eq!(primaries, ids(&[M1, M3]));
     }
@@ -1088,16 +1181,16 @@ mod tests {
         assert!(!map.is_consistent);
         let mut tags = tags_in(0..=8191, 1);
         assert_eq!(
-            map.get_targets(FanoutTarget::HashTags(tags.clone())).len(),
+            map.get_targets(&FanoutTarget::HashTags(tags.clone())).len(),
             1
         );
         tags.extend(tags_in(8192..=16383, 1));
         assert!(
-            map.get_targets(FanoutTarget::HashTags(tags.clone()))
+            map.get_targets(&FanoutTarget::HashTags(tags.clone()))
                 .is_empty()
         );
         assert!(
-            map.get_targets(FanoutTarget::HashTagsPrimary(tags))
+            map.get_targets(&FanoutTarget::HashTagsPrimary(tags))
                 .is_empty()
         );
     }

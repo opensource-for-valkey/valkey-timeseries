@@ -45,6 +45,53 @@ impl Display for NodeLocation {
     }
 }
 
+/// Whether this node can reach a node, as its `CLUSTER NODES` view shows it.
+///
+/// Only the flags settle that a node is down. A node that is paused or cut off keeps its
+/// link `connected` (the reconnect is accepted by its kernel), so it is seen as down only
+/// once it is flagged `fail?`, a node timeout after it stopped answering.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum NodeHealth {
+    #[default]
+    Healthy,
+    /// No cluster-bus link to the node: a request to it cannot even be sent.
+    Disconnected,
+    /// Flagged `fail?`: this node has had no answer from it within the node timeout.
+    PossiblyFailed,
+    /// Flagged `fail`: a majority of primaries agreed it failed.
+    Failed,
+}
+
+impl NodeHealth {
+    /// From a `CLUSTER NODES` line's flags and link state. A flag outranks the link: it says
+    /// more about why the node is unusable.
+    pub(super) fn from_flags(failed: bool, possibly_failed: bool, link_connected: bool) -> Self {
+        if failed {
+            Self::Failed
+        } else if possibly_failed {
+            Self::PossiblyFailed
+        } else if !link_connected {
+            Self::Disconnected
+        } else {
+            Self::Healthy
+        }
+    }
+
+    pub fn is_healthy(self) -> bool {
+        self == Self::Healthy
+    }
+
+    /// Why the node cannot be used, completing "node <address> …".
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Healthy => "is reachable",
+            Self::Disconnected => "has no cluster bus link",
+            Self::PossiblyFailed => "is not answering (flagged fail?)",
+            Self::Failed => "has failed (flagged fail)",
+        }
+    }
+}
+
 /// Socket address for a node. Derived Eq/Hash so it can be used as a map key.
 #[derive(Copy, Clone, Debug, Eq)]
 pub struct SocketAddress {
@@ -267,10 +314,10 @@ pub struct NodeInfo {
     pub socket_address: SocketAddress,
     pub role: NodeRole,
     pub location: NodeLocation,
-    /// False when `CLUSTER NODES` flags the node `fail`/`fail?` or reports its
-    /// bus link down. Target selection prefers healthy nodes within a shard but
-    /// never drops a shard because none of its nodes is healthy.
-    pub healthy: bool,
+    /// Target selection prefers healthy nodes within a shard. A shard with none
+    /// is not dropped: its pick stays unhealthy, and the fan-out fails on it
+    /// before sending anything (see [`super::first_unreachable`]).
+    pub health: NodeHealth,
 }
 
 impl NodeInfo {
@@ -284,6 +331,10 @@ impl NodeInfo {
 
     pub fn is_local(&self) -> bool {
         self.location == NodeLocation::Local
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        self.health.is_healthy()
     }
 }
 
@@ -301,7 +352,7 @@ impl fmt::Debug for NodeInfo {
             .field("socket_address", &self.socket_address)
             .field("role", &self.role)
             .field("location", &self.location)
-            .field("healthy", &self.healthy)
+            .field("health", &self.health)
             .finish()
     }
 }
@@ -343,8 +394,9 @@ impl ShardInfo {
     ///
     /// With `prefer_replica`, a healthy replica wins over the primary when one
     /// exists. When no node is healthy the primary (or, lacking one, a replica)
-    /// is still returned, so the fanout fails on the dead node rather than
-    /// silently omitting the shard's data. `None` only for a shard with no nodes.
+    /// is still returned, so the fanout fails on the dead node (at once, see
+    /// [`super::first_unreachable`]) rather than silently omitting the shard's
+    /// data. `None` only for a shard with no nodes.
     pub(super) fn pick_target<R: Rng + ?Sized>(
         &self,
         rng: &mut R,
@@ -354,7 +406,7 @@ impl ShardInfo {
             rng: &mut R,
             nodes: impl Iterator<Item = &'a NodeInfo> + Clone,
         ) -> Option<NodeInfo> {
-            let healthy = nodes.filter(|node| node.healthy);
+            let healthy = nodes.filter(|node| node.is_healthy());
             let count = healthy.clone().count();
             if count == 0 {
                 return None;

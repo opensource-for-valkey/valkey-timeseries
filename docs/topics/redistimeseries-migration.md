@@ -114,7 +114,15 @@ What actually changes operationally:
   no new firewall or security-group configuration.
 - **Handle the fan-out timeout.** A cross-shard operation returns an error when a
   consistent cluster-wide view cannot be established within `ts-fanout-command-timeout`.
-  Make sure callers handle it rather than treating it as an empty result.
+  Make sure callers handle it rather than treating it as an empty result. The error names
+  the nodes that did not answer.
+- **A shard with no reachable node fails at once.** When every node that could serve a
+  shard is flagged `fail`/`fail?` (or has no cluster-bus link), a cross-shard operation is
+  refused before anything is sent — `TSDB: a multi-shard command failed because a shard has
+  no reachable node: node <ip:port> <reason>` — rather than waiting out the timeout. A client
+  without `READONLY` is served by primaries only, so a failed primary refuses its reads until
+  a failover replaces it; a `READONLY` client is served by a healthy replica meanwhile.
+  `TS.MDEL` refused this way deletes nothing on any shard.
 
 What stays the same in both engines, and still needs hash tags:
 

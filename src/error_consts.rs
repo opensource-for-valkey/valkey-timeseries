@@ -161,6 +161,11 @@ pub const COMMAND_DESERIALIZATION_ERROR: &str = "TSDB: command deserialization e
 pub const CLUSTER_MODE_ERROR: &str = "TSDB: cluster mode not supported";
 pub const FANOUT_WRITE_ON_REPLICA: &str = "TSDB: refusing to apply a fanout write on a replica";
 pub const NO_CLUSTER_NODES_AVAILABLE: &str = "TSDB: no cluster nodes available";
+/// A shard of a fan-out has no node this node can reach (`ErrorKind::NodeUnreachable`). The
+/// reply goes on to name the node and why: `<this>: node <ip:port> <reason>`. Classified by
+/// this prefix.
+pub const FANOUT_SHARD_UNREACHABLE: &str =
+    "TSDB: a multi-shard command failed because a shard has no reachable node";
 /// The ACL user a request (or a peer's share of one) runs as was deleted or disabled. A fixed
 /// text, so the fanout can classify it as a permission failure on the shard that raised it.
 pub const ACL_USER_UNAVAILABLE: &str =

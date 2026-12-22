@@ -241,7 +241,7 @@ impl From<LabelCensus> for StatsResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fanout::{NodeRole, SocketAddress};
+    use crate::fanout::{NodeHealth, NodeRole, SocketAddress};
     use crate::series::index::PostingStat;
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -255,7 +255,7 @@ mod tests {
             },
             role: NodeRole::Primary,
             location: Default::default(),
-            healthy: true,
+            health: NodeHealth::Healthy,
         }
     }
 
