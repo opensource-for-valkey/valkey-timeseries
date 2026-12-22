@@ -8,8 +8,8 @@ use crate::commands::analysis_runner::panic_next_analysis_job;
 use crate::commands::command_parser::parse_query_index_command_args;
 use crate::common::replies::*;
 use crate::fanout::{
-    ClusterMapRefresh, FANOUT_SHARE_DELAY_MS, inflight_requests, is_clustered, peer_request_count,
-    peer_requests, refresh_cluster_map,
+    ClusterMapRefresh, FANOUT_SHARE_DELAY_MS, MAX_FANOUT_SHARE_DELAY_MS, inflight_requests,
+    is_clustered, peer_request_count, peer_requests, refresh_cluster_map,
 };
 use crate::series::index::series_keys_by_selectors;
 use std::sync::atomic::Ordering;
@@ -162,12 +162,18 @@ fn local_query_index(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResu
 
 /// Makes every peer share this node serves from now on sleep `ms` on its worker, off the GIL,
 /// before it runs; `0` turns the delay off. A test hook: it stands in for a slow but healthy peer,
-/// which keeps answering liveness probes meanwhile.
+/// which keeps answering liveness probes meanwhile. At most `MAX_FANOUT_SHARE_DELAY_MS`; a
+/// sleeping share wakes early when it is cancelled, runs out of time, or the delay is lowered.
 ///
 /// TS._DEBUG FANOUT_SHARE_DELAY <ms>
 fn fanout_share_delay(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
     let ms = args.next_u64()?;
     args.done()?;
+    if ms > MAX_FANOUT_SHARE_DELAY_MS {
+        return Err(ValkeyError::String(format!(
+            "TSDB: FANOUT_SHARE_DELAY must be at most {MAX_FANOUT_SHARE_DELAY_MS} ms"
+        )));
+    }
     FANOUT_SHARE_DELAY_MS.store(ms, Ordering::Relaxed);
     reply_with_str(ctx, "OK");
     Ok(())
@@ -208,7 +214,7 @@ fn help_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
         ),
         (
             "TS._DEBUG FANOUT_SHARE_DELAY <ms>",
-            "Make every peer share this node serves sleep <ms> off the GIL before running; 0 turns it off (tests slow shards)",
+            "Make every peer share this node serves sleep <ms> (at most 60000) off the GIL before running; 0 turns it off (tests slow shards)",
         ),
         (
             "TS._DEBUG QUERYINDEX <filter> [<filter> ...]",

@@ -1071,9 +1071,34 @@ fn cluster_fingerprint_matches(ctx: &DetachedContext, expected: u64) -> bool {
 /// node serves sleeps that long on its worker before running, off the GIL. `0` turns it off.
 pub(crate) static FANOUT_SHARE_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 
+/// The longest share delay `TS._DEBUG FANOUT_SHARE_DELAY` accepts, the probe timeout's own
+/// ceiling: a sleeping share holds one of the few fan-out workers.
+pub(crate) const MAX_FANOUT_SHARE_DELAY_MS: u64 = 60_000;
+
+/// How often a delayed share wakes to check whether to stop sleeping.
+const SHARE_DELAY_SLICE: Duration = Duration::from_millis(10);
+
 /// The pause [`FANOUT_SHARE_DELAY_MS`] asks for, if any.
 fn share_delay(ms: u64) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// Sleeps a delayed share from `started` until the delay `current` reports has passed, in
+/// slices of at most [`SHARE_DELAY_SLICE`]. Ends early once `give_up` holds (the share was
+/// cancelled or ran out of time) or the delay is lowered or turned off, so a sleeping worker
+/// is freed without waiting out the delay it started with.
+fn sleep_share_delay(
+    started: Instant,
+    current: impl Fn() -> Option<Duration>,
+    give_up: impl Fn() -> bool,
+) {
+    while let Some(delay) = current() {
+        let elapsed = started.elapsed();
+        if elapsed >= delay || give_up() {
+            return;
+        }
+        std::thread::sleep((delay - elapsed).min(SHARE_DELAY_SLICE));
+    }
 }
 
 /// When a peer's request stops being worth running: `budget` after it `received` it, for an
@@ -1122,11 +1147,13 @@ fn process_request_message(
             fanout_ctx.set_cancel_flag(registration.entry.cancelled.clone());
         }
     }
-    if let Some(delay) = share_delay(FANOUT_SHARE_DELAY_MS.load(Ordering::Relaxed)) {
-        // Test hook (`TS._DEBUG FANOUT_SHARE_DELAY`): a slow share. A worker thread, before
-        // the first GIL take, so the node keeps answering probes and commands meanwhile.
-        std::thread::sleep(delay);
-    }
+    // Test hook (`TS._DEBUG FANOUT_SHARE_DELAY`): a slow share. A worker thread, before the
+    // first GIL take, so the node keeps answering probes and commands meanwhile.
+    sleep_share_delay(
+        Instant::now(),
+        || share_delay(FANOUT_SHARE_DELAY_MS.load(Ordering::Relaxed)),
+        || fanout_ctx.expired(),
+    );
     if fanout_ctx.expired() {
         // Cancelled, or past a deadline which, counted from arrival, is never earlier than the
         // requester's. Either way the requester has already given up: any answer, an error
@@ -3318,6 +3345,49 @@ mod tests {
     fn share_delay_zero_does_not_sleep() {
         assert_eq!(share_delay(0), None);
         assert_eq!(share_delay(1200), Some(ms(1200)));
+    }
+
+    /// A delayed share stops sleeping as soon as it is no longer wanted.
+    #[test]
+    fn share_delay_sleep_ends_when_the_share_gives_up() {
+        let started = Instant::now();
+        let checks = std::cell::Cell::new(0);
+        sleep_share_delay(
+            started,
+            || Some(ms(30_000)),
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() > 3
+            },
+        );
+        assert_eq!(checks.get(), 4);
+        assert!(started.elapsed() < ms(5_000), "{:?}", started.elapsed());
+    }
+
+    /// Turning the hook off wakes a share already sleeping.
+    #[test]
+    fn share_delay_sleep_ends_when_the_delay_is_turned_off() {
+        let started = Instant::now();
+        let reads = std::cell::Cell::new(0);
+        sleep_share_delay(
+            started,
+            || {
+                reads.set(reads.get() + 1);
+                (reads.get() <= 3).then_some(ms(30_000))
+            },
+            || false,
+        );
+        assert_eq!(reads.get(), 4);
+        assert!(started.elapsed() < ms(5_000), "{:?}", started.elapsed());
+    }
+
+    /// The delay counts from `started`, so once that long has passed there is no sleep.
+    #[test]
+    fn share_delay_sleep_counts_from_started() {
+        let started = Instant::now() - ms(500);
+        let before = Instant::now();
+        sleep_share_delay(started, || Some(ms(200)), || false);
+        assert!(before.elapsed() < ms(100), "{:?}", before.elapsed());
     }
 
     /// The tick uses the request's own snapshot of the probe settings, never the live config.

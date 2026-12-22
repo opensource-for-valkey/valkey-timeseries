@@ -1377,3 +1377,12 @@ class TestDebugMetrics(ValkeyTimeSeriesTestCaseDebugMode):
     def test_inflight_takes_no_arguments(self):
         with pytest.raises(ResponseError):
             self.client.execute_command('TS._DEBUG', 'INFLIGHT', 'extra')
+
+    def test_fanout_share_delay_is_capped(self):
+        """A sleeping share holds a fan-out worker, so the hook refuses a delay past 60 s."""
+        with pytest.raises(ResponseError, match="at most 60000 ms"):
+            self.client.execute_command('TS._DEBUG', 'FANOUT_SHARE_DELAY', 60001)
+        try:
+            assert self.client.execute_command('TS._DEBUG', 'FANOUT_SHARE_DELAY', 60000) == b'OK'
+        finally:
+            assert self.client.execute_command('TS._DEBUG', 'FANOUT_SHARE_DELAY', 0) == b'OK'
