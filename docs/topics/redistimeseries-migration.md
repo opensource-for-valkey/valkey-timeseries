@@ -122,7 +122,9 @@ What actually changes operationally:
   no reachable node: node <ip:port> <reason>` — rather than waiting out the timeout. A client
   without `READONLY` is served by primaries only, so a failed primary refuses its reads until
   a failover replaces it; a `READONLY` client is served by a healthy replica meanwhile.
-  `TS.MDEL` refused this way deletes nothing on any shard.
+  `TS.MDEL` refused this way deletes nothing on any shard. A link that drops while the
+  request is being sent returns the same error at once; a `TS.MDEL` then deletes only on the
+  shards it was already sent to, not on the coordinator's own shard or the rest.
 
 What stays the same in both engines, and still needs hash tags:
 

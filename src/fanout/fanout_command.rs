@@ -240,10 +240,13 @@ where
     // The local share is spawned only once the RPC is set up, so a setup
     // failure above leaves the state `Pending` with no callback able to run.
     // A send that failed synchronously inside `invoke_rpc` may already have
-    // completed the fanout, though; the share then sees it completed and, if
-    // cancellable, skips its work, while a write still runs and its answer is
-    // ignored.
-    if let Some(local) = local_node {
+    // completed the fanout with `NodeUnreachable`, and then the local share is
+    // not started at all: the client has its error, and a write (`TS.MDEL`)
+    // must not then change this shard behind it. Shares already sent to other
+    // shards run to the end, as on any abort.
+    if let Some(local) = local_node
+        && !state.is_completed()
+    {
         let local_state = Arc::clone(&state);
         let spawned = spawn_local_request(
             local_state,
