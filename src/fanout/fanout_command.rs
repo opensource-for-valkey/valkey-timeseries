@@ -413,9 +413,10 @@ where
         // aggregate result is unreliable, so abort the whole fanout immediately
         // and surface the mismatch error to the client. A shard that could not
         // be sent its request will never answer: say which, and stop waiting.
+        // The same goes for one that lost track of its share.
         if matches!(
             error.kind,
-            ErrorKind::ClusterMapMismatch | ErrorKind::NodeUnreachable
+            ErrorKind::ClusterMapMismatch | ErrorKind::NodeUnreachable | ErrorKind::AnswerLost
         ) {
             self.abort_error = Some(error);
             self.on_completion();
@@ -964,6 +965,43 @@ mod tests {
         state.on_response(answer(1), &node(3));
         drop(state);
         assert!(rx.try_recv().is_err());
+    }
+
+    /// A node that no longer tracks its share ends the fan-out at once, and the client is told
+    /// which node it was, as for an unreachable one.
+    #[test]
+    fn test_answer_lost_aborts_with_its_own_error() {
+        let (state, rx) = fanout(3);
+        state.on_response(answer(1), &node(1));
+        let lost = node(2);
+        state.on_error(FanoutError::answer_lost(&lost), &lost);
+        let err = rx.try_recv().unwrap().1.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::AnswerLost);
+        assert_eq!(
+            err.to_string(),
+            "TSDB: a multi-shard command failed because a node lost track of its share: \
+             node 127.0.0.1:2 no longer tracks the request and its answer never arrived"
+        );
+        state.on_response(answer(1), &node(3));
+        drop(state);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// An abort while the local share is still running completes the fan-out then; the local
+    /// answer that arrives afterwards neither completes it again nor changes its result.
+    #[test]
+    fn test_abort_with_local_share_outstanding_completes_once() {
+        let (state, rx) = fanout(2);
+        let lost = node(2);
+        state.on_error(FanoutError::answer_lost(&lost), &lost);
+        let err = rx.try_recv().unwrap().1.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::AnswerLost);
+
+        // The local share finishes after the abort.
+        assert!(!state.local_response_ends_early(answer(5), &node(0)));
+        assert!(!state.local_error_ends_early(FanoutError::busy(), &node(0)));
+        drop(state);
+        assert!(rx.try_recv().is_err(), "the callback ran more than once");
     }
 
     /// The deadline's error reaches the client as delivered, naming the silent shards.
