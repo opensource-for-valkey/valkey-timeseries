@@ -163,10 +163,6 @@ where
     let req = op.generate_request();
     let outstanding = targets.len();
     let db = get_current_db(ctx);
-    // At least 1 ms: a zero-length timer would fire before any peer could answer.
-    let remaining = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(1));
 
     let local_node = targets.iter().find(|x| x.is_local()).copied();
 
@@ -218,7 +214,7 @@ where
         targets,
         cluster_fingerprint,
         Box::new(response_handler),
-        remaining,
+        deadline,
     );
     let request_id = match rpc {
         Ok(id) => id,

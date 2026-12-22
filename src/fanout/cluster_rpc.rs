@@ -60,6 +60,10 @@ struct InFlightRequest {
     /// The database the request was issued in, which the peers select to serve it.
     db: i32,
     started: Instant,
+    /// When the command that issued the request gives up. The request's timer is armed for
+    /// the time left to it, so a timer that is re-armed counts toward the same deadline.
+    #[allow(dead_code)] // first caller: Task 7
+    deadline: Instant,
     /// How many remote targets the request was sent to.
     remote_targets: usize,
     targets: Arc<HashSet<NodeInfo>>,
@@ -439,8 +443,21 @@ pub fn get_cluster_command_timeout() -> Duration {
     Duration::from_millis(timeout)
 }
 
+/// The time left from `now` to `deadline`, rounded up to whole milliseconds and at least one:
+/// a timer cannot fire between two milliseconds, and a zero-length one would fire before any
+/// peer could answer. This is the one definition of a request timer's period.
+pub(super) fn remaining_until(deadline: Instant, now: Instant) -> Duration {
+    let left = deadline.saturating_duration_since(now);
+    let millis = left
+        .as_secs()
+        .saturating_mul(1000)
+        .saturating_add(u64::from(left.subsec_nanos().div_ceil(1_000_000)));
+    Duration::from_millis(millis.max(1))
+}
+
 /// Send `req` to the remote `targets` and return the request's id, which
-/// [`abandon_inflight_request`] takes once the fanout no longer needs them.
+/// [`abandon_inflight_request`] takes once the fanout no longer needs them. `deadline` is when
+/// the command that issued the request gives up.
 pub fn invoke_rpc<Request: Serializable>(
     ctx: &Context,
     name: &'static str,
@@ -448,7 +465,7 @@ pub fn invoke_rpc<Request: Serializable>(
     targets: Arc<HashSet<NodeInfo>>,
     cluster_fingerprint: u64,
     response_handler: FanoutResponseCallback,
-    timeout: Duration,
+    deadline: Instant,
 ) -> ValkeyResult<u64> {
     let mut buf = get_pooled_buffer(FANOUT_RPC_BUFFER_SIZE);
     req.serialize(&mut buf);
@@ -460,10 +477,12 @@ pub fn invoke_rpc<Request: Serializable>(
         name,
         cluster_fingerprint,
         response_handler,
-        Some(timeout),
+        Some(deadline),
     )
 }
 
+/// `deadline` is when the command that issued the request gives up; `None` is the cluster
+/// command timeout from now, for a request that has no command behind it.
 pub(super) fn send_cluster_request(
     ctx: &Context,
     request_buf: &[u8],
@@ -471,7 +490,7 @@ pub(super) fn send_cluster_request(
     handler: &'static str,
     cluster_fingerprint: u64,
     response_handler: FanoutResponseCallback,
-    timeout: Option<Duration>,
+    deadline: Option<Instant>,
 ) -> ValkeyResult<u64> {
     validate_cluster_exec(ctx)?;
 
@@ -479,10 +498,11 @@ pub(super) fn send_cluster_request(
     let db = get_current_db(ctx);
     let user = caller_user_name(ctx)?;
 
-    let timeout = timeout.unwrap_or_else(get_cluster_command_timeout);
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + get_cluster_command_timeout());
 
-    // The timeout travels as the request's time budget: a peer drops a request still
-    // queued past it instead of running it for a requester that has given up.
+    // What is left to the deadline travels as the request's time budget: a peer drops a
+    // request still queued past it instead of running it for a requester that has given up.
+    let time_budget = remaining_until(deadline, Instant::now());
     let mut buf = get_pooled_buffer(FANOUT_RPC_BUFFER_SIZE);
     serialize_request_message(
         &mut buf,
@@ -491,7 +511,7 @@ pub(super) fn send_cluster_request(
         handler,
         user,
         cluster_fingerprint,
-        Some(timeout),
+        Some(time_budget),
         request_buf,
     );
 
@@ -500,13 +520,17 @@ pub(super) fn send_cluster_request(
         return Err(ValkeyError::Str(error_consts::NO_CLUSTER_NODES_AVAILABLE));
     }
 
-    let timer_id = ctx.create_timer(timeout, on_request_timeout, id);
+    // The one clock reading after serialization: the request starts, and its timer is armed
+    // for what is left to the deadline, from this same instant.
+    let now = Instant::now();
+    let timer_id = ctx.create_timer(remaining_until(deadline, now), on_request_timeout, id);
 
     let request = InFlightRequest {
         id,
         command: handler,
         db,
-        started: Instant::now(),
+        started: now,
+        deadline,
         remote_targets: node_count,
         response_handler,
         timer_id,
@@ -1243,6 +1267,31 @@ mod tests {
         }
     }
 
+    /// The timer's period is the time left to the command's deadline, rounded up to whole
+    /// milliseconds (a timer cannot fire between two of them) and never below one.
+    #[test]
+    fn remaining_until_rounds_up_and_floors_at_one_ms() {
+        let now = Instant::now();
+        assert_eq!(
+            remaining_until(now + Duration::from_micros(500), now),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            remaining_until(now + Duration::from_micros(1_500), now),
+            Duration::from_millis(2)
+        );
+        assert_eq!(remaining_until(now, now), Duration::from_millis(1));
+        assert_eq!(
+            remaining_until(now + Duration::from_millis(250), now),
+            Duration::from_millis(250)
+        );
+        // A deadline already past is the floor, not an underflow.
+        assert_eq!(
+            remaining_until(now, now + Duration::from_secs(1)),
+            Duration::from_millis(1)
+        );
+    }
+
     fn header(time_budget: Option<Duration>) -> FanoutMessageHeader {
         FanoutMessageHeader {
             request_id: 1,
@@ -1342,6 +1391,7 @@ mod tests {
             command: "test",
             db: 0,
             started: Instant::now(),
+            deadline: Instant::now(),
             remote_targets: 1,
             targets: Arc::new(HashSet::from_iter([target])),
             response_handler: Box::new(move |res, _| match res {
@@ -1387,6 +1437,7 @@ mod tests {
             command: "test",
             db: 0,
             started: Instant::now(),
+            deadline: Instant::now(),
             remote_targets: 3,
             targets: Arc::new(HashSet::from_iter([local, waiting, answered, unsent])),
             response_handler: Box::new(|_, _| true),
