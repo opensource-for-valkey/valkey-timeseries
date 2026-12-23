@@ -27,7 +27,7 @@ pub use memory::{
     series_shares_key,
 };
 pub use posting_stats::*;
-pub use postings::{KeyType, PostingsBitmap};
+pub use postings::{KEY_HEADER_BYTES, KeyType, PostingsBitmap, key_allocation_bytes};
 pub use querier::*;
 pub(crate) use roaring_alloc::{init_croaring_allocator, roaring_heap_bytes};
 pub use timeseries_index::*;

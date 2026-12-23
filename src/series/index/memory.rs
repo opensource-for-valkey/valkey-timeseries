@@ -21,7 +21,7 @@
 //! `TS._DEBUG INDEXMEMORY` walks on demand.
 
 use super::index_key::IndexKey;
-use super::postings::{KeyType, Postings, PostingsBitmap};
+use super::postings::{KeyType, Postings, PostingsBitmap, key_allocation_bytes};
 use super::{TIMESERIES_INDEX, TimeSeriesIndex};
 use crate::common::sync::lock;
 use crate::series::SeriesRef;
@@ -209,14 +209,17 @@ pub fn series_shares_key(db: i32, series: &crate::series::TimeSeries) -> bool {
         .is_some_and(|owner| std::sync::Arc::ptr_eq(owner, &series.key))
 }
 
-/// Heap bytes of a key name that only the directory holds. A name the series shares is the
-/// series' to report (`TimeSeries::memory_usage`, i.e. `MEMORY USAGE`): counting it here too
-/// would report one allocation twice.
+/// Heap bytes of a key name's allocation that only the directory holds. One the series shares
+/// is the series' to report (`TimeSeries::memory_usage`, i.e. `MEMORY USAGE`): counting it here
+/// too would report one allocation twice.
+///
+/// A second owner is always the series: nothing else may hold a directory entry's handle (the
+/// invariant on [`KeyType`]).
 fn unshared_key_bytes(key: &KeyType) -> usize {
     if std::sync::Arc::strong_count(key) > 1 {
         0
     } else {
-        key.len()
+        key_allocation_bytes(key)
     }
 }
 
@@ -465,6 +468,7 @@ mod tests {
     use super::*;
     use crate::labels::{Label, MetricName};
     use crate::series::TimeSeries;
+    use crate::series::index::KEY_HEADER_BYTES;
 
     /// `containers` array containers of `per_container` values each, in consecutive 64 Ki blocks
     /// of one epoch (the shape a single process's ids take).
@@ -568,14 +572,22 @@ mod tests {
         shared.index_timeseries(&series, b"a-series-key");
         let (shared_copy, _) = walk(&shared, Duration::from_secs(3600));
 
+        // The whole allocation: the name and the reference counts that lead it.
+        let allocation = KEY_HEADER_BYTES + b"a-series-key".len();
         assert_eq!(
-            own_copy.id_to_key_bytes - shared_copy.id_to_key_bytes,
-            b"a-series-key".len()
+            own_copy.id_to_key_bytes,
+            size_of::<SeriesRef>() + size_of::<KeyType>() + allocation
         );
         assert_eq!(
             shared_copy.id_to_key_bytes,
             size_of::<SeriesRef>() + size_of::<KeyType>()
         );
+        // And the series reports exactly what the index stopped reporting.
+        let unnamed = TimeSeries {
+            key: KeyType::default(),
+            ..series.clone()
+        };
+        assert_eq!(series.memory_usage() - unnamed.memory_usage(), allocation);
     }
 
     #[test]

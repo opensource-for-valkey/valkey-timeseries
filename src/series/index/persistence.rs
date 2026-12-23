@@ -664,15 +664,10 @@ fn reconcile_db(db: i32, run: &TaskRun<'_>) {
         }
         // Snapshot a window of (id, key) pairs under the read lock, then drop it before
         // touching the keyspace or taking the write lock.
-        let window: Vec<(SeriesRef, super::postings::KeyType)> = {
+        let window = {
             let index = get_db_index(db);
             let postings = read_lock(&index.inner);
-            postings
-                .id_to_key
-                .range(cursor..)
-                .take(RECONCILE_BATCH_SIZE)
-                .map(|(id, key)| (*id, key.clone()))
-                .collect()
+            reconcile_window(&postings, cursor)
         };
         let Some(&(last_id, _)) = window.last() else {
             break;
@@ -713,6 +708,21 @@ fn reconcile_db(db: i32, run: &TaskRun<'_>) {
             "Postings index reconciliation for db {db}: {checked} ids checked, none dangling"
         ));
     }
+}
+
+/// The next `RECONCILE_BATCH_SIZE` `(id, key name)` pairs from `cursor` on, for the sweep to
+/// probe once the postings lock is dropped.
+///
+/// The names are copied, not shared. A handle held here would be a second owner of an entry no
+/// series owns -- a dangling id, the very thing the sweep looks for -- and the memory accounting
+/// reads a second owner as "the series reports this name" (the invariant on [`KeyType`]).
+fn reconcile_window(postings: &Postings, cursor: SeriesRef) -> Vec<(SeriesRef, Box<[u8]>)> {
+    postings
+        .id_to_key
+        .range(cursor..)
+        .take(RECONCILE_BATCH_SIZE)
+        .map(|(id, key)| (*id, key.as_ref().into()))
+        .collect()
 }
 
 /// Runs when a load fails (`LoadingSubevent::Failed`). The keyspace state after a failed load is
@@ -1051,6 +1061,32 @@ mod tests {
     /// scan re-indexes the same id under its real key. Re-indexing must revoke the stale marking,
     /// or the next GC drain would strip the id from the label bitmaps while it stays in
     /// `id_to_key` — and the outcome would depend on GC timing.
+    #[test]
+    fn the_sweep_window_copies_names_and_leaves_no_second_owner() {
+        // Id 1 is dangling (no series holds its name); id 2's name is shared with a series.
+        let mut postings = Postings::default();
+        postings.id_to_key.insert(1, b"ts:dangling"[..].into());
+        let live: KeyType = b"ts:live"[..].into();
+        postings.id_to_key.insert(2, live.clone());
+
+        let window = reconcile_window(&postings, 0);
+        assert_eq!(
+            window,
+            vec![(1, b"ts:dangling"[..].into()), (2, b"ts:live"[..].into()),]
+        );
+        // While the sweep holds the window: the dangling entry still has one owner, so the
+        // index goes on reporting its name; the live one has exactly its series.
+        let strong = |id| std::sync::Arc::strong_count(postings.id_to_key.get(&id).unwrap());
+        assert_eq!(strong(1), 1);
+        assert_eq!(strong(2), 2);
+        assert_eq!(
+            reconcile_window(&postings, 2).len(),
+            1,
+            "resumes from the cursor"
+        );
+        drop(window);
+    }
+
     #[test]
     fn reindex_revokes_stale_marking() {
         let mut postings = Postings::default();

@@ -167,6 +167,9 @@ fn local_query_index(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResu
 /// (`Arc::ptr_eq`), `0` when each holds its own, null when the key is not a series. Without:
 /// `[indexed, shared]`, the directory's entry count and how many of them have a second owner.
 ///
+/// The form without a key walks the whole directory on the calling thread under one read lock,
+/// about 17 ns an entry (2 ms for 129k series): a test and inspection hook, like `QUERYINDEX`.
+///
 /// TS._DEBUG KEYSHARING [key]
 fn key_sharing(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
     let key = args.next();

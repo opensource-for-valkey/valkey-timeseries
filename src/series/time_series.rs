@@ -1345,7 +1345,14 @@ impl TimeSeries {
     }
 
     pub fn memory_usage(&self) -> usize {
-        size_of::<Self>() + self.get_heap_size()
+        // The derive counts the key name's bytes; the reference counts leading that allocation
+        // are added here. The index reports neither for a name it shares with the series.
+        let key_header = if self.key.is_empty() {
+            0
+        } else {
+            crate::series::index::KEY_HEADER_BYTES
+        };
+        size_of::<Self>() + self.get_heap_size() + key_header
     }
 
     /// The number of heap allocations dropping this series will release.
