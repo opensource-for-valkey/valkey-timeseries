@@ -49,8 +49,29 @@ pub type PostingsBitmap = Bitmap64;
 // label=value
 pub type PostingsIndex = TreeMap<IndexKey, PostingsBitmap>;
 
-/// Type for the key of the index.
-pub type KeyType = Box<[u8]>;
+/// A series' key name. One allocation is shared by the series (`TimeSeries::key`) and its
+/// directory entry (`Postings::id_to_key`): whichever side learns the name second clones the
+/// other's handle instead of copying the bytes. Readers borrow it; nothing on a query path
+/// clones it.
+///
+/// Invariant: the only other owner a directory entry's allocation may have is a series. Code
+/// that needs a name past the postings lock copies the bytes rather than cloning the handle
+/// (see `persistence::reconcile_window`), which is what lets the memory accounting read "a
+/// second owner" as "the series reports this allocation".
+pub type KeyType = std::sync::Arc<[u8]>;
+
+/// The reference counts that lead a key name's allocation (`Arc`'s strong and weak counts).
+pub const KEY_HEADER_BYTES: usize = 2 * size_of::<usize>();
+
+/// Heap bytes of the allocation behind `key`: the counts and the name. An empty name, the
+/// default of a series not stored under a key, is not counted.
+pub fn key_allocation_bytes(key: &KeyType) -> usize {
+    if key.is_empty() {
+        0
+    } else {
+        KEY_HEADER_BYTES + key.len()
+    }
+}
 
 /// `Postings` is the core in-memory inverted index for time series data. It is designed for efficient
 /// querying and retrieving of time series based on their labels.

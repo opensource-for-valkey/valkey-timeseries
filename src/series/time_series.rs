@@ -80,7 +80,7 @@ pub struct TimeSeries {
     /// The key this series is stored under. Runtime-only, never serialized: assigned whenever
     /// the series enters the keyspace (creation, RDB load, `RESTORE`, `TS._RESTORE`, `COPY`) and
     /// updated on `RENAME`. Empty for a series that is not stored under a key.
-    pub key: Box<[u8]>,
+    pub key: crate::series::index::KeyType,
     /// The label/value pairs
     pub labels: MetricName,
     /// Duration for which data is retained before automatic removal
@@ -1345,7 +1345,14 @@ impl TimeSeries {
     }
 
     pub fn memory_usage(&self) -> usize {
-        size_of::<Self>() + self.get_heap_size()
+        // The derive counts the key name's bytes; the reference counts leading that allocation
+        // are added here. The index reports neither for a name it shares with the series.
+        let key_header = if self.key.is_empty() {
+            0
+        } else {
+            crate::series::index::KEY_HEADER_BYTES
+        };
+        size_of::<Self>() + self.get_heap_size() + key_header
     }
 
     /// The number of heap allocations dropping this series will release.
@@ -1528,7 +1535,7 @@ impl Default for TimeSeries {
     fn default() -> Self {
         Self {
             id: 0,
-            key: Box::default(),
+            key: Default::default(),
             labels: Default::default(),
             retention: Default::default(),
             sample_duplicates: Default::default(),

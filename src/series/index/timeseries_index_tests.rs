@@ -10,6 +10,7 @@ mod tests {
     };
     use crate::series::time_series::TimeSeries;
     use crate::series::{CompactionRule, SeriesLink};
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn create_series_from_metric_name(prometheus_name: &str) -> TimeSeries {
@@ -1259,5 +1260,134 @@ mod tests {
         assert_eq!(totals.label_names, ["__name__", "host"]);
         let estimate = totals.pairs.unwrap().estimate();
         assert!((estimate - 51.0).abs() <= 1.0, "estimate {estimate}");
+    }
+
+    // --- One key allocation per series, shared with the directory ---------------------------
+
+    /// Whether `series` and its directory entry hold the very same allocation.
+    fn shares_key(index: &TimeSeriesIndex, series: &TimeSeries) -> bool {
+        index
+            .get_postings()
+            .get_key_by_id(series.id)
+            .is_some_and(|owner| Arc::ptr_eq(owner, &series.key))
+    }
+
+    #[test]
+    fn creation_shares_the_series_key_with_the_directory() {
+        let index = TimeSeriesIndex::new();
+        let mut ts = create_series_from_metric_name(r#"latency{region="us-east-1"}"#);
+        ts.key = b"k1"[..].into();
+        index.index_timeseries(&ts, b"k1");
+
+        assert!(shares_key(&index, &ts));
+        assert_eq!(Arc::strong_count(&ts.key), 2, "series + directory, no copy");
+    }
+
+    #[test]
+    fn indexing_under_another_name_copies_it() {
+        // A caller that has not named the series yet (tests, mostly) still gets an entry.
+        let index = TimeSeriesIndex::new();
+        let ts = create_series_from_metric_name(r#"latency{region="us-east-1"}"#);
+        index.index_timeseries(&ts, b"k1");
+
+        assert!(!shares_key(&index, &ts));
+        assert_eq!(
+            index
+                .get_postings()
+                .get_key_by_id(ts.id)
+                .map(|k| k.as_ref()),
+            Some(&b"k1"[..])
+        );
+    }
+
+    #[test]
+    fn rename_shares_the_new_name_and_drops_the_old() {
+        let index = TimeSeriesIndex::new();
+        let mut ts = create_series_from_metric_name(r#"latency{region="us-east-1"}"#);
+        ts.key = b"old"[..].into();
+        index.index_timeseries(&ts, b"old");
+        let old = Arc::downgrade(&ts.key);
+
+        // What the `rename_to` handler does.
+        ts.key = b"new"[..].into();
+        index.reindex_timeseries(&ts, b"old", b"new");
+
+        assert!(shares_key(&index, &ts));
+        assert_eq!(ts.key.as_ref(), b"new");
+        assert!(
+            old.upgrade().is_none(),
+            "the old name is freed, not kept by the index"
+        );
+        assert_eq!(index.count(), 1);
+    }
+
+    #[test]
+    fn a_copied_or_restored_series_shares_its_own_name() {
+        // COPY / RESTORE / MOVE / an import all index through `index_loaded_series`.
+        let index = TimeSeriesIndex::new();
+        let mut original = create_series_from_metric_name(r#"latency{region="us-east-1"}"#);
+        original.key = b"a"[..].into();
+        index.index_timeseries(&original, b"a");
+
+        // The type's `copy` callback clones the value and names it after the destination.
+        let mut copy = original.clone();
+        copy.key = b"b"[..].into();
+        // A payload restored under a name it was not saved under arrives with the old one.
+        let mut restored = original.clone();
+        {
+            let mut postings = index.get_postings_mut();
+            index_loaded_series(&mut postings, &mut copy, b"b");
+            index_loaded_series(&mut postings, &mut restored, b"c");
+        }
+
+        assert!(shares_key(&index, &original), "the source keeps its own");
+        assert!(shares_key(&index, &copy));
+        assert!(shares_key(&index, &restored));
+        assert_eq!(restored.key.as_ref(), b"c");
+        assert!(!Arc::ptr_eq(&original.key, &copy.key));
+        assert_eq!(Arc::strong_count(&original.key), 2);
+    }
+
+    #[test]
+    fn a_loaded_series_adopts_the_preloaded_entry() {
+        // The aux payload filled the directory before the key loaded: same id, same name, but
+        // the directory's own allocation.
+        let index = TimeSeriesIndex::new();
+        let mut ts = create_series_from_metric_name(r#"latency{region="us-east-1"}"#);
+        index.index_timeseries(&ts, b"k1");
+        ts.key = b"k1"[..].into();
+        assert!(
+            !shares_key(&index, &ts),
+            "two copies of the name before adoption"
+        );
+
+        {
+            let mut postings = index.get_postings_mut();
+            index_series_keep_id(&mut postings, &mut ts, b"k1");
+        }
+
+        assert!(shares_key(&index, &ts));
+        assert_eq!(Arc::strong_count(&ts.key), 2);
+    }
+
+    #[test]
+    fn an_id_collision_still_gets_a_fresh_id_and_shares_nothing_with_the_owner() {
+        let index = TimeSeriesIndex::new();
+        let mut owner = create_series_from_metric_name(r#"latency{region="us-east-1"}"#);
+        owner.key = b"a"[..].into();
+        index.index_timeseries(&owner, b"a");
+
+        // Another key carrying the owner's id (`RESTORE b <DUMP a>`, a corrupt stream).
+        let mut other = owner.clone();
+        other.key = b"b"[..].into();
+        {
+            let mut postings = index.get_postings_mut();
+            index_series_keep_id(&mut postings, &mut other, b"b");
+        }
+
+        assert_ne!(other.id, owner.id, "collision recovery: a fresh id");
+        assert!(shares_key(&index, &owner));
+        assert!(shares_key(&index, &other));
+        assert!(!Arc::ptr_eq(&owner.key, &other.key));
     }
 }

@@ -890,7 +890,7 @@ mod tests {
                 postings.add_posting_for_label_value(id, "b", "x");
                 postings
                     .id_to_key
-                    .insert(id, format!("key{id}").into_bytes().into_boxed_slice());
+                    .insert(id, format!("key{id}").into_bytes().into());
             }
         }
         index
@@ -1030,7 +1030,7 @@ mod tests {
             postings.add_posting_for_label_value(id, label, value);
             postings
                 .id_to_key
-                .insert(id, format!("key{id}").into_bytes().into_boxed_slice());
+                .insert(id, format!("key{id}").into_bytes().into());
         }
         index
     }
@@ -1044,9 +1044,7 @@ mod tests {
             let mut postings = index.get_postings_mut();
             postings.add_posting_for_label_value(1, "scope", "yes");
             postings.add_posting_for_label_value(2, "host", "b");
-            postings
-                .id_to_key
-                .insert(2, b"key2".to_vec().into_boxed_slice());
+            postings.id_to_key.insert(2, b"key2".to_vec().into());
             postings.add_posting_for_label_value(2, "scope", "no");
             postings.add_posting_for_label_value(2, "hidden", "private");
             postings.add_posting_for_label_value(3, "host", "stale");
@@ -1174,7 +1172,7 @@ mod tests {
                 }
                 postings
                     .id_to_key
-                    .insert(id, format!("key{id}").into_bytes().into_boxed_slice());
+                    .insert(id, format!("key{id}").into_bytes().into());
             }
         }
         (index, expected)

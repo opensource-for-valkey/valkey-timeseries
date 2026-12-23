@@ -21,7 +21,7 @@
 //! `TS._DEBUG INDEXMEMORY` walks on demand.
 
 use super::index_key::IndexKey;
-use super::postings::{KeyType, Postings, PostingsBitmap};
+use super::postings::{KeyType, Postings, PostingsBitmap, key_allocation_bytes};
 use super::{TIMESERIES_INDEX, TimeSeriesIndex};
 use crate::common::sync::lock;
 use crate::series::SeriesRef;
@@ -187,6 +187,63 @@ fn after<K>(cursor: Option<K>) -> (Bound<K>, Bound<K>) {
     )
 }
 
+/// Entries [`key_sharing_counts`] reads per hold of the postings read lock. At about 17 ns an
+/// entry that is some 140 µs, inside the bound the memory walk keeps ([`WALK_SLICE`]).
+const KEY_SHARING_BATCH: usize = 8192;
+
+/// How many of `db`'s directory entries there are, and how many share their key allocation
+/// with another owner (the series). `TS._DEBUG KEYSHARING` reports it.
+///
+/// Walks the directory in batches, releasing the postings lock between them, so an index
+/// writer off the GIL waits for one batch at most (see [`TimeSeriesIndex::memory_usage`]). Like
+/// that walk it is not a snapshot: entries added or removed meanwhile are counted only if
+/// they fall after the cursor.
+pub fn key_sharing_counts(db: i32) -> (usize, usize) {
+    let index = super::read_db_index(db);
+    let (mut indexed, mut shared) = (0, 0);
+    let mut last = None;
+    loop {
+        let postings = index.get_postings();
+        let mut batch = 0;
+        for (&id, key) in postings
+            .id_to_key
+            .range(after(last))
+            .take(KEY_SHARING_BATCH)
+        {
+            shared += usize::from(std::sync::Arc::strong_count(key) > 1);
+            last = Some(id);
+            batch += 1;
+        }
+        indexed += batch;
+        if batch < KEY_SHARING_BATCH {
+            return (indexed, shared);
+        }
+    }
+}
+
+/// Whether `series` and its directory entry in `db` hold the very same key allocation.
+pub fn series_shares_key(db: i32, series: &crate::series::TimeSeries) -> bool {
+    let index = super::read_db_index(db);
+    let postings = index.get_postings();
+    postings
+        .get_key_by_id(series.id)
+        .is_some_and(|owner| std::sync::Arc::ptr_eq(owner, &series.key))
+}
+
+/// Heap bytes of a key name's allocation that only the directory holds. One the series shares
+/// is the series' to report (`TimeSeries::memory_usage`, i.e. `MEMORY USAGE`): counting it here
+/// too would report one allocation twice.
+///
+/// A second owner is always the series: nothing else may hold a directory entry's handle (the
+/// invariant on [`KeyType`]).
+fn unshared_key_bytes(key: &KeyType) -> usize {
+    if std::sync::Arc::strong_count(key) > 1 {
+        0
+    } else {
+        key_allocation_bytes(key)
+    }
+}
+
 impl Postings {
     /// Adds what it can of this index body's footprint to `memory` before `deadline`, starting
     /// at `cursor`, and returns where to resume. Callers hold the postings read lock for the
@@ -222,7 +279,7 @@ impl Postings {
                     for (&id, key) in self.id_to_key.range(after(last)) {
                         memory.series_count += 1;
                         memory.id_to_key_bytes +=
-                            size_of::<SeriesRef>() + size_of::<KeyType>() + key.len();
+                            size_of::<SeriesRef>() + size_of::<KeyType>() + unshared_key_bytes(key);
                         visited += 1;
                         if out_of_time(visited) {
                             return WalkCursor::Series(Some(id));
@@ -432,6 +489,7 @@ mod tests {
     use super::*;
     use crate::labels::{Label, MetricName};
     use crate::series::TimeSeries;
+    use crate::series::index::KEY_HEADER_BYTES;
 
     /// `containers` array containers of `per_container` values each, in consecutive 64 Ki blocks
     /// of one epoch (the shape a single process's ids take).
@@ -516,6 +574,78 @@ mod tests {
             slices += 1;
         }
         (memory, slices)
+    }
+
+    #[test]
+    fn key_sharing_counts_cover_every_batch() {
+        // Its own db: the index map is process-global. Two full batches and a partial one;
+        // every third entry is one only the directory owns.
+        use crate::series::index::{clear_timeseries_index, get_db_index};
+        const DB: i32 = 93;
+        let total = 2 * KEY_SHARING_BATCH + 5;
+        let mut series: Vec<TimeSeries> = Vec::with_capacity(total);
+        {
+            let index = get_db_index(DB);
+            let mut postings = index.get_postings_mut();
+            for i in 0..total {
+                let mut ts = TimeSeries::new();
+                ts.id = i as u64 + 1;
+                if i % 3 != 0 {
+                    ts.key = format!("key:{i}").into_bytes().into();
+                }
+                postings.index_timeseries(&ts, format!("key:{i}").as_bytes());
+                series.push(ts);
+            }
+        }
+        let unshared = total.div_ceil(3);
+        assert_eq!(key_sharing_counts(DB), (total, total - unshared));
+
+        // An exact multiple of the batch ends on an empty one.
+        {
+            let index = get_db_index(DB);
+            let mut postings = index.get_postings_mut();
+            for ts in series.drain(2 * KEY_SHARING_BATCH..) {
+                postings.remove_timeseries(&ts);
+            }
+        }
+        assert_eq!(key_sharing_counts(DB).0, 2 * KEY_SHARING_BATCH);
+        assert_eq!(key_sharing_counts(94), (0, 0), "a db with no index");
+        clear_timeseries_index(DB);
+    }
+
+    #[test]
+    fn a_shared_key_name_is_counted_by_the_series_alone() {
+        let mut series = TimeSeries::new();
+        series.id = 1;
+        series.labels = MetricName::new(&[Label::new("env", "prod")]);
+
+        // The directory holds its own copy of the name: it is the directory's to count.
+        let mut unshared = Postings::default();
+        unshared.index_timeseries(&series, b"a-series-key");
+        let (own_copy, _) = walk(&unshared, Duration::from_secs(3600));
+
+        // The series holds the name and the directory shares it: the series reports it.
+        series.key = b"a-series-key"[..].into();
+        let mut shared = Postings::default();
+        shared.index_timeseries(&series, b"a-series-key");
+        let (shared_copy, _) = walk(&shared, Duration::from_secs(3600));
+
+        // The whole allocation: the name and the reference counts that lead it.
+        let allocation = KEY_HEADER_BYTES + b"a-series-key".len();
+        assert_eq!(
+            own_copy.id_to_key_bytes,
+            size_of::<SeriesRef>() + size_of::<KeyType>() + allocation
+        );
+        assert_eq!(
+            shared_copy.id_to_key_bytes,
+            size_of::<SeriesRef>() + size_of::<KeyType>()
+        );
+        // And the series reports exactly what the index stopped reporting.
+        let unnamed = TimeSeries {
+            key: KeyType::default(),
+            ..series.clone()
+        };
+        assert_eq!(series.memory_usage() - unnamed.memory_usage(), allocation);
     }
 
     #[test]

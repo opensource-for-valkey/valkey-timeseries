@@ -106,7 +106,10 @@ impl Postings {
             Some(slot) => self.hidden_ids.hide(id, slot, &mut self.all_postings),
             None => self.all_postings.add(id),
         }
-        self.set_timeseries_key(id, key);
+        // The series' own handle, when it already names `key`: the directory entry then shares
+        // that allocation. A caller indexing under another name gets a copy.
+        let shared = (ts.key.as_ref() == key).then_some(&ts.key);
+        self.set_timeseries_key(id, key, shared);
     }
 
     /// Remove `series` only if the index maps its id to `key`.

@@ -445,7 +445,7 @@ pub(in crate::series::index) fn deserialize(
             ));
         }
         let key = try_read_byte_slice(buf).map_err(|e| e.to_string())?;
-        id_to_key.insert(id, key.to_vec().into_boxed_slice());
+        id_to_key.insert(id, key.into());
     }
     let members = all_postings.cardinality();
     if id_to_key.len() as u64 != members {
@@ -544,7 +544,7 @@ mod tests {
     fn body_leads_with_its_version() {
         let mut postings = Postings::default();
         postings.add_posting_for_label_value(1, "job", "web");
-        postings.set_timeseries_key(1, b"ts:1");
+        postings.set_timeseries_key(1, b"ts:1", None);
 
         let mut buf = Vec::new();
         serialize(&mut buf, &postings).unwrap();
@@ -557,7 +557,7 @@ mod tests {
     fn rejects_unknown_body_version() {
         let mut postings = Postings::default();
         postings.add_posting_for_label_value(1, "job", "web");
-        postings.set_timeseries_key(1, b"ts:1");
+        postings.set_timeseries_key(1, b"ts:1", None);
 
         let mut buf = Vec::new();
         serialize(&mut buf, &postings).unwrap();
@@ -616,7 +616,7 @@ mod tests {
             for label in 0..20 {
                 postings.add_posting_for_label_value(id, &format!("label{label}"), "v");
             }
-            postings.set_timeseries_key(id, format!("t{id}").as_bytes());
+            postings.set_timeseries_key(id, format!("t{id}").as_bytes(), None);
         }
         assert!(postings.optimize_postings(None, usize::MAX).is_none());
 
@@ -886,10 +886,10 @@ mod tests {
     fn accepts_series_with_no_labels() {
         let mut postings = Postings::default();
         postings.add_posting_for_label_value(1, "job", "web");
-        postings.set_timeseries_key(1, b"ts:1");
+        postings.set_timeseries_key(1, b"ts:1", None);
         // Id 7 gets a key and membership, but no labels.
         postings.all_postings.add(7);
-        postings.set_timeseries_key(7, b"ts:7");
+        postings.set_timeseries_key(7, b"ts:7", None);
 
         let mut buf = Vec::new();
         serialize(&mut buf, &postings).unwrap();
@@ -921,9 +921,7 @@ mod tests {
             bitmap.add(1);
             postings.label_index.try_insert(key, bitmap).unwrap();
             postings.all_postings.add(1);
-            postings
-                .id_to_key
-                .insert(1, b"k".to_vec().into_boxed_slice());
+            postings.id_to_key.insert(1, b"k".to_vec().into());
             let mut buf = Vec::new();
             serialize(&mut buf, &postings).unwrap();
             let err = deserialize_standalone(&mut buf.as_slice())
@@ -950,14 +948,10 @@ mod tests {
             postings.label_index.try_insert(key, bitmap).unwrap();
             postings.all_postings.add(id);
         }
-        let long_key = vec![b'k'; 100 * 1024].into_boxed_slice();
+        let long_key: super::super::KeyType = vec![b'k'; 100 * 1024].into();
         postings.id_to_key.insert(1, long_key.clone());
-        postings
-            .id_to_key
-            .insert(2, b"b".to_vec().into_boxed_slice());
-        postings
-            .id_to_key
-            .insert(3, b"c".to_vec().into_boxed_slice());
+        postings.id_to_key.insert(2, b"b".to_vec().into());
+        postings.id_to_key.insert(3, b"c".to_vec().into());
 
         let mut buf = Vec::new();
         serialize(&mut buf, &postings).unwrap();
@@ -989,7 +983,7 @@ mod tests {
                 .try_insert(IndexKey::for_label_value(&name, &format!("{i}")), bitmap)
                 .unwrap();
             postings.all_postings.add(i + 1);
-            postings.set_timeseries_key(i + 1, format!("{i}").as_bytes());
+            postings.set_timeseries_key(i + 1, format!("{i}").as_bytes(), None);
         }
 
         let mut buf = Vec::new();
@@ -1025,9 +1019,9 @@ mod tests {
         postings.add_posting_for_label_value(2, "job", "web");
         postings.add_posting_for_label_value(3, "job", "batch");
         postings.add_posting_for_label_value(1, "host", "a");
-        postings.set_timeseries_key(1, b"ts:1");
-        postings.set_timeseries_key(2, b"ts:2");
-        postings.set_timeseries_key(3, b"ts:3");
+        postings.set_timeseries_key(1, b"ts:1", None);
+        postings.set_timeseries_key(2, b"ts:2", None);
+        postings.set_timeseries_key(3, b"ts:3", None);
 
         let mut buf = Vec::new();
         serialize(&mut buf, &postings).unwrap();
@@ -1052,7 +1046,7 @@ mod tests {
         let mut postings = Postings::default();
         for (id, value) in [(1, "a"), (2, "b"), (3, "c")] {
             postings.add_posting_for_label_value(id, "job", value);
-            postings.set_timeseries_key(id, format!("ts:{id}").as_bytes());
+            postings.set_timeseries_key(id, format!("ts:{id}").as_bytes(), None);
         }
         postings.add_posting_for_label_value(2, "only", "two");
         postings.mark_id_as_stale(2);
@@ -1076,8 +1070,8 @@ mod tests {
         let mut postings = Postings::default();
         postings.add_posting_for_label_value(1, "job", "web");
         postings.add_posting_for_label_value(2, "job", "web");
-        postings.set_timeseries_key(1, b"ts:1");
-        postings.set_timeseries_key(2, b"ts:2");
+        postings.set_timeseries_key(1, b"ts:1", None);
+        postings.set_timeseries_key(2, b"ts:2", None);
         postings.mark_id_as_stale(2);
 
         let mut buf = Vec::new();
