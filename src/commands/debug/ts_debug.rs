@@ -15,7 +15,9 @@ use crate::fanout::{
 use crate::series::index::{key_sharing_counts, series_keys_by_selectors, series_shares_key};
 use crate::series::try_get_timeseries;
 use std::sync::atomic::Ordering;
-use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
+use valkey_module::{
+    AclPermissions, Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
+};
 
 /// Lists this node's fanout RPCs that still have remote shares outstanding, oldest first: one
 /// map per request with `id` (a string: ids span the full `u64` range),
@@ -164,11 +166,17 @@ fn local_query_index(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResu
 
 /// Reports whether series and the index share their key allocations in the selected db. With a
 /// key: `1` when that series and its directory entry hold the very same allocation
-/// (`Arc::ptr_eq`), `0` when each holds its own, null when the key is not a series. Without:
-/// `[indexed, shared]`, the directory's entry count and how many of them have a second owner.
+/// (`Arc::ptr_eq`), `0` when each holds its own, null when the key does not exist, and a
+/// `WRONGTYPE` error when it holds something other than a series. Without: `[indexed, shared]`,
+/// the directory's entry count and how many of them have a second owner.
 ///
-/// The form without a key walks the whole directory on the calling thread under one read lock,
-/// about 17 ns an entry (2 ms for 129k series): a test and inspection hook, like `QUERYINDEX`.
+/// The form without a key walks the whole directory on the calling thread, about 17 ns an entry
+/// (2 ms for 129k series), taking the postings lock a batch at a time: a test and inspection
+/// hook, like `QUERYINDEX`. Under concurrent writes it is a count, not a snapshot.
+///
+/// `TS._DEBUG` names no keys in its key spec, so the server checks none for it: the key form
+/// checks read access itself, before the lookup, and refuses a key the caller may not read the
+/// same way whether it exists, is a series, or neither.
 ///
 /// TS._DEBUG KEYSHARING [key]
 fn key_sharing(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
@@ -182,7 +190,7 @@ fn key_sharing(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()>
         reply_with_usize(ctx, shared);
         return Ok(());
     };
-    match try_get_timeseries(ctx, &key, None)? {
+    match try_get_timeseries(ctx, &key, Some(AclPermissions::ACCESS))? {
         Some(series) => reply_with_integer(ctx, series_shares_key(db, &series).into()),
         None => reply_with_null(ctx),
     };

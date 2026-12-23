@@ -187,17 +187,38 @@ fn after<K>(cursor: Option<K>) -> (Bound<K>, Bound<K>) {
     )
 }
 
+/// Entries [`key_sharing_counts`] reads per hold of the postings read lock. At about 17 ns an
+/// entry that is some 140 µs, inside the bound the memory walk keeps ([`WALK_SLICE`]).
+const KEY_SHARING_BATCH: usize = 8192;
+
 /// How many of `db`'s directory entries there are, and how many share their key allocation
 /// with another owner (the series). `TS._DEBUG KEYSHARING` reports it.
+///
+/// Walks the directory in batches, releasing the postings lock between them, so an index
+/// writer off the GIL waits for one batch at most (see [`TimeSeriesIndex::memory_usage`]). Like
+/// that walk it is not a snapshot: entries added or removed meanwhile are counted only if
+/// they fall after the cursor.
 pub fn key_sharing_counts(db: i32) -> (usize, usize) {
     let index = super::read_db_index(db);
-    let postings = index.get_postings();
-    let shared = postings
-        .id_to_key
-        .values()
-        .filter(|key| std::sync::Arc::strong_count(key) > 1)
-        .count();
-    (postings.id_to_key.len(), shared)
+    let (mut indexed, mut shared) = (0, 0);
+    let mut last = None;
+    loop {
+        let postings = index.get_postings();
+        let mut batch = 0;
+        for (&id, key) in postings
+            .id_to_key
+            .range(after(last))
+            .take(KEY_SHARING_BATCH)
+        {
+            shared += usize::from(std::sync::Arc::strong_count(key) > 1);
+            last = Some(id);
+            batch += 1;
+        }
+        indexed += batch;
+        if batch < KEY_SHARING_BATCH {
+            return (indexed, shared);
+        }
+    }
 }
 
 /// Whether `series` and its directory entry in `db` hold the very same key allocation.
@@ -553,6 +574,43 @@ mod tests {
             slices += 1;
         }
         (memory, slices)
+    }
+
+    #[test]
+    fn key_sharing_counts_cover_every_batch() {
+        // Its own db: the index map is process-global. Two full batches and a partial one;
+        // every third entry is one only the directory owns.
+        use crate::series::index::{clear_timeseries_index, get_db_index};
+        const DB: i32 = 93;
+        let total = 2 * KEY_SHARING_BATCH + 5;
+        let mut series: Vec<TimeSeries> = Vec::with_capacity(total);
+        {
+            let index = get_db_index(DB);
+            let mut postings = index.get_postings_mut();
+            for i in 0..total {
+                let mut ts = TimeSeries::new();
+                ts.id = i as u64 + 1;
+                if i % 3 != 0 {
+                    ts.key = format!("key:{i}").into_bytes().into();
+                }
+                postings.index_timeseries(&ts, format!("key:{i}").as_bytes());
+                series.push(ts);
+            }
+        }
+        let unshared = total.div_ceil(3);
+        assert_eq!(key_sharing_counts(DB), (total, total - unshared));
+
+        // An exact multiple of the batch ends on an empty one.
+        {
+            let index = get_db_index(DB);
+            let mut postings = index.get_postings_mut();
+            for ts in series.drain(2 * KEY_SHARING_BATCH..) {
+                postings.remove_timeseries(&ts);
+            }
+        }
+        assert_eq!(key_sharing_counts(DB).0, 2 * KEY_SHARING_BATCH);
+        assert_eq!(key_sharing_counts(94), (0, 0), "a db with no index");
+        clear_timeseries_index(DB);
     }
 
     #[test]

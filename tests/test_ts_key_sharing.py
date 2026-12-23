@@ -40,6 +40,24 @@ class TestKeySharing(ValkeyTimeSeriesTestCaseDebugMode):
         assert self.shares("missing") is None
         assert self.counts() == [0, 0]
 
+    def test_a_key_the_caller_may_not_read_is_refused(self):
+        """`TS._DEBUG` has no key spec, so the handler checks the key. The refusal must not tell
+        a series from a string from a missing key."""
+        self.client.execute_command("TS.CREATE", "open:ts")
+        self.client.execute_command("TS.CREATE", "closed:ts")
+        self.client.execute_command("SET", "closed:plain", "x")
+        self.client.execute_command(
+            "ACL", "SETUSER", "prober", "ON", ">pw", "~open:*", "+ts._debug", "+auth")
+        prober = self.server.get_new_client()
+        prober.execute_command("AUTH", "prober", "pw")
+
+        for key in ("closed:ts", "closed:plain", "closed:missing"):
+            with pytest.raises(ResponseError, match="doesn't have read permission"):
+                self.shares(key, prober)
+        assert self.shares("open:ts", prober) == 1
+        assert self.shares("open:missing", prober) is None
+        assert self.counts(prober) == [2, 2]
+
     def test_creation(self):
         client = self.client
         client.execute_command("TS.CREATE", "created", "LABELS", "how", "create")
