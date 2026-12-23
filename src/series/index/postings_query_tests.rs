@@ -1032,7 +1032,7 @@ mod tests {
             );
 
             // Verify series ID maps to the new key
-            let expected_new_key = new_key.to_vec().into_boxed_slice();
+            let expected_new_key: crate::series::index::KeyType = new_key.to_vec().into();
             assert_eq!(
                 postings.id_to_key.get(&ts.id),
                 Some(&expected_new_key),
@@ -1071,7 +1071,7 @@ mod tests {
             // Verify that the series ID maps to the new key
             assert_eq!(
                 postings.id_to_key.get(&ts.id),
-                Some(&new_key.to_vec().into_boxed_slice()),
+                Some(&new_key.to_vec().into()),
                 "Series ID should map to new key"
             );
         });

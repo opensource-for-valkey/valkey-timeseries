@@ -11,8 +11,8 @@
 //! `try_read`; if any is contended we write nothing at all (`aux_save2` omits the aux field
 //! entirely) and the loader falls back to the rebuild path.
 
-use super::postings::Postings;
 use super::postings::serialization;
+use super::postings::{KeyType, Postings};
 use super::{TIMESERIES_INDEX, ensure_series_indexed_by_key, get_db_index};
 use crate::common::context::{create_key_string, get_current_db, set_current_db};
 use crate::common::encoding::{try_read_u8, try_read_uvarint, write_u8, write_uvarint};
@@ -407,12 +407,13 @@ fn io_key_name<'a>(rdb: *mut RedisModuleIO) -> Option<&'a [u8]> {
 /// strings) are skipped; their callers assign them themselves.
 pub(crate) fn observe_series_rdb_load(rdb: *mut RedisModuleIO, series: &mut TimeSeries) {
     let key = io_key_name(rdb);
-    if let Some(key) = key {
-        series.key = key.into();
-    }
     // Presence is a load-time invariant (`check_required_module_apis`).
     let get_db_id =
         unsafe { raw::RedisModule_GetDbIdFromIO }.expect("RedisModule_GetDbIdFromIO unavailable");
+    if let Some(key) = key {
+        let db = unsafe { get_db_id(rdb) };
+        series.key = preloaded_key(db, series.id, key).unwrap_or_else(|| key.into());
+    }
     // A negative db means the payload came from `RM_LoadDataTypeFromStringEncver`, which gives
     // the IO context no key or db: a `TS._RESTORE` string, whose caller assigns `_db` itself.
     // A plain `RESTORE` is not one of these: the server loads it through `rdbLoadObject` with the
@@ -428,6 +429,25 @@ pub(crate) fn observe_series_rdb_load(rdb: *mut RedisModuleIO, series: &mut Time
         // than producing a wrong match.
         note_series_loaded(db, key.map(|key| entry_hash(series.id, key)));
     }
+}
+
+/// The allocation the preloaded index already holds for this series' key name, if it has one.
+///
+/// The aux payload loads before the keys, so by the time a series is deserialized its directory
+/// entry exists and owns a copy of the name. Taking that handle leaves one allocation where
+/// copying the name again would leave two. Only an entry for the same db and id holding the
+/// same bytes qualifies: anything else is a collision or drift, which the post-load
+/// reconciliation resolves with the series keeping its own name.
+fn preloaded_key(db: i32, id: SeriesRef, key: &[u8]) -> Option<KeyType> {
+    if db < 0 || !should_skip_load_indexing(db) {
+        return None;
+    }
+    let index = get_db_index(db);
+    let postings = read_lock(&index.inner);
+    postings
+        .get_key_by_id(id)
+        .filter(|owner| owner.as_ref() == key)
+        .cloned()
 }
 
 fn note_series_loaded(db: i32, entry_hash: Option<u64>) {
@@ -644,7 +664,7 @@ fn reconcile_db(db: i32, run: &TaskRun<'_>) {
         }
         // Snapshot a window of (id, key) pairs under the read lock, then drop it before
         // touching the keyspace or taking the write lock.
-        let window: Vec<(SeriesRef, Box<[u8]>)> = {
+        let window: Vec<(SeriesRef, super::postings::KeyType)> = {
             let index = get_db_index(db);
             let postings = read_lock(&index.inner);
             postings
@@ -732,7 +752,7 @@ mod tests {
         for (id, key) in [(1u64, "ts:one"), (2, "ts:two"), (3, "ts:three")] {
             postings
                 .id_to_key
-                .insert(id, key.as_bytes().to_vec().into_boxed_slice());
+                .insert(id, key.as_bytes().to_vec().into());
             postings.all_postings.add(id);
         }
         postings
@@ -838,7 +858,7 @@ mod tests {
             postings.all_postings.add(i);
             postings
                 .id_to_key
-                .insert(i, format!("ts:{i}").into_bytes().into_boxed_slice());
+                .insert(i, format!("ts:{i}").into_bytes().into());
         }
 
         let payload = build_payload(&[(0, &postings)]);
@@ -866,10 +886,9 @@ mod tests {
                 .try_insert(IndexKey::from(*key), bitmap)
                 .unwrap();
             postings.all_postings.add(i as u64 + 1);
-            postings.id_to_key.insert(
-                i as u64 + 1,
-                format!("ts:{i}").into_bytes().into_boxed_slice(),
-            );
+            postings
+                .id_to_key
+                .insert(i as u64 + 1, format!("ts:{i}").into_bytes().into());
         }
 
         let payload = build_payload(&[(0, &postings)]);
@@ -966,7 +985,7 @@ mod tests {
             postings.all_postings.add(id);
             postings
                 .id_to_key
-                .insert(id, id.to_string().into_bytes().into_boxed_slice());
+                .insert(id, id.to_string().into_bytes().into());
         }
         postings
     }
@@ -975,9 +994,7 @@ mod tests {
     fn padding_postings() -> Postings {
         let mut postings = Postings::default();
         postings.all_postings.add(1);
-        postings
-            .id_to_key
-            .insert(1, vec![b'k'; 64 * 1024].into_boxed_slice());
+        postings.id_to_key.insert(1, vec![b'k'; 64 * 1024].into());
         postings
     }
 
@@ -1095,6 +1112,30 @@ mod tests {
             "dbs without a preloaded index keep the per-key path"
         );
 
+        // A series loading into a preloaded db takes the directory's allocation for its key
+        // name, but only from the entry for its own db and id holding the same bytes.
+        get_db_index(DB_A)
+            .write_inner()
+            .id_to_key
+            .insert(1, b"ts:one"[..].into());
+        let adopted = preloaded_key(DB_A, 1, b"ts:one").expect("same db, id and name");
+        assert!(std::sync::Arc::ptr_eq(
+            &adopted,
+            get_db_index(DB_A).get_postings().get_key_by_id(1).unwrap()
+        ));
+        assert!(
+            preloaded_key(DB_A, 1, b"ts:renamed").is_none(),
+            "another name"
+        );
+        assert!(preloaded_key(DB_A, 2, b"ts:one").is_none(), "another id");
+        assert!(
+            preloaded_key(DB_B, 1, b"ts:one").is_none(),
+            "a db not preloaded"
+        );
+        assert!(preloaded_key(-1, 1, b"ts:one").is_none(), "no db");
+        drop(adopted);
+        get_db_index(DB_A).write_inner().id_to_key.clear();
+
         let mut stats = take_loaded_stats();
         stats.sort_unstable_by_key(|(db, _)| *db);
         let counts: Vec<(i32, u64)> = stats.iter().map(|(db, st)| (*db, st.count)).collect();
@@ -1114,6 +1155,15 @@ mod tests {
             "no skip outside a load window"
         );
         assert!(PRELOADED_DBS.pin().is_empty());
+        get_db_index(DB_A)
+            .write_inner()
+            .id_to_key
+            .insert(1, b"ts:one"[..].into());
+        assert!(
+            preloaded_key(DB_A, 1, b"ts:one").is_none(),
+            "nothing is adopted outside a load window"
+        );
+        get_db_index(DB_A).write_inner().id_to_key.clear();
 
         // A new load window starts clean.
         note_series_loaded(DB_A, Some(entry_hash(1, b"ts:one")));
@@ -1180,7 +1230,7 @@ mod tests {
             let id = epoch | i;
             postings
                 .id_to_key
-                .insert(id, format!("key:{i}").into_bytes().into_boxed_slice());
+                .insert(id, format!("key:{i}").into_bytes().into());
             postings.all_postings.add(id);
         }
         let payload = build_payload(&[(0, &postings)]);

@@ -1943,14 +1943,10 @@ mod tests {
 
         // A database can contain many series with the same label value.
         let mut postings = index.get_postings_mut();
-        postings
-            .id_to_key
-            .extend((0..=super::DEFAULT_SERIES_BATCH_SIZE.get()).map(|id| {
-                (
-                    id as u64,
-                    format!("series:{id}").into_bytes().into_boxed_slice(),
-                )
-            }));
+        postings.id_to_key.extend(
+            (0..=super::DEFAULT_SERIES_BATCH_SIZE.get())
+                .map(|id| (id as u64, format!("series:{id}").into_bytes().into())),
+        );
         drop(postings);
         assert!(label_search_exceeds_inline_budget(
             &index,

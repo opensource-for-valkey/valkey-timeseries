@@ -187,6 +187,39 @@ fn after<K>(cursor: Option<K>) -> (Bound<K>, Bound<K>) {
     )
 }
 
+/// How many of `db`'s directory entries there are, and how many share their key allocation
+/// with another owner (the series). `TS._DEBUG KEYSHARING` reports it.
+pub fn key_sharing_counts(db: i32) -> (usize, usize) {
+    let index = super::read_db_index(db);
+    let postings = index.get_postings();
+    let shared = postings
+        .id_to_key
+        .values()
+        .filter(|key| std::sync::Arc::strong_count(key) > 1)
+        .count();
+    (postings.id_to_key.len(), shared)
+}
+
+/// Whether `series` and its directory entry in `db` hold the very same key allocation.
+pub fn series_shares_key(db: i32, series: &crate::series::TimeSeries) -> bool {
+    let index = super::read_db_index(db);
+    let postings = index.get_postings();
+    postings
+        .get_key_by_id(series.id)
+        .is_some_and(|owner| std::sync::Arc::ptr_eq(owner, &series.key))
+}
+
+/// Heap bytes of a key name that only the directory holds. A name the series shares is the
+/// series' to report (`TimeSeries::memory_usage`, i.e. `MEMORY USAGE`): counting it here too
+/// would report one allocation twice.
+fn unshared_key_bytes(key: &KeyType) -> usize {
+    if std::sync::Arc::strong_count(key) > 1 {
+        0
+    } else {
+        key.len()
+    }
+}
+
 impl Postings {
     /// Adds what it can of this index body's footprint to `memory` before `deadline`, starting
     /// at `cursor`, and returns where to resume. Callers hold the postings read lock for the
@@ -222,7 +255,7 @@ impl Postings {
                     for (&id, key) in self.id_to_key.range(after(last)) {
                         memory.series_count += 1;
                         memory.id_to_key_bytes +=
-                            size_of::<SeriesRef>() + size_of::<KeyType>() + key.len();
+                            size_of::<SeriesRef>() + size_of::<KeyType>() + unshared_key_bytes(key);
                         visited += 1;
                         if out_of_time(visited) {
                             return WalkCursor::Series(Some(id));
@@ -516,6 +549,33 @@ mod tests {
             slices += 1;
         }
         (memory, slices)
+    }
+
+    #[test]
+    fn a_shared_key_name_is_counted_by_the_series_alone() {
+        let mut series = TimeSeries::new();
+        series.id = 1;
+        series.labels = MetricName::new(&[Label::new("env", "prod")]);
+
+        // The directory holds its own copy of the name: it is the directory's to count.
+        let mut unshared = Postings::default();
+        unshared.index_timeseries(&series, b"a-series-key");
+        let (own_copy, _) = walk(&unshared, Duration::from_secs(3600));
+
+        // The series holds the name and the directory shares it: the series reports it.
+        series.key = b"a-series-key"[..].into();
+        let mut shared = Postings::default();
+        shared.index_timeseries(&series, b"a-series-key");
+        let (shared_copy, _) = walk(&shared, Duration::from_secs(3600));
+
+        assert_eq!(
+            own_copy.id_to_key_bytes - shared_copy.id_to_key_bytes,
+            b"a-series-key".len()
+        );
+        assert_eq!(
+            shared_copy.id_to_key_bytes,
+            size_of::<SeriesRef>() + size_of::<KeyType>()
+        );
     }
 
     #[test]

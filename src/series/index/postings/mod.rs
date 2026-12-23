@@ -49,8 +49,11 @@ pub type PostingsBitmap = Bitmap64;
 // label=value
 pub type PostingsIndex = TreeMap<IndexKey, PostingsBitmap>;
 
-/// Type for the key of the index.
-pub type KeyType = Box<[u8]>;
+/// A series' key name. One allocation is shared by the series (`TimeSeries::key`) and its
+/// directory entry (`Postings::id_to_key`): whichever side learns the name second clones the
+/// other's handle instead of copying the bytes. Readers borrow it; nothing on a query path
+/// clones it.
+pub type KeyType = std::sync::Arc<[u8]>;
 
 /// `Postings` is the core in-memory inverted index for time series data. It is designed for efficient
 /// querying and retrieving of time series based on their labels.

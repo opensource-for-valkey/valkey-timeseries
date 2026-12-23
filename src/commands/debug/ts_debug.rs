@@ -6,12 +6,14 @@ use super::string_pool_stats::string_pool_stats;
 use crate::commands::CommandArgIterator;
 use crate::commands::analysis_runner::panic_next_analysis_job;
 use crate::commands::command_parser::parse_query_index_command_args;
+use crate::common::context::get_current_db;
 use crate::common::replies::*;
 use crate::fanout::{
     ClusterMapRefresh, FANOUT_SHARE_DELAY_MS, MAX_FANOUT_SHARE_DELAY_MS, inflight_requests,
     is_clustered, peer_request_count, peer_requests, refresh_cluster_map,
 };
-use crate::series::index::series_keys_by_selectors;
+use crate::series::index::{key_sharing_counts, series_keys_by_selectors, series_shares_key};
+use crate::series::try_get_timeseries;
 use std::sync::atomic::Ordering;
 use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
@@ -160,6 +162,30 @@ fn local_query_index(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResu
     Ok(())
 }
 
+/// Reports whether series and the index share their key allocations in the selected db. With a
+/// key: `1` when that series and its directory entry hold the very same allocation
+/// (`Arc::ptr_eq`), `0` when each holds its own, null when the key is not a series. Without:
+/// `[indexed, shared]`, the directory's entry count and how many of them have a second owner.
+///
+/// TS._DEBUG KEYSHARING [key]
+fn key_sharing(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
+    let key = args.next();
+    args.done()?;
+    let db = get_current_db(ctx);
+    let Some(key) = key else {
+        let (indexed, shared) = key_sharing_counts(db);
+        reply_with_array(ctx, 2);
+        reply_with_usize(ctx, indexed);
+        reply_with_usize(ctx, shared);
+        return Ok(());
+    };
+    match try_get_timeseries(ctx, &key, None)? {
+        Some(series) => reply_with_integer(ctx, series_shares_key(db, &series).into()),
+        None => reply_with_null(ctx),
+    };
+    Ok(())
+}
+
 /// Makes every peer share this node serves from now on sleep `ms` on its worker, off the GIL,
 /// before it runs; `0` turns the delay off. A test hook: it stands in for a slow but healthy peer,
 /// which keeps answering liveness probes meanwhile. At most `MAX_FANOUT_SHARE_DELAY_MS`; a
@@ -222,6 +248,10 @@ fn help_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
             "Query this node's local index only (no cluster fanout)",
         ),
         (
+            "TS._DEBUG KEYSHARING [key]",
+            "Whether a series and its index entry share one key allocation (1/0), or [indexed, shared] for the selected db",
+        ),
+        (
             "TS._DEBUG LIST_CONFIGS [VERBOSE]",
             "List config names (default) or VERBOSE details",
         ),
@@ -267,6 +297,7 @@ pub fn ts_debug_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         "INFLIGHT" => inflight(ctx, &mut itr),
         "PEER_REQUESTS" => peer_requests_cmd(ctx, &mut itr),
         "QUERYINDEX" => local_query_index(ctx, &mut itr),
+        "KEYSHARING" => key_sharing(ctx, &mut itr),
         "REFRESH_CLUSTERMAP" => refresh_clustermap(ctx, &mut itr),
         "FANOUT_SHARE_DELAY" => fanout_share_delay(ctx, &mut itr),
         "HELP" => help_cmd(ctx, &mut itr),

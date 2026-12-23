@@ -80,7 +80,7 @@ pub struct TimeSeries {
     /// The key this series is stored under. Runtime-only, never serialized: assigned whenever
     /// the series enters the keyspace (creation, RDB load, `RESTORE`, `TS._RESTORE`, `COPY`) and
     /// updated on `RENAME`. Empty for a series that is not stored under a key.
-    pub key: Box<[u8]>,
+    pub key: crate::series::index::KeyType,
     /// The label/value pairs
     pub labels: MetricName,
     /// Duration for which data is retained before automatic removal
@@ -1528,7 +1528,7 @@ impl Default for TimeSeries {
     fn default() -> Self {
         Self {
             id: 0,
-            key: Box::default(),
+            key: Default::default(),
             labels: Default::default(),
             retention: Default::default(),
             sample_duplicates: Default::default(),

@@ -244,7 +244,7 @@ unsafe extern "C" fn copy(
     let mut len = 0usize;
     let to_ptr = raw::string_ptr_len(to_key, &mut len);
     new_series.key = if to_ptr.is_null() {
-        Box::default()
+        Default::default()
     } else {
         unsafe { std::slice::from_raw_parts(to_ptr.cast::<u8>(), len) }.into()
     };

@@ -6,16 +6,35 @@
 
 use super::{KeyType, Postings};
 use crate::series::SeriesRef;
+use std::sync::Arc;
 
 impl Postings {
-    pub(super) fn set_timeseries_key(&mut self, id: SeriesRef, new_key: &[u8]) {
-        if let Some(existing) = self.id_to_key.get(&id)
-            && existing.as_ref() == new_key
-        {
-            return;
+    /// Maps `id` to `new_key`. `shared` is the series' own handle when it already holds these
+    /// bytes: the entry then points at that allocation rather than at a copy of it.
+    pub(super) fn set_timeseries_key(
+        &mut self,
+        id: SeriesRef,
+        new_key: &[u8],
+        shared: Option<&KeyType>,
+    ) {
+        match (self.id_to_key.get_mut(&id), shared) {
+            (Some(existing), Some(shared)) => {
+                if !Arc::ptr_eq(existing, shared) {
+                    *existing = Arc::clone(shared);
+                }
+            }
+            (Some(existing), None) => {
+                if existing.as_ref() != new_key {
+                    *existing = new_key.into();
+                }
+            }
+            (None, Some(shared)) => {
+                self.id_to_key.insert(id, Arc::clone(shared));
+            }
+            (None, None) => {
+                self.id_to_key.insert(id, new_key.into());
+            }
         }
-        let key = new_key.to_vec().into_boxed_slice();
-        self.id_to_key.insert(id, key);
     }
 
     /// How many series a read may see: the directory also holds hidden ones.
@@ -56,16 +75,16 @@ mod tests {
     fn test_memory_postings_set_timeseries_key() {
         let mut postings = Postings::default();
 
-        postings.set_timeseries_key(1, b"key1");
-        postings.set_timeseries_key(2, b"key2");
+        postings.set_timeseries_key(1, b"key1", None);
+        postings.set_timeseries_key(2, b"key2", None);
 
         assert_eq!(
-            postings.get_key_by_id(1),
-            Some(&b"key1".to_vec().into_boxed_slice())
+            postings.get_key_by_id(1).map(|k| &k[..]),
+            Some(&b"key1"[..])
         );
         assert_eq!(
-            postings.get_key_by_id(2),
-            Some(&b"key2".to_vec().into_boxed_slice())
+            postings.get_key_by_id(2).map(|k| &k[..]),
+            Some(&b"key2"[..])
         );
         assert_eq!(postings.get_key_by_id(3), None);
     }

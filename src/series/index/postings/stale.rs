@@ -248,9 +248,7 @@ mod tests {
     #[test]
     fn a_pass_over_an_empty_label_index_retires_the_tombstones() {
         let mut postings = Postings::default();
-        postings
-            .id_to_key
-            .insert(7, b"k".to_vec().into_boxed_slice());
+        postings.id_to_key.insert(7, b"k".to_vec().into());
         postings.all_postings.add(7);
         postings.mark_ids_as_stale(&[7]);
         assert!(postings.has_stale_ids());

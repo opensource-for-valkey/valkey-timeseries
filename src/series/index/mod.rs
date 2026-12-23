@@ -23,10 +23,11 @@ pub use index_key::IndexKey;
 pub use key_list::KeyList;
 pub use memory::{
     IndexCounts, IndexMemory, MeasuredIndexMemory, db_index_memory_usage, index_counts_by_db,
-    index_memory_by_db, index_memory_usage, measured_index_memory,
+    index_memory_by_db, index_memory_usage, key_sharing_counts, measured_index_memory,
+    series_shares_key,
 };
 pub use posting_stats::*;
-pub use postings::PostingsBitmap;
+pub use postings::{KeyType, PostingsBitmap};
 pub use querier::*;
 pub(crate) use roaring_alloc::{init_croaring_allocator, roaring_heap_bytes};
 pub use timeseries_index::*;
@@ -270,8 +271,10 @@ pub(in crate::series::index) fn index_series_keep_id(
     }
     match postings.get_key_by_id(series.id) {
         Some(owner) if owner.as_ref() == key => {
-            if series.key.as_ref() != key {
-                series.key = key.into();
+            // Already indexed (the aux payload, usually): take the directory's allocation
+            // rather than keep a second copy of the name.
+            if !std::sync::Arc::ptr_eq(&series.key, owner) {
+                series.key = std::sync::Arc::clone(owner);
             }
         }
         Some(_) => index_loaded_series(postings, series, key),

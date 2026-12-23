@@ -196,7 +196,7 @@ pub fn rdb_load_series(rdb: *mut raw::RedisModuleIO, enc_ver: i32) -> ValkeyResu
     let mut ts = TimeSeries {
         id,
         // Assigned from the IO context below, or by the caller for a payload without one.
-        key: Box::default(),
+        key: Default::default(),
         labels,
         retention,
         chunk_encoding,
