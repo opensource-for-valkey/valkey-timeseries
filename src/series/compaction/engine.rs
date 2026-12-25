@@ -1852,14 +1852,14 @@ mod tests {
         assert!(dest.is_empty());
     }
 
-    /// Writes `writes` one by one through a 10 ms rule, then removes `removed`, and returns the
-    /// [`rule_view`] after each step, with timestamps as offsets from `origin`.
+    /// Writes `writes` one by one through a 10 ms rule, then removes `removed` if given, and
+    /// returns the [`rule_view`] after each step, with timestamps as offsets from `origin`.
     fn bucket_states(
         agg: AggregationType,
         align: i64,
         origin: Timestamp,
         writes: &[(i64, f64)],
-        removed: i64,
+        removed: Option<i64>,
     ) -> Vec<RuleView> {
         let mut parent = TimeSeries::new();
         let mut dest = TimeSeries::new();
@@ -1881,11 +1881,13 @@ mod tests {
             ingest_batch_of_one(&parent, &mut dest, &mut rule, stored, prev_last);
             states.push(state(&dest, &rule));
         }
-        let at = origin + removed;
-        parent.remove_range(at, at).unwrap();
-        let mut cctx = CompactionContext::new(&parent, &mut dest, &mut rule);
-        apply_op(&mut cctx, CompactionOp::RemoveRange { start: at, end: at }).unwrap();
-        states.push(state(&dest, &rule));
+        if let Some(removed) = removed {
+            let at = origin + removed;
+            parent.remove_range(at, at).unwrap();
+            let mut cctx = CompactionContext::new(&parent, &mut dest, &mut rule);
+            apply_op(&mut cctx, CompactionOp::RemoveRange { start: at, end: at }).unwrap();
+            states.push(state(&dest, &rule));
+        }
         states
     }
 
@@ -1898,17 +1900,40 @@ mod tests {
             // MAX % 10 == 7: at align 0 the last bucket starts at MAX - 7 and holds MAX.
             let writes = [(0, 1.0), (7, 3.0), (0, 1.0), (5, 5.0)];
             assert_eq!(
-                bucket_states(agg, 0, MAX - 7, &writes, 7),
-                bucket_states(agg, 0, 1000, &writes, 7),
+                bucket_states(agg, 0, MAX - 7, &writes, Some(7)),
+                bucket_states(agg, 0, 1000, &writes, Some(7)),
                 "{agg:?} last bucket"
             );
             // At align 7 a bucket starts at MAX, so the one before it ends at MAX - 1.
-            let writes = [(0, 1.0), (9, 5.0), (10, 3.0), (9, 4.0)];
+            let writes = [(0, 1.0), (9, 5.0), (10, 3.0), (5, 2.0), (9, 4.0)];
             assert_eq!(
-                bucket_states(agg, 7, MAX - 10, &writes, 0),
-                bucket_states(agg, 7, 1007, &writes, 0),
+                bucket_states(agg, 7, MAX - 10, &writes, Some(0)),
+                bucket_states(agg, 7, 1007, &writes, Some(0)),
                 "{agg:?} bucket before MAX"
             );
+        }
+    }
+
+    /// Recalculating the shortened first bucket matches appending the stored samples in order.
+    #[test]
+    fn shortened_first_bucket_recalculates_over_its_own_samples() {
+        for &agg in RULE_TYPES.iter().chain([&AggregationType::Twa]) {
+            // Align 3, 10 ms: [0, 3) and [3, 13) are closed, [13, 23) is open.
+            let appends = [(0, 1.0), (3, 100.0), (11, 7.0), (15, 9.0)];
+            // A back-fill and a rewrite in [0, 3), then the removal of the back-filled sample.
+            let writes = [&appends[..], &[(2, 3.0), (0, 2.0)]].concat();
+            let states = bucket_states(agg, 3, 0, &writes, Some(2));
+            let stored: [&[(i64, f64)]; 3] = [
+                &[(0, 1.0), (2, 3.0), (3, 100.0), (11, 7.0), (15, 9.0)],
+                &[(0, 2.0), (2, 3.0), (3, 100.0), (11, 7.0), (15, 9.0)],
+                &[(0, 2.0), (3, 100.0), (11, 7.0), (15, 9.0)],
+            ];
+            assert_eq!(states.len(), appends.len() + stored.len());
+            for (state, samples) in states[appends.len()..].iter().zip(stored) {
+                // Appended in timestamp order, so no bucket is recalculated.
+                let appended = bucket_states(agg, 3, 0, samples, None);
+                assert_eq!(Some(state), appended.last(), "{agg:?} {samples:?}");
+            }
         }
     }
 }
