@@ -911,3 +911,37 @@ class TestTSCreateRule(ValkeyTimeSeriesTestCaseBase):
         ]
         assert c.execute_command("TS.RANGE", "rt2:b", "-", "+") == [[1000, b"1"]]
         assert c.execute_command("TS.RANGE", "rt2:cc", "-", "+") == []
+
+    @pytest.mark.parametrize("aggregator,expected", [
+        ("avg", [4, 4, 3, 4, 3]),
+        ("sum", [8, 8, 9, 12, 6]),
+        ("count", [2, 2, 3, 3, 2]),
+        ("min", [2, 2, 1, 1, 1]),
+        ("max", [6, 6, 6, 6, 5]),
+        ("first", [2, 2, 2, 5, 5]),
+        ("last", [6, 6, 6, 6, 1]),
+    ])
+    def test_writes_in_the_last_bucket_keep_its_aggregate(self, aggregator, expected):
+        """The last bucket of the timestamp range ends at i64::MAX, not at a next bucket."""
+        start, backfilled, end = 9223372036854775800, 9223372036854775805, 9223372036854775807
+        c = self.client
+        c.execute_command("TS.CREATE", "src", "DUPLICATE_POLICY", "LAST")
+        c.execute_command("TS.CREATE", "dst")
+        c.execute_command("TS.CREATERULE", "src", "dst", "AGGREGATION", aggregator, 10)
+        self.add_samples("src", [(start, 2), (end, 6)])
+
+        def open_bucket():
+            timestamp, value = c.execute_command("TS.GET", "dst", "LATEST")
+            assert timestamp == start
+            return float(value)
+
+        replies = [open_bucket()]
+        for command in (
+            ("TS.ADD", "src", start, 2),  # the same value again
+            ("TS.ADD", "src", backfilled, 1),
+            ("TS.ADD", "src", start, 5),
+            ("TS.DEL", "src", end, end),
+        ):
+            c.execute_command(*command)
+            replies.append(open_bucket())
+        assert replies == expected

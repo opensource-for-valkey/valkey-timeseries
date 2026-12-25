@@ -984,7 +984,7 @@ mod tests {
     use proptest::prelude::*;
     use std::collections::BTreeMap;
 
-    /// Every aggregator a rule accepts without an inline condition.
+    /// Every aggregator a rule accepts without an inline condition, except `twa`.
     const RULE_TYPES: &[AggregationType] = &[
         AggregationType::Avg,
         AggregationType::Sum,
@@ -1850,5 +1850,65 @@ mod tests {
         .unwrap();
         assert_eq!(open_state(&rule), (Some(START), true, Some(5f64.to_bits())));
         assert!(dest.is_empty());
+    }
+
+    /// Writes `writes` one by one through a 10 ms rule, then removes `removed`, and returns the
+    /// [`rule_view`] after each step, with timestamps as offsets from `origin`.
+    fn bucket_states(
+        agg: AggregationType,
+        align: i64,
+        origin: Timestamp,
+        writes: &[(i64, f64)],
+        removed: i64,
+    ) -> Vec<RuleView> {
+        let mut parent = TimeSeries::new();
+        let mut dest = TimeSeries::new();
+        let mut rule = fresh_rule(agg, 10);
+        rule.align_timestamp = align;
+        let state = |dest: &TimeSeries, rule: &CompactionRule| -> RuleView {
+            let (written, (start, has_samples, current)) = rule_view(dest, rule);
+            let written = written.into_iter().map(|(t, v)| (t - origin, v)).collect();
+            (written, (start.map(|t| t - origin), has_samples, current))
+        };
+        let mut states = Vec::new();
+        for &(offset, value) in writes {
+            let prev_last = parent.last_sample.map(|s| s.timestamp);
+            let SampleAddResult::Ok(stored) =
+                parent.add(origin + offset, value, Some(DuplicatePolicy::KeepLast))
+            else {
+                panic!("sample at offset {offset} rejected");
+            };
+            ingest_batch_of_one(&parent, &mut dest, &mut rule, stored, prev_last);
+            states.push(state(&dest, &rule));
+        }
+        let at = origin + removed;
+        parent.remove_range(at, at).unwrap();
+        let mut cctx = CompactionContext::new(&parent, &mut dest, &mut rule);
+        apply_op(&mut cctx, CompactionOp::RemoveRange { start: at, end: at }).unwrap();
+        states.push(state(&dest, &rule));
+        states
+    }
+
+    /// A bucket at the top of the timestamp range aggregates like the same bucket anywhere else:
+    /// the last one includes `i64::MAX`, and one whose successor starts there ends just before it.
+    #[test]
+    fn top_of_range_buckets_aggregate_like_any_other() {
+        const MAX: Timestamp = Timestamp::MAX;
+        for &agg in RULE_TYPES.iter().chain([&AggregationType::Twa]) {
+            // MAX % 10 == 7: at align 0 the last bucket starts at MAX - 7 and holds MAX.
+            let writes = [(0, 1.0), (7, 3.0), (0, 1.0), (5, 5.0)];
+            assert_eq!(
+                bucket_states(agg, 0, MAX - 7, &writes, 7),
+                bucket_states(agg, 0, 1000, &writes, 7),
+                "{agg:?} last bucket"
+            );
+            // At align 7 a bucket starts at MAX, so the one before it ends at MAX - 1.
+            let writes = [(0, 1.0), (9, 5.0), (10, 3.0), (9, 4.0)];
+            assert_eq!(
+                bucket_states(agg, 7, MAX - 10, &writes, 0),
+                bucket_states(agg, 7, 1007, &writes, 0),
+                "{agg:?} bucket before MAX"
+            );
+        }
     }
 }
