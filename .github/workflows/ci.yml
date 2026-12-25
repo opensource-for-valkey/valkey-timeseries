@@ -51,11 +51,14 @@ jobs:
         run: cargo audit -f tools/server_bench/Cargo.lock
 
   build-ubuntu-latest:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        server_version: ["unstable", "8.1"]
+        include:
+          - { runner: ubuntu-latest, server_version: unstable }
+          - { runner: ubuntu-latest, server_version: "8.1" }
+          - { runner: ubuntu-24.04-arm, server_version: unstable }
     steps:
       - uses: actions/checkout@v5
 
@@ -102,7 +105,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: tests/build/binaries/${{ matrix.server_version }}
-          key: valkey-server-${{ runner.os }}-${{ matrix.server_version }}-${{ steps.valkey.outputs.sha }}
+          key: valkey-server-${{ runner.os }}-${{ runner.arch }}-${{ matrix.server_version }}-${{ steps.valkey.outputs.sha }}
 
       - name: Make valkey-server binary
         if: steps.valkey-cache.outputs.cache-hit != 'true'
@@ -180,7 +183,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: tests/build/binaries/${{ env.SERVER_VERSION }}
-          key: valkey-server-${{ runner.os }}-${{ env.SERVER_VERSION }}-${{ steps.valkey.outputs.sha }}
+          key: valkey-server-${{ runner.os }}-${{ runner.arch }}-${{ env.SERVER_VERSION }}-${{ steps.valkey.outputs.sha }}
 
       - name: Make valkey-server binary
         if: steps.valkey-cache.outputs.cache-hit != 'true'
