@@ -397,7 +397,7 @@ fn io_key_name<'a>(rdb: *mut RedisModuleIO) -> Option<&'a [u8]> {
     if ptr.is_null() {
         return None;
     }
-    Some(unsafe { std::slice::from_raw_parts(ptr as *const u8, len) })
+    Some(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
 }
 
 /// Called from `rdb_load_series` for every series deserialized from an RDB stream: assigns
