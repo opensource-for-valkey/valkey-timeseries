@@ -55,6 +55,20 @@ pub(crate) fn seal_chunk(chunk: &mut TimeSeriesChunk) {
     }
 }
 
+/// Makes room for `additional` more chunks in a series' chunk list, growing it by an eighth.
+///
+/// `Vec`'s own growth starts at four slots of about 100 bytes, three of them unused for as long
+/// as the series has one chunk, and doubles from there. A list grows once per filled chunk, so
+/// it can afford to reallocate more often, but growing by a single slot every time would copy
+/// the whole list for each chunk of a long series.
+///
+/// Call it before every write that lengthens a stored series' chunk list.
+pub(super) fn reserve_chunk_slots(chunks: &mut Vec<TimeSeriesChunk>, additional: usize) {
+    if chunks.capacity() - chunks.len() < additional {
+        chunks.reserve_exact(additional.max(chunks.len() / 8));
+    }
+}
+
 /// Logs, at most once per [`WarningLimit`] interval, a retention trim that removed more samples
 /// than the series counted: the count had drifted from the chunks and was recounted.
 #[cold]
@@ -401,9 +415,7 @@ impl TimeSeries {
         }
         let mut chunk = self.create_chunk();
         chunk.add_sample(&sample)?;
-        // No `shrink_to_fit` here: it would undo `push`'s doubling, so the next push would
-        // reallocate and copy the whole vector again. The elements are small handles; the
-        // payload slack that matters is the sealed chunk's, which `seal_chunk` returns.
+        reserve_chunk_slots(&mut self.chunks, 1);
         self.chunks.push(chunk);
         self.record_appended_sample(sample);
 
@@ -412,8 +424,7 @@ impl TimeSeries {
 
     /// Gives back the chunk list's capacity once it is more than twice what the list holds.
     /// Shrinking on every removal would cost a reallocation per chunk a retention series
-    /// rolls over (the next append grows it straight back); at a 2x bound the waste stays
-    /// within what `push`'s doubling leaves anyway.
+    /// rolls over, since the next append grows it straight back.
     fn shrink_chunk_list(&mut self) {
         if self.chunks.capacity() > 2 * self.chunks.len() {
             self.chunks.shrink_to_fit();
@@ -422,6 +433,7 @@ impl TimeSeries {
 
     pub(super) fn append_chunk(&mut self) {
         let new_chunk = self.create_chunk();
+        reserve_chunk_slots(&mut self.chunks, 1);
         self.chunks.push(new_chunk);
     }
 
@@ -522,6 +534,7 @@ impl TimeSeries {
                     let insert_at = self
                         .chunks
                         .partition_point(|c| c.first_timestamp() <= new_chunk.first_timestamp());
+                    reserve_chunk_slots(&mut self.chunks, 1);
                     self.chunks.insert(insert_at, new_chunk);
                 }
 
