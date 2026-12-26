@@ -205,7 +205,7 @@ impl NodeId {
         // SAFETY: caller guarantees node_id_ptr is non-null and points to at
         // least VALKEYMODULE_NODE_ID_LEN bytes of initialized memory.
         let bytes = unsafe {
-            std::slice::from_raw_parts(node_id_ptr as *const u8, VALKEYMODULE_NODE_ID_LEN as usize)
+            std::slice::from_raw_parts(node_id_ptr.cast::<u8>(), VALKEYMODULE_NODE_ID_LEN as usize)
         };
 
         // In debug builds, verify the bytes look like a hex node ID.

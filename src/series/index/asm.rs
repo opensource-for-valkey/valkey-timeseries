@@ -25,7 +25,7 @@ use crate::series::index::postings::Postings;
 use crate::series::tasks::optimize_index_fully;
 use range_set_blaze::RangeSetBlaze;
 use std::collections::BTreeSet;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_int, c_void};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use valkey_module::redisvalue::ValkeyValueKey;
@@ -157,7 +157,7 @@ struct ValkeyModuleSlotRange {
 #[derive(Debug, Copy, Clone)]
 struct ValkeyModuleAtomicSlotMigrationInfoV1 {
     version: u64, // Version of this structure for ABI compat.
-    job_name: [c_char; VALKEYMODULE_NODE_ID_LEN + 1], // Unique ID for the migration operation.
+    job_name: [u8; VALKEYMODULE_NODE_ID_LEN + 1], // Unique ID for the migration operation.
     slot_ranges: *mut ValkeyModuleSlotRange, // Array of slot ranges involved in the migration.
     num_slot_ranges: u32, // Number of slot ranges in the array.
 }
@@ -190,9 +190,7 @@ fn parse_event_payload(data: *mut c_void) -> Option<SlotMigrationEvent> {
         return None;
     }
     let mut job = [0u8; VALKEYMODULE_NODE_ID_LEN];
-    for (dst, src) in job.iter_mut().zip(info.job_name.iter()) {
-        *dst = *src as u8;
-    }
+    job.copy_from_slice(&info.job_name[..VALKEYMODULE_NODE_ID_LEN]);
     Some(SlotMigrationEvent {
         job,
         slots: parse_event_slots(info),
@@ -1279,13 +1277,8 @@ mod tests {
                 .iter()
                 .map(|&(start, end)| ValkeyModuleSlotRange { start, end })
                 .collect();
-            let mut job_name = [0 as c_char; VALKEYMODULE_NODE_ID_LEN + 1];
-            for (dst, src) in job_name
-                .iter_mut()
-                .zip(b"0123456789abcdef0123456789abcdef01234567")
-            {
-                *dst = *src as c_char;
-            }
+            let mut job_name = [0u8; VALKEYMODULE_NODE_ID_LEN + 1];
+            job_name[..VALKEYMODULE_NODE_ID_LEN].copy_from_slice(&PAYLOAD_JOB);
             let info = ValkeyModuleAtomicSlotMigrationInfoV1 {
                 version,
                 job_name,
