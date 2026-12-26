@@ -26,7 +26,7 @@ use crate::common::{Sample, Timestamp};
 use crate::error::{TsdbError, TsdbResult};
 use crate::series::chunks::stream::bitstream::BitStream;
 use crate::series::chunks::stream::bitstream_reader::BitStreamReader;
-use crate::series::chunks::stream::timestamps::{read_timestamp_dod, write_timestamp_dod};
+use crate::series::chunks::stream::timestamps::{read_timestamp_dod, timestamp_prefix};
 use get_size2::{GetSize, GetSizeTracker};
 use std::ffi::c_longlong;
 use std::hash::Hash;
@@ -35,7 +35,7 @@ use valkey_module::digest::Digest;
 use valkey_module::error::Error as ValkeyError;
 use valkey_module::raw;
 
-/// How `write_value` encoded each sample, for tests.
+/// How the compressor encoded each sample, for tests.
 #[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ChimpStats {
@@ -239,8 +239,13 @@ impl ChimpCompressor {
             .count
             .checked_add(1)
             .ok_or_else(|| io::Error::other("sample count overflows"))?;
-        self.write_timestamp::<R>(timestamp)?;
-        self.write_value::<R>(value)?;
+        let (prefix, len) = self.write_timestamp::<R>(timestamp)?;
+        #[cfg(test)]
+        if self.count > 0 && value.to_bits() == self.chimp.stored_val() {
+            self.stats.repeats += 1;
+        }
+        self.chimp
+            .add_value_prefixed_r::<R>(&mut self.writer, prefix, len, value.to_bits())?;
         self.count = count;
         #[cfg(test)]
         {
@@ -360,40 +365,24 @@ impl ChimpCompressor {
         dig.add_long_long(state.first as c_longlong);
     }
 
-    /// Writes the next value. A repeat (bit-for-bit, so `-0.0` never repeats `0.0` and a NaN
-    /// repeats only its own payload) is Chimp's `00` flag; anything else is its XOR with the
-    /// previous value.
+    /// Write the initial varint or a 64-bit escape directly. Return shorter
+    /// timestamp codes for the value writer. Even the 38-bit tier leaves space
+    /// for the largest XOR header (17 bits), so the prefix cannot overflow.
     #[inline(always)]
-    fn write_value<const R: bool>(&mut self, v: f64) -> io::Result<()> {
-        if self.count > 0 && v.to_bits() == self.chimp.stored_val() {
-            #[cfg(test)]
-            {
-                self.stats.repeats += 1;
-            }
-            return self
-                .chimp
-                .add_repeat_prefixed_r::<R>(&mut self.writer, 0, 0);
-        }
-        self.chimp
-            .add_value_prefixed_r::<R>(&mut self.writer, 0, 0, v.to_bits())
-    }
-
-    /// Writes the timestamp of the next sample: a varint for the first, then the
-    /// delta-of-delta in the grammar of `stream::timestamps`.
-    #[inline(always)]
-    fn write_timestamp<const R: bool>(&mut self, timestamp: Timestamp) -> io::Result<()> {
+    fn write_timestamp<const R: bool>(&mut self, timestamp: Timestamp) -> io::Result<(u64, u32)> {
         if self.count == 0 {
             self.writer.write_varint(timestamp)?;
             self.first_timestamp = timestamp;
             self.last_timestamp = timestamp;
             self.last_delta = 0;
-            return Ok(());
+            return Ok((0, 0));
         }
         let new_delta = timestamp.wrapping_sub(self.last_timestamp);
-        write_timestamp_dod::<R>(&mut self.writer, new_delta.wrapping_sub(self.last_delta))?;
+        let prefix =
+            timestamp_prefix::<R>(&mut self.writer, new_delta.wrapping_sub(self.last_delta))?;
         self.last_delta = new_delta;
         self.last_timestamp = timestamp;
-        Ok(())
+        Ok(prefix)
     }
 }
 
