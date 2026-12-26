@@ -286,7 +286,7 @@ impl ChimpEnc {
     ///
     /// A caller-owned marker handed in here goes out in the same write as the Chimp flag,
     /// leading-zero code and width, and for most values the payload too. The bit layout is
-    /// exactly what the separate writes would produce. The sample codec passes no prefix.
+    /// exactly what the separate writes would produce. The sample codec passes the timestamp code (at most 38 bits).
     #[inline(always)]
     pub fn add_value_prefixed(
         &mut self,
