@@ -259,7 +259,7 @@ fi
 
 TEST_FRAMEWORK_REPO="https://github.com/valkey-io/valkey-test-framework"
 # The commit CI pins (TEST_FRAMEWORK_REF in .github/workflows/ci.yml); keep them in step.
-TEST_FRAMEWORK_REF="${TEST_FRAMEWORK_REF:-33cc62660ea94d49bd6ab27cb8c09b345fc5d577}"
+TEST_FRAMEWORK_REF="${TEST_FRAMEWORK_REF:-48be54ab7f65b1acba5d15c38299c22b1da5e1e4}"
 TEST_FRAMEWORK_DIR="tests/valkeytestframework"
 
 if [ -d "$TEST_FRAMEWORK_DIR" ]; then

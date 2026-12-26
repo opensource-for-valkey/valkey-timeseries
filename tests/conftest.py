@@ -2,8 +2,9 @@
 
 Two jobs:
 
-1. Put the vendored valkey-test-framework on ``sys.path`` (it lives under
-   ``tests/build/`` and is cloned by ``build.sh``).
+1. Put the vendored valkey-test-framework on ``sys.path`` (``build.sh`` and CI
+   clone it into ``tests/valkeytestframework/``), and refuse an old copy that
+   cannot stop its servers.
 2. Make the suite safe to run under ``pytest-xdist`` (``./build.sh --parallel``).
 
 The parallel-safety work is entirely inert when xdist is not in use: with no
@@ -20,7 +21,7 @@ import pytest
 # Set the path to find and use the valkey-test-framework
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), 'build')))
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), 'build/valkeytestframework')))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), 'valkeytestframework')))
 
 
 # ---------------------------------------------------------------------------
@@ -93,3 +94,12 @@ except (ImportError, AttributeError) as exc:  # pragma: no cover - broken checko
         "could not patch valkeytestframework.conftest.PortTracker; tests would "
         "allocate ports from the unsafe framework tracker"
     ) from exc
+
+# pytest 8 stopped calling `teardown`; an older framework copy leaves its servers running.
+from valkeytestframework.valkey_test_case import ValkeyTestCase  # noqa: E402
+
+if not hasattr(ValkeyTestCase, "teardown_method"):
+    raise RuntimeError(
+        "tests/valkeytestframework has no teardown_method, so its servers would keep "
+        "running; delete the directory and rerun build.sh"
+    )
