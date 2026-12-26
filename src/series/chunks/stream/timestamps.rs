@@ -13,8 +13,8 @@
 //! 111111 [d: 64]     otherwise
 //! ```
 //!
-//! Every tier but the last is one `write_bits`: the prefix is OR-ed above the payload, so
-//! the bits `d` does not use are the prefix's. Timestamps may go backwards; the
+//! All but the last tier fit before the value header in one word. Timestamps may
+//! go backwards and the
 //! delta-of-delta is signed, so an out-of-order point costs bits but still round-trips.
 
 use crate::common::encoding::{zigzag_decode, zigzag_encode};
@@ -22,35 +22,31 @@ use crate::series::chunks::stream::bitstream::BitStream;
 use crate::series::chunks::stream::bitstream_reader::BitStreamReader;
 use std::io;
 
-/// Writes one delta-of-delta, through the reserved writes with `R` (see
-/// `BitStream::reserve_spare`).
+/// Return (code, length) for fusion with the value header. A 64-bit payload
+/// won't leave room for a header, so emit that escape here instead.
 #[inline(always)]
-pub(crate) fn write_timestamp_dod<const R: bool>(
+pub(crate) fn timestamp_prefix<const R: bool>(
     writer: &mut BitStream,
     delta_d: i64,
-) -> io::Result<()> {
+) -> io::Result<(u64, u32)> {
     if delta_d == 0 {
-        writer.write_bit_r::<R>(false);
-        return Ok(());
+        return Ok((0, 1));
     }
     let enc = zigzag_encode(delta_d);
-    // A nonzero `delta_d` zig-zags to a nonzero value, so `length` is at least 1.
     let length = 64 - enc.leading_zeros();
-
-    if length <= 7 {
-        writer.write_bits_r::<R>(9, enc | (0b10 << 7))
-    } else if length <= 9 {
-        writer.write_bits_r::<R>(12, enc | (0b110 << 9))
-    } else if length <= 12 {
-        writer.write_bits_r::<R>(16, enc | (0b1110 << 12))
-    } else if length <= 16 {
-        writer.write_bits_r::<R>(21, enc | (0b11110 << 16))
-    } else if length <= 32 {
-        writer.write_bits_r::<R>(38, enc | (0b111110 << 32))
-    } else {
-        writer.write_bits_r::<R>(6, 0b111111)?;
-        writer.write_bits_r::<R>(64, enc)
-    }
+    let (prefix, bits) = match length {
+        1..=7 => (0b10 << 7, 9),
+        8..=9 => (0b110 << 9, 12),
+        10..=12 => (0b1110 << 12, 16),
+        13..=16 => (0b11110 << 16, 21),
+        17..=32 => (0b111110 << 32, 38),
+        _ => {
+            writer.write_bits_r::<R>(6, 0b111111)?;
+            writer.write_bits_r::<R>(64, enc)?;
+            return Ok((0, 0));
+        }
+    };
+    Ok((prefix | enc, bits))
 }
 
 /// Reads one delta-of-delta.
