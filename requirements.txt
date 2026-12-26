@@ -1,5 +1,5 @@
 valkey
-pytest==7.4.3
+pytest==9.2.0
 # Parallel integration test execution (./build.sh --parallel).
 # Serial runs are unaffected: without -n the plugin is inert.
 pytest-xdist>=3.5.0

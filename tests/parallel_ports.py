@@ -1,9 +1,8 @@
 """Collision-free port allocation for parallel integration runs.
 
-Lives in its own module rather than in ``conftest.py`` because three importable
-``conftest`` modules sit on ``sys.path`` during a run (this suite's, and one in each
-copy of the vendored framework), so ``from conftest import ...`` does not reliably
-name this one.
+Lives in its own module rather than in ``conftest.py`` because the vendored
+framework has its own ``conftest`` module on ``sys.path``, so
+``from conftest import ...`` does not reliably name this one.
 """
 
 import fcntl
