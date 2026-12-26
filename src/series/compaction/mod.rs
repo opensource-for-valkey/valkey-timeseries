@@ -397,6 +397,8 @@ impl TimeSeries {
         if let Aggregator::Rate(r) = &mut rule.aggregator {
             r.set_window_ms(rule.bucket_duration);
         }
+        // Rules are few and rarely added: grow by one slot, not by `Vec`'s minimum of four.
+        self.rules.reserve_exact(1);
         self.rules.push(rule);
     }
 
@@ -548,6 +550,17 @@ mod tests {
             bucket_start: None,
             has_samples: false,
             dirty: false,
+        }
+    }
+
+    /// `Vec`'s own growth would allocate four slots of about 96 bytes for the first rule.
+    #[test]
+    fn adding_rules_allocates_no_spare_slots() {
+        let mut series = TimeSeries::new();
+        for count in 1..=MAX_COMPACTION_RULES_PER_SOURCE {
+            series.add_compaction_rule(rule(AggregationType::Sum, 10));
+            assert_eq!(series.rules.len(), count);
+            assert_eq!(series.rules.capacity(), count);
         }
     }
 

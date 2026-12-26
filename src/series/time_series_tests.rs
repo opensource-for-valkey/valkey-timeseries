@@ -5,7 +5,9 @@ mod tests {
     use crate::common::{Sample, Timestamp};
     use crate::iterators::create_range_iterator;
     use crate::series::TimestampRange;
-    use crate::series::chunks::{ChunkEncoding, ChunkOps, GorillaChunk, TimeSeriesChunk};
+    use crate::series::chunks::{
+        ChunkEncoding, ChunkOps, GorillaChunk, TimeSeriesChunk, UncompressedChunk,
+    };
     use crate::series::request_types::RangeOptions;
     use crate::series::{DuplicatePolicy, SampleAddResult, TimeSeries, TimeSeriesOptions};
     use crate::tests::generators::{DataGenerator, ValueWorkload};
@@ -2488,5 +2490,67 @@ mod tests {
         let picked: Vec<Sample> = all.iter().copied().step_by(3).collect();
         let timestamps: Vec<Timestamp> = picked.iter().map(|s| s.timestamp).collect();
         assert_eq!(series.samples_by_timestamps(&timestamps).unwrap(), picked);
+    }
+
+    /// `Vec`'s own growth would allocate four slots of about 100 bytes for a series' first
+    /// chunk, then double.
+    fn assert_few_spare_chunk_slots(series: &TimeSeries) {
+        let (len, capacity) = (series.chunks.len(), series.chunks.capacity());
+        assert!(
+            capacity - len <= len / 8,
+            "{len} chunks hold {capacity} slots"
+        );
+    }
+
+    #[test]
+    fn appending_chunks_allocates_few_spare_slots() {
+        let mut series = small_chunk_series();
+        let mut ts = 0;
+        while series.chunks.len() < 40 {
+            ts += 10;
+            assert!(series.add(ts, ts as f64, None).is_ok());
+            assert_few_spare_chunk_slots(&series);
+        }
+    }
+
+    /// A chunk already past its budget, as a load can leave one, is split before the insert.
+    #[test]
+    fn splitting_an_oversized_chunk_allocates_few_spare_slots() {
+        let samples: Vec<Sample> = (1..=12).map(|i| Sample::new(i * 10, i as f64)).collect();
+        let chunk = TimeSeriesChunk::Uncompressed(UncompressedChunk::new(128, &samples));
+        assert!(chunk.should_split());
+        let mut series = TimeSeries::from_chunks(vec![chunk]).unwrap();
+
+        assert!(series.add(15, 1.5, None).is_ok());
+        assert_eq!(series.chunks.len(), 2);
+        assert_few_spare_chunk_slots(&series);
+    }
+
+    #[test]
+    fn bulk_writes_allocate_few_spare_slots() {
+        let samples = |range: std::ops::Range<i64>| -> Vec<Sample> {
+            range.map(|i| Sample::new(i * 10, i as f64)).collect()
+        };
+        let mut series = small_chunk_series();
+
+        // Into an empty series, then past its last sample, then before its first one. The last
+        // batch is small: one that more than doubled the list would leave no spare slots anyway.
+        for range in [1000..1100, 1100..1500, 900..1000] {
+            let before = series.chunks.len();
+            series.merge_samples(&samples(range), None).unwrap();
+            assert!(series.chunks.len() > before + 1, "no chunks were added");
+            assert_few_spare_chunk_slots(&series);
+        }
+        assert_eq!(series.len(), 600);
+    }
+
+    /// Sixteen-byte samples, eight to a chunk.
+    fn small_chunk_series() -> TimeSeries {
+        TimeSeries::with_options(TimeSeriesOptions {
+            chunk_size: Some(128),
+            chunk_encoding: ChunkEncoding::Uncompressed,
+            ..Default::default()
+        })
+        .unwrap()
     }
 }

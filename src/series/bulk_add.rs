@@ -19,6 +19,7 @@ use crate::common::{Sample, Timestamp};
 use crate::error_consts;
 use crate::series::chunks::{ChunkEncoding, ChunkOps, TimeSeriesChunk};
 use crate::series::ingest_normalize::{NormalizedBatch, normalize_batch};
+use crate::series::time_series::reserve_chunk_slots;
 use crate::series::{BatchOrder, DuplicatePolicy, SampleAddResult, TimeSeries, seal_chunk};
 use orx_parallel::Par;
 use simd_json::base::{ValueAsArray, ValueAsScalar};
@@ -410,6 +411,7 @@ fn fill_chunks_reporting(
             if let Some(full) = chunks.last_mut() {
                 seal_chunk(full);
             }
+            reserve_chunk_slots(chunks, 1);
             chunks.push(TimeSeriesChunk::new(encoding, chunk_size));
         }
         let Some(chunk) = chunks.last_mut() else {
@@ -693,6 +695,7 @@ pub(super) fn merge_prepared(
         let (before, outcome, stored) = backfill_run(series, &group);
         place_results(&mut results, &insert_index, outcome);
         grown += stored;
+        reserve_chunk_slots(&mut series.chunks, before.len());
         series.chunks.splice(0..0, before);
     }
 
