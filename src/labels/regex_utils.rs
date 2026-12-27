@@ -6,9 +6,7 @@ use crate::labels::filters::{
     PredicateMatch, PredicateValue, RegexMatcher, validate_contains_value,
     validate_starts_with_value,
 };
-use crate::labels::regex::{
-    CompiledRegex, RegexError, compile_matcher, compile_rust_syntax, parse_matcher_hir,
-};
+use crate::labels::regex::{CompiledRegex, RegexError, compile_matcher, parse_matcher_hir};
 use crate::labels::regex_cache::{
     MATCHER_CACHE_MAX_BYTES, PatternCache, REGEX_CACHE_CAPACITY, REGEX_CACHE_MAX_PATTERN_LEN,
 };
@@ -413,10 +411,10 @@ fn parse_anchored_hir(expr: &str) -> Result<Hir, RegexError> {
 /// - **Exact contains** (`.*foo.*`) -> `RegexDecomposition::Contains`
 /// - **Plain literal** (`prod`) -> `RegexDecomposition::Literals` (single element)
 /// - **Literal prefix with a non-wildcard remainder** (`^foo.+bar`, `^foo.*bar`, `^foo.?bar`,
-///   `^foo.bar`) -> `RegexDecomposition::PrefixWithRegex(prefix, regex)`, where `regex`
-///   matches the whole string, prefix included.
+///   `^foo.bar`, `a{2,3}`) -> `RegexDecomposition::PrefixWithRegex(prefix, regex)`
 ///
-/// Anything else is compiled from `expr` as `RegexDecomposition::Regex`.
+/// Anything else is `RegexDecomposition::Regex`. A `regex` is always compiled from `expr`
+/// itself, prefix included: printing the tree back to text can change what it means.
 /// Returns `Err` if the compiled regex exceeds the size limit.
 fn decompose_parsed(expr: &str, inner: &Hir) -> Result<RegexDecomposition, RegexError> {
     // Prefix alternatives followed by `.*`, e.g. `^prod.*` or `(a|b).*`.
@@ -424,21 +422,22 @@ fn decompose_parsed(expr: &str, inner: &Hir) -> Result<RegexDecomposition, Regex
         return Ok(RegexDecomposition::Prefix(prefix));
     }
 
-    // Concat whose first element is a repetition, e.g. `^a{2,3}rest`.
-    if let HirKind::Concat(subs) = inner.kind()
-        && let Some(rep) = subs.first().and_then(|s| get_repetition(s))
-        && let Some((prefix, mut rem)) = repetition_to_prefix_rem(rep)
+    // A repeated literal at the start, e.g. `a{2,3}` or `a{2}rest`: its minimum is a prefix.
+    let first = match inner.kind() {
+        HirKind::Concat(subs) => subs.first(),
+        _ => Some(inner),
+    };
+    if let Some(rep) = first.and_then(get_repetition)
+        && let Some(prefix) = repetition_prefix(rep)
     {
-        if subs.len() > 1 {
-            rem.push_str(&Hir::concat(Vec::from(&subs[1..])).to_string());
+        // An exact count with nothing after it is a plain literal.
+        if rep.max == Some(rep.min) && !matches!(inner.kind(), HirKind::Concat(_)) {
+            return Ok(RegexDecomposition::Literals(vec![prefix]));
         }
-        return finish_prefix_rem(prefix, rem);
-    }
-    // Standalone repetition, e.g. `^a{2,3}`.
-    if let Some(rep) = get_repetition(inner)
-        && let Some((prefix, rem)) = repetition_to_prefix_rem(rep)
-    {
-        return finish_prefix_rem(prefix, rem);
+        return Ok(RegexDecomposition::PrefixWithRegex(
+            prefix,
+            compile_regex(expr)?,
+        ));
     }
 
     // Literal prefix followed by nothing, by `.*`, or by some other remainder.
@@ -459,12 +458,10 @@ fn decompose_parsed(expr: &str, inner: &Hir) -> Result<RegexDecomposition, Regex
                 .collect();
             return Ok(RegexDecomposition::Literals(lits));
         }
-        // `Hir`'s `Display` escapes literals and groups alternations, so the
-        // rendered remainder means exactly what it meant inside `expr`.
-        if let Ok(compiled) = compile_prefixed_regex(&remainder.to_string(), prefix) {
-            return Ok(compiled);
-        }
-        return Ok(RegexDecomposition::Regex(compile_regex(expr)?));
+        return Ok(RegexDecomposition::PrefixWithRegex(
+            prefix,
+            compile_regex(expr)?,
+        ));
     }
 
     if let Some(needle) = extract_contains_value(inner) {
@@ -485,56 +482,12 @@ pub(crate) fn compile_regex(expr: &str) -> Result<CompiledRegex, RegexError> {
     compile_matcher(expr)
 }
 
-pub(crate) fn compile_prefixed_regex(
-    pattern: &str,
-    prefix: String,
-) -> Result<RegexDecomposition, RegexError> {
-    // The `pattern` argument represents the remainder of the regex after the
-    // literal `prefix`. To produce a Regex that matches the full string
-    // (including the prefix), prefix the (escaped) literal prefix to the
-    // remainder pattern and compile the resulting expression.
-    let combined = format!("{}{}", regex::escape(&prefix), pattern);
-    // `pattern` is a printed `Hir` or built here, so it is Rust syntax already.
-    let compiled = compile_rust_syntax(&combined)?;
-    Ok(RegexDecomposition::PrefixWithRegex(prefix, compiled))
-}
-
-/// Build a `(prefix, remainder_pattern)` pair from a literal-repetition node with `min >= 1`.
-/// Returns `None` if the repetition sub is not a plain literal or `min == 0`.
-fn repetition_to_prefix_rem(rep: &regex_syntax::hir::Repetition) -> Option<(String, String)> {
-    let lit = get_literal(rep.sub.as_ref())?;
-    if rep.min == 0 {
-        return None;
-    }
-    let prefix_len = u64::from(rep.min).checked_mul(lit.len() as u64)?;
-    if prefix_len > MAX_REPETITION_PREFIX_BYTES {
-        return None;
-    }
-    let prefix = lit.repeat(rep.min as usize);
-    let escaped = regex::escape(&lit);
-    let rem = match rep.max {
-        Some(max) => {
-            let n = max.saturating_sub(rep.min);
-            if n > 0 {
-                format!("(?:{escaped}){{0,{n}}}")
-            } else {
-                String::new()
-            }
-        }
-        None => format!("(?:{escaped}){{0,}}"),
-    };
-    Some((prefix, rem))
-}
-
-/// Turn a `(prefix, remainder_pattern)` pair into a `RegexDecomposition`.
-/// An empty remainder means nothing may follow the prefix (e.g. `a{2}`), so it
-/// is an exact literal; otherwise compile and wrap.
-fn finish_prefix_rem(prefix: String, rem: String) -> Result<RegexDecomposition, RegexError> {
-    if rem.is_empty() {
-        Ok(RegexDecomposition::Literals(vec![prefix]))
-    } else {
-        compile_prefixed_regex(&rem, prefix)
-    }
+/// The literal that a repetition of a literal must start with: `aa` for `a{2,3}`. `None`
+/// if the repeated node is not a literal, may be absent, or would build too long a string.
+fn repetition_prefix(rep: &regex_syntax::hir::Repetition) -> Option<String> {
+    let literal = get_literal(rep.sub.as_ref())?;
+    let len = u64::from(rep.min).checked_mul(literal.len() as u64)?;
+    (rep.min > 0 && len <= MAX_REPETITION_PREFIX_BYTES).then(|| literal.repeat(rep.min as usize))
 }
 
 /// Strip a leading `Look(Start)` and a trailing `Look(End)` from a concat HIR.
@@ -1434,6 +1387,9 @@ mod test {
             r"^a{2,3}(?:x|yz)",
             r"^x(?:a|b)c.+d",
             r"^foo.+(?i)bar",
+            // A repeat directly inside a repeat, once the group around it is parsed away.
+            r"^foo.(?:a+)?",
+            r"^a{2}(?:x+)?y",
             // Negated and empty classes are not `.`.
             r"^prod[^a]*",
             r"^prod[^\n]*",
@@ -1546,6 +1502,8 @@ mod test {
             "nodeex{y}",
             "nodeeex{y}",
             "Q{a}Q",
+            "fooX",
+            "aay",
         ];
 
         for pattern in patterns {

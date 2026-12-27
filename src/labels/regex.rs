@@ -17,9 +17,6 @@
 //!
 //! Syntax Go rejects and Rust accepts (`(?x)`, `\b{start}`, class set operations written in
 //! Rust's syntax) is not rejected here; nothing Go accepts is affected by that.
-//!
-//! Patterns that come from the decomposition in `regex_utils` (a parsed tree printed back out)
-//! are already Rust syntax and go through [`compile_rust_syntax`] instead.
 
 use crate::labels::regex_cache::{
     HeapSize, REGEX_CACHE_CAPACITY, REGEX_CACHE_MAX_BYTES, REGEX_CACHE_MAX_PATTERN_LEN, RegexCache,
@@ -135,11 +132,14 @@ impl HeapSize for CompiledRegex {
     }
 }
 
-/// Compile a user's matcher pattern: Go syntax, anchored at both ends.
+/// Compile a user's matcher pattern (Go syntax), anchored at both ends, through the
+/// process-wide cache of compiled matchers. Callers must only call `is_match` on the result
+/// (see `regex_cache`).
 pub(crate) fn compile_matcher(pattern: &str) -> Result<CompiledRegex, RegexError> {
     let rust = go_to_rust_syntax(pattern)?;
     parse_ast(&rust)?;
-    compile_rust_syntax(&rust)
+    let anchored = format!("^(?:{rust})$");
+    COMPILED_MATCHERS.get_or_compile(&anchored, CompiledRegex::build)
 }
 
 /// Parse a user's matcher pattern (Go syntax) into the tree [`compile_matcher`] compiles, for
@@ -165,15 +165,6 @@ static COMPILED_MATCHERS: LazyLock<RegexCache> = LazyLock::new(|| {
         REGEX_CACHE_MAX_BYTES,
     )
 });
-
-/// Compile a pattern that is already Rust syntax (a printed `Hir`, or a literal escaped with
-/// `regex::escape`), anchored at both ends, under the same flags and limits, through the
-/// process-wide cache of compiled matchers. Callers must only call `is_match` on the result
-/// (see `regex_cache`).
-pub(crate) fn compile_rust_syntax(pattern: &str) -> Result<CompiledRegex, RegexError> {
-    let anchored = format!("^(?:{pattern})$");
-    COMPILED_MATCHERS.get_or_compile(&anchored, CompiledRegex::build)
-}
 
 /// Parse the (already translated) pattern and apply Go's repeat-count rule.
 fn parse_ast(rust: &str) -> Result<Ast, RegexError> {
