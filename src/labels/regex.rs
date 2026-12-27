@@ -14,9 +14,11 @@
 //! - A `{` that does not start a valid repeat (`abc{def}`, `x{,2}`, `a{01}`) is a literal in Go
 //!   and a syntax error in Rust.
 //! - `\Q…\E` quotes a literal in Go; Rust has no such syntax.
+//! - `\<` and `\>` are the characters in Go and word boundaries in Rust, and Go spells a
+//!   negated Unicode class `\p{^Greek}` too.
 //!
-//! Syntax Go rejects and Rust accepts (`(?x)`, `\b{start}`, class set operations written in
-//! Rust's syntax) is not rejected here; nothing Go accepts is affected by that.
+//! Escapes Go rejects are rejected. Other syntax Go rejects and Rust accepts (`(?x)`, class
+//! set operations written in Rust's syntax) is not; nothing Go accepts is affected by that.
 
 use crate::labels::regex_cache::{
     HeapSize, REGEX_CACHE_CAPACITY, REGEX_CACHE_MAX_BYTES, REGEX_CACHE_MAX_PATTERN_LEN, RegexCache,
@@ -259,35 +261,7 @@ pub(crate) fn go_to_rust_syntax(pattern: &str) -> Result<String, RegexError> {
     while let Some(c) = rest.chars().next() {
         rest = &rest[c.len_utf8()..];
         match c {
-            '\\' => {
-                let Some(e) = rest.chars().next() else {
-                    // A dangling `\`: keep it so the parser rejects the pattern.
-                    out.push('\\');
-                    break;
-                };
-                rest = &rest[e.len_utf8()..];
-                if let Some((ch, after)) = octal_escape(e, rest) {
-                    push_hex_escape(&mut out, ch);
-                    rest = after;
-                } else if let Some(class) = perl_class(e) {
-                    out.push_str(&class);
-                } else if e == 'b' || e == 'B' {
-                    // Go's word boundary is ASCII.
-                    out.push_str(if e == 'b' { r"(?-u:\b)" } else { r"(?-u:\B)" });
-                } else if e == 'Q' {
-                    let Some(end) = rest.find(r"\E") else {
-                        // Prometheus wraps the pattern, so an open `\Q` swallows the closing
-                        // `)` and Go fails to parse it.
-                        return Err(RegexError::Syntax("missing closing `\\E`".to_string()));
-                    };
-                    out.push_str(&regex_syntax::escape(&rest[..end]));
-                    rest = &rest[end + 2..];
-                } else {
-                    out.push('\\');
-                    out.push(e);
-                    rest = copy_escape_argument(e, rest, &mut out);
-                }
-            }
+            '\\' => (rest, _) = translate_escape(rest, false, &mut out)?,
             '[' => {
                 out.push('[');
                 rest = translate_class(rest, &mut out)?;
@@ -320,16 +294,79 @@ pub(crate) fn go_to_rust_syntax(pattern: &str) -> Result<String, RegexError> {
     Ok(out)
 }
 
-/// After `\p`, `\P` or `\x`, copy its argument: braced (`\p{Greek}`, `\x{41}`) through the `}`,
-/// or the short form, one letter after `\p`/`\P` (`\pL`) and two hex digits after `\x`
-/// (`\x41`). Copied whole, a brace is not mistaken for a repeat and, in a class, none of its
-/// characters for a range end. Returns what follows it.
-fn copy_escape_argument<'a>(escape: char, rest: &'a str, out: &mut String) -> &'a str {
-    let short_len = match escape {
-        'p' | 'P' => 1,
-        'x' => 2,
-        _ => return rest,
+/// Translate the escape that follows a `\`, inside a class or outside one. Only Go's escapes
+/// get through: Rust has others (`\u`), and reads some differently (`\<`, `\d`, `\b`).
+/// Returns what follows it, and whether it was a class (`\d`, `\pL`).
+fn translate_escape<'a>(
+    rest: &'a str,
+    in_class: bool,
+    out: &mut String,
+) -> Result<(&'a str, bool), RegexError> {
+    let Some(e) = rest.chars().next() else {
+        // A dangling `\`: keep it so the parser rejects the pattern.
+        out.push('\\');
+        return Ok((rest, false));
     };
+    let mut rest = &rest[e.len_utf8()..];
+    if let Some((ch, after)) = octal_escape(e, rest) {
+        push_hex_escape(out, ch);
+        return Ok((after, false));
+    }
+    if let Some(class) = perl_class(e) {
+        // In a class this nests, which is how Rust spells a union.
+        out.push_str(&class);
+        return Ok((rest, true));
+    }
+    let mut is_class = false;
+    match e {
+        // Go's word boundary is ASCII.
+        'b' if !in_class => out.push_str(r"(?-u:\b)"),
+        'B' if !in_class => out.push_str(r"(?-u:\B)"),
+        'Q' if !in_class => {
+            let Some(end) = rest.find(r"\E") else {
+                // Prometheus wraps the pattern, so an open `\Q` swallows the closing `)` and
+                // Go fails to parse it.
+                return Err(RegexError::Syntax("missing closing `\\E`".to_string()));
+            };
+            out.push_str(&regex_syntax::escape(&rest[..end]));
+            rest = &rest[end + 2..];
+        }
+        'a' | 'f' | 'n' | 'r' | 't' | 'v' => out.extend(['\\', e]),
+        'A' | 'z' if !in_class => out.extend(['\\', e]),
+        'x' => {
+            out.push_str(r"\x");
+            rest = copy_escape_argument(rest, 2, out);
+        }
+        'p' | 'P' => {
+            is_class = true;
+            // `\p{^X}` is `\P{X}`, and `\P{^X}` is `\p{X}`.
+            if let Some(name) = rest.strip_prefix("{^") {
+                out.push_str(if e == 'p' { r"\P{" } else { r"\p{" });
+                let len = name.find('}').map_or(name.len(), |end| end + 1);
+                out.push_str(&name[..len]);
+                rest = &name[len..];
+            } else {
+                out.extend(['\\', e]);
+                rest = copy_escape_argument(rest, 1, out);
+            }
+        }
+        _ if regex_syntax::is_meta_character(e) => out.extend(['\\', e]),
+        // Any other punctuation is itself.
+        _ if e.is_ascii() && !e.is_ascii_alphanumeric() => push_hex_escape(out, e),
+        _ => {
+            return Err(RegexError::Syntax(format!(
+                "invalid escape sequence: `\\{e}`"
+            )));
+        }
+    }
+    Ok((rest, is_class))
+}
+
+/// Copy the argument of `\p`, `\P` or `\x`: braced (`\p{Greek}`, `\x{41}`) through the `}`, or
+/// the short form of `short_len` characters (`\pL`, `\x41`). Copied whole, a brace is not
+/// mistaken for a repeat and, in a class, none of its characters for a range end. Returns what
+/// follows it.
+fn copy_escape_argument<'a>(rest: &'a str, short_len: usize, out: &mut String) -> &'a str {
     let len = if rest.starts_with('{') {
         match rest.find('}') {
             Some(end) => end + 1,
@@ -344,8 +381,8 @@ fn copy_escape_argument<'a>(escape: char, rest: &'a str, out: &mut String) -> &'
 
 /// A Go octal escape, `first` being the digit after the `\`: `\0` and up to two more octal
 /// digits, or `\1`-`\7` and one or two more (`\141` is `a`). A lone non-zero digit is a
-/// backreference, which Go rejects, so it is not one: it stays as written and the parser
-/// rejects it too. Returns the character and what follows the escape.
+/// backreference, which Go rejects, so it is not one. Returns the character and what follows the
+/// escape.
 fn octal_escape(first: char, rest: &str) -> Option<(char, &str)> {
     let mut value = first.to_digit(8)?;
     let mut rest = rest;
@@ -474,37 +511,14 @@ fn class_item<'a>(rest: &'a str, out: &mut String) -> Result<(&'a str, bool), Re
     let Some(c) = rest.chars().next() else {
         return Ok((rest, false));
     };
-    let mut rest = &rest[c.len_utf8()..];
-    let mut is_class = false;
+    let rest = &rest[c.len_utf8()..];
     match c {
-        '\\' => {
-            let Some(e) = rest.chars().next() else {
-                out.push('\\');
-                return Ok((rest, false));
-            };
-            rest = &rest[e.len_utf8()..];
-            if let Some((ch, after)) = octal_escape(e, rest) {
-                push_hex_escape(out, ch);
-                rest = after;
-            } else if let Some(class) = perl_class(e) {
-                // A nested class is how Rust spells a union inside a class.
-                out.push_str(&class);
-                is_class = true;
-            } else {
-                out.push('\\');
-                out.push(e);
-                rest = copy_escape_argument(e, rest, out);
-                is_class = matches!(e, 'p' | 'P');
-            }
-        }
+        '\\' => return translate_escape(rest, true, out),
         // `]` is only an item when it comes first; the class closes on any later one.
-        '[' | ']' | '&' | '~' | '-' => {
-            out.push('\\');
-            out.push(c);
-        }
+        '[' | ']' | '&' | '~' | '-' => out.extend(['\\', c]),
         _ => out.push(c),
     }
-    Ok((rest, is_class))
+    Ok((rest, false))
 }
 
 #[cfg(test)]
@@ -546,6 +560,9 @@ mod tests {
             (r"[\p{Greek}x]", r"[\p{Greek}x]"),
             (r"abc\{", r"abc\{"),
             (r"abc\", r"abc\"),
+            // Punctuation is itself; Rust reads `\<` and `\>` as word boundaries.
+            (r"\<\!\.", r"\x{3c}\x{21}\."),
+            (r"\p{^Greek}[\P{^Greek}]", r"\P{Greek}[\p{Greek}]"),
         ] {
             assert_eq!(go_to_rust_syntax(go).unwrap(), rust, "{go:?}");
         }
@@ -681,6 +698,43 @@ mod tests {
                     .collect::<Vec<&str>>()
             });
             assert_eq!(got.as_deref(), *want, "{pattern:?}");
+        }
+    }
+
+    /// The escapes of the public RE2 syntax reference, inside a class and out. Any other letter
+    /// or digit is an error, including those Rust gives a meaning of its own (`\u`).
+    #[test]
+    fn test_only_go_escapes_are_accepted() {
+        for (pattern, matching, other) in [
+            (r"\<a\>", "<a>", "a"),
+            (r"[\<\>]+", "<>", r"\"),
+            (r"\_\ \/", "_ /", "_/"),
+            (r"\A\a\f\t\n\r\v\z", "\x07\x0c\t\n\r\x0b", ""),
+            (r"[\a\f\t\n\r\v]{6}", "\x07\x0c\t\n\r\x0b", "aftnrv"),
+            (r"\p{^Greek}", "a", "Ω"),
+            (r"[\P{^Greek}]", "Ω", "a"),
+        ] {
+            let re = compile_matcher(pattern).unwrap_or_else(|e| panic!("{pattern:?}: {e}"));
+            assert!(re.is_match(matching), "{pattern:?} on {matching:?}");
+            assert!(!re.is_match(other), "{pattern:?} on {other:?}");
+        }
+        for escape in [
+            r"\c",
+            r"\e",
+            r"\u0041",
+            r"\U00000041",
+            r"\y",
+            r"\Z",
+            r"\8",
+            r"\é",
+        ] {
+            for pattern in [escape.to_string(), format!("[{escape}]")] {
+                assert!(compile_matcher(&pattern).is_err(), "{pattern:?}");
+            }
+        }
+        // Assertions and quoting are not class items.
+        for pattern in [r"[\A]", r"[\z]", r"[\b]", r"[\B]", r"[\Qa\E]"] {
+            assert!(compile_matcher(pattern).is_err(), "{pattern:?}");
         }
     }
 
