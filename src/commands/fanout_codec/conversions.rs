@@ -1,11 +1,9 @@
-use super::filters::{deserialize_matchers_list, serialize_matchers_list};
 use super::generated::{
     AggregationOptions as FanoutAggregationOptions, AggregationType as FanoutAggregationType,
     AggregatorConfig as FanoutAggregatorConfig, BucketAlignmentType, BucketTimestampType,
     ComparisonOperator as FanoutComparisonOperator, CompressionType as FanoutChunkEncoding,
     DateRange, GroupPartialSeries, GroupingOptions as FanoutGroupingOptions, Label as FanoutLabel,
-    MetaDateRangeFilter as FanoutMetaDateRangeFilter, MultiRangeRequest, RangeRequest,
-    ReducePartialState, Sample as FanoutSample, SeriesSelector as FanoutSeriesSelector,
+    MultiRangeRequest, RangeRequest, ReducePartialState, Sample as FanoutSample,
     TimestampFilter as FanoutTimestampFilter, ValueComparisonFilter as FanoutValueComparisonFilter,
     ValueRange as FanoutValueFilter,
 };
@@ -13,18 +11,17 @@ use crate::aggregators::PartialState;
 use crate::common::Sample;
 use crate::common::binop::ComparisonOperator;
 use crate::labels::Label;
-use crate::labels::filters::SeriesSelector;
+use crate::labels::filters::SelectorList;
 use crate::series::chunks::ChunkEncoding;
 use crate::series::mrange::GroupPartialsResult;
 use crate::series::request_types::{
     AggregationOptions, AggregationType, AggregatorConfig, BucketAlignment, MAX_AGGREGATIONS,
-    MRangeOptions, MatchFilterOptions, MetaDateRangeFilter, RangeGroupingOptions, RangeOptions,
-    ValueComparisonFilter,
+    MRangeOptions, RangeGroupingOptions, RangeOptions, ValueComparisonFilter,
 };
 use crate::series::{TimestampRange, ValueFilter};
 use crate::{aggregators::BucketTimestamp, error_consts};
 use smallvec::SmallVec;
-use valkey_module::{ValkeyError, ValkeyResult, ValkeyValue};
+use valkey_module::{ValkeyError, ValkeyValue};
 
 /// Generates the paired conversions between a local enum and its protobuf twin
 /// from a single variant table.
@@ -208,23 +205,6 @@ impl TryFrom<FanoutAggregatorConfig> for AggregatorConfig {
     }
 }
 
-impl TryFrom<&FanoutGroupingOptions> for RangeGroupingOptions {
-    type Error = ValkeyError;
-
-    fn try_from(value: &FanoutGroupingOptions) -> Result<RangeGroupingOptions, ValkeyError> {
-        let aggregation: AggregatorConfig = value
-            .aggregation
-            .unwrap_or_default()
-            .try_into()
-            .map_err(|_| ValkeyError::Str(error_consts::UNKNOWN_AGGREGATION_TYPE))?; // todo: serialization error
-
-        Ok(RangeGroupingOptions {
-            aggregation,
-            group_label: value.group_label.clone(),
-        })
-    }
-}
-
 impl TryFrom<FanoutGroupingOptions> for RangeGroupingOptions {
     type Error = ValkeyError;
 
@@ -247,42 +227,6 @@ impl From<&RangeGroupingOptions> for FanoutGroupingOptions {
             group_label: value.group_label.clone(),
         }
     }
-}
-
-impl From<RangeGroupingOptions> for FanoutGroupingOptions {
-    fn from(value: RangeGroupingOptions) -> Self {
-        let aggregation: FanoutAggregatorConfig = value.aggregation.into();
-        FanoutGroupingOptions {
-            aggregation: Some(aggregation),
-            group_label: value.group_label,
-        }
-    }
-}
-
-/// An MGET result as it crosses the wire. The key is borrowed: a shard reading in batches has
-/// it only for as long as it holds the lock.
-pub fn deserialize_match_filter_options(
-    range: Option<FanoutMetaDateRangeFilter>,
-    filters: Option<Vec<FanoutSeriesSelector>>,
-) -> ValkeyResult<MatchFilterOptions> {
-    let date_range: Option<MetaDateRangeFilter> = range.map(|r| r.into());
-    let matchers: Vec<SeriesSelector> = deserialize_matchers_list(filters)?;
-    Ok(MatchFilterOptions {
-        date_range,
-        matchers,
-        limit: None,
-    })
-}
-
-/// Serialize local [`MatchFilterOptions`] into the protobuf-compatible fields
-/// needed by fanout request messages.  Returns `(range, filters)` suitable for
-/// direct assignment into the generated protobuf request struct.
-pub fn serialize_match_filter_options(
-    options: &MatchFilterOptions,
-) -> (Option<FanoutMetaDateRangeFilter>, Vec<FanoutSeriesSelector>) {
-    let filters = serialize_matchers_list(&options.matchers).expect("serialize matchers list");
-    let range = options.date_range.map(|r| r.into());
-    (range, filters)
 }
 
 impl From<FanoutLabel> for Label {
@@ -561,56 +505,16 @@ impl From<&RangeOptions> for RangeRequest {
     }
 }
 
-impl TryFrom<&MultiRangeRequest> for MRangeOptions {
+/// What a node reads for a TS.MRANGE: the request, and its filter already parsed.
+impl TryFrom<(MultiRangeRequest, SelectorList)> for MRangeOptions {
     type Error = ValkeyError;
 
-    fn try_from(value: &MultiRangeRequest) -> Result<Self, Self::Error> {
-        let range: RangeOptions = if let Some(r) = &value.range {
-            r.try_into()?
-        } else {
-            return Err(ValkeyError::Str("TSDB: range is required"));
-        };
-
-        let mut filters: Vec<SeriesSelector> = Vec::with_capacity(value.filters.len());
-        for filter in value.filters.iter() {
-            filters.push(filter.try_into()?);
-        }
-        let with_labels = value.with_labels;
-
-        let selected_labels = value.selected_labels.clone();
-
-        let grouping: Option<RangeGroupingOptions> = match &value.grouping {
-            Some(group) => Some(group.try_into()?),
-            None => None,
-        };
-
-        let is_reverse = value.is_reverse;
-
-        Ok(MRangeOptions {
-            range,
-            filters,
-            with_labels,
-            selected_labels: selected_labels.into(),
-            grouping,
-            is_reverse,
-            reply_reverse: false,
-            exclude_empty: value.exclude_empty,
-            tags: vec![],
-            local: false,
-        })
-    }
-}
-
-impl TryFrom<MultiRangeRequest> for MRangeOptions {
-    type Error = ValkeyError;
-
-    fn try_from(value: MultiRangeRequest) -> Result<Self, Self::Error> {
+    fn try_from((value, filters): (MultiRangeRequest, SelectorList)) -> Result<Self, Self::Error> {
         let range: RangeOptions = if let Some(r) = value.range {
             r.try_into()?
         } else {
             return Err(ValkeyError::Str("TSDB: range is required"));
         };
-        let filters = deserialize_matchers_list(Some(value.filters))?;
         let with_labels = value.with_labels;
 
         let selected_labels = value.selected_labels;
@@ -641,37 +545,13 @@ impl TryFrom<&MRangeOptions> for MultiRangeRequest {
     type Error = ValkeyError;
     fn try_from(value: &MRangeOptions) -> Result<Self, Self::Error> {
         let range: RangeRequest = (&value.range).into();
-        let filters: Vec<FanoutSeriesSelector> = serialize_matchers_list(&value.filters)?;
+        let filters = value.filters.texts().to_vec();
         let with_labels = value.with_labels;
 
         let selected_labels = value.selected_labels.to_vec();
 
         let grouping: Option<FanoutGroupingOptions> =
             value.grouping.as_ref().map(|group| group.into());
-
-        Ok(MultiRangeRequest {
-            range: Some(range),
-            filters,
-            with_labels,
-            selected_labels,
-            grouping,
-            is_reverse: value.is_reverse,
-            apply_group_reduce: false,
-            exclude_empty: value.exclude_empty,
-        })
-    }
-}
-
-impl TryFrom<MRangeOptions> for MultiRangeRequest {
-    type Error = ValkeyError;
-    fn try_from(value: MRangeOptions) -> Result<Self, Self::Error> {
-        let range: RangeRequest = (&value.range).into();
-        let filters: Vec<FanoutSeriesSelector> = serialize_matchers_list(&value.filters)?;
-        let with_labels = value.with_labels;
-
-        let selected_labels = value.selected_labels.to_vec();
-
-        let grouping: Option<FanoutGroupingOptions> = value.grouping.map(|group| group.into());
 
         Ok(MultiRangeRequest {
             range: Some(range),

@@ -90,8 +90,7 @@ fn regex_predicate(
     is_equal: bool,
 ) -> PredicateMatch {
     let hints = regex_hints(inner, prefix.as_deref());
-    // `regex` matches the entire string, prefix included; `expr` is kept as
-    // `value` for display and serialization.
+    // `regex` matches the entire string, prefix included; `expr` is kept for display.
     let matcher = Box::new(RegexMatcher::with_hints(
         regex,
         expr.to_string(),
@@ -151,18 +150,6 @@ fn decomposed_regex_to_predicate_match(
             }
         }
     }
-}
-
-/// Whether a (Go-syntax) pattern matches every value, judged on its parsed tree: `.*`, but
-/// also `^.*$`, `(.*)`, `.*.*`, `(?s:.*)` or `.*|foo`. A pattern that does not parse is not.
-pub(crate) fn is_match_all_regex_pattern(expr: &str) -> bool {
-    parse_anchored_hir(expr).is_ok_and(|inner| is_match_all(&inner))
-}
-
-/// Whether a (Go-syntax) pattern matches exactly the non-empty values, judged on its parsed
-/// tree as [`is_match_all_regex_pattern`] is: `.+`, `^.+$`, `(.+)`, `.+.*`.
-pub(crate) fn is_any_non_empty_regex_pattern(expr: &str) -> bool {
-    parse_anchored_hir(expr).is_ok_and(|inner| is_any_non_empty(&inner))
 }
 
 /// `sre` (anchors already stripped) matches every value: a `.*`, or a concatenation of them.
@@ -1572,69 +1559,6 @@ mod test {
         assert!(!re.is_match("bc"));
     }
 
-    /// The hints `parse_regex_matcher` derives from its parsed tree must equal
-    /// the ones `RegexMatcher::from_parts` derives from the pattern text, which
-    /// is how a fan-out shard rebuilds the matcher.
-    #[test]
-    fn test_parsed_hints_match_from_parts() {
-        use crate::labels::filters::RegexMatcher;
-
-        let patterns = [
-            r"^foo.+a\.b",
-            r"^foo.+a\.b(x|y)",
-            r"^foo.+a\+b$",
-            r"^foo.+(?:a|bc)",
-            r"^a{2,3}x\.y",
-            r"^a{3}b.*c",
-            r"^x(?:a|b)c.+d",
-            r"^prod[^a]*",
-            r"^prod.*[^0]*",
-            r"^prod.+",
-            r"^foo.*bar$",
-            r"^prod.*[0-9]+$",
-            r"(A|B|C).+",
-            r"ab?c",
-            r"abc?d?e",
-            r"^server.*db.*prod$",
-            r".*foo.*bar.*",
-            r"^.*bar$",
-            r"(?i)prod.*server",
-            r"^host-[a-z0-9]{8}-[a-z0-9]{4}$",
-            r"pre(fix).+mid.*end",
-            r"^a.+b.+c$",
-            r"x.*(?:y|z)w",
-            r"^(?:abc).+def",
-            r"^foo$|^bar.+",
-            r"\d+abc",
-        ];
-        let mut regex_matchers = 0;
-        for pattern in patterns {
-            for is_equal in [true, false] {
-                let (PredicateMatch::RegexEqual(parsed) | PredicateMatch::RegexNotEqual(parsed)) =
-                    parse_regex_matcher(pattern, is_equal).unwrap()
-                else {
-                    continue;
-                };
-                regex_matchers += 1;
-                let rebuilt = RegexMatcher::from_parts(
-                    super::compile_regex(parsed.value()).unwrap(),
-                    parsed.value().to_string(),
-                    parsed.prefix().map(str::to_string),
-                );
-                assert_eq!(parsed.suffix(), rebuilt.suffix(), "suffix for {pattern:?}");
-                assert_eq!(
-                    parsed.required_literals(),
-                    rebuilt.required_literals(),
-                    "required literals for {pattern:?}"
-                );
-            }
-        }
-        assert!(
-            regex_matchers >= 40,
-            "only {regex_matchers} patterns stayed regexes"
-        );
-    }
-
     #[test]
     fn test_decompose_regex_exact_patterns_are_literals() {
         for (pattern, literal) in [
@@ -1823,10 +1747,13 @@ mod test {
                 PredicateMatch::MatchNone,
                 "{pattern}"
             );
-            assert!(super::is_match_all_regex_pattern(pattern), "{pattern}");
         }
         for pattern in ["", "a.*", ".*a", ".+", "(?-s:.*)", "[^a]*", "("] {
-            assert!(!super::is_match_all_regex_pattern(pattern), "{pattern}");
+            assert_ne!(
+                parse_regex_matcher(pattern, true).ok(),
+                Some(PredicateMatch::MatchAll),
+                "{pattern}"
+            );
         }
 
         let values = ["", "a", "abc", "\n", "x\ny"];
@@ -1842,11 +1769,6 @@ mod test {
             (".?", false),
             ("(?-s:.+)", false), // `.` without newlines is not every character
         ] {
-            assert_eq!(
-                super::is_any_non_empty_regex_pattern(pattern),
-                any_non_empty,
-                "{pattern}"
-            );
             for is_equal in [true, false] {
                 let matcher = parse_regex_matcher(pattern, is_equal).unwrap();
                 // `.+` and its spellings parse to the presence checks; the rest stay regexes.

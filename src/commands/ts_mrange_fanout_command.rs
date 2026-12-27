@@ -5,6 +5,7 @@ use super::fanout_codec::generated::{
 };
 use crate::aggregators::EmptyFillBounds;
 use crate::aggregators::{PartialReducer, PartialState};
+use crate::commands::fanout_codec::filters::parse_required_selectors;
 use crate::commands::utils::{
     MRangeReplyShape, get_multi_command_targets, reply_with_mrange_series_results,
 };
@@ -17,6 +18,7 @@ use crate::fanout::serialization::{Deserialized, Serialized};
 use crate::fanout::{FanoutClientCommand, FanoutTarget, NodeInfo};
 use crate::fanout::{FanoutCommandResult, FanoutContext};
 use crate::iterators::{KWayMerge, RowReducer, SampleReducer, create_sample_iterator_adapter};
+use crate::labels::filters::SelectorList;
 use crate::series::chunks::{ChunkOps, TimeSeriesChunk, UncompressedChunk};
 use crate::series::mrange::{
     MRangeScope, SampleLimit, build_mrange_grouped_labels, collect_rows, decode_group_partials,
@@ -158,17 +160,27 @@ crate::fanout::fanout_operation!(MRANGE_FANOUT, MRangeFanoutCommand);
 impl FanoutClientCommand for MRangeFanoutCommand {
     type Request = MultiRangeRequest;
     type Response = MRangeShare;
+    type Filter = SelectorList;
 
     fn name() -> &'static str {
         "cmd:mrange"
     }
 
+    fn filter(&self) -> SelectorList {
+        self.options.filters.clone()
+    }
+
+    fn parse_filter(req: &Self::Request) -> ValkeyResult<SelectorList> {
+        parse_required_selectors(&req.filters)
+    }
+
     fn get_local_response(
         ctx: &FanoutContext,
         req: MultiRangeRequest,
+        filters: SelectorList,
     ) -> ValkeyResult<MRangeShare> {
         let apply_group_reduce = req.apply_group_reduce;
-        let mut options: MRangeOptions = req.try_into()?;
+        let mut options: MRangeOptions = (req, filters).try_into()?;
         let limit = prepare_shard_range(&mut options);
 
         if apply_group_reduce && options.grouping.is_some() {
@@ -1458,16 +1470,16 @@ mod tests {
     fn test_exclude_empty_reapplied_at_coordinator() {
         let mut options = mrange_options(0, 500);
         options.exclude_empty = true;
+        options.filters.push("job=api").unwrap();
 
         let mut command = MRangeFanoutCommand::new(options);
         let request = command.generate_request();
         assert!(request.exclude_empty, "shards are told to pre-filter");
         // The shard rebuilds its options from the request, so the flag has to
         // survive both directions of the codec for the pre-filter to happen.
-        assert!(
-            MRangeOptions::try_from(&request).unwrap().exclude_empty
-                && MRangeOptions::try_from(request).unwrap().exclude_empty
-        );
+        let filters = MRangeFanoutCommand::parse_filter(&request).unwrap();
+        let options = MRangeOptions::try_from((request, filters)).unwrap();
+        assert!(options.exclude_empty);
 
         let responses = vec![
             to_response(series_result("s", None, samples(&[(100, 1.0), (400, 4.0)]))),

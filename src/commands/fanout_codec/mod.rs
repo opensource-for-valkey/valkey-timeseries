@@ -19,5 +19,4 @@ pub(crate) mod symbol_table;
 #[path = "../../../proto/v1/generated/valkey_timeseries.fanout.v1.rs"]
 pub mod generated;
 
-pub use conversions::*;
 pub use generated::*;

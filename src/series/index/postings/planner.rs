@@ -224,8 +224,8 @@ impl<'a> Terms<'a> {
 
     fn process_or_matchers(self, filters: &[FilterList]) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
         match filters {
-            // A union of no groups is empty. The parser never builds one; a fan-out payload can,
-            // and it must not widen to every series.
+            // A union of no groups is empty. The parser never builds one, and it must not widen
+            // to every series.
             [] => Ok(Cow::Borrowed(&*EMPTY_BITMAP)),
             [filters] => self.postings_for_label_filters(filters),
             _ => filters
@@ -434,7 +434,7 @@ mod tests {
     fn test_not_equal_empty_selects_series_with_label() {
         let postings = not_equal_empty_fixture();
 
-        // `PredicateValue::Empty` is what the RTS `i!=` form and fanout decoding produce.
+        // Built directly: the parser turns `i!=` into `HasLabel`.
         for value in [PredicateValue::Empty, PredicateValue::String(String::new())] {
             let filter = LabelFilter {
                 label: "i".to_string(),
@@ -650,8 +650,7 @@ mod tests {
         }
     }
 
-    /// A union of no groups is empty. It used to return every series, so a fan-out payload
-    /// carrying `Or([])` made a shard answer with its whole keyspace.
+    /// A union of no groups is empty.
     #[test]
     fn an_or_of_no_groups_matches_nothing() {
         let mut postings = Postings::default();
@@ -735,8 +734,8 @@ mod tests {
         }
     }
 
-    /// The parser and the fan-out decoder reject an empty label name, so the planner needs no
-    /// guard for one: built directly, it reads as a label no series has.
+    /// The parser rejects an empty label name, so the planner needs no guard for one: built
+    /// directly, it reads as a label no series has.
     #[test]
     fn an_empty_label_name_reads_as_a_label_no_series_has() {
         let mut postings = Postings::default();

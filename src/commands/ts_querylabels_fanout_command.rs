@@ -1,4 +1,4 @@
-use super::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers_list};
+use super::fanout_codec::filters::parse_selectors;
 use super::fanout_codec::{QueryLabelsRequest, QueryLabelsSubtype, StringListResponse};
 use super::utils::get_multi_command_targets;
 use crate::commands::command_parser::QueryLabelsOptions;
@@ -6,6 +6,7 @@ use crate::common::replies::{ReplyContext, reply_with_string_set};
 use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
+use crate::labels::filters::SelectorList;
 use crate::series::index::query_labels_distinct;
 use std::collections::BTreeSet;
 use valkey_module::{Context, Status, ValkeyError, ValkeyResult};
@@ -37,20 +38,29 @@ crate::fanout::fanout_operation!(QUERY_LABELS_FANOUT, QueryLabelsFanoutCommand);
 impl FanoutClientCommand for QueryLabelsFanoutCommand {
     type Request = QueryLabelsRequest;
     type Response = StringListResponse;
+    type Filter = SelectorList;
 
     fn name() -> &'static str {
         "cmd:query_labels"
     }
 
+    fn filter(&self) -> SelectorList {
+        self.options.matchers.clone()
+    }
+
+    fn parse_filter(req: &Self::Request) -> ValkeyResult<SelectorList> {
+        parse_selectors(&req.filters)
+    }
+
     fn get_local_response(
         ctx: &FanoutContext,
         req: QueryLabelsRequest,
+        matchers: SelectorList,
     ) -> ValkeyResult<StringListResponse> {
         let subtype = QueryLabelsSubtype::try_from(req.subtype).map_err(|_| invalid_subtype())?;
         if subtype == QueryLabelsSubtype::Unspecified {
             return Err(invalid_subtype());
         }
-        let matchers = deserialize_matchers_list(Some(req.filters))?;
         let label = if req.label.is_empty() {
             None
         } else {
@@ -82,8 +92,7 @@ impl FanoutClientCommand for QueryLabelsFanoutCommand {
         QueryLabelsRequest {
             subtype: subtype.into(),
             label: self.options.label.clone().unwrap_or_default(),
-            filters: serialize_matchers_list(&self.options.matchers)
-                .expect("serialize matchers list"),
+            filters: self.options.matchers.texts().to_vec(),
         }
     }
 

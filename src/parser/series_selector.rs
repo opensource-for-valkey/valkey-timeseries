@@ -96,8 +96,8 @@ fn parse_one_selector(cur: &mut Cursor) -> ParseResult<SeriesSelector> {
 
 /// The text of a name token (an identifier, `or`, or a quoted string), which must not be
 /// empty. Only a quoted string can be: `{""="x"}`, `{""}`, `""{…}`. No series has an empty
-/// label or metric name (`LABELS` and `METRIC` reject one), and RTS-form predicates and fan-out
-/// payloads reject an empty label too, so the planner never sees one.
+/// label or metric name (`LABELS` and `METRIC` reject one), and RTS-form predicates reject an
+/// empty label too, so the planner never sees one.
 fn decoded_name(cur: &Cursor, lexeme: &Lexeme, context: &str) -> ParseResult<String> {
     let name = lexeme.decoded()?.into_owned();
     if name.is_empty() {

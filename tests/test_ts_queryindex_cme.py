@@ -59,6 +59,24 @@ class TestTsQueryIndex(ValkeyTimeSeriesClusterTestCase):
         result = client.execute_command('TS.QUERYINDEX', 'type=usage', 'node=node2')
         assert result == [TS2, TS4]
 
+    def test_every_path_reads_a_regex_the_same_way(self):
+        """A fan-out, a LOCAL read and TS.MDEL parse the same text, so they select the same series"""
+        cluster: ValkeyCluster = self.new_cluster_client()
+        primaries = [self.new_client_for_primary(i) for i in range(self.CLUSTER_SIZE)]
+        keys = {b'opt:{1}': 'host', b'opt:{2}': 'host1', b'opt:{3}': 'host12', b'opt:{4}': 'hosts'}
+        for key, host in keys.items():
+            cluster.execute_command('TS.CREATE', key, 'LABELS', 'host', host)
+
+        selector = 'host=~"host(?:[0-9]+)?"'
+        expected = [b'opt:{1}', b'opt:{2}', b'opt:{3}']
+        for client in primaries:
+            assert sorted(client.execute_command('TS.QUERYINDEX', selector)) == expected
+        local = [key for client in primaries for key in client.execute_command('TS.QUERYINDEX', 'LOCAL', selector)]
+        assert sorted(local) == expected
+
+        assert primaries[0].execute_command('TS.MDEL', 'FILTER', selector) == len(expected)
+        assert primaries[0].execute_command('TS.QUERYINDEX', 'host=~"host.*"') == [b'opt:{4}']
+
     def test_regex_matching(self):
         """Test querying with regex patterns"""
         cluster: ValkeyCluster = self.new_cluster_client()

@@ -14,13 +14,11 @@ use crate::common::threads::GilSource;
 use crate::common::{SortDir, search_expr};
 use crate::error_consts;
 use crate::fanout::{FanoutClientCommand, FanoutTarget, is_clustered};
-use crate::parser::series_selector::parse_series_selector;
 
 use crate::commands::label_search_cursor::{CURSOR_OTHER_NODE, cursor_argument, decode_cursor};
 use crate::common::search_expr::Expr;
 use crate::common::strings::filter::{SearchAlgorithm, build_search_filter};
 use crate::fanout::CURRENT_NODE_ID;
-use crate::labels::filters::SeriesSelector;
 use crate::series::index::ResumePoint;
 use crate::series::index::{
     DefaultLabelQuerier, LabelQuerier, LabelQueryResult, SEARCH_RESULT_DEFAULT_LIMIT,
@@ -50,10 +48,6 @@ pub(crate) struct LabelNameSearchArgs {
     pub(crate) tags: Vec<String>,
     /// `LOCAL`: answer from this node alone, skipping the cluster fan-out.
     pub(crate) local: bool,
-    /// The `FILTER` selectors as the client wrote them, one per entry of
-    /// `series_filter.matchers`, for a cursor to carry. Empty on a fan-out shard, which
-    /// issues no cursor.
-    pub(crate) filter_texts: Vec<String>,
     /// Set on a cursor page: the last result of the page before.
     pub(crate) resume_after: Option<ResumePoint>,
     /// The cluster node a `LOCAL` search reads, which alone may continue its cursor. `None`
@@ -75,7 +69,6 @@ impl Default for LabelNameSearchArgs {
             series_filter: Default::default(),
             tags: Vec::new(),
             local: false,
-            filter_texts: Vec::new(),
             resume_after: None,
             local_node: None,
         }
@@ -176,13 +169,6 @@ pub(super) fn check_search_limit(limit: u64) -> ValkeyResult<usize> {
         .ok()
         .filter(|limit| (1..=SEARCH_RESULT_LIMIT_MAX).contains(limit))
         .ok_or(ValkeyError::Str(error_consts::INVALID_LIMIT_VALUE))
-}
-
-/// One `FILTER` selector. A selector that does not parse reports the parser's error, as on
-/// the other commands that take a `FILTER`; `MISSING_FILTER` is kept for a filter with no
-/// positive matcher.
-pub(super) fn parse_filter_selector(text: &str) -> ValkeyResult<SeriesSelector> {
-    Ok(parse_series_selector(text)?)
 }
 
 /// Sets the `SEARCH` expression of `parsed`. An empty expression is no search, as in
@@ -354,12 +340,10 @@ pub(super) fn parse_label_name_search_args(
                     if is_search_token(next.as_slice()) {
                         break;
                     }
-                    let arg = args.next_str()?;
-                    parsed
-                        .series_filter
-                        .matchers
-                        .push(parse_filter_selector(arg)?);
-                    parsed.filter_texts.push(arg.to_owned());
+                    // A selector that does not parse reports the parser's error, as on the
+                    // other commands that take a `FILTER`; `MISSING_FILTER` is kept for a
+                    // filter with no positive matcher.
+                    parsed.series_filter.matchers.push(args.next_str()?)?;
                 }
                 if filter_count == parsed.series_filter.matchers.len() {
                     return Err(ValkeyError::Str(error_consts::MISSING_FILTER));
@@ -459,7 +443,7 @@ fn process_label_search_with_hints<S: GilSource + ?Sized>(
         } else {
             Some(
                 SelectHints::new(
-                    parsed.series_filter.matchers.clone(),
+                    parsed.series_filter.matchers.to_vec(),
                     parsed.series_filter.date_range,
                 )
                 .with_plan(plan),
@@ -666,8 +650,8 @@ mod tests {
     /// read's own plan does, rather than the nothing an empty `Matching` selects.
     #[test]
     fn a_date_range_alone_is_planned_over_every_series() {
+        use crate::labels::filters::SelectorList;
         use crate::labels::{Label, MetricName};
-        use crate::parser::series_selector::parse_series_selector;
         use crate::series::index::{clear_timeseries_index, get_db_index};
         use crate::series::request_types::MetaDateRangeFilter;
         use crate::series::{DateRange, TimeSeries};
@@ -685,7 +669,11 @@ mod tests {
             start: 0,
             end: 100,
         }));
-        let planned = |matchers| {
+        let planned = |selectors: &[&str]| {
+            let mut matchers = SelectorList::default();
+            for selector in selectors {
+                matchers.push(selector).unwrap();
+            }
             let filter = MatchFilterOptions {
                 matchers,
                 date_range,
@@ -696,9 +684,8 @@ mod tests {
                 .map(|plan| plan.remaining())
         };
 
-        assert_eq!(planned(vec![]), Some(3));
-        let api = parse_series_selector("job=api").unwrap();
-        assert_eq!(planned(vec![api]), Some(2));
+        assert_eq!(planned(&[]), Some(3));
+        assert_eq!(planned(&["job=api"]), Some(2));
         assert!(
             plan_match_filter(DB, &MatchFilterOptions::default())
                 .unwrap()

@@ -3,13 +3,14 @@
 //! Compiling a label regex under the module's limits costs 1.5–30 µs for everyday patterns and
 //! milliseconds for large ones (`.{1,1000}` 3–7 ms, `(?:/[^/]{1,255}){1,8}` about 10 ms), and a
 //! clone of the compiled regex costs 0.2–0.5 µs. Every `=~`/`!~` matcher in a `FILTER` argument
-//! was compiled on every command, and again on each shard when a cluster fan-out decoded the
-//! filters.
+//! was compiled on every command, and again on each shard when a cluster fan-out parses the
+//! selectors.
 //!
 //! The cache hands out clones, never the stored value. A compiled regex clone shares the program
 //! behind an `Arc` and gets its own, empty match cache pool, so callers on different threads do
 //! not contend on a pool, and the stored copy — which never runs a match — keeps no match cache.
-//! Every caller of this cache only calls `is_match`.
+//! Every caller of this cache only calls `is_match`. A fan-out's own share reads values with the
+//! clone the main thread parsed, so parsing must not run a match on it.
 //!
 //! Patterns come from client input, so the cache is bounded in entries, in pattern length and in
 //! bytes, and failed compiles are not cached. The byte bound matters: a compiled program may be

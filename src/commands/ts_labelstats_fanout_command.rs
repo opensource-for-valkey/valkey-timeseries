@@ -1,4 +1,4 @@
-use super::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers_list};
+use super::fanout_codec::filters::parse_selectors;
 use super::fanout_codec::generated::{LabelValueCounts, StatsRequest, StatsResponse, ValueCount};
 use crate::commands::DEFAULT_STATS_RESULTS_LIMIT;
 use crate::commands::command_parser::LabelStatsOptions;
@@ -10,6 +10,7 @@ use crate::fanout::serialization::{Deserialized, Serialized};
 use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
+use crate::labels::filters::SelectorList;
 use crate::series::index::{LabelCensus, LabelScan, PostingsStats, StatsBuilder, read_db_index};
 use ahash::AHashMap;
 use prost::Message;
@@ -140,14 +141,25 @@ crate::fanout::fanout_operation!(LABEL_STATS_FANOUT, LabelStatsFanoutCommand);
 impl FanoutClientCommand for LabelStatsFanoutCommand {
     type Request = StatsRequest;
     type Response = LabelStatsShare;
+    type Filter = SelectorList;
 
     fn name() -> &'static str {
         "cmd:label_stats"
     }
 
-    fn get_local_response(ctx: &FanoutContext, req: StatsRequest) -> ValkeyResult<LabelStatsShare> {
-        let matchers = deserialize_matchers_list(Some(req.filters))?;
+    fn filter(&self) -> SelectorList {
+        self.options.filters.clone()
+    }
 
+    fn parse_filter(req: &Self::Request) -> ValkeyResult<SelectorList> {
+        parse_selectors(&req.filters)
+    }
+
+    fn get_local_response(
+        ctx: &FanoutContext,
+        _: StatsRequest,
+        matchers: SelectorList,
+    ) -> ValkeyResult<LabelStatsShare> {
         {
             // A request whose requester gave up while this share waited for the lock stops here.
             let ctx = ctx.lock_unexpired()?;
@@ -167,8 +179,7 @@ impl FanoutClientCommand for LabelStatsFanoutCommand {
 
     fn generate_request(&self) -> StatsRequest {
         StatsRequest {
-            filters: serialize_matchers_list(&self.options.filters)
-                .expect("serialize matchers list"),
+            filters: self.options.filters.texts().to_vec(),
         }
     }
 

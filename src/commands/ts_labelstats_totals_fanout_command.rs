@@ -1,4 +1,4 @@
-use super::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers_list};
+use super::fanout_codec::filters::parse_selectors;
 use super::fanout_codec::generated::{LabelTotalsRequest, LabelTotalsResponse};
 use crate::commands::command_parser::LabelStatsOptions;
 use crate::commands::ts_labelstats::reply_with_label_totals;
@@ -8,6 +8,7 @@ use crate::common::replies::ReplyContext;
 use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
+use crate::labels::filters::SelectorList;
 use crate::series::index::{LabelScan, LabelTotals, PAIR_SKETCH_LG_K, read_db_index};
 use ahash::AHashSet;
 use datasketches::cpc::{CpcSketch, CpcUnion, CpcWrapper};
@@ -112,16 +113,25 @@ crate::fanout::fanout_operation!(LABEL_TOTALS_FANOUT, LabelTotalsFanoutCommand);
 impl FanoutClientCommand for LabelTotalsFanoutCommand {
     type Request = LabelTotalsRequest;
     type Response = LabelTotalsResponse;
+    type Filter = SelectorList;
 
     fn name() -> &'static str {
         "cmd:label_totals"
     }
 
+    fn filter(&self) -> SelectorList {
+        self.options.filters.clone()
+    }
+
+    fn parse_filter(req: &Self::Request) -> ValkeyResult<SelectorList> {
+        parse_selectors(&req.filters)
+    }
+
     fn get_local_response(
         ctx: &FanoutContext,
         req: LabelTotalsRequest,
+        matchers: SelectorList,
     ) -> ValkeyResult<LabelTotalsResponse> {
-        let matchers = deserialize_matchers_list(Some(req.filters))?;
         let series_only = req.series_only && matchers.is_empty();
         {
             // Locking selects the request's database and checks the caller may use it (its
@@ -150,8 +160,7 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
 
     fn generate_request(&self) -> LabelTotalsRequest {
         LabelTotalsRequest {
-            filters: serialize_matchers_list(&self.options.filters)
-                .expect("serialize matchers list"),
+            filters: self.options.filters.texts().to_vec(),
             series_only: self.series_only,
         }
     }

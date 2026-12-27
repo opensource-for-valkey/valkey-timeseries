@@ -22,7 +22,7 @@
 use super::fanout_codec::LabelSearchType;
 use super::label_search_utils::{
     LabelNameSearchArgs, check_search_limit, finish_label_search_args, is_search_token,
-    parse_filter_selector, parse_search_algorithm, parse_threshold, set_search,
+    parse_search_algorithm, parse_threshold, set_search,
 };
 use crate::commands::command_parser::validate_selector_list;
 use crate::common::strings::filter::SearchAlgorithm;
@@ -164,7 +164,7 @@ impl LabelNameSearchArgs {
         after.len()
             + self.label.as_ref().map_or(0, String::len)
             + self.search.len()
-            + strings(&self.filter_texts)
+            + strings(self.series_filter.matchers.texts())
             + strings(&self.tags)
             + self.local_node.as_ref().map_or(0, String::len)
     }
@@ -184,11 +184,6 @@ impl LabelNameSearchArgs {
                 return None;
             }
         };
-        // Selectors travel as the client wrote them; without their text (a request built
-        // from a fan-out message) there is no cursor.
-        if self.filter_texts.len() != self.series_filter.matchers.len() {
-            return None;
-        }
         let range = self.series_filter.date_range.map(|filter| {
             let (start, end) = filter.range();
             CursorRange {
@@ -216,7 +211,7 @@ impl LabelNameSearchArgs {
             sort_by,
             sort_dir,
             limit: self.series_filter.limit.map(|limit| limit as u64),
-            filter: self.filter_texts.clone(),
+            filter: self.series_filter.matchers.texts().to_vec(),
             range,
             hashtag: self.tags.clone(),
             local: self.local,
@@ -330,10 +325,11 @@ fn args_from_payload(
 
     for text in payload.filter {
         // The text parsed when the cursor was issued, so a failure here means a corrupt cursor.
-        let selector =
-            parse_filter_selector(&text).map_err(|_| ValkeyError::Str(INVALID_CURSOR))?;
-        parsed.series_filter.matchers.push(selector);
-        parsed.filter_texts.push(text);
+        parsed
+            .series_filter
+            .matchers
+            .push(&text)
+            .map_err(|_| ValkeyError::Str(INVALID_CURSOR))?;
     }
     if !parsed.series_filter.matchers.is_empty() {
         validate_selector_list(&parsed.series_filter.matchers)?;
@@ -453,6 +449,7 @@ mod base64url {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::labels::filters::SelectorList;
     use crate::series::index::LabelSearchResult;
 
     fn page(values: &[(&str, f64)], has_more: bool) -> LabelQueryResult {
@@ -521,7 +518,8 @@ mod tests {
 
     #[test]
     fn a_cursor_restores_every_option() {
-        let selector = "up{env=\"prod\"}";
+        let mut matchers = SelectorList::default();
+        matchers.push("up{env=\"prod\"}").unwrap();
         let args = LabelNameSearchArgs {
             search: r#"api OR "web server""#.into(),
             threshold: 70,
@@ -530,14 +528,13 @@ mod tests {
             include_metadata: true,
             sort_order: SearchResultOrdering::ValueDesc,
             series_filter: crate::series::request_types::MatchFilterOptions {
-                matchers: vec![parse_filter_selector(selector).unwrap()],
+                matchers,
                 date_range: Some(MetaDateRangeFilter::Excludes(DateRange {
                     start: -5,
                     end: 1_700_000_000_000,
                 })),
                 limit: Some(7),
             },
-            filter_texts: vec![selector.to_owned()],
             tags: vec!["{a}".into(), "{b}".into()],
             ..values_args()
         };
@@ -553,8 +550,10 @@ mod tests {
             decoded.series_filter.date_range,
             args.series_filter.date_range
         );
-        assert_eq!(decoded.series_filter.matchers.len(), 1);
-        assert_eq!(decoded.filter_texts, args.filter_texts);
+        assert_eq!(
+            decoded.series_filter.matchers.texts(),
+            args.series_filter.matchers.texts()
+        );
         assert_eq!(decoded.tags, args.tags);
         assert!(!decoded.local);
         assert_eq!(

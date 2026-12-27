@@ -19,6 +19,8 @@ use valkey_module::{Context, Status, ValkeyError, ValkeyResult, ValkeyValue};
 pub trait FanoutClientCommand: Default + Send + 'static {
     type Request: Serializable + Send + 'static;
     type Response: Serializable + Send;
+    /// See [`FanoutCommand::Filter`].
+    type Filter: Send + 'static;
 
     fn name() -> &'static str;
 
@@ -28,9 +30,19 @@ pub trait FanoutClientCommand: Default + Send + 'static {
         super::compute_query_fanout_mode(ctx)
     }
 
+    /// See [`FanoutCommand::filter`].
+    fn filter(&self) -> Self::Filter;
+
+    /// See [`FanoutCommand::parse_filter`].
+    fn parse_filter(req: &Self::Request) -> ValkeyResult<Self::Filter>;
+
     /// Handle a local request on the current node. See
     /// [`FanoutCommand::get_local_response`] for the locking contract.
-    fn get_local_response(ctx: &FanoutContext, req: Self::Request) -> ValkeyResult<Self::Response>;
+    fn get_local_response(
+        ctx: &FanoutContext,
+        req: Self::Request,
+        filter: Self::Filter,
+    ) -> ValkeyResult<Self::Response>;
 
     /// See [`FanoutCommand::cancellable`]: `false` for a command that writes.
     fn cancellable() -> bool {
@@ -170,13 +182,26 @@ pub trait FanoutClientCommand: Default + Send + 'static {
 impl<T: FanoutClientCommand> FanoutCommand for T {
     type Request = T::Request;
     type Response = T::Response;
+    type Filter = T::Filter;
 
     fn name() -> &'static str {
         T::name()
     }
 
-    fn get_local_response(ctx: &FanoutContext, req: Self::Request) -> ValkeyResult<Self::Response> {
-        T::get_local_response(ctx, req)
+    fn filter(&self) -> Self::Filter {
+        FanoutClientCommand::filter(self)
+    }
+
+    fn parse_filter(req: &Self::Request) -> ValkeyResult<Self::Filter> {
+        T::parse_filter(req)
+    }
+
+    fn get_local_response(
+        ctx: &FanoutContext,
+        req: Self::Request,
+        filter: Self::Filter,
+    ) -> ValkeyResult<Self::Response> {
+        T::get_local_response(ctx, req, filter)
     }
 
     fn cancellable() -> bool {

@@ -1,7 +1,7 @@
 use super::fanout_codec::generated::{
     LabelResultsSortOrder, LabelSearchRequest, LabelSearchResponse,
 };
-use crate::commands::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers_list};
+use crate::commands::fanout_codec::filters::parse_selectors;
 use crate::commands::fanout_codec::{
     LabelSearchAlgorithm, LabelSearchResult as FanoutLabelSearchResult, LabelSearchType,
 };
@@ -14,6 +14,7 @@ use crate::common::strings::filter::SearchAlgorithm;
 use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
+use crate::labels::filters::SelectorList;
 use crate::series::index::{
     LabelSearchResult as IndexLabelSearchResult, ResumePoint, SEARCH_RESULT_LIMIT_MAX, SearchHints,
     SearchResultOrdering, apply_search_hints,
@@ -48,14 +49,24 @@ crate::fanout::fanout_operation!(LABEL_SEARCH_FANOUT, LabelSearchFanoutCommand);
 impl FanoutClientCommand for LabelSearchFanoutCommand {
     type Request = LabelSearchRequest;
     type Response = LabelSearchResponse;
+    type Filter = SelectorList;
 
     fn name() -> &'static str {
         "cmd:label_search"
     }
 
+    fn filter(&self) -> SelectorList {
+        self.args.series_filter.matchers.clone()
+    }
+
+    fn parse_filter(req: &Self::Request) -> ValkeyResult<SelectorList> {
+        parse_selectors(&req.filters)
+    }
+
     fn get_local_response(
         ctx: &FanoutContext,
         req: LabelSearchRequest,
+        matchers: SelectorList,
     ) -> ValkeyResult<LabelSearchResponse> {
         let threshold = u8::try_from(req.threshold)
             .ok()
@@ -64,8 +75,6 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
 
         let search_type = LabelSearchType::try_from(req.request_type)
             .map_err(|_| ValkeyError::Str("TSDB: invalid label search request type"))?;
-
-        let matchers = deserialize_matchers_list(Some(req.filters))?;
 
         let wire_algorithm: LabelSearchAlgorithm = req.algorithm.try_into().map_err(|_| {
             ValkeyError::Str(
@@ -139,8 +148,6 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
             // the shard-local query.
             tags: Vec::new(),
             local: false,
-            // A shard issues no cursor: the coordinator does, from the merged page.
-            filter_texts: Vec::new(),
             resume_after,
             local_node: None,
         };
@@ -163,8 +170,7 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
     }
 
     fn generate_request(&self) -> LabelSearchRequest {
-        let filters = serialize_matchers_list(self.args.series_filter.matchers.as_ref())
-            .expect("serialize matchers list");
+        let filters = self.args.series_filter.matchers.texts().to_vec();
 
         let label = self
             .args

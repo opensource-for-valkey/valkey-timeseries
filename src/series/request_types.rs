@@ -5,7 +5,7 @@ use crate::aggregators::{
 use crate::common::binop::ComparisonOperator;
 use crate::common::hash::hash_f64;
 use crate::common::{MultiSample, Sample, Timestamp};
-use crate::labels::filters::SeriesSelector;
+use crate::labels::filters::{SelectorList, SeriesSelector};
 use crate::labels::{Label, MetricName};
 use crate::series::chunks::{ChunkOps, TimeSeriesChunk};
 use crate::series::{DateRange, TimestampRange, ValueFilter};
@@ -323,26 +323,8 @@ impl AggregationOptions {
 #[derive(Default, Clone, Debug)]
 pub struct MatchFilterOptions {
     pub date_range: Option<MetaDateRangeFilter>,
-    pub matchers: Vec<SeriesSelector>,
+    pub matchers: SelectorList,
     pub limit: Option<usize>,
-}
-
-impl From<Vec<SeriesSelector>> for MatchFilterOptions {
-    fn from(matchers: Vec<SeriesSelector>) -> Self {
-        Self {
-            matchers,
-            ..Default::default()
-        }
-    }
-}
-
-impl From<SeriesSelector> for MatchFilterOptions {
-    fn from(matcher: SeriesSelector) -> Self {
-        Self {
-            matchers: vec![matcher],
-            ..Default::default()
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -384,7 +366,7 @@ impl RangeOptions {
 #[derive(Debug, Default, Clone)]
 pub struct MRangeOptions {
     pub range: RangeOptions,
-    pub filters: Vec<SeriesSelector>,
+    pub filters: SelectorList,
     pub with_labels: bool,
     /// Shared with every series of the reply ([`ReplyLabels`]), which reads its labels by them.
     pub selected_labels: Arc<[String]>,
@@ -560,7 +542,7 @@ pub(crate) struct MRangeSeriesResult {
 #[derive(Debug, Default, Clone)]
 pub struct MGetRequest {
     pub with_labels: bool,
-    pub filters: Vec<SeriesSelector>,
+    pub filters: SelectorList,
     pub selected_labels: Vec<String>,
     pub latest: bool,
     /// Optional hash tags to restrict the fanout to a subset of cluster nodes. The fanout will
