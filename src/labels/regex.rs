@@ -440,19 +440,19 @@ fn translate_class<'a>(mut rest: &'a str, out: &mut String) -> Result<&'a str, R
             return Ok(&rest[1..]);
         }
         first = false;
-        if c == '['
-            && rest.starts_with("[:")
-            && let Some(end) = rest.find(":]")
+        // The closing `:]` is looked for after the `[:`, so the two cannot share a `:`.
+        if let Some(inner) = rest.strip_prefix("[:")
+            && let Some(end) = inner.find(":]")
         {
-            let class = &rest[..end + 2];
-            let name = class[2..end].trim_start_matches('^');
+            let class = &rest[..end + 4];
+            let name = inner[..end].trim_start_matches('^');
             if !POSIX_CLASSES.contains(&name) {
                 return Err(RegexError::Syntax(format!(
                     "invalid character class range: `{class}`"
                 )));
             }
             out.push_str(class);
-            rest = &rest[end + 2..];
+            rest = &rest[class.len()..];
             continue;
         }
         let item = rest;
@@ -541,6 +541,9 @@ mod tests {
             (r"\141", r"\x{61}"),
             (r"[\0-\x01]", r"[\x{0}-\x01]"),
             (r"[[:^alpha:]x]", r"[[:^alpha:]x]"),
+            // `[:` with no `:]` after it is two ordinary characters.
+            (r"[[:]", r"[\[:]"),
+            (r"[a[:]]", r"[a\[:]]"),
             (r"\Qa.b\E+", r"a\.b+"),
             (r"abc{def}", r"abc\{def}"),
             (r"x{,2}", r"x\{,2}"),
