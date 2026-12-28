@@ -58,9 +58,13 @@ pub fn delete_series_by_selectors(
 /// During a forkless save, has the save capture every series this deletion writes before it
 /// writes any (see [`expedite_undeclared_writes`]): TS.MDEL declares no keys. Its matches, and
 /// for a range deletion every compaction destination below them. Deleted keys need no
-/// destinations: a deletion doesn't write its partners. Matched without an ACL filter: the set
-/// only has to cover what is written. Relinks of those series that still wait then run, as in
-/// `prepare_compaction_writes`.
+/// destinations: a deletion doesn't write its partners. Relinks of those series that still wait
+/// then run, as in `prepare_compaction_writes`.
+///
+/// Matches the caller may not delete are treated as the deletion treats them: a range deletion
+/// skips them, and a whole one is refused with the same error. Asked about them, the save would
+/// have the command reply `TRYAGAIN`, which says that a hidden series matches. Destinations are
+/// not checked: compaction writes them whoever writes the source.
 fn prepare_forkless_writes(
     ctx: &Context,
     selectors: &[SeriesSelector],
@@ -71,10 +75,13 @@ fn prepare_forkless_writes(
         return Ok(());
     }
     let index = read_timeseries_index(ctx);
-    let mut keys = index.keys_for_selectors(ctx, selectors, None)?;
     if !ranged {
+        let keys = index.keys_for_selectors(ctx, selectors, Some(AclPermissions::DELETE))?;
         return expedite_undeclared_deletes(ctx, &keys);
     }
+    let mut keys = index.keys_for_selectors(ctx, selectors, None)?;
+    let access = KeyAccess::new(ctx, AclPermissions::DELETE);
+    keys.retain(|key| access.allows(key));
     let sources: Vec<_> = keys
         .iter()
         .filter_map(|key| try_get_timeseries(ctx, key, None).ok().flatten())

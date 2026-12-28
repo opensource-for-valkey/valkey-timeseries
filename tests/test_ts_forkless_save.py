@@ -475,6 +475,75 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
         assert not missing, f"{len(missing)} of {len(keys)} keys missing after reload: {missing[:10]}"
         assert {key: self.range_of(key) for key in keys} == at_start
 
+    def restricted_client(self):
+        """A client that may run anything, on keys under `mine:` only."""
+        self.client.execute_command("ACL", "SETUSER", "alice", "on", ">pw", "~mine:*", "+@all")
+        return Valkey(host="localhost", port=self.server.port, username="alice", password="pw")
+
+    def test_a_save_reveals_no_match_the_caller_may_not_delete(self):
+        """TS.MDEL skips a range of a series the caller may not delete, and refuses to delete
+        such a series whole. A save must change neither answer: asked about every match, it had
+        the command reply TRYAGAIN for a hidden series and 0 for none, which told a caller
+        whether a guessed label value exists."""
+        client = self.client
+        for i in range(SERIES):
+            client.execute_command("TS.CREATE", f"hidden:{i}", "LABELS", "secret", "right")
+            client.execute_command("TS.ADD", f"hidden:{i}", 1, 1)
+        alice = self.restricted_client()
+
+        def answers():
+            replies = {}
+            for guess in ("right", "wrong"):
+                for bounds in ((0, 5), ()):
+                    command = ("TS.MDEL", *bounds, "FILTER", f"secret={guess}")
+                    for transaction in (False, True):
+                        pipe = alice.pipeline(transaction=transaction)
+                        pipe.execute_command(*command)
+                        reply = pipe.execute(raise_on_error=False)[0]
+                        replies[guess, bounds, transaction] = str(reply)
+            return replies
+
+        without = answers()
+        assert without["right", (0, 5), False] == without["wrong", (0, 5), False] == "0"
+        assert "permission" in without["right", (), False].lower()
+        expedites = self.rdb_info()["rdb_forkless_expedites_total"]
+
+        self.start_slow_forkless_save()
+        assert answers() == without
+        assert client.info("persistence")["rdb_bgsave_in_progress"] == 1
+        assert self.rdb_info()["rdb_forkless_expedites_total"] == expedites
+        self.finish_save_and_reload()
+        assert client.dbsize() == SERIES
+
+    def test_a_range_mdel_captures_destinations_the_caller_may_not_touch(self):
+        """Compaction writes a rule's destination whoever writes its source, so the save must
+        capture it for a caller with no access to it too. A match the caller may not delete is
+        left as it is, unless a permitted source feeds it."""
+        client = self.client
+        for i in range(SERIES):
+            src, dst, other = f"mine:{i}", f"hidden:dst:{i}", f"hidden:other:{i}"
+            for key in (src, dst, other):
+                client.execute_command("TS.CREATE", key, "LABELS", "group", "all")
+            client.execute_command("TS.CREATERULE", src, dst, "AGGREGATION", "SUM", BUCKET_MS)
+            for ts in (0, 5, BUCKET_MS, 2 * BUCKET_MS):
+                client.execute_command("TS.ADD", src, ts, 1)
+            client.execute_command("TS.ADD", other, 5, 1)
+        names = ("mine", "hidden:dst", "hidden:other")
+        keys = [f"{name}:{i}" for name in names for i in range(SERIES)]
+        at_start = {key: self.range_of(key) for key in keys}
+        alice = self.restricted_client()
+
+        self.start_slow_forkless_save(MDEL_SAVE_DELAY_US)
+        deleted, _ = retrying("TS.MDEL", 5, 5, "FILTER", "group=all", client=alice)
+        assert deleted == SERIES
+        for i in range(SERIES):
+            assert self.range_of(f"hidden:dst:{i}")[0] == [0, b"1"]
+            assert self.range_of(f"hidden:other:{i}") == at_start[f"hidden:other:{i}"]
+        self.finish_save_and_reload()
+        missing = [key for key in keys if not client.exists(key)]
+        assert not missing, f"{len(missing)} series missing after reload: {missing[:10]}"
+        assert {key: self.range_of(key) for key in keys} == at_start
+
     def test_a_full_sync_forwards_compaction_writes_to_the_replica(self):
         """During a diskless full sync, a write is forwarded to the replica only if the sync
         has already sent some key it touches. A rule's destination is one of those keys: with
