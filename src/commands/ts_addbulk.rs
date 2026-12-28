@@ -50,7 +50,7 @@ pub fn ts_addbulk_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // `key` (see TS.ADD).
     if let Some(mut guard) = try_get_timeseries_mut(ctx, &key, None)? {
         let samples = parse_bulk_payload(&mut payload)?;
-        prepare_compaction_writes(ctx, [&key], [&*guard])?;
+        prepare_compaction_writes(ctx, [&key], [&mut *guard])?;
         return process_series(ctx, &mut guard, samples, on_duplicate);
     }
 

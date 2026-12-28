@@ -2,7 +2,7 @@
 //! series its command doesn't declare, so the save must capture them before the write starts.
 //! See [`crate::common::forkless::expedite_undeclared_writes`].
 
-use super::links::current_dest;
+use super::links::{current_dest, has_pending_relinks, settle_written_series};
 use crate::common::context::create_key_string;
 use crate::common::forkless::{expedite_undeclared_writes, is_forkless_save_in_progress};
 use crate::series::{TimeSeries, try_get_timeseries};
@@ -18,26 +18,34 @@ use valkey_module::{Context, ValkeyResult, ValkeyString};
 /// decision replaces the one it made from the command's own keys.
 ///
 /// The set is a superset of what a pass writes (a rule that closes no bucket writes nothing),
-/// which is fine. Returns at once unless a forkless save is running, or when no source has a rule.
+/// which is fine. Relinks of those series that still wait after a rename then run, so that the
+/// write finds every link up to date, here and on a replica in a full sync. Returns at once
+/// unless a forkless save is running or a relink waits.
+///
+/// Besides `sources`, the caller must hold no series the writes may reach.
 pub fn prepare_compaction_writes<'a>(
     ctx: &Context,
     declared: impl IntoIterator<Item = &'a ValkeyString>,
-    sources: impl IntoIterator<Item = &'a TimeSeries>,
+    sources: impl IntoIterator<Item = &'a mut TimeSeries>,
 ) -> ValkeyResult<()> {
-    if !is_forkless_save_in_progress() {
+    // A relink can outlive the save by one retry.
+    if !is_forkless_save_in_progress() && !has_pending_relinks() {
         return Ok(());
     }
     let declared: Vec<&ValkeyString> = declared.into_iter().collect();
-    let destinations = compaction_destinations(ctx, &declared, sources);
-    if destinations.is_empty() {
-        return Ok(());
+    let mut sources: Vec<&mut TimeSeries> = sources.into_iter().collect();
+    let destinations = compaction_destinations(ctx, &declared, sources.iter().map(|s| &**s));
+    if !destinations.is_empty() {
+        let keys: Vec<ValkeyString> = declared
+            .iter()
+            .copied()
+            .chain(&destinations)
+            .map(|key| ctx.create_string(key.as_slice()))
+            .collect();
+        expedite_undeclared_writes(ctx, &keys)?;
     }
-    let mut keys: Vec<ValkeyString> = declared
-        .iter()
-        .map(|key| ctx.create_string(key.as_slice()))
-        .collect();
-    keys.extend(destinations);
-    expedite_undeclared_writes(ctx, &keys)
+    settle_written_series(ctx, &mut sources, declared.into_iter().chain(&destinations));
+    Ok(())
 }
 
 /// Every series a compaction pass from `sources` may write, other than `known` (keys the

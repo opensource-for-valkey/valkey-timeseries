@@ -35,7 +35,7 @@ pub fn ts_del_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // No module-side ACL check: the key spec covers `key` (see TS.ADD).
     let (count, start_ts, end_ts) = with_timeseries_mut(ctx, &key, None, |series| {
         let (start_ts, end_ts) = date_range.get_series_range(series, None, false);
-        prepare_compaction_writes(ctx, [&key], [&*series])?;
+        prepare_compaction_writes(ctx, [&key], [&mut *series])?;
 
         // Below the retention window, a range is refused only where it would rewrite a rollup
         // bucket (`check_delete_start`). Without a rule it is not an error: it deletes whatever

@@ -16,6 +16,7 @@ The module declares `VALKEYMODULE_OPTIONS_HANDLE_FORKLESS` only with `ts-forkles
 which these tests load it with. On a server before 9.2 the save forks and the tests skip.
 """
 import os
+import random
 import shutil
 import time
 
@@ -681,6 +682,247 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
             if self.info(f"fdst:{i}", replica_client)["sourceKey"] != f"fnew:{i}".encode()
         ]
         assert not stale, f"{len(stale)} of {SYNC_SERIES} replica destinations name the old source"
+
+    # Case -> (renames, the rules left, as `holder: [(destination, bucket, aggregation)]`), for a
+    # source `s` with a rule for `a` (SUM, 10 ms) and one for `b` (MAX, 50 ms), and `a` with one
+    # for `d` (SUM, 100 ms).
+    RENAMES = {
+        "onto a destination": (["a b"], {"s": [("b", 10, "SUM")], "b": [("d", 100, "SUM")]}),
+        "there and back": (["a b", "b a"], {"s": [("a", 10, "SUM")], "a": [("d", 100, "SUM")]}),
+        # These two take a name again that an earlier rename freed.
+        "rotated": (
+            ["a c", "b a"],
+            {"s": [("a", 50, "MAX"), ("c", 10, "SUM")], "c": [("d", 100, "SUM")]},
+        ),
+        "swapped": (
+            ["a c", "b a", "c b"],
+            {"s": [("a", 50, "MAX"), ("b", 10, "SUM")], "b": [("d", 100, "SUM")]},
+        ),
+        "source": (
+            ["s t"], {"t": [("a", 10, "SUM"), ("b", 50, "MAX")], "a": [("d", 100, "SUM")]},
+        ),
+        # The source is renamed while its own relink may still wait.
+        "destination, then source": (
+            ["a b", "s t"], {"t": [("b", 10, "SUM")], "b": [("d", 100, "SUM")]},
+        ),
+        "end of the chain": (
+            ["d e"], {"s": [("a", 10, "SUM"), ("b", 50, "MAX")], "a": [("e", 100, "SUM")]},
+        ),
+    }
+    RENAME_KEYS = "sabcdet"
+
+    def create_chains(self, count):
+        """`count` chains per case of RENAMES. Returns their (case, suffix) pairs, shuffled."""
+        pipe = self.client.pipeline(transaction=False)
+        chains = [(case, f"{n}:{i}") for n, case in enumerate(self.RENAMES) for i in range(count)]
+        for _, i in chains:
+            for key in "sabd":
+                pipe.execute_command("TS.CREATE", f"{key}:{i}")
+            for source, dest, agg, bucket in (
+                ("s", "a", "SUM", 10), ("s", "b", "MAX", 50), ("a", "d", "SUM", 100)
+            ):
+                pipe.execute_command(
+                    "TS.CREATERULE", f"{source}:{i}", f"{dest}:{i}", "AGGREGATION", agg, bucket
+                )
+        pipe.execute()
+        # Keys nothing writes, so the save outlasts the commands, which wait for the keys they name.
+        self.client.execute_command("DEBUG", "POPULATE", 3_000, "filler")
+        random.Random(7).shuffle(chains)
+        return chains
+
+    def chain_states(self, chains, client):
+        """For each chain, what each of its keys holds: its rules, its source and its samples."""
+        pipe = client.pipeline(transaction=False)
+        for _, i in chains:
+            for key in self.RENAME_KEYS:
+                pipe.execute_command("TS.INFO", f"{key}:{i}")
+                pipe.execute_command("TS.RANGE", f"{key}:{i}", "-", "+")
+        replies = iter(pipe.execute(raise_on_error=False))
+        states = []
+        for _ in chains:
+            state = {}
+            for key in self.RENAME_KEYS:
+                info, samples = next(replies), next(replies)
+                if isinstance(info, Exception):
+                    continue
+                info = dict(zip(info[::2], info[1::2]))
+                source = info[b"sourceKey"]
+                state[key] = (
+                    sorted((r[0].decode()[0], r[1], r[2].decode()) for r in info[b"rules"]),
+                    source and source.decode()[0],
+                    samples,
+                )
+            states.append(state)
+        return states
+
+    def assert_copy_matches(self, chains, primary, copy_states):
+        """The primary holds the rules RENAMES names, and the copy all that the primary does."""
+        wrong_primary, wrong_copy = {}, {}
+        for (case, i), here, there in zip(chains, primary, copy_states):
+            rules = {key: rules for key, (rules, _, _) in here.items() if rules}
+            sources = {dest: key for key, held in rules.items() for dest, _, _ in held}
+            linked = {key: source for key, (_, source, _) in here.items() if source}
+            if rules != self.RENAMES[case][1] or linked != sources:
+                wrong_primary.setdefault(case, []).append(here)
+            if there != here:
+                wrong_copy.setdefault(case, []).append((here, there))
+        for where, wrong in (("primary", wrong_primary), ("copy", wrong_copy)):
+            counts = {case: len(chains) for case, chains in wrong.items()}
+            assert not wrong, f"wrong on the {where}: {counts}, e.g. {next(iter(wrong.values()))[0]}"
+
+    def start_replica(self):
+        _, replica_client = self.create_server(
+            testdir=self.testdir,
+            server_path=VALKEY_SERVER_PATH,
+            args={
+                "loadmodule": f"{self.resolve_module_path()} debug-mode yes ts-forkless-saves yes",
+                "forkless-infrastructure-enabled": "yes",
+                "forkless-policy": "prefer-forkless",
+                "save": "",
+                "dbfilename": "replica.rdb",
+            },
+        )
+        replica_client.execute_command("REPLICAOF", self.server.bind_ip, self.server.port)
+        return replica_client
+
+    def rename_chains(self, chains, transaction):
+        for case, i in chains:
+            pipe = self.client.pipeline(transaction=transaction)
+            for rename in self.RENAMES[case][0]:
+                old, new = rename.split()
+                pipe.execute_command("RENAME", f"{old}:{i}", f"{new}:{i}")
+            pipe.execute()
+
+    @pytest.mark.parametrize("transaction", [True, False], ids=["multi", "single"])
+    @pytest.mark.parametrize("copy", ["online replica", "aof", "disk sync", "diskless sync"])
+    def test_renames_during_the_save_reach_every_copy(self, copy, transaction):
+        """Every copy made from the primary's commands ends up with the primary's rules. All of
+        them relink from the RENAME they replay. `TS._RELINK` follows, for a diskless sync that
+        had sent a partner but not the renamed series: it must do no harm where the relink has
+        already run, also when a later rename took the old name again. And a diskless sync must
+        not send a partner, relinked, ahead of the RENAME that relinks it."""
+        client = self.client
+        count = 40
+        chains = self.create_chains(count)
+        client.config_set("repl-diskless-sync", "yes" if copy != "disk sync" else "no")
+        client.config_set("repl-diskless-sync-delay", 0)
+        replica_client = None
+        if copy == "online replica":
+            replica_client = self.start_replica()
+            wait_for_equal(
+                lambda: replica_client.info("replication")["master_link_status"], "up", timeout=30
+            )
+            self.start_slow_forkless_save(2_000)
+        elif copy == "aof":
+            client.config_set("appendonly", "yes")
+            wait_for_equal(
+                lambda: client.info("persistence")["aof_rewrite_in_progress"]
+                + client.info("persistence")["aof_rewrite_scheduled"], 0, timeout=30
+            )
+            self.start_slow_forkless_save(2_000)
+        else:
+            client.config_set("rdb-key-save-delay", 2_000)
+            replica_client = self.start_replica()
+            wait_for_equal(lambda: client.info("persistence")["rdb_bgsave_in_progress"], 1)
+            assert client.info("persistence")["rdb_current_bgsave_type"] == "forkless"
+
+        self.rename_chains(chains, transaction)
+        assert client.info("persistence")["rdb_bgsave_in_progress"] == 1, "the save ended early"
+        client.config_set("rdb-key-save-delay", 0)
+        self.server.wait_for_save_done()
+        # The last retry comes up to 160 ms after the save ends; nothing shows a pending relink.
+        time.sleep(0.5)
+        for _, i in chains:
+            source = "s" if client.exists(f"s:{i}") else "t"
+            client.execute_command("TS.ADD", f"{source}:{i}", 1, 7)
+            client.execute_command("TS.ADD", f"{source}:{i}", 1000, 1)
+            client.execute_command("TS.ADD", f"{source}:{i}", 2000, 1)
+
+        if copy == "aof":
+            primary = self.chain_states(chains, client)
+            client.execute_command("DEBUG", "LOADAOF")
+            self.assert_copy_matches(chains, primary, self.chain_states(chains, client))
+            return
+        wait_for_equal(
+            lambda: replica_client.info("replication")["master_link_status"], "up", timeout=30
+        )
+        assert client.execute_command("WAIT", 1, 10_000) == 1
+        self.assert_copy_matches(
+            chains, self.chain_states(chains, client), self.chain_states(chains, replica_client)
+        )
+
+    @pytest.mark.parametrize("write", ["TS.ADD", "TS.MADD", "TS.INCRBY", "TS.ADDBULK", "TS.DEL",
+                                       "TS.MDEL"])
+    def test_a_write_right_after_a_rename_reaches_a_syncing_replica(self, write):
+        """A write can come before the relink a rename left waiting has run. The primary follows
+        the new names meanwhile, but the replica applies the write to the links it was sent: a
+        rule whose destination it can't find is dropped, and the bucket is lost. So the relinks
+        of every series the write reaches go first, down the chain too."""
+        client = self.client
+        count = 40
+        chains = self.create_chains(count)
+        for _, i in chains:
+            client.execute_command("TS.ADD", f"s:{i}", 1, 7)
+            client.execute_command("TS.ADD", f"s:{i}", 11, 7)
+            client.execute_command("TS.ALTER", f"s:{i}", "LABELS", "chain", i)
+        client.config_set("repl-diskless-sync", "yes")
+        client.config_set("repl-diskless-sync-delay", 0)
+        client.config_set("rdb-key-save-delay", 2_000)
+        replica_client = self.start_replica()
+        wait_for_equal(lambda: client.info("persistence")["rdb_bgsave_in_progress"], 1)
+        assert client.info("persistence")["rdb_current_bgsave_type"] == "forkless"
+
+        for case, i in chains:
+            self.rename_chains([(case, i)], False)
+            source = f"{'t' if 's t' in self.RENAMES[case][0] else 's'}:{i}"
+            args = {
+                "TS.ADD": (source, 1000, 1),
+                "TS.MADD": (source, 1000, 1, source, 2000, 1),
+                "TS.INCRBY": (source, 1, "TIMESTAMP", 1000),
+                "TS.ADDBULK": (source, '{"values":[1,1],"timestamps":[1000,2000]}'),
+                "TS.DEL": (source, 0, 5),
+                "TS.MDEL": (0, 5, "FILTER", f"chain={i}"),
+            }[write]
+            retrying(write, *args, client=client)
+        assert client.info("persistence")["rdb_bgsave_in_progress"] == 1, "the sync ended early"
+        self.finish_full_sync(replica_client)
+        time.sleep(0.5)
+        assert client.execute_command("WAIT", 1, 10_000) == 1
+        self.assert_copy_matches(
+            chains, self.chain_states(chains, client), self.chain_states(chains, replica_client)
+        )
+
+    def test_a_batch_right_after_a_rename_keeps_its_order(self):
+        """A batch into a rule whose destination has IGNORE is applied in parts, to leave the
+        buckets its single writes would. That has to hold while the relink of a renamed
+        destination waits: looked up by its old name, the destination was missing, and the batch
+        was applied at once."""
+        client = self.client
+        count = 100
+        batch = [(21, 1), (5, 100), (31, 1)]
+        for i in range(count):
+            client.execute_command("TS.CREATE", f"s:{i}")
+            client.execute_command(
+                "TS.CREATE", f"a:{i}", "DUPLICATE_POLICY", "LAST", "IGNORE", 1000, 5
+            )
+            client.execute_command("TS.CREATERULE", f"s:{i}", f"a:{i}", "AGGREGATION", "SUM", 10)
+            client.execute_command("TS.MADD", f"s:{i}", 1, 1, f"s:{i}", 11, 1)
+        # The first series is the control: the same samples, one at a time.
+        for timestamp, value in batch:
+            client.execute_command("TS.ADD", "s:0", timestamp, value)
+        expected = self.range_of("a:0")
+        assert expected == [[0, b"101"], [20, b"1"]]
+
+        self.start_slow_forkless_save(5_000)
+        for i in range(1, count):
+            client.execute_command("RENAME", f"a:{i}", f"c:{i}")
+            items = [arg for timestamp, value in batch for arg in (f"s:{i}", timestamp, value)]
+            retrying("TS.MADD", *items, client=client)
+        client.config_set("rdb-key-save-delay", 0)
+        self.server.wait_for_save_done()
+        wrong = {i: self.range_of(f"c:{i}") for i in range(1, count)}
+        wrong = {i: samples for i, samples in wrong.items() if samples != expected}
+        assert not wrong, f"{len(wrong)} of {count - 1} differ from single writes: {wrong}"
 
     def rdb_metric(self, name):
         flat = self.client.execute_command("TS._DEBUG", "METRICS", "rdb")

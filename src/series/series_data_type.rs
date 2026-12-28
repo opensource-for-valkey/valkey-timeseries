@@ -1,5 +1,5 @@
 use std::ffi::CString;
-use valkey_module::{Context, REDISMODULE_AUX_BEFORE_RDB};
+use valkey_module::{Context, REDISMODULE_AUX_BEFORE_RDB, ValkeyString};
 use valkey_module::{
     RedisModuleDefragCtx, RedisModuleDigest, RedisModuleString, native_types::ValkeyType,
 };
@@ -41,6 +41,47 @@ pub(crate) const MIN_TIMESERIES_TYPE_ENCODING_VERSION: i32 = 1;
 /// Whether this module can read a payload written with encoding version `enc_ver`.
 pub(crate) fn is_supported_encoding_version(enc_ver: i32) -> bool {
     (MIN_TIMESERIES_TYPE_ENCODING_VERSION..=TIMESERIES_TYPE_ENCODING_VERSION).contains(&enc_ver)
+}
+
+/// The encoding version an internal command names for the payload it carries, if this module can
+/// read it.
+pub(crate) fn parse_payload_version(arg: &ValkeyString) -> Option<i32> {
+    arg.parse_integer()
+        .ok()
+        .and_then(|version| i32::try_from(version).ok())
+        .filter(|version| is_supported_encoding_version(*version))
+}
+
+/// Serializes `series` as an RDB would hold it, in [`TIMESERIES_TYPE_ENCODING_VERSION`]. Main
+/// thread only.
+pub(crate) fn save_to_string(series: &TimeSeries) -> Option<ValkeyString> {
+    let raw_type = *VK_TIME_SERIES_TYPE.raw_type.borrow();
+    let value = std::ptr::from_ref(series).cast_mut().cast::<c_void>();
+    // `rdb_save` only reads the value.
+    let payload = unsafe {
+        raw::RedisModule_SaveDataTypeToString.unwrap()(std::ptr::null_mut(), value, raw_type)
+    };
+    if payload.is_null() {
+        return None;
+    }
+    // `ValkeyString::new` takes a reference of its own, so the one we were given is released.
+    let string = ValkeyString::new(None, payload);
+    unsafe { raw::RedisModule_FreeString.unwrap()(std::ptr::null_mut(), payload) };
+    Some(string)
+}
+
+/// Loads what [`save_to_string`] or `aof_rewrite` wrote in encoding version `enc_ver`. The series
+/// has no key or db yet.
+///
+/// The string carries no encoding version of its own: the plain `LoadDataTypeFromString` supplies
+/// 0, which `rdb_load_series`'s foreign-payload guard would (correctly) reject.
+pub(crate) fn load_from_string(payload: &ValkeyString, enc_ver: i32) -> Option<TimeSeries> {
+    let raw_type = *VK_TIME_SERIES_TYPE.raw_type.borrow();
+    let series: *mut c_void = unsafe {
+        raw::RedisModule_LoadDataTypeFromStringEncver.unwrap()(payload.inner, raw_type, enc_ver)
+    };
+    // `rdb_load` returns a `Box<TimeSeries>` leaked as a raw pointer; take ownership back.
+    (!series.is_null()).then(|| unsafe { *Box::from_raw(series.cast::<TimeSeries>()) })
 }
 
 pub static VK_TIME_SERIES_TYPE: ValkeyType = ValkeyType::new(

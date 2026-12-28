@@ -9,8 +9,8 @@ use crate::labels::filters::SeriesSelector;
 use crate::series::index::{PostingsBitmap, read_timeseries_index, with_timeseries_postings};
 use crate::series::{
     SeriesGuardMut, SeriesRef, TimeSeries, TimestampRange, batch_feeds_itself,
-    compaction_destinations, is_key_in_use, resync_rules_after_removal, try_get_timeseries,
-    try_get_timeseries_mut,
+    compaction_destinations, has_pending_relinks, is_key_in_use, resync_rules_after_removal,
+    settle_written_series, try_get_timeseries, try_get_timeseries_mut,
 };
 use ahash::AHashSet;
 use blart::AsBytes;
@@ -57,13 +57,15 @@ pub fn delete_series_by_selectors(
 /// writes any (see [`expedite_undeclared_writes`]): TS.MDEL declares no keys. Its matches, and
 /// for a range deletion every compaction destination below them. Deleted keys need no
 /// destinations: a deletion doesn't write its partners. Matched without an ACL filter: the set
-/// only has to cover what is written.
+/// only has to cover what is written. Relinks of those series that still wait then run, as in
+/// `prepare_compaction_writes`.
 fn prepare_forkless_writes(
     ctx: &Context,
     selectors: &[SeriesSelector],
     ranged: bool,
 ) -> ValkeyResult<()> {
-    if !is_forkless_save_in_progress() {
+    let relinks_wait = ranged && has_pending_relinks();
+    if !is_forkless_save_in_progress() && !relinks_wait {
         return Ok(());
     }
     let index = read_timeseries_index(ctx);
@@ -78,7 +80,11 @@ fn prepare_forkless_writes(
         drop(sources);
         keys.extend(destinations);
     }
-    expedite_undeclared_writes(ctx, &keys)
+    expedite_undeclared_writes(ctx, &keys)?;
+    if ranged {
+        settle_written_series(ctx, &mut [], &keys);
+    }
+    Ok(())
 }
 
 fn delete_key(ctx: &Context, key: &ValkeyString) -> ValkeyResult<usize> {

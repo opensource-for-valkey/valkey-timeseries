@@ -77,7 +77,7 @@ pub fn ts_add_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         // a per-call override, so it must still be read (and rejected if invalid).
         let on_duplicate = parse_on_duplicate(&args)?;
         // A series created below has no destinations that existed before this command.
-        prepare_compaction_writes(ctx, [&args[1]], [&*guard])?;
+        prepare_compaction_writes(ctx, [&args[1]], [&mut *guard])?;
         return handle_add(
             ctx,
             &mut guard,

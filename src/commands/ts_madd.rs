@@ -251,10 +251,11 @@ fn handle_update(
     }
     // Before any series is written. Every key the command names is declared, whatever became of
     // its items.
+    let declared: Vec<&ValkeyString> = groups.iter().map(|g| g.key).collect();
     prepare_compaction_writes(
         ctx,
-        groups.iter().map(|g| g.key),
-        groups.iter().filter_map(|g| g.series.as_deref()),
+        declared,
+        groups.iter_mut().filter_map(|g| g.series.as_deref_mut()),
     )?;
     // Only a series with a rule can feed another, and most batches have none: ask that before
     // hashing every key into the member set the walk needs.

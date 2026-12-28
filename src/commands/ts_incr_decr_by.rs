@@ -75,7 +75,7 @@ fn incr_decr(ctx: &Context, args: Vec<ValkeyString>, is_increment: bool) -> Valk
     // No module-side ACL check: the key spec covers the key (see TS.ADD). It declares `Access` as
     // well as `Update`, as the server's own INCRBY does: the new value depends on the stored one.
     let outcome = if let Some(mut series) = try_get_timeseries_mut(ctx, &key_name, None)? {
-        prepare_compaction_writes(ctx, [&key_name], [&*series])?;
+        prepare_compaction_writes(ctx, [&key_name], [&mut *series])?;
         handle_update(ctx, &mut series, &key_name, timestamp, delta, is_increment)?
     } else {
         create_series_and_update(ctx, args, timestamp, delta, is_increment)?

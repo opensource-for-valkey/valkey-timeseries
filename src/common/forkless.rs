@@ -174,7 +174,7 @@ pub(crate) fn note_unguarded_replicated_write() {
 /// Calls [`EXPEDITE_COMMAND`] over `keys`, one call per hash slot in cluster mode
 /// (`ValkeyModule_Call` refuses keys of several slots in one call). Returns whether any key
 /// must wait for the save.
-fn expedite(ctx: &Context, keys: &[ValkeyString]) -> ValkeyResult<bool> {
+pub(crate) fn expedite(ctx: &Context, keys: &[ValkeyString]) -> ValkeyResult<bool> {
     let mut groups: Vec<(u16, Vec<&ValkeyString>)> = Vec::new();
     if is_clustered(ctx) {
         for key in keys {

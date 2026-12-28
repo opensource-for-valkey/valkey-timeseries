@@ -37,6 +37,7 @@ pub use engine::CompactionOp;
 pub use engine::{bench_ingest_one, bench_rule};
 pub(crate) use forkless::compaction_destinations;
 pub use forkless::prepare_compaction_writes;
+pub(crate) use links::has_pending_relinks;
 use links::rule_may_be_live;
 pub use links::{
     MAX_COMPACTION_CHAIN_LENGTH, MAX_COMPACTION_RULES_PER_SOURCE, MAX_COMPACTION_TREE_RULES,
@@ -46,7 +47,7 @@ pub(crate) use links::{
     batch_feeds_itself, get_latest_compaction_sample, live_rule_dest, live_source_key,
     relink_renamed_series,
 };
-pub(crate) use links::{relink_partner, settle_pending_relinks};
+pub(crate) use links::{load_replicated_links, settle_pending_relinks, settle_written_series};
 pub(crate) use write_order::BatchOrder;
 
 /// Inline capacity of the per-pass buffers that hold one entry per rule: a source may have

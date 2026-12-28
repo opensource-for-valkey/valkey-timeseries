@@ -5,17 +5,18 @@ use crate::common::context::{
     as_module_internal_call, create_key_string, get_current_db, key_for_display, set_current_db,
 };
 use crate::common::forkless::{
-    is_forkless_save_in_progress, is_in_use_reply, note_unguarded_replicated_write,
+    expedite, is_forkless_save_in_progress, is_in_use_reply, note_unguarded_replicated_write,
 };
 use crate::common::logging::log_warning;
 use crate::common::sync::lock;
 use crate::error_consts;
 use crate::series::index::persistence::is_loading_active;
+use crate::series::series_data_type::{TIMESERIES_TYPE_ENCODING_VERSION, save_to_string};
 use crate::series::{
     SeriesLink, TimeSeries, is_key_in_use, try_get_timeseries, try_get_timeseries_mut,
 };
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -200,7 +201,7 @@ pub(crate) fn relink_renamed_series(ctx: &Context, series: &mut TimeSeries, old_
     }
     // Relinks can outlive the save by one retry, and this one must follow them.
     let saving = is_forkless_save_in_progress();
-    if saving || PENDING_COUNT.load(Ordering::Acquire) != 0 {
+    if saving || has_pending_relinks() {
         if defer_relinks(ctx, db, &partners, old_key, new_key) {
             return;
         }
@@ -231,13 +232,11 @@ pub(crate) fn relink_renamed_series(ctx: &Context, series: &mut TimeSeries, old_
 /// Points `partner`'s links to `old_key` at `new_key`: its rule for the renamed series, if it is
 /// the source, or its source link, if it is a destination. A source's rule for whatever `new_key`
 /// held before the rename is dropped first, so it is not left with two rules for one key.
-/// Returns whether anything changed; nothing does when the keys are the same, whose rule that
-/// drop would otherwise take.
-pub(crate) fn relink_partner(partner: &mut TimeSeries, old_key: &[u8], new_key: &[u8]) -> bool {
+/// Nothing changes when the keys are the same, whose rule that drop would otherwise take.
+fn relink_partner(partner: &mut TimeSeries, old_key: &[u8], new_key: &[u8]) {
     if old_key == new_key {
-        return false;
+        return;
     }
-    let mut changed = false;
     if partner
         .rules
         .iter()
@@ -248,16 +247,13 @@ pub(crate) fn relink_partner(partner: &mut TimeSeries, old_key: &[u8], new_key: 
     for rule in partner.rules.iter_mut() {
         if rule.dest.points_to(old_key) {
             rule.dest = SeriesLink::from_key(new_key);
-            changed = true;
         }
     }
     if let Some(src) = partner.src_series.as_mut()
         && src.points_to(old_key)
     {
         *src = SeriesLink::from_key(new_key);
-        changed = true;
     }
-    changed
 }
 
 // ---------------------------------------------------------------------------
@@ -268,11 +264,10 @@ pub(crate) fn relink_partner(partner: &mut TimeSeries, old_key: &[u8], new_key: 
 // rename event, a partner a forkless disk save hasn't reached is marked modified and left out of
 // the snapshot, and one the save holds can't be opened at all. So while a save runs, the event
 // records each partner's relink in `PENDING_RELINKS` and queues a post-notification job, which
-// relinks each through `TS._RELINK` (its declared key is the partner): the server saves the
-// partner first or replies `-INUSE`, and on a full sync forwards the relink if the replica
-// already has the partner. A partner that must wait stays recorded, retried from a timer until
-// the save lets it through. Until then everything that follows a link resolves its name through
-// [`current_name`], so the stale link isn't mistaken for a broken one.
+// relinks each through `TS._RELINK` (its declared key is the partner), once the save has captured
+// the partner. One that must wait stays recorded, retried from a timer until the save lets it
+// through. Until then everything that follows a link resolves its name through [`current_name`],
+// so the stale link isn't mistaken for a broken one.
 //
 // A relink is recorded by the event, not by the job, because the job runs only once the whole
 // execution unit has: a `MULTI` or a script can rename the partner, or the renamed series again,
@@ -281,10 +276,22 @@ pub(crate) fn relink_partner(partner: &mut TimeSeries, old_key: &[u8], new_key: 
 // The relinks of one partner are a log: they run in the order of the renames, each on the links
 // the ones before it left, exactly as they would have run from the events. They are not folded
 // together. After `RENAME a b; RENAME b c`, `a -> c` alone forgets that the source's rule for
-// whatever `b` held is gone, and `b -> c` then moves that rule over the live one. So a relink
-// that waits holds back the partner's later ones ([`run_in_order`]), and whatever else rewrites
-// a series' links runs its log first: a rename of the partner ([`adopt_pending_relinks`]), and
-// `TS.CREATERULE` and `TS.DELETERULE` ([`settle_pending_relinks`]).
+// whatever `b` held is gone, and `b -> c` then moves that rule over the live one. So a partner's
+// whole log runs at once ([`settle_pending_relinks`]), and before anything else rewrites or
+// writes through its links: a rename of the partner ([`adopt_pending_relinks`]), `TS.CREATERULE`
+// and `TS.DELETERULE`, and a write that compacts through it ([`settle_written_series`]).
+//
+// Replication. Online replicas, the AOF and a full sync from disk replay every RENAME and relink
+// from its event, so they need nothing more. A diskless full sync is sent a command only if it
+// had been sent one of the keys the command declares, so it can have a partner and never see the
+// RENAME of the other end. `TS._RELINK` is for it, but reaches them all. Therefore:
+//
+// - It carries the partner's links as the log left them, not the renames. Those can't be run
+//   twice: once `RENAME b a` has followed `RENAME a c`, a second `a -> c` moves the other rule.
+// - The save is first asked about the partner together with the renamed series
+//   ([`relink_through_call`]). It sends a key a write needs ahead of the commands already queued.
+//   Asked about the partner alone, it could send it, relinked, ahead of a RENAME it had queued,
+//   whose event on the replica would then relink it again.
 
 /// A relink a forkless save made wait: once the partner's earlier relinks have run, `partner`, in
 /// `db`, names `old` instead of `new`.
@@ -338,7 +345,7 @@ pub(super) fn current_name<'a>(
     link: &'a [u8],
     end: End,
 ) -> Option<Cow<'a, [u8]>> {
-    if PENDING_COUNT.load(Ordering::Acquire) == 0 {
+    if !has_pending_relinks() {
         return Some(Cow::Borrowed(link));
     }
     let db = db();
@@ -375,7 +382,7 @@ fn follow_relinks<'a>(
 /// Brings the pending relinks up to date with `RENAME old_key <series.key>` in `db`, before the
 /// rename's own relinks are recorded.
 fn adopt_pending_relinks(db: i32, series: &mut TimeSeries, old_key: &[u8]) {
-    if PENDING_COUNT.load(Ordering::Acquire) == 0 {
+    if !has_pending_relinks() {
         return;
     }
     let mut pending = lock(&PENDING_RELINKS);
@@ -386,9 +393,9 @@ fn adopt_pending_relinks(db: i32, series: &mut TimeSeries, old_key: &[u8]) {
 /// [`adopt_pending_relinks`] over `pending`. For each relink in `db`:
 ///
 /// - one for the series the new key held before is dropped: the rename overwrote it.
-/// - one for the renamed series itself is applied to `series` now, and dropped. The rename
-///   declared its key, so the save has captured it; left to the job, it would name the old key,
-///   which no longer exists.
+/// - one for the renamed series itself is applied to `series` now: the rename declared its key,
+///   so the save has captured it. What stays, under the new key, changes nothing and has the job
+///   send the links: a syncing replica may not have been sent the rename behind the relink.
 fn adopt_relinks(
     pending: &mut Vec<PendingRelink>,
     db: i32,
@@ -396,7 +403,7 @@ fn adopt_relinks(
     old_key: &[u8],
 ) {
     let new_key: Box<[u8]> = series.key.as_ref().into();
-    pending.retain(|relink| {
+    pending.retain_mut(|relink| {
         if relink.db != db {
             return true;
         }
@@ -405,32 +412,106 @@ fn adopt_relinks(
         }
         if relink.partner.as_ref() == old_key {
             relink_partner(series, &relink.old, &relink.new);
-            return false;
+            relink.partner = new_key.clone();
+            relink.old = relink.new.clone();
         }
         true
     });
 }
 
+/// Whether any relink waits. A single load, so a write can ask outside a save.
+pub(crate) fn has_pending_relinks() -> bool {
+    PENDING_COUNT.load(Ordering::Acquire) != 0
+}
+
 /// Runs the relinks of `series` that still wait, before the caller changes its links itself: run
 /// afterwards, one could move or drop a new rule for a key that took a name it mentions. The
-/// caller must hold `series` as a key its command declared, which the save has then captured.
-/// Replicated ahead of the command, as the job would have.
+/// caller must hold `series` as a key the save has captured, as it has any its command declares.
+/// The links they leave are replicated, ahead of the command.
 pub(crate) fn settle_pending_relinks(ctx: &Context, series: &mut TimeSeries) {
-    if PENDING_COUNT.load(Ordering::Acquire) == 0 {
+    let settled = take_pending_relinks(get_current_db(ctx), &series.key);
+    if settled.is_empty() {
         return;
     }
-    let settled = {
-        let mut pending = lock(&PENDING_RELINKS);
-        let settled = take_relinks_of(&mut pending, get_current_db(ctx), &series.key);
-        PENDING_COUNT.store(pending.len(), Ordering::Release);
-        settled
+    for relink in &settled {
+        relink_partner(series, &relink.old, &relink.new);
+    }
+    let Some(links) = save_to_string(&links_only(series)) else {
+        log_warning(format!(
+            "TSDB: could not replicate the compaction links of '{}' after a rename",
+            key_for_display(&series.key)
+        ));
+        return;
     };
-    for relink in settled {
-        if relink_partner(series, &relink.old, &relink.new) {
-            let args: [&[u8]; 3] = [&relink.partner, &relink.old, &relink.new];
-            ctx.replicate(RELINK_COMMAND, args.as_slice());
+    let version = TIMESERIES_TYPE_ENCODING_VERSION.to_string();
+    let args: [&[u8]; 3] = [&series.key, links.as_slice(), version.as_bytes()];
+    ctx.replicate(RELINK_COMMAND, args.as_slice());
+}
+
+/// Settles the relinks of every series a write is about to write through: `sources`, which the
+/// caller holds, and the series under `others`, which it must not. A replica in a full sync
+/// applies the write to the links it was sent, and would drop a rule whose destination it can't
+/// find under the old name. The save must have captured them all.
+pub(crate) fn settle_written_series<'a>(
+    ctx: &Context,
+    sources: &mut [&mut TimeSeries],
+    others: impl IntoIterator<Item = &'a ValkeyString>,
+) {
+    if !has_pending_relinks() {
+        return;
+    }
+    let db = get_current_db(ctx);
+    let mut waiting: HashSet<Box<[u8]>> = waiting_partners(&lock(&PENDING_RELINKS))
+        .into_iter()
+        .filter(|waiting| waiting.db == db)
+        .map(|waiting| waiting.partner)
+        .collect();
+    for series in sources {
+        if waiting.remove(series.key.as_ref()) {
+            settle_pending_relinks(ctx, series);
         }
     }
+    for key in others {
+        if waiting.remove(key.as_slice())
+            && let Ok(Some(mut series)) = try_get_timeseries_mut(ctx, key, None)
+        {
+            settle_pending_relinks(ctx, &mut series);
+        }
+    }
+}
+
+/// A series with the links of `series` and nothing else: what [`RELINK_COMMAND`] replicates.
+/// The rules go whole, open buckets included, since a replica may have lost one.
+fn links_only(series: &TimeSeries) -> TimeSeries {
+    TimeSeries {
+        rules: series.rules.clone(),
+        src_series: series.src_series.clone(),
+        ..TimeSeries::new()
+    }
+}
+
+/// Gives `series` the links in `links`, made by [`links_only`].
+fn replace_links(series: &mut TimeSeries, links: TimeSeries) {
+    series.rules = links.rules;
+    series.src_series = links.src_series;
+}
+
+/// Applies the links a primary replicated for `series` (see [`settle_pending_relinks`]). They
+/// take in every rename up to then, so relinks that still wait here have nothing left to do.
+pub(crate) fn load_replicated_links(ctx: &Context, series: &mut TimeSeries, links: TimeSeries) {
+    take_pending_relinks(get_current_db(ctx), &series.key);
+    replace_links(series, links);
+}
+
+/// [`take_relinks_of`] from the process-wide relinks.
+fn take_pending_relinks(db: i32, partner: &[u8]) -> Vec<PendingRelink> {
+    if !has_pending_relinks() {
+        return Vec::new();
+    }
+    let mut pending = lock(&PENDING_RELINKS);
+    let taken = take_relinks_of(&mut pending, db, partner);
+    PENDING_COUNT.store(pending.len(), Ordering::Release);
+    taken
 }
 
 /// Removes the relinks of `partner` in `db` from `pending`, and returns them in order.
@@ -486,26 +567,70 @@ fn defer_relinks(
     false
 }
 
-/// Relinks one partner through [`RELINK_COMMAND`]. Returns `false` if the save still holds it.
-fn relink_through_call(ctx: &Context, relink: &PendingRelink) -> bool {
+/// A series whose relinks wait, and the names they give the series it is linked to.
+#[derive(Debug, PartialEq, Eq)]
+struct WaitingPartner {
+    db: i32,
+    partner: Box<[u8]>,
+    names: Vec<Box<[u8]>>,
+}
+
+/// The partners `pending` holds relinks of, each once, in the order of their first relinks.
+fn waiting_partners(pending: &[PendingRelink]) -> Vec<WaitingPartner> {
+    let mut partners: Vec<WaitingPartner> = Vec::new();
+    let mut positions: HashMap<(i32, &[u8]), usize> = HashMap::new();
+    for relink in pending {
+        let position = *positions
+            .entry((relink.db, relink.partner.as_ref()))
+            .or_insert_with(|| {
+                partners.push(WaitingPartner {
+                    db: relink.db,
+                    partner: relink.partner.clone(),
+                    names: Vec::new(),
+                });
+                partners.len() - 1
+            });
+        partners[position].names.push(relink.new.clone());
+    }
+    partners
+}
+
+/// Runs the relinks of one partner through [`RELINK_COMMAND`]. Returns `false` if the save still
+/// holds the partner.
+///
+/// The save is asked about the renamed series as well, though the command writes only the
+/// partner: a diskless sync that sent their RENAME must then send the partner as it was, wait
+/// until it has, and send this after both.
+fn relink_through_call(ctx: &Context, waiting: &WaitingPartner) -> bool {
+    let warn = |err: &dyn std::fmt::Display| {
+        log_warning(format!(
+            "TSDB: could not relink '{}' after a rename: {err}",
+            key_for_display(&waiting.partner)
+        ));
+    };
+    if is_forkless_save_in_progress() {
+        let keys: Vec<ValkeyString> = std::iter::once(&waiting.partner)
+            .chain(&waiting.names)
+            .map(|key| create_key_string(ctx, key))
+            .collect();
+        match expedite(ctx, &keys) {
+            Ok(false) => {}
+            Ok(true) => return false,
+            Err(err) => warn(&err),
+        }
+    }
     let options = CallOptionsBuilder::new()
         .replicate()
         .errors_as_replies()
         .build();
-    let saved_db = get_current_db(ctx);
-    set_current_db(ctx, relink.db);
-    let args: [&[u8]; 3] = [&relink.partner, &relink.old, &relink.new];
+    let args: [&[u8]; 1] = [&waiting.partner];
     let reply: CallResult =
         as_module_internal_call(|| ctx.call_ext(RELINK_COMMAND, &options, &args));
-    set_current_db(ctx, saved_db);
     match reply {
         Ok(_) => true,
         Err(err) if is_in_use_reply(err.as_bytes()) => false,
         Err(err) => {
-            log_warning(format!(
-                "TSDB: could not relink '{}' after a rename: {err}",
-                String::from_utf8_lossy(&relink.partner)
-            ));
+            warn(&err);
             true
         }
     }
@@ -536,43 +661,28 @@ fn retry_pending_relinks(ctx: &Context, (): ()) {
     run_pending_relinks(ctx);
 }
 
-/// Runs `relinks` in order through `run`, which returns `false` for one that must wait, and
-/// returns those left. Once a partner waits, its later relinks wait behind it untried: the save
-/// may let go of it between two calls, and they would run first.
-fn run_in_order(
-    relinks: Vec<PendingRelink>,
-    mut run: impl FnMut(&PendingRelink) -> bool,
-) -> Vec<PendingRelink> {
-    let mut held: HashSet<(i32, Box<[u8]>)> = HashSet::new();
-    relinks
-        .into_iter()
-        .filter(|relink| {
-            let partner = (relink.db, relink.partner.clone());
-            let waits = held.contains(&partner) || !run(relink);
-            if waits {
-                held.insert(partner);
-            }
-            waits
-        })
-        .collect()
-}
-
-/// Tries every pending relink, and arms the retry timer while any still waits.
+/// Tries every partner whose relinks wait, and arms the retry timer while any still does.
 fn run_pending_relinks(ctx: &Context) {
-    let relinks = std::mem::take(&mut *lock(&PENDING_RELINKS));
-    let tried = relinks.len();
-    let waiting = run_in_order(relinks, |relink| relink_through_call(ctx, relink));
-    let delay = Duration::from_millis(RETRY_DELAY_MS.load(Ordering::Relaxed));
-    let delay = next_retry_delay(delay, waiting.len() < tried);
-    let mut pending = lock(&PENDING_RELINKS);
-    // Relinks recorded while this ran were appended behind the ones that still wait.
-    let added = std::mem::replace(&mut *pending, waiting);
-    pending.extend(added);
-    PENDING_COUNT.store(pending.len(), Ordering::Release);
-    let more = !pending.is_empty();
-    drop(pending);
-    // Nothing left waits: the next save's first retry comes at the shortest delay.
-    let delay = if more { delay } else { RELINK_RETRY };
+    let saved_db = get_current_db(ctx);
+    let waiting = waiting_partners(&lock(&PENDING_RELINKS));
+    let mut progressed = false;
+    for partner in &waiting {
+        set_current_db(ctx, partner.db);
+        if relink_through_call(ctx, partner) {
+            progressed = true;
+            // The command took them, unless the partner is gone.
+            take_pending_relinks(partner.db, &partner.partner);
+        }
+    }
+    set_current_db(ctx, saved_db);
+    let more = has_pending_relinks();
+    let delay = if more {
+        let delay = Duration::from_millis(RETRY_DELAY_MS.load(Ordering::Relaxed));
+        next_retry_delay(delay, progressed)
+    } else {
+        // Nothing left waits: the next save's first retry comes at the shortest delay.
+        RELINK_RETRY
+    };
     RETRY_DELAY_MS.store(delay.as_millis() as u64, Ordering::Relaxed);
     if more {
         arm_retry(ctx);
@@ -922,7 +1032,6 @@ mod tests {
     use super::*;
     use crate::aggregators::{AggregationType, Aggregator};
     use crate::series::compaction::CompactionRule;
-    use std::collections::HashMap;
 
     fn rule_to(dest: &str) -> CompactionRule {
         CompactionRule {
@@ -940,16 +1049,14 @@ mod tests {
     fn a_partner_is_relinked_on_whichever_side_names_the_old_key() {
         let mut source = TimeSeries::new();
         source.rules = vec![rule_to("old"), rule_to("other")];
-        assert!(relink_partner(&mut source, b"old", b"new"));
+        relink_partner(&mut source, b"old", b"new");
         let dests: Vec<&[u8]> = source.rules.iter().map(|r| r.dest.key()).collect();
         assert_eq!(dests, [b"new".as_slice(), b"other".as_slice()]);
 
         let mut dest = TimeSeries::new();
         dest.src_series = Some(SeriesLink::from_key(b"old"));
-        assert!(relink_partner(&mut dest, b"old", b"new"));
+        relink_partner(&mut dest, b"old", b"new");
         assert!(dest.src_series.as_ref().unwrap().points_to(b"new"));
-        // Already relinked (a replica that relinked from its own rename event): nothing to do.
-        assert!(!relink_partner(&mut dest, b"old", b"new"));
     }
 
     /// The rule for the key a rename drops before relinking is, here, the rule to keep.
@@ -957,13 +1064,13 @@ mod tests {
     fn relinking_a_key_to_itself_changes_nothing() {
         let mut source = TimeSeries::new();
         source.rules = vec![rule_to("a"), rule_to("other")];
-        assert!(!relink_partner(&mut source, b"a", b"a"));
+        relink_partner(&mut source, b"a", b"a");
         let dests: Vec<&[u8]> = source.rules.iter().map(|r| r.dest.key()).collect();
         assert_eq!(dests, [b"a".as_slice(), b"other".as_slice()]);
 
         let mut dest = TimeSeries::new();
         dest.src_series = Some(SeriesLink::from_key(b"a"));
-        assert!(!relink_partner(&mut dest, b"a", b"a"));
+        relink_partner(&mut dest, b"a", b"a");
         assert!(dest.src_series.as_ref().unwrap().points_to(b"a"));
     }
 
@@ -1056,23 +1163,51 @@ mod tests {
         }
     }
 
-    /// The save can let go of a partner between two calls of a round. Its later relink must not
-    /// run then, ahead of the one that found it held.
+    /// A round runs all of a partner's relinks in one call, so none can run ahead of an earlier
+    /// one the save held back. The save decides over every series they name.
     #[test]
-    fn a_relink_that_waits_holds_back_the_later_ones_of_its_partner() {
-        let relinks = vec![
+    fn a_round_takes_each_partner_once_with_every_name_its_relinks_give() {
+        let relinks = [
             pending(0, "p", "a", "b"),
             pending(0, "q", "a", "b"),
             pending(1, "p", "a", "b"),
             pending(0, "p", "b", "c"),
         ];
-        let mut tried = Vec::new();
-        let waiting = run_in_order(relinks.clone(), |relink| {
-            tried.push(relink.clone());
-            tried.len() > 1
-        });
-        assert_eq!(waiting, [relinks[0].clone(), relinks[3].clone()]);
-        assert_eq!(tried, relinks[..3]);
+        let waiting = |db, partner: &str, names: &[&str]| WaitingPartner {
+            db,
+            partner: partner.as_bytes().into(),
+            names: names.iter().map(|name| name.as_bytes().into()).collect(),
+        };
+        assert_eq!(
+            waiting_partners(&relinks),
+            [
+                waiting(0, "p", &["b", "c"]),
+                waiting(0, "q", &["b"]),
+                waiting(1, "p", &["b"]),
+            ]
+        );
+    }
+
+    /// Replaying the links a primary sends is right wherever the receiver's own relinks have
+    /// got to, and run twice. Sending the renames instead moved `p`'s other rule, once a later
+    /// rename had taken the name `a` again.
+    #[test]
+    fn replacing_the_links_of_a_series_leaves_the_senders() {
+        let mut primary = series_at("p");
+        primary.rules = vec![rule_to("a"), rule_to("b")];
+        primary.src_series = Some(SeriesLink::from_key(b"up"));
+        let mut replica = primary.clone();
+        for (old, new) in [(b"a", b"c"), (b"b", b"a")] {
+            relink_partner(&mut primary, old, new);
+        }
+        // Before any relink, then with a rule missing, as after dropping one it took for stale.
+        for _ in 0..3 {
+            replace_links(&mut replica, links_only(&primary));
+            assert_eq!(replica.rules, primary.rules);
+            assert!(replica.src_series.as_ref().unwrap().points_to(b"up"));
+            assert_eq!(replica.key, primary.key);
+            replica.rules.pop();
+        }
     }
 
     #[test]
@@ -1147,7 +1282,8 @@ mod tests {
         dest.src_series = Some(SeriesLink::from_key(b"src"));
         adopt_relinks(&mut relinks, 0, &mut dest, b"dst");
         assert!(dest.src_series.as_ref().unwrap().points_to(b"nsrc"));
-        assert!(relinks.is_empty(), "{relinks:?}");
+        // A syncing replica may lack the first relink, so `ndst`'s links are still to be sent.
+        assert_eq!(relinks, [pending(0, "ndst", "nsrc", "nsrc")]);
 
         // In the other order: RENAME dst ndst first, then RENAME src nsrc.
         let mut relinks = vec![pending(0, "src", "dst", "ndst")];
@@ -1156,7 +1292,12 @@ mod tests {
         adopt_relinks(&mut relinks, 0, &mut source, b"src");
         let dests: Vec<&[u8]> = source.rules.iter().map(|r| r.dest.key()).collect();
         assert_eq!(dests, [b"ndst".as_slice()]);
-        assert!(relinks.is_empty(), "{relinks:?}");
+        assert_eq!(relinks, [pending(0, "nsrc", "ndst", "ndst")]);
+        // What is left to send changes no link.
+        assert_eq!(
+            follow_relinks(&relinks, 0, b"nsrc", b"ndst", End::Dest).as_deref(),
+            Some(b"ndst".as_slice())
+        );
     }
 
     #[test]
