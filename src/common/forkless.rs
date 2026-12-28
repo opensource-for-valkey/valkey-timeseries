@@ -152,6 +152,31 @@ pub fn refuse_auto_create_during_forkless_full_sync(ctx: &Context) -> ValkeyResu
     Err(ValkeyError::Str(FULL_SYNC_IN_PROGRESS))
 }
 
+/// Refuses a write to keys of several hash slots while a forkless full sync streams to a
+/// replica. Main thread, inside the command, before anything is written or replicated.
+///
+/// The sync forwards what a command propagates only if the command's keys were already sent, and
+/// the server settles that anew in every nested call. [`expedite`] needs one call per slot, so
+/// the last slot would decide for all: the replica would miss writes to series it has, or get
+/// writes to series it doesn't have yet. Not needed for deleted keys: the server also decides
+/// each propagated `DEL` by its own key. A forkless disk save propagates nothing, and is
+/// unaffected. Refuses needlessly in the cases [`refuse_auto_create_during_forkless_full_sync`]
+/// lists.
+pub(crate) fn refuse_multi_slot_write_during_forkless_full_sync(
+    ctx: &Context,
+    keys: &[ValkeyString],
+) -> ValkeyResult<()> {
+    if !is_forkless_save_in_progress() || !is_clustered(ctx) {
+        return Ok(());
+    }
+    let mut slots = keys.iter().map(|key| calculate_hash_slot(key.as_slice()));
+    let first = slots.next();
+    if slots.all(|slot| Some(slot) == first) || !a_replica_waits_for_a_full_sync(ctx) {
+        return Ok(());
+    }
+    Err(refuse_during_forkless_save())
+}
+
 /// Whether `INFO replication` lists a replica in `wait_bgsave` (`slaveN:ip=…,state=wait_bgsave,…`).
 fn a_replica_waits_for_a_full_sync(ctx: &Context) -> bool {
     let info = ctx.server_info("replication");
@@ -183,7 +208,8 @@ pub(crate) fn note_unguarded_replicated_write() {
 
 /// Calls [`EXPEDITE_COMMAND`] over `keys`, one call per hash slot in cluster mode
 /// (`ValkeyModule_Call` refuses keys of several slots in one call). Returns whether any key
-/// must wait for the save.
+/// must wait for the save. Over several slots, see
+/// [`refuse_multi_slot_write_during_forkless_full_sync`].
 pub(crate) fn expedite(ctx: &Context, keys: &[ValkeyString]) -> ValkeyResult<bool> {
     let mut groups: Vec<(u16, Vec<&ValkeyString>)> = Vec::new();
     if is_clustered(ctx) {

@@ -6,7 +6,8 @@ covers what only a cluster reaches:
 - the per-shard part of a fanned-out `TS.MDEL`, which runs outside the server's `call()` and so
   refuses for as long as that shard's save runs, and how the refusal reaches the client;
 - a `TS.MDEL` whose matches span several hash slots of the saving node: the module asks the save
-  to capture them one slot at a time, since `ValkeyModule_Call` refuses keys of several slots;
+  to capture them one slot at a time, since `ValkeyModule_Call` refuses keys of several slots,
+  and so can't keep a full sync's replication decision right across slots;
 - compaction writes, fanned-out reads, an atomic slot migration and a rename in another database
   on a node whose save is running. (The server can't start a slot migration's snapshot during a
   forkless save; the test pins that nothing is lost when it fails, and that a retry works.)
@@ -22,7 +23,7 @@ from valkeytestframework.conftest import resource_port_tracker
 from valkeytestframework.util.waiters import wait_for_equal, wait_for_true
 
 from common import SERVER_VERSION
-from valkey_timeseries_test_case import ValkeyTimeSeriesClusterTestCaseDebugMode
+from valkey_timeseries_test_case import Node, ValkeyTimeSeriesClusterTestCaseDebugMode
 
 pytestmark = pytest.mark.skipif(
     SERVER_VERSION != "unstable", reason="forkless saves need Valkey 9.2+ (unstable)"
@@ -59,6 +60,14 @@ def range_of(client, key):
 def local_index(client, matcher):
     """The keys one node's own index matches: `TS.QUERYINDEX` fans out to every shard."""
     return set(client.execute_command("TS._DEBUG", "QUERYINDEX", matcher))
+
+
+def cluster_nodes(client):
+    """The lines of `CLUSTER NODES`, unparsed."""
+    reply = client.execute_command("CLUSTER", "NODES")
+    if isinstance(reply, dict):
+        return list(map(repr, reply.values()))
+    return reply.decode().splitlines()
 
 
 def info(client, key):
@@ -136,6 +145,46 @@ class TestForklessSaveCluster(ValkeyTimeSeriesClusterTestCaseDebugMode):
         self.node().config_set("rdb-key-save-delay", 0)
         self.get_primary(SAVING).wait_for_save_done()
 
+    def start_slow_full_sync(self) -> Valkey:
+        """Attach a replica to the saving shard over a diskless full sync slowed per key, and
+        skip unless it is forkless. Returns the replica's client once the sync has sent some
+        keys: it goes slot by slot, so the lowest slots' first."""
+        client = self.node()
+        client.config_set("repl-diskless-sync", "yes")
+        client.config_set("repl-diskless-sync-delay", 0)
+        group = self.get_replication_group(SAVING)
+        server, replica, logfile = self.start_server(
+            self.get_bind_port(),
+            group.primary.server.cwd.rsplit("/", 1)[-1],
+            self.resolve_module_path(),
+            is_primary=False,
+        )
+        group.replicas.append(Node(server=server, client=replica, logfile=logfile))
+        primary = self.get_primary(SAVING)
+        node_id = client.execute_command("CLUSTER", "MYID").decode()
+        replica.execute_command("CLUSTER", "MEET", primary.bind_ip, primary.port)
+        wait_for_true(lambda: any(node_id in line for line in cluster_nodes(replica)))
+        client.config_set("rdb-key-save-delay", SAVE_DELAY_US)
+        replica.execute_command("CLUSTER", "REPLICATE", node_id)
+        wait_for_equal(lambda: client.info("persistence")["rdb_bgsave_in_progress"], 1, timeout=30)
+        save_type = client.info("persistence").get("rdb_current_bgsave_type")
+        if save_type != "forkless":
+            client.config_set("rdb-key-save-delay", 0)
+            pytest.skip(f"full sync ran as {save_type!r}")
+        wait_for_true(
+            lambda: client.info("persistence")["current_save_keys_processed"] >= FILLERS // 6
+        )
+        return replica
+
+    def finish_full_sync(self, replica):
+        """Let the full sync run out and wait until the replica has every write so far."""
+        client = self.node()
+        client.config_set("rdb-key-save-delay", 0)
+        wait_for_equal(
+            lambda: replica.info("replication")["master_link_status"], "up", timeout=30
+        )
+        assert client.execute_command("WAIT", 1, 10_000) == 1
+
     def create_rule_pairs(self, client, tags, label):
         """A source `{tag}:src` with a SUM rule into `{tag}:dst` per tag, holding the closed
         buckets 0 and 10 and a sample in bucket 20. Returns every key."""
@@ -211,6 +260,45 @@ class TestForklessSaveCluster(ValkeyTimeSeriesClusterTestCaseDebugMode):
 
         client.execute_command("DEBUG", "RELOAD", "NOSAVE")
         assert {key: range_of(client, key) for key in keys} == at_start
+
+    @pytest.mark.parametrize(
+        "bounds, slots, waits",
+        [((0, 5), 40, True), ((0, 5), 1, False), ((), 40, False)],
+        ids=["range-of-many-slots", "range-of-one-slot", "whole-series"],
+    )
+    def test_a_local_mdel_during_a_full_sync_reaches_the_replica(self, bounds, slots, waits):
+        """A full sync forwards a command's effects only if the command's keys were already sent,
+        and the server settles that anew in every nested call: with one call per hash slot, the
+        last slot decided for all of them. When it was one the sync hadn't reached, the replica
+        never got the `TS.DEL`s of the slots it had, and kept what the primary deleted. Such a
+        deletion is refused until the sync ends. One slot's matches, and whole series (the
+        server decides each `DEL` by its key), are deleted while it runs."""
+        client = self.node()
+        # In slot order, which is the order of the sync and, as the ids', of the deletion.
+        tags = sorted(
+            self.tags_on(SAVING, "f", slots), key=lambda tag: self.cluster().keyslot(f"{{{tag}}}")
+        )
+        keys = self.create_rule_pairs(client, tags, "synced")
+        self.fill()
+        before = {key: range_of(client, key) for key in keys}
+        replica = self.start_slow_full_sync()
+
+        mdel = ("TS.MDEL", *bounds, "FILTER", "group=synced", "LOCAL")
+        if waits:
+            with pytest.raises(ResponseError, match="^TRYAGAIN"):
+                client.execute_command(*mdel)
+            assert {key: range_of(client, key) for key in keys} == before
+        deleted, _ = retrying(*mdel, client=client)
+        assert deleted == len(tags) * (2 if bounds else 1)
+        assert client.info("persistence")["rdb_bgsave_in_progress"] == (0 if waits else 1)
+        self.finish_full_sync(replica)
+
+        replica.execute_command("READONLY")
+        on_primary = {key: range_of(client, key) for key in keys if client.exists(key)}
+        on_replica = {key: range_of(replica, key) for key in keys if replica.exists(key)}
+        assert len(on_primary) == (len(keys) if bounds else len(tags))
+        differ = [key for key in keys if on_primary.get(key) != on_replica.get(key)]
+        assert not differ, f"{len(differ)} of {len(keys)} series differ on the replica: {differ}"
 
     def test_compaction_on_the_saving_shard_reaches_its_destinations(self):
         """A source write that closes a bucket writes the rule's destination, which `TS.ADD`
