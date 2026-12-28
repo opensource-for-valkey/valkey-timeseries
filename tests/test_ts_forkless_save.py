@@ -310,6 +310,43 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
         )
         assert {key: self.range_of(key) for key in at_start} == at_start
 
+    @pytest.mark.parametrize("dst_value", ["bad", 5], ids=["rejected", "accepted"])
+    def test_a_batch_naming_the_middle_of_a_chain_keeps_its_end(self, dst_value):
+        """In `src -> dst -> leaf`, a TS.MADD to `src` that also names `dst` still writes `leaf`,
+        which it doesn't declare. That holds when `dst`'s own item is rejected: the batch then
+        doesn't write `dst` itself, but the rule of `src` does, and `leaf` through it."""
+        client = self.client
+        for i in range(SERIES):
+            for key in ("csrc", "cdst", "leaf"):
+                client.execute_command("TS.CREATE", f"{key}:{i}")
+            for source, dest in (("csrc", "cdst"), ("cdst", "leaf")):
+                client.execute_command(
+                    "TS.CREATERULE", f"{source}:{i}", f"{dest}:{i}", "AGGREGATION", "SUM", BUCKET_MS
+                )
+            for ts in (0, BUCKET_MS, 2 * BUCKET_MS):
+                client.execute_command("TS.ADD", f"csrc:{i}", ts, 1)
+        keys = [f"{key}:{i}" for i in range(SERIES) for key in ("csrc", "cdst", "leaf")]
+        at_start = {key: self.range_of(key) for key in keys}
+        assert all(at_start[f"leaf:{i}"] == [[0, b"1"]] for i in range(SERIES))
+
+        self.start_slow_forkless_save()
+        retries = 0
+        for i in range(SERIES):
+            (added, dst_reply), waited = retrying(
+                "TS.MADD", f"csrc:{i}", 3 * BUCKET_MS, 1, f"cdst:{i}", 5, dst_value, client=client
+            )
+            assert added == 3 * BUCKET_MS
+            assert isinstance(dst_reply, ResponseError) == (dst_value == "bad"), dst_reply
+            retries += waited
+        short = [i for i in range(SERIES) if self.range_of(f"leaf:{i}")[-1][0] != BUCKET_MS]
+        assert not short, f"{len(short)} of {SERIES} leaves lack bucket 10: {short[:10]}"
+        self.finish_save_and_reload()
+
+        missing = [key for key in keys if not client.exists(key)]
+        assert not missing, f"{len(missing)} of {len(keys)} keys missing after reload: {missing[:10]}"
+        assert {key: self.range_of(key) for key in keys} == at_start
+        assert retries > 0, "no write had to wait for the save: the test proves nothing"
+
     def test_a_transaction_is_refused_a_compaction_write(self):
         """Inside MULTI the command can't have the save capture its destinations first (that
         would reset the transaction's replication decision), so it refuses the write. A write

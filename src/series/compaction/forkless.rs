@@ -51,16 +51,26 @@ pub fn prepare_compaction_writes<'a>(
 /// Every series a compaction pass from `sources` may write, other than `known` (keys the
 /// caller already accounts for): each rule's destination, that destination's own destinations,
 /// and so on. A superset of what a pass writes (a rule that closes no bucket writes nothing).
+///
+/// A known series that is no source is left out, but not what it feeds: a pass that reaches it
+/// writes through it. `TS.MADD src … dst …` with only `dst`'s item rejected still writes the
+/// destinations of `dst`. The sources are never opened here, since the caller may hold them.
 pub(crate) fn compaction_destinations<'a>(
     ctx: &Context,
     known: &[&ValkeyString],
     sources: impl IntoIterator<Item = &'a TimeSeries>,
 ) -> Vec<ValkeyString> {
-    let mut seen: AHashSet<Box<[u8]>> = known.iter().map(|k| k.as_slice().into()).collect();
+    let sources: Vec<&TimeSeries> = sources.into_iter().collect();
+    // Every source before any rule is followed: one may feed another.
+    let mut seen: AHashSet<Box<[u8]>> = sources.iter().map(|s| s.key.as_ref().into()).collect();
     let mut pending: Vec<ValkeyString> = Vec::new();
     for series in sources {
         queue_destinations(ctx, series, &mut seen, &mut pending);
     }
+    if pending.is_empty() {
+        return pending;
+    }
+    let known: AHashSet<&[u8]> = known.iter().map(|key| key.as_slice()).collect();
     let mut destinations = Vec::with_capacity(pending.len());
     while let Some(dest_key) = pending.pop() {
         // Read-only: closing a key opened for writing marks it modified, which is exactly what
@@ -68,7 +78,9 @@ pub(crate) fn compaction_destinations<'a>(
         if let Ok(Some(dest)) = try_get_timeseries(ctx, &dest_key, None) {
             queue_destinations(ctx, &dest, &mut seen, &mut pending);
         }
-        destinations.push(dest_key);
+        if !known.contains(dest_key.as_slice()) {
+            destinations.push(dest_key);
+        }
     }
     destinations
 }
