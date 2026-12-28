@@ -70,7 +70,16 @@ Returns an error reply in the following cases:
 
 #### Notes
 
-- On a standalone server, a read of more than 512 series runs on a bounded pool of background
+- Without `FILTER`, a caller who may read every key is answered from the label index, and no
+  series is opened. The cost then follows the number of label names and values rather than the
+  number of series. On a standalone server, a scan of more than 8,192 index entries runs on the
+  background workers described below: `LABELS` is sized by the whole index, `VALUES` by the
+  values of its label. A caller who may read only some keys has each series checked instead, as
+  with `FILTER`.
+- An answer from the index can include the labels of a key that has expired but that the server
+  has not deleted yet. With `FILTER`, or for a caller who may read only some keys, such a key is
+  left out.
+- On a standalone server, any other read of more than 512 series runs on a bounded pool of background
   workers, shared with `TS.OUTLIERS`, and gives the server back to other clients between
   batches of series. When every selector is an `=` or `!=` match on non-empty values, the
   series it matches are counted exactly, so a narrow filter on a large database is read

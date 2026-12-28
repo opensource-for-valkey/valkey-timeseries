@@ -1,13 +1,17 @@
 use crate::commands::analysis_runner::{
-    SeriesReadPlacement, run_read_on_analysis_lane, schedule_series_read,
+    SeriesReadPlacement, can_read_on_analysis_lane, run_read_on_analysis_lane, schedule_series_read,
 };
 use crate::commands::command_parser::{QueryLabelsOptions, parse_query_labels_command_args};
+use crate::commands::label_search_utils::INLINE_LABEL_SEARCH_ENTRIES;
 use crate::commands::ts_querylabels_fanout_command::QueryLabelsFanoutCommand;
+use crate::common::acl::check_metadata_permissions;
+use crate::common::context::get_current_db;
 use crate::common::replies::{ReplyContext, reply_with_string_set};
 use crate::common::threads::GilSource;
 use crate::fanout::{FanoutClientCommand, is_clustered};
 use crate::series::index::{
     INLINE_SERIES_READ_LIMIT, SeriesCursor, query_labels_distinct_planned, query_labels_selection,
+    read_db_index, whole_label_scan_exceeds,
 };
 use std::collections::BTreeSet;
 use valkey_module::ValkeyError::WrongArity;
@@ -28,7 +32,7 @@ acl_categories!(TS_QUERYLABELS, "ts.querylabels", "read timeseries");
     name: "ts.querylabels",
     flags: [ReadOnly],
     summary: "Get all label names, or all values of a given label, for time series matching a filter list, or all series",
-    complexity: "O(N) where N is the number of time series that match the filters (all indexed series when FILTER is omitted).",
+    complexity: "O(N) where N is the number of time series that match the filters (all indexed series when FILTER is omitted). O(E) without FILTER for a caller who may read every key, where E is the number of label index entries read.",
     since: "0.10.0",
     arity: -2,
     key_spec: []
@@ -47,12 +51,7 @@ pub fn ts_querylabels_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResul
     // A large read runs on the analysis lane, which gives the module lock back between
     // batches, so the main thread keeps serving other clients. The lane reads through the
     // caller's ACL user, so unreadable series are omitted per series exactly as inline.
-    match schedule_series_read(
-        ctx,
-        query_labels_selection(&options.matchers),
-        None,
-        INLINE_SERIES_READ_LIMIT,
-    )? {
+    match place_read(ctx, &options)? {
         SeriesReadPlacement::Background(plan) => run_read_on_analysis_lane(
             ctx,
             "label query",
@@ -67,6 +66,31 @@ pub fn ts_querylabels_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResul
             Ok(ValkeyValue::NoReply)
         }
     }
+}
+
+/// Decides where the read runs. Without `FILTER`, a caller who may read every key is answered
+/// from the label index, so that read is sized by index entries and has no series to plan. It
+/// checks the caller again when it runs, and reads the series if the access has gone.
+fn place_read(ctx: &Context, options: &QueryLabelsOptions) -> ValkeyResult<SeriesReadPlacement> {
+    if options.matchers.is_empty() && check_metadata_permissions(ctx).is_ok() {
+        let index = read_db_index(get_current_db(ctx));
+        let large = whole_label_scan_exceeds(
+            &index,
+            options.label.as_deref(),
+            INLINE_LABEL_SEARCH_ENTRIES,
+        );
+        return Ok(if large && can_read_on_analysis_lane(ctx) {
+            SeriesReadPlacement::Background(None)
+        } else {
+            SeriesReadPlacement::Inline(None)
+        });
+    }
+    schedule_series_read(
+        ctx,
+        query_labels_selection(&options.matchers),
+        None,
+        INLINE_SERIES_READ_LIMIT,
+    )
 }
 
 /// The read itself: over `plan` when the command planned it, otherwise planned here.

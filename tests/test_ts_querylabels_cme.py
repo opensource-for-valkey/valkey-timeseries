@@ -51,3 +51,20 @@ class TestTsQueryLabels(ValkeyTimeSeriesClusterTestCase):
         # mem:1 has no region; the absent-label path still works across shards.
         result = client.execute_command('TS.QUERYLABELS', 'VALUES', 'region', 'FILTER', 'metric=mem')
         assert sorted(result) == [b'us']
+
+    def test_no_filter_omits_unreadable_series_on_every_shard(self):
+        """Each shard answers from its label index only for a caller who may read every key."""
+        cluster: ValkeyCluster = self.new_cluster_client()
+        self.setup_test_data(cluster)
+        for i in range(self.CLUSTER_SIZE):
+            self.new_client_for_primary(i).execute_command(
+                'ACL', 'SETUSER', 'cpu-reader', 'on', '>pw', '+ts.querylabels', '~ts:*:cpu')
+        client = self.new_client_for_primary(0)
+        client.execute_command('AUTH', 'cpu-reader', 'pw')
+        assert sorted(client.execute_command('TS.QUERYLABELS', 'VALUES', 'metric')) == [b'cpu']
+        assert sorted(client.execute_command('TS.QUERYLABELS', 'VALUES', 'host')) == [b'h1', b'h2']
+
+        # A wider grant, on every node, is seen by the next call.
+        for i in range(self.CLUSTER_SIZE):
+            self.new_client_for_primary(i).execute_command('ACL', 'SETUSER', 'cpu-reader', '~*')
+        assert sorted(client.execute_command('TS.QUERYLABELS', 'VALUES', 'metric')) == [b'cpu', b'mem', b'net']

@@ -224,6 +224,50 @@ class TestLabelSearchLaneUse(ValkeyTimeSeriesTestCaseDebugMode):
             small.close()
             large.close()
 
+    def test_unfiltered_querylabels_is_sized_by_index_entries(self):
+        """A caller who may read every key is answered from the label index, which 600 series
+        leave well under its inline budget; reading the series themselves would need the lane."""
+        client = Valkey(host=self.server.bind_ip, port=self.server.port, socket_timeout=10)
+        self.client.execute_command(
+            'ACL', 'SETUSER', 'partial-reader', 'on', '>password', '+ts.querylabels', '~series:1*',
+        )
+        reader = Valkey(host=self.server.bind_ip, port=self.server.port,
+                        username='partial-reader', password='password', socket_timeout=10)
+        try:
+            populate(client, count=600)
+            self.arm_analysis_job_panic(client)
+            assert set(client.execute_command('TS.QUERYLABELS', 'LABELS')) == {
+                b'__name__', b'instance', b'service',
+            }
+            assert len(client.execute_command('TS.QUERYLABELS', 'VALUES', 'instance')) == 600
+            # A filter that matches every series still opens them, and so does a caller who may
+            # read only some of the keys. The hook is armed until one of them takes the lane.
+            with pytest.raises(ResponseError, match='internal error'):
+                client.execute_command('TS.QUERYLABELS', 'LABELS', 'FILTER', 'service=api')
+            self.arm_analysis_job_panic(client)
+            with pytest.raises(ResponseError, match='internal error'):
+                reader.execute_command('TS.QUERYLABELS', 'LABELS')
+        finally:
+            reader.close()
+            client.close()
+
+    def test_a_label_with_many_values_is_scanned_on_the_lane(self):
+        client = Valkey(host=self.server.bind_ip, port=self.server.port, socket_timeout=10)
+        command = ('TS.QUERYLABELS', 'VALUES', 'instance')
+        try:
+            # One value over the 8,192-entry budget.
+            populate(client, count=8193)
+            self.arm_analysis_job_panic(client)
+            with pytest.raises(ResponseError, match='internal error'):
+                client.execute_command(*command)
+            background = client.execute_command(*command)
+            assert len(background) == 8193
+            tx = client.pipeline(transaction=True)
+            tx.execute_command(*command)
+            assert tx.execute() == [background]
+        finally:
+            client.close()
+
     def test_a_narrow_equality_filter_stays_inline_on_a_large_database(self):
         """Equality filters are planned up front, so 1,300 series do not send them to the lane."""
         client = Valkey(host=self.server.bind_ip, port=self.server.port, socket_timeout=10)

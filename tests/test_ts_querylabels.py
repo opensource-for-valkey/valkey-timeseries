@@ -107,6 +107,30 @@ class TestTsQueryLabels(ValkeyTimeSeriesTestCaseBase):
         assert self.client.execute_command('TS.QUERYLABELS', 'LABELS') == []
         assert self.client.execute_command('TS.QUERYLABELS', 'VALUES', 'room') == []
 
+    def test_no_filter_matches_a_filter_that_selects_every_series(self):
+        """Without FILTER the label index answers; with one the series do. More values than a
+        label search may return (1,000), so a cap on the index's answer would show."""
+        pipe = self.client.pipeline(transaction=False)
+        for i in range(1100):
+            pipe.execute_command('TS.CREATE', f's:{i}', 'LABELS',
+                                 'scope', 'all', 'host', f'h{i}', f'only{i % 7}', 'x=y')
+        pipe.execute()
+        for what in (('LABELS',), ('VALUES', 'host'), ('VALUES', 'only3'), ('VALUES', 'nope')):
+            unfiltered = self.client.execute_command('TS.QUERYLABELS', *what)
+            filtered = self.client.execute_command('TS.QUERYLABELS', *what, 'FILTER', 'scope=all')
+            assert sorted(unfiltered) == sorted(filtered), what
+        assert len(self.client.execute_command('TS.QUERYLABELS', 'VALUES', 'host')) == 1100
+
+    def test_no_filter_follows_changes_to_the_series(self):
+        self.setup_test_data(self.client)
+        self.client.execute_command('TS.ALTER', 'telemetry:study:humidity', 'LABELS', 'floor', '2')
+        assert sorted(self.client.execute_command('TS.QUERYLABELS', 'LABELS')) == [b'floor', b'room', b'type']
+        self.client.execute_command('DEL', 'telemetry:study:humidity', 'telemetry:study:temperature')
+        assert sorted(self.client.execute_command('TS.QUERYLABELS', 'LABELS')) == [b'room', b'type']
+        assert self.client.execute_command('TS.QUERYLABELS', 'VALUES', 'room') == [b'kitchen']
+        self.client.execute_command('FLUSHDB')
+        assert self.client.execute_command('TS.QUERYLABELS', 'LABELS') == []
+
     def test_case_insensitive_subtype(self):
         self.setup_test_data(self.client)
         assert sorted(self.client.execute_command('TS.QUERYLABELS', 'labels')) == [b'room', b'type']

@@ -848,6 +848,8 @@ class TestTimeSeriesACLCommandRenamed(ValkeyTimeSeriesTestCaseBase):
             with pytest.raises(ResponseError, match="permissions to query labels"):
                 self.client.execute_command("TS.LABELNAMES")
         assert len(self.client.execute_command("TS.MGET", "FILTER", "secret=yes")) == 1
+        # TS.QUERYLABELS has no such gate: it reads the series, checking each key.
+        assert self.client.execute_command("TS.QUERYLABELS", "LABELS") == [b"secret"]
 
         # A rule change is a new rule set, asked again, and refused the same way.
         self.client.execute_command(self.ACL, "SETUSER", "default", "+@all")

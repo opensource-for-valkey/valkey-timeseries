@@ -22,12 +22,13 @@
 //! For label-centric exploration and ranking APIs (for example, fuzzy/similarity label
 //! discovery), see `label_querier.rs`, which composes this module and `Postings`.
 
+use super::label_querier::{every_label_name, every_label_value};
 use super::{
     DEFAULT_SERIES_BATCH_SIZE, KeyList, SeriesCursor, SeriesSelection, collect_indexed_keys,
     for_each_planned_series, read_db_index, read_planned, read_timeseries_index,
 };
 use crate::common::Timestamp;
-use crate::common::acl::KeyAccess;
+use crate::common::acl::{KeyAccess, check_metadata_permissions};
 use crate::common::context::{create_key_string, get_current_db};
 use crate::common::hash::IntMap;
 use crate::common::threads::GilSource;
@@ -148,7 +149,12 @@ pub fn series_by_selectors<'a>(
 /// per-series `ACCESS` checks and *silently omits* series the caller may not read, so
 /// names/values belonging only to unreadable series never appear in the result.
 ///
-/// The series are read through the batched reader ([`for_each_planned_series`], with the
+/// With no selectors, a caller who may read every key is answered from the label index
+/// ([`every_label_name`], [`every_label_value`]): there is no series to omit, so none is
+/// opened. The index still lists a series whose key has gone but is not yet marked stale,
+/// which a read that opens it would leave out.
+///
+/// Otherwise the series are read through the batched reader ([`for_each_planned_series`], with the
 /// plan set to skip unreadable series): only the
 /// names or values not yet seen are copied out under the module lock. On a fan-out share
 /// the lock is given back between batches; a caller on the main thread already holds it and
@@ -175,12 +181,20 @@ pub fn query_labels_selection(selectors: &[SeriesSelector]) -> SeriesSelection<'
 /// [`query_labels_distinct`] over `plan` when the caller planned already, from
 /// [`query_labels_selection`] of `selectors`, which plan it again after a `SWAPDB`
 /// ([`read_planned`]). Unreadable series are omitted whatever the cursor was planned with.
+/// A read already planned is a read of series: only without a plan may the index answer.
 pub fn query_labels_distinct_planned<S: GilSource + ?Sized>(
     src: &S,
     plan: Option<SeriesCursor>,
     selectors: &[SeriesSelector],
     label: Option<&str>,
 ) -> ValkeyResult<BTreeSet<String>> {
+    if plan.is_none() && selectors.is_empty() && may_read_every_key(src)? {
+        let index = read_db_index(src.db());
+        return match label {
+            None => every_label_name(&index),
+            Some(name) => every_label_value(&index, name),
+        };
+    }
     let replan = || SeriesCursor::plan(src.db(), query_labels_selection(selectors), None);
     read_planned(plan, replan, |cursor| {
         let mut result: BTreeSet<String> = BTreeSet::new();
@@ -215,6 +229,13 @@ pub fn query_labels_distinct_planned<S: GilSource + ?Sized>(
         )?;
         Ok(result)
     })
+}
+
+/// Whether the caller's rules grant read access to every key. Checked under one short lock
+/// hold: off the main thread the caller's identity is installed only while the lock is held.
+fn may_read_every_key<S: GilSource + ?Sized>(src: &S) -> ValkeyResult<bool> {
+    let ctx = src.lock()?;
+    Ok(check_metadata_permissions(&ctx).is_ok())
 }
 
 /// Matching key names, copied out so they can outlive each batch's lock.
