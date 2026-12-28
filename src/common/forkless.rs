@@ -30,6 +30,7 @@ use crate::common::metrics::rdb::{
     FORKLESS_CREATE_REFUSALS, FORKLESS_EXPEDITES, FORKLESS_REPLICATED_UNGUARDED, FORKLESS_RETRIES,
 };
 use crate::fanout::{calculate_hash_slot, is_clustered};
+use ahash::AHashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use valkey_module::server_events::PersistenceSubevent;
 use valkey_module::{
@@ -96,6 +97,14 @@ pub(crate) fn current_forkless_save() -> u32 {
 ///   per-command replication decision, so its writes could miss the replica.
 /// - MULTI, scripts and other modules' `RM_Call`: [`SAVE_IN_PROGRESS`] without calling. The
 ///   nested call would reset the replication decision the transaction already made.
+/// - Keys of several hash slots while a forkless full sync streams to a replica:
+///   [`SAVE_IN_PROGRESS`] until it ends. The sync forwards what a command propagates only if the
+///   command's keys were already sent, and the server settles that anew in every nested call.
+///   [`expedite`] needs one call per slot, so the last slot would decide for all: the replica
+///   would miss writes to series it has, or get writes to series it doesn't have yet. Matches of
+///   `TS.MDEL` can be that far apart, and so can the ends of a rule: one restored from a
+///   standalone server works between slots of one node. A disk save propagates nothing.
+///   Refuses needlessly in the cases [`refuse_auto_create_during_forkless_full_sync`] lists.
 /// - Replicated from the primary (a replica running its own forkless save): applied as is, and
 ///   counted in `rdb_forkless_replicated_unguarded_total`. A replica can neither refuse nor
 ///   wait, and expediting would make things worse: a queued key is held by the save, so the
@@ -105,6 +114,16 @@ pub(crate) fn current_forkless_save() -> u32 {
 ///   after a rename and with it the rule. Hence `forkless-policy` `require-fork` on replicas
 ///   (`docs/topics/forkless-saves.md`).
 pub fn expedite_undeclared_writes(ctx: &Context, keys: &[ValkeyString]) -> ValkeyResult<()> {
+    expedite_undeclared(ctx, keys, false)
+}
+
+/// [`expedite_undeclared_writes`] for a command that only deletes `keys`. Those may be of several
+/// slots during a full sync too: the server also decides each propagated `DEL` by its own key.
+pub fn expedite_undeclared_deletes(ctx: &Context, keys: &[ValkeyString]) -> ValkeyResult<()> {
+    expedite_undeclared(ctx, keys, true)
+}
+
+fn expedite_undeclared(ctx: &Context, keys: &[ValkeyString], deletes: bool) -> ValkeyResult<()> {
     if keys.is_empty() || !is_forkless_save_in_progress() {
         return Ok(());
     }
@@ -114,11 +133,22 @@ pub fn expedite_undeclared_writes(ctx: &Context, keys: &[ValkeyString]) -> Valke
         return Ok(());
     }
     if flags.intersects(ContextFlags::MULTI | ContextFlags::LUA | ContextFlags::DENY_BLOCKING)
+        || (!deletes && span_slots(ctx, keys) && a_replica_waits_for_a_full_sync(ctx))
         || expedite(ctx, keys)?
     {
         return Err(refuse_during_forkless_save());
     }
     Ok(())
+}
+
+/// Whether `keys` are of more than one hash slot, in cluster mode.
+fn span_slots(ctx: &Context, keys: &[ValkeyString]) -> bool {
+    if !is_clustered(ctx) {
+        return false;
+    }
+    let mut slots = keys.iter().map(|key| calculate_hash_slot(key.as_slice()));
+    let first = slots.next();
+    slots.any(|slot| Some(slot) != first)
 }
 
 /// Refuses a write that would create a series (`TS.ADD`, `TS.INCRBY`/`TS.DECRBY`, `TS.ADDBULK`
@@ -152,31 +182,6 @@ pub fn refuse_auto_create_during_forkless_full_sync(ctx: &Context) -> ValkeyResu
     Err(ValkeyError::Str(FULL_SYNC_IN_PROGRESS))
 }
 
-/// Refuses a write to keys of several hash slots while a forkless full sync streams to a
-/// replica. Main thread, inside the command, before anything is written or replicated.
-///
-/// The sync forwards what a command propagates only if the command's keys were already sent, and
-/// the server settles that anew in every nested call. [`expedite`] needs one call per slot, so
-/// the last slot would decide for all: the replica would miss writes to series it has, or get
-/// writes to series it doesn't have yet. Not needed for deleted keys: the server also decides
-/// each propagated `DEL` by its own key. A forkless disk save propagates nothing, and is
-/// unaffected. Refuses needlessly in the cases [`refuse_auto_create_during_forkless_full_sync`]
-/// lists.
-pub(crate) fn refuse_multi_slot_write_during_forkless_full_sync(
-    ctx: &Context,
-    keys: &[ValkeyString],
-) -> ValkeyResult<()> {
-    if !is_forkless_save_in_progress() || !is_clustered(ctx) {
-        return Ok(());
-    }
-    let mut slots = keys.iter().map(|key| calculate_hash_slot(key.as_slice()));
-    let first = slots.next();
-    if slots.all(|slot| Some(slot) == first) || !a_replica_waits_for_a_full_sync(ctx) {
-        return Ok(());
-    }
-    Err(refuse_during_forkless_save())
-}
-
 /// Whether `INFO replication` lists a replica in `wait_bgsave` (`slaveN:ip=…,state=wait_bgsave,…`).
 fn a_replica_waits_for_a_full_sync(ctx: &Context) -> bool {
     let info = ctx.server_info("replication");
@@ -208,25 +213,27 @@ pub(crate) fn note_unguarded_replicated_write() {
 
 /// Calls [`EXPEDITE_COMMAND`] over `keys`, one call per hash slot in cluster mode
 /// (`ValkeyModule_Call` refuses keys of several slots in one call). Returns whether any key
-/// must wait for the save. Over several slots, see
-/// [`refuse_multi_slot_write_during_forkless_full_sync`].
+/// must wait for the save.
 pub(crate) fn expedite(ctx: &Context, keys: &[ValkeyString]) -> ValkeyResult<bool> {
-    let mut groups: Vec<(u16, Vec<&ValkeyString>)> = Vec::new();
+    let mut groups: Vec<Vec<&ValkeyString>> = Vec::new();
     if is_clustered(ctx) {
+        // In the order of each slot's first key.
+        let mut positions: AHashMap<u16, usize> = AHashMap::new();
         for key in keys {
             let slot = calculate_hash_slot(key.as_slice());
-            match groups.iter_mut().find(|(s, _)| *s == slot) {
-                Some((_, group)) => group.push(key),
-                None => groups.push((slot, vec![key])),
-            }
+            let position = *positions.entry(slot).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[position].push(key);
         }
     } else {
-        groups.push((0, keys.iter().collect()));
+        groups.push(keys.iter().collect());
     }
 
     let options = CallOptionsBuilder::new().errors_as_replies().build();
     let mut must_wait = false;
-    for (_, group) in &groups {
+    for group in &groups {
         FORKLESS_EXPEDITES.fetch_add(1, Ordering::Relaxed);
         let reply: CallResult =
             as_module_internal_call(|| ctx.call_ext(EXPEDITE_COMMAND, &options, group.as_slice()));

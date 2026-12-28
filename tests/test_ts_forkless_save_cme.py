@@ -23,7 +23,11 @@ from valkeytestframework.conftest import resource_port_tracker
 from valkeytestframework.util.waiters import wait_for_equal, wait_for_true
 
 from common import SERVER_VERSION
-from valkey_timeseries_test_case import Node, ValkeyTimeSeriesClusterTestCaseDebugMode
+from valkey_timeseries_test_case import (
+    Node,
+    VALKEY_SERVER_PATH,
+    ValkeyTimeSeriesClusterTestCaseDebugMode,
+)
 
 pytestmark = pytest.mark.skipif(
     SERVER_VERSION != "unstable", reason="forkless saves need Valkey 9.2+ (unstable)"
@@ -299,6 +303,97 @@ class TestForklessSaveCluster(ValkeyTimeSeriesClusterTestCaseDebugMode):
         assert len(on_primary) == (len(keys) if bounds else len(tags))
         differ = [key for key in keys if on_primary.get(key) != on_replica.get(key)]
         assert not differ, f"{len(differ)} of {len(keys)} series differ on the replica: {differ}"
+
+    def outermost_tags(self):
+        """Two tags on the saving shard: one whose slot a full sync sends first, and one whose
+        slot it sends last."""
+        by_slot = sorted(
+            self.tags_on(SAVING, "x", 40), key=lambda tag: self.cluster().keyslot(f"{{{tag}}}")
+        )
+        return by_slot[0], by_slot[-1]
+
+    @pytest.mark.parametrize("write", ["TS.ADD", "TS.MDEL"])
+    def test_a_stale_rule_naming_another_slot_loses_no_write(self, write):
+        """A series restored under another name keeps the original's rules, and their
+        destinations can be in another slot. Nothing is written there, but asking the save about
+        such a key as well gave its slot the last word on whether a syncing replica gets the
+        write. It is left out, so the write isn't held up either."""
+        client = self.node()
+        first, last = self.outermost_tags()
+        self.create_rule_pairs(client, [last], "original")
+        copy = f"{{{first}}}:copy"
+        client.execute_command("RESTORE", copy, 0, client.dump(f"{{{last}}}:src"))
+        client.execute_command("TS.ALTER", copy, "LABELS", "group", "copy")
+        self.fill()
+        replica = self.start_slow_full_sync()
+
+        if write == "TS.ADD":
+            retrying("TS.ADD", copy, 3 * BUCKET_MS, 1, client=client)
+        else:
+            retrying("TS.MDEL", 0, 5, "FILTER", "group=copy", "LOCAL", client=client)
+        assert client.info("persistence")["rdb_bgsave_in_progress"] == 1
+        self.finish_full_sync(replica)
+
+        replica.execute_command("READONLY")
+        assert len(range_of(client, copy)) == (5 if write == "TS.ADD" else 2)
+        assert range_of(replica, copy) == range_of(client, copy)
+
+    def test_a_stale_rule_naming_another_shard_fails_no_write(self):
+        """As above, with a destination another shard has. The save can't be asked about a key
+        this node doesn't serve, and the write failed with an error no client retries."""
+        client = self.node()
+        first, _ = self.outermost_tags()
+        elsewhere = self.tags_on(COORDINATOR, "x", 1)[0]
+        self.create_rule_pairs(self.node(COORDINATOR), [elsewhere], "original")
+        copy = f"{{{first}}}:copy"
+        client.execute_command(
+            "RESTORE", copy, 0, self.node(COORDINATOR).dump(f"{{{elsewhere}}}:src")
+        )
+        self.fill()
+
+        self.start_slow_save()
+        assert retrying("TS.ADD", copy, 3 * BUCKET_MS, 1, client=client)[0] == 3 * BUCKET_MS
+        self.finish_save()
+
+    @pytest.mark.parametrize("sync", [True, False], ids=["full sync", "disk save"])
+    def test_a_rule_between_slots_loses_no_write(self, sync):
+        """Series moved from a standalone server can hold a working rule whose ends are in two
+        slots of one node. The save is asked about each slot in turn, and in a full sync the
+        last would decide for both: such a write is refused until the sync ends. A disk save
+        forwards nothing, and lets it through."""
+        client = self.node()
+        first, last = self.outermost_tags()
+        src, dst = f"{{{first}}}:src", f"{{{last}}}:dst"
+        _, standalone = self.create_server(
+            testdir=".",
+            server_path=VALKEY_SERVER_PATH,
+            args={"loadmodule": self.resolve_module_path(), "save": ""},
+        )
+        for key in (src, dst):
+            standalone.execute_command("TS.CREATE", key)
+        standalone.execute_command("TS.CREATERULE", src, dst, "AGGREGATION", "SUM", BUCKET_MS)
+        for ts in (0, BUCKET_MS):
+            standalone.execute_command("TS.ADD", src, ts, 1)
+        for key in (dst, src):
+            client.execute_command("RESTORE", key, 0, standalone.dump(key))
+        self.fill()
+        write = ("TS.ADD", src, 2 * BUCKET_MS, 1)
+
+        if sync:
+            replica = self.start_slow_full_sync()
+            with pytest.raises(ResponseError, match="^TRYAGAIN"):
+                client.execute_command(*write)
+            retrying(*write, client=client)
+            self.finish_full_sync(replica)
+            replica.execute_command("READONLY")
+            assert range_of(replica, src) == range_of(client, src)
+            assert range_of(replica, dst) == range_of(client, dst)
+        else:
+            self.start_slow_save()
+            retrying(*write, client=client)
+            assert client.info("persistence")["rdb_bgsave_in_progress"] == 1
+            self.finish_save()
+        assert range_of(client, dst) == [[0, 1.0], [BUCKET_MS, 1.0]]
 
     def test_a_relink_outlasts_an_outage_of_the_cluster(self):
         """A relink that waits for the save is retried, and while the cluster is down every

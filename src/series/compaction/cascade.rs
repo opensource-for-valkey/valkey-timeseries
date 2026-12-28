@@ -1,11 +1,12 @@
 use super::engine::{CompactionContext, CompactionOp, apply_op, feed_open_bucket, is_all_appends};
-use super::links::{current_dest, links_back};
+use super::links::{current_dest, links_back, may_be_dest};
 use super::{
     COMPACTION_FAILURES, COMPACTION_STATE_REBUILDS, CompactionRule, TEMP_VEC_LEN,
     rebuild_open_bucket_as_of,
 };
 use crate::common::block_on_keys::signal_timeseries_ready;
 use crate::common::context::{create_key_string, notify_keyspace_event};
+use crate::common::forkless::is_forkless_save_in_progress;
 use crate::common::logging::log_warning;
 use crate::common::threads::ParMutRayon;
 use crate::common::{Sample, Timestamp};
@@ -811,6 +812,13 @@ fn open_destination<'a>(
     source_key: &[u8],
     dest_key: ValkeyString,
 ) -> Resolved<'a> {
+    // Closing a key opened for writing marks it modified, written or not, and a forkless save
+    // then leaves it out. It was asked only about real destinations
+    // (`forkless::compaction_destinations`), so nothing else may be opened for writing.
+    if is_forkless_save_in_progress() && !may_be_dest(ctx, source_key, &dest_key) {
+        ctx.log_verbose("Compaction rule is stale; its destination is left alone");
+        return Resolved::Stale;
+    }
     let dest = match try_get_timeseries_mut(ctx, &dest_key, None) {
         Ok(Some(dest)) => dest,
         Err(err) if is_key_in_use(&err) => {

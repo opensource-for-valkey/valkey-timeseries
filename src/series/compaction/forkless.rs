@@ -2,7 +2,7 @@
 //! series its command doesn't declare, so the save must capture them before the write starts.
 //! See [`crate::common::forkless::expedite_undeclared_writes`].
 
-use super::links::{current_dest, has_pending_relinks, settle_written_series};
+use super::links::{current_dest, has_pending_relinks, may_be_dest, settle_written_series};
 use crate::common::context::create_key_string;
 use crate::common::forkless::{expedite_undeclared_writes, is_forkless_save_in_progress};
 use crate::series::{TimeSeries, try_get_timeseries};
@@ -28,7 +28,7 @@ pub fn prepare_compaction_writes<'a>(
     declared: impl IntoIterator<Item = &'a ValkeyString>,
     sources: impl IntoIterator<Item = &'a mut TimeSeries>,
 ) -> ValkeyResult<()> {
-    // A relink can outlive the save by one retry.
+    // A relink can outlive the save by a retry or more.
     if !is_forkless_save_in_progress() && !has_pending_relinks() {
         return Ok(());
     }
@@ -51,6 +51,9 @@ pub fn prepare_compaction_writes<'a>(
 /// Every series a compaction pass from `sources` may write, other than `known` (keys the
 /// caller already accounts for): each rule's destination, that destination's own destinations,
 /// and so on. A superset of what a pass writes (a rule that closes no bucket writes nothing).
+/// A stale rule's destination is no part of it: a pass only drops the rule. A restored copy of a
+/// source holds such rules, and the save can't even be asked about one that names a key another
+/// shard has.
 ///
 /// A known series that is no source is left out, but not what it feeds: a pass that reaches it
 /// writes through it. `TS.MADD src … dst …` with only `dst`'s item rejected still writes the
@@ -85,8 +88,9 @@ pub(crate) fn compaction_destinations<'a>(
     destinations
 }
 
-/// Queues the destinations of `series`' rules not seen yet. `seen` also guards against a
-/// corrupted topology that loops (rule creation rejects cycles).
+/// Queues the destinations of `series`' live rules not seen yet. `seen` also guards against a
+/// corrupted topology that loops (rule creation rejects cycles). One found stale isn't marked
+/// seen: another series' rule for it may be the live one.
 fn queue_destinations(
     ctx: &Context,
     series: &TimeSeries,
@@ -96,10 +100,16 @@ fn queue_destinations(
     for rule in &series.rules {
         // A destination renamed while its relink waits for the save is written under its new
         // name (see `links::current_name`).
-        if let Some(dest_key) = current_dest(ctx, series, rule)
-            && seen.insert(dest_key.as_ref().into())
-        {
-            pending.push(create_key_string(ctx, &dest_key));
+        let Some(dest) = current_dest(ctx, series, rule) else {
+            continue;
+        };
+        if seen.contains(dest.as_ref()) {
+            continue;
+        }
+        let dest_key = create_key_string(ctx, &dest);
+        if may_be_dest(ctx, &series.key, &dest_key) {
+            seen.insert(dest.as_ref().into());
+            pending.push(dest_key);
         }
     }
 }

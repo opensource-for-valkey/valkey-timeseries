@@ -2,8 +2,7 @@ use crate::common::Timestamp;
 use crate::common::acl::KeyAccess;
 use crate::common::context::{create_key_string, notify_keyspace_event};
 use crate::common::forkless::{
-    expedite_undeclared_writes, is_forkless_save_in_progress,
-    refuse_multi_slot_write_during_forkless_full_sync,
+    expedite_undeclared_deletes, expedite_undeclared_writes, is_forkless_save_in_progress,
 };
 use crate::common::threads::{ParMutRayon, request_par_threads};
 use crate::config::num_threads;
@@ -73,22 +72,19 @@ fn prepare_forkless_writes(
     }
     let index = read_timeseries_index(ctx);
     let mut keys = index.keys_for_selectors(ctx, selectors, None)?;
-    if ranged {
-        // A rule's two ends share a slot, so the destinations below add none.
-        refuse_multi_slot_write_during_forkless_full_sync(ctx, &keys)?;
-        let sources: Vec<_> = keys
-            .iter()
-            .filter_map(|key| try_get_timeseries(ctx, key, None).ok().flatten())
-            .collect();
-        let known: Vec<&ValkeyString> = keys.iter().collect();
-        let destinations = compaction_destinations(ctx, &known, sources.iter().map(|s| &**s));
-        drop(sources);
-        keys.extend(destinations);
+    if !ranged {
+        return expedite_undeclared_deletes(ctx, &keys);
     }
+    let sources: Vec<_> = keys
+        .iter()
+        .filter_map(|key| try_get_timeseries(ctx, key, None).ok().flatten())
+        .collect();
+    let known: Vec<&ValkeyString> = keys.iter().collect();
+    let destinations = compaction_destinations(ctx, &known, sources.iter().map(|s| &**s));
+    drop(sources);
+    keys.extend(destinations);
     expedite_undeclared_writes(ctx, &keys)?;
-    if ranged {
-        settle_written_series(ctx, &mut [], &keys);
-    }
+    settle_written_series(ctx, &mut [], &keys);
     Ok(())
 }
 

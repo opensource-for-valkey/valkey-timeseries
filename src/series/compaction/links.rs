@@ -58,11 +58,15 @@ pub(super) fn rule_may_be_live(ctx: &Context, source: &TimeSeries, rule: &Compac
     let Some(dest_key) = current_dest(ctx, source, rule) else {
         return false;
     };
-    if dest_key.as_ref() == source.key.as_ref() {
-        return true;
-    }
-    match try_get_timeseries(ctx, &create_key_string(ctx, &dest_key), None) {
-        Ok(Some(dest)) => links_back(ctx, &dest, &source.key),
+    dest_key.as_ref() == source.key.as_ref()
+        || may_be_dest(ctx, &source.key, &create_key_string(ctx, &dest_key))
+}
+
+/// Whether the series under `dest_key` may be a destination of the one under `source_key`: it
+/// names it as its source, or is in use, which leaves that open. Read-only.
+pub(super) fn may_be_dest(ctx: &Context, source_key: &[u8], dest_key: &ValkeyString) -> bool {
+    match try_get_timeseries(ctx, dest_key, None) {
+        Ok(Some(dest)) => links_back(ctx, &dest, source_key),
         Ok(None) => false,
         Err(err) => is_key_in_use(&err),
     }

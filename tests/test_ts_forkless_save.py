@@ -347,6 +347,33 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
         assert {key: self.range_of(key) for key in keys} == at_start
         assert retries > 0, "no write had to wait for the save: the test proves nothing"
 
+    def test_a_write_with_a_stale_rule_keeps_the_series_it_names(self):
+        """A restored copy of a source keeps the original's rule, whose destination names the
+        original: compaction drops such a rule and writes nothing. Opening that destination for
+        writing just to find that out left it out of the snapshot."""
+        client = self.client
+        for i in range(SERIES):
+            client.execute_command("TS.CREATE", f"src:{i}")
+            client.execute_command("TS.CREATE", f"dst:{i}")
+            client.execute_command(
+                "TS.CREATERULE", f"src:{i}", f"dst:{i}", "AGGREGATION", "SUM", BUCKET_MS
+            )
+            for ts in (0, BUCKET_MS):
+                client.execute_command("TS.ADD", f"src:{i}", ts, 1)
+            client.execute_command("RESTORE", f"copy:{i}", 0, client.dump(f"src:{i}"))
+        keys = [f"{name}:{i}" for name in ("src", "dst", "copy") for i in range(SERIES)]
+        at_start = {key: self.range_of(key) for key in keys}
+
+        self.start_slow_forkless_save()
+        for i in range(SERIES):
+            retrying("TS.ADD", f"copy:{i}", 2 * BUCKET_MS, 1, client=client)
+        assert client.info("persistence")["rdb_bgsave_in_progress"] == 1
+        self.finish_save_and_reload()
+
+        missing = [key for key in keys if not client.exists(key)]
+        assert not missing, f"{len(missing)} series missing after reload: {missing[:10]}"
+        assert {key: self.range_of(key) for key in keys} == at_start
+
     @pytest.mark.parametrize("saving", [False, True], ids=["no save", "save"])
     def test_a_copy_renamed_over_its_original_takes_its_rule(self, saving):
         """A restored copy of a destination names the original's source, which has no rule for

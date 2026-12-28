@@ -54,9 +54,16 @@ for as long as the save runs. The rest of the transaction still runs.
 In cluster mode, a shard running a forkless save refuses its part of a `TS.MDEL` for as long as
 the save runs, and the whole command replies `TRYAGAIN`. The other shards may already have
 deleted their matches by then. Retrying is safe: a retry deletes what is left, and its count
-covers only that. `TS.MDEL … LOCAL` waits only for the series it matches, with one exception:
-while a forkless save streams a full sync to a replica, deleting a time range from series in more
-than one hash slot replies `TRYAGAIN` until the sync ends, and deletes nothing.
+covers only that. `TS.MDEL … LOCAL` waits only for the series it writes.
+
+Also in cluster mode, while a forkless save streams a full sync to a replica, a write that reaches
+series in more than one hash slot replies `TRYAGAIN` until the sync ends, and writes nothing:
+
+- `TS.MDEL … LOCAL` with a time range, when its matches are in several slots. Deleting whole
+  series isn't affected;
+- a write to a series whose compaction rule has its destination in another slot of the same node.
+  `TS.CREATERULE` can't create such a rule in a cluster, but series moved from a standalone server
+  can hold one.
 
 `RENAME` is never refused. During a save, the renamed series' partners are relinked once the
 save has captured them, usually within milliseconds. Compaction and `LATEST` follow the new name
