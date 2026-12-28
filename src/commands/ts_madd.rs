@@ -11,7 +11,8 @@ use crate::common::{Sample, Timestamp};
 use crate::error_consts;
 use crate::series::{
     BatchOrder, PerSeriesSamples, SampleAddResult, SeriesGuardMut, batch_feeds_itself,
-    multi_series_merge_samples, prepare_compaction_writes, try_get_timeseries_mut,
+    compaction_writes_need_preparing, multi_series_merge_samples, prepare_compaction_writes,
+    try_get_timeseries_mut,
 };
 use ahash::{AHashMap, AHashSet};
 use smallvec::SmallVec;
@@ -251,12 +252,14 @@ fn handle_update(
     }
     // Before any series is written. Every key the command names is declared, whatever became of
     // its items.
-    let declared: Vec<&ValkeyString> = groups.iter().map(|g| g.key).collect();
-    prepare_compaction_writes(
-        ctx,
-        declared,
-        groups.iter_mut().filter_map(|g| g.series.as_deref_mut()),
-    )?;
+    if compaction_writes_need_preparing() {
+        let declared: Vec<&ValkeyString> = groups.iter().map(|g| g.key).collect();
+        prepare_compaction_writes(
+            ctx,
+            declared,
+            groups.iter_mut().filter_map(|g| g.series.as_deref_mut()),
+        )?;
+    }
     // Only a series with a rule can feed another, and most batches have none: ask that before
     // hashing every key into the member set the walk needs.
     let has_rules = groups

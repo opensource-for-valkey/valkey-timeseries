@@ -36,7 +36,7 @@ pub use engine::CompactionOp;
 #[cfg(feature = "test-utils")]
 pub use engine::{bench_ingest_one, bench_rule};
 pub(crate) use forkless::compaction_destinations;
-pub use forkless::prepare_compaction_writes;
+pub use forkless::{compaction_writes_need_preparing, prepare_compaction_writes};
 pub(crate) use links::has_pending_relinks;
 use links::rule_may_be_live;
 pub use links::{

@@ -9,6 +9,12 @@ use crate::series::{TimeSeries, try_get_timeseries};
 use ahash::AHashSet;
 use valkey_module::{Context, ValkeyResult, ValkeyString};
 
+/// Whether [`prepare_compaction_writes`] has anything to do: two loads, for a caller that would
+/// have to collect its arguments first. A relink can outlive the save by a retry or more.
+pub fn compaction_writes_need_preparing() -> bool {
+    is_forkless_save_in_progress() || has_pending_relinks()
+}
+
 /// Before a command writes `sources`, has a running forkless save capture every series the
 /// writes may cascade into: each rule's destination, that destination's own destinations, and
 /// so on. Call it once the sources are open and before any of them is written.
@@ -28,8 +34,7 @@ pub fn prepare_compaction_writes<'a>(
     declared: impl IntoIterator<Item = &'a ValkeyString>,
     sources: impl IntoIterator<Item = &'a mut TimeSeries>,
 ) -> ValkeyResult<()> {
-    // A relink can outlive the save by a retry or more.
-    if !is_forkless_save_in_progress() && !has_pending_relinks() {
+    if !compaction_writes_need_preparing() {
         return Ok(());
     }
     let declared: Vec<&ValkeyString> = declared.into_iter().collect();
