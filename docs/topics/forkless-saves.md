@@ -45,15 +45,16 @@ the save hasn't finished with them yet, the command replies
 ```
 
 and writes nothing. The series are now queued for the save, so an immediate retry usually
-succeeds. Cluster clients already retry `TRYAGAIN`. Writes to series without compaction rules
-never get it.
+succeeds. Cluster clients already retry `TRYAGAIN`. A write to a series without compaction rules
+never gets this reply, unless the command is `TS.MDEL`, which asks about every series it matches,
+with or without rules.
 
 Inside `MULTI`/`EXEC`, a Lua script or another module's call, such a write replies `TRYAGAIN`
 for as long as the save runs. The rest of the transaction still runs.
 
 In cluster mode, a shard running a forkless save refuses its part of a `TS.MDEL` for as long as
-the save runs, and the whole command replies `TRYAGAIN`. The other shards may already have
-deleted their matches by then. Retrying is safe: a retry deletes what is left, and its count
+the save runs, and the whole command replies `TRYAGAIN`. The other shards still delete their
+matches, possibly after that reply. Retrying is safe: a retry deletes what is left, and its count
 covers only that. `TS.MDEL … LOCAL` waits only for the series it writes.
 
 Also in cluster mode, while a forkless save streams a full sync to a replica, a write that reaches
