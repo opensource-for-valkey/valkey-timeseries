@@ -9,7 +9,9 @@
 
 use crate::common::context::{is_module_internal_call, is_real_user_client};
 use crate::series::series_data_type::{load_from_string, parse_payload_version};
-use crate::series::{load_replicated_links, settle_pending_relinks, try_get_timeseries_mut};
+use crate::series::{
+    is_key_in_use, load_replicated_links, settle_pending_relinks, try_get_timeseries_mut,
+};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 /// `TS._RELINK partner`, the module's own call: runs the relinks of `partner` that wait, and
@@ -34,8 +36,12 @@ pub fn ts_relink_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }
     match args.as_slice() {
         [_, partner] => {
-            if let Ok(Some(mut series)) = try_get_timeseries_mut(ctx, partner, None) {
-                settle_pending_relinks(ctx, &mut series);
+            match try_get_timeseries_mut(ctx, partner, None) {
+                Ok(Some(mut series)) => settle_pending_relinks(ctx, &mut series),
+                // The server checks the declared key before this runs, so the save shouldn't
+                // hold it. If it does, `OK` would have the module drop the relinks.
+                Err(err) if is_key_in_use(&err) => return Err(err),
+                Ok(None) | Err(_) => {}
             }
         }
         [_, partner, links, version] => {
