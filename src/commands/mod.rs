@@ -50,6 +50,7 @@ mod ts_create;
 mod ts_createrule;
 mod ts_del;
 mod ts_deleterule;
+mod ts_expedite;
 mod ts_get;
 mod ts_incr_decr_by;
 mod ts_info;
@@ -76,6 +77,7 @@ mod ts_querylabels;
 mod ts_querylabels_fanout_command;
 mod ts_range;
 mod ts_read;
+mod ts_relink;
 mod ts_restore;
 mod utils;
 
@@ -87,8 +89,10 @@ mod utils;
 pub(crate) use analysis_runner::analysis_lane_stats;
 pub use command_parser::*;
 pub use debug::ts_debug_cmd;
+pub use ts_expedite::*;
 pub use ts_mget::*;
 pub(crate) use ts_mrange::mrange_lane_stats;
+pub use ts_relink::*;
 pub use ts_restore::*;
 
 #[cfg(test)]

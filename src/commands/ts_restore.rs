@@ -18,11 +18,11 @@
 
 use crate::common::context::{get_current_db, is_real_user_client};
 use crate::config::is_debug_mode_enabled;
-use crate::series::TimeSeries;
 use crate::series::index::index_series_by_key;
-use crate::series::series_data_type::{VK_TIME_SERIES_TYPE, is_supported_encoding_version};
-use std::os::raw::c_void;
-use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue, raw};
+use crate::series::series_data_type::{
+    VK_TIME_SERIES_TYPE, load_from_string, parse_payload_version,
+};
+use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 /// `TS._RESTORE key <serialized-payload> <encoding-version>`
 ///
@@ -51,32 +51,16 @@ pub fn ts_restore_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if args.len() != 4 {
         return Err(ValkeyError::WrongArity);
     }
-    let enc_ver = args[3]
-        .parse_integer()
-        .ok()
-        .and_then(|v| i32::try_from(v).ok())
-        .filter(|v| is_supported_encoding_version(*v))
-        .ok_or(ValkeyError::Str(
-            "TSDB: unsupported TS._RESTORE payload encoding version",
-        ))?;
+    let enc_ver = parse_payload_version(&args[3]).ok_or(ValkeyError::Str(
+        "TSDB: unsupported TS._RESTORE payload encoding version",
+    ))?;
     let key = &args[1];
     let payload = &args[2];
 
-    // Reconstruct the series via the type's `rdb_load`. This mirrors `RESTORE` but reads the
-    // buffer produced by `RedisModule_SaveDataTypeToString` (no version/CRC footer). The string
-    // carries no encoding version of its own, so pass the one the emitter named — the plain
-    // `LoadDataTypeFromString` supplies encver 0, which `rdb_load_series`'s foreign-payload
-    // guard would (correctly) reject.
-    let raw_type = *VK_TIME_SERIES_TYPE.raw_type.borrow();
-    let series_ptr: *mut c_void = unsafe {
-        raw::RedisModule_LoadDataTypeFromStringEncver.unwrap()(payload.inner, raw_type, enc_ver)
-    };
-    if series_ptr.is_null() {
-        return Err(ValkeyError::Str("TSDB: failed to deserialize series"));
-    }
-
-    // `rdb_load` returns a `Box<TimeSeries>` leaked as a raw pointer; take ownership back.
-    let mut series = unsafe { *Box::from_raw(series_ptr as *mut TimeSeries) };
+    // This mirrors `RESTORE` but reads the buffer produced by `RedisModule_SaveDataTypeToString`
+    // (no version/CRC footer).
+    let mut series = load_from_string(payload, enc_ver)
+        .ok_or(ValkeyError::Str("TSDB: failed to deserialize series"))?;
 
     let db = get_current_db(ctx);
     series._db = Some(db);

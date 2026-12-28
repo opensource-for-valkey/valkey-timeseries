@@ -487,7 +487,8 @@ pub fn is_debug_mode_enabled() -> bool {
 }
 
 /// Runtime toggle for persisting the postings index as an RDB aux field
-/// (`ts-index-persist`, default on; see docs/postings-index-persistence.md).
+/// (`ts-index-persist`, default on; see `series::index::persistence`). A
+/// forkless save never writes the payload, whatever this says.
 /// Gates both save and load: with it off, BGSAVE writes no aux payload and
 /// load discards any payload found in the RDB (the payload is still consumed
 /// to keep the RDB stream in sync) and rebuilds the index per key. Loading a
@@ -496,6 +497,17 @@ pub static INDEX_PERSIST: AtomicBool = AtomicBool::new(true);
 
 pub fn is_index_persist_enabled() -> bool {
     INDEX_PERSIST.load(Ordering::Relaxed)
+}
+
+/// `ts-forkless-saves` (startup only, default off): declare `HANDLE_FORKLESS`, so a Valkey 9.2+
+/// server with `forkless-policy prefer-forkless` can save and full-sync without forking. Read
+/// once, at module load (`declare_module_options` takes no later changes). See
+/// `common::forkless` for what a forkless save requires of the module, and why a replica
+/// shouldn't run one.
+pub static FORKLESS_SAVES: AtomicBool = AtomicBool::new(false);
+
+pub fn is_forkless_saves_enabled() -> bool {
+    FORKLESS_SAVES.load(Ordering::Relaxed)
 }
 
 /// The most samples one `TS.OUTLIERS` request may read (`ts-outliers-max-samples`). Checked
@@ -883,6 +895,10 @@ fn read_index_persist() -> ConfigValue {
     ConfigValue::Boolean(is_index_persist_enabled())
 }
 
+fn read_forkless_saves() -> ConfigValue {
+    ConfigValue::Boolean(is_forkless_saves_enabled())
+}
+
 fn read_debug_mode() -> ConfigValue {
     ConfigValue::Boolean(is_debug_mode_enabled())
 }
@@ -1180,6 +1196,20 @@ pub static CONFIGS: &[ConfigDesc] = &[
         },
     },
     ConfigDesc {
+        name: "ts-forkless-saves",
+        read: read_forkless_saves,
+        kind: ConfigType::Boolean,
+        default: ConfigValue::Boolean(false),
+        min: None,
+        max: None,
+        // Declared as a module option during load, which the server reads only then.
+        flags: ConfigurationFlags::IMMUTABLE,
+        description: "Let Valkey 9.2+ save and full-sync without forking (forkless-policy); keep forkless-policy at require-fork on replicas",
+        storage: ConfigStorage::Bool {
+            cell: || &FORKLESS_SAVES,
+        },
+    },
+    ConfigDesc {
         name: "debug-mode",
         read: read_debug_mode,
         kind: ConfigType::Boolean,
@@ -1395,6 +1425,7 @@ mod tests {
         ("ts-cluster-map-expiration-ms", "750"),
         ("ts-outliers-max-samples", "1000000"),
         ("ts-index-persist", "yes"),
+        ("ts-forkless-saves", "no"),
         ("debug-mode", "no"),
     ];
 
@@ -1844,14 +1875,16 @@ mod tests {
         store_rounding_strategy(restore);
     }
 
-    /// `ts-num-threads` is the one parameter that cannot change after startup, because rayon's
-    /// global pool cannot be resized once built.
+    /// The parameters that cannot change after startup: `ts-num-threads`, because rayon's
+    /// global pool cannot be resized once built, and `ts-forkless-saves`, because the server
+    /// reads module options only while the module loads.
     #[test]
-    fn only_num_threads_is_immutable() {
+    fn only_startup_parameters_are_immutable() {
+        const IMMUTABLE: &[&str] = &["ts-num-threads", "ts-forkless-saves"];
         for desc in CONFIGS {
             assert_eq!(
                 desc.is_mutable(),
-                desc.name != "ts-num-threads",
+                !IMMUTABLE.contains(&desc.name),
                 "{}: unexpected mutability",
                 desc.name
             );

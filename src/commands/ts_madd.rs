@@ -11,7 +11,8 @@ use crate::common::{Sample, Timestamp};
 use crate::error_consts;
 use crate::series::{
     BatchOrder, PerSeriesSamples, SampleAddResult, SeriesGuardMut, batch_feeds_itself,
-    multi_series_merge_samples, try_get_timeseries_mut,
+    compaction_writes_need_preparing, multi_series_merge_samples, prepare_compaction_writes,
+    try_get_timeseries_mut,
 };
 use ahash::{AHashMap, AHashSet};
 use smallvec::SmallVec;
@@ -204,7 +205,7 @@ pub fn ts_madd_cmd(ctx: &Context, args: BorrowedArgs<'_>) -> ValkeyResult {
     } = parse_args(ctx, &args[1..], now, &current_ts)?;
 
     // Results aligned by original input order
-    let results = handle_update(ctx, &mut groups, &all_inputs);
+    let results = handle_update(ctx, &mut groups, &all_inputs)?;
 
     handle_replication(ctx, &all_inputs, rewrote_args);
 
@@ -229,7 +230,7 @@ fn handle_update(
     ctx: &Context,
     groups: &mut [SeriesGroup],
     all_inputs: &[ParsedInput],
-) -> Vec<SampleAddResult> {
+) -> ValkeyResult<Vec<SampleAddResult>> {
     // Start with the parse-time results: an item that failed to parse, or whose key cannot be
     // written, already carries its error. The merge overwrites the others.
     let mut results: Vec<SampleAddResult> = all_inputs.iter().map(|i| i.res).collect();
@@ -248,6 +249,16 @@ fn handle_update(
         if group.accepted == 0 {
             group.series = None;
         }
+    }
+    // Before any series is written. Every key the command names is declared, whatever became of
+    // its items.
+    if compaction_writes_need_preparing() {
+        let declared: Vec<&ValkeyString> = groups.iter().map(|g| g.key).collect();
+        prepare_compaction_writes(
+            ctx,
+            declared,
+            groups.iter_mut().filter_map(|g| g.series.as_deref_mut()),
+        )?;
     }
     // Only a series with a rule can feed another, and most batches have none: ask that before
     // hashing every key into the member set the walk needs.
@@ -269,7 +280,7 @@ fn handle_update(
     };
     if feeds_itself {
         handle_update_sequentially(ctx, groups, all_inputs, &mut results);
-        return results;
+        return Ok(results);
     }
 
     // One array of samples for the whole command, each group a slice of it: a group handed to
@@ -341,7 +352,7 @@ fn handle_update(
         series.apply_retention();
     }
 
-    results
+    Ok(results)
 }
 
 /// Applies the items one at a time, in argument order, each with its compaction cascade, as

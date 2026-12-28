@@ -1,6 +1,7 @@
 //! This module subscribes to Valkey events to ensure secondary index consistency.
 //!
 use crate::common::context::{create_key_string, get_current_db, register_server_event_handler};
+use crate::common::forkless;
 use crate::common::sync::lock;
 use crate::series::index::asm::{reconcile_imports_after_load, register_asm_event_handler};
 use crate::series::index::persistence::{
@@ -11,7 +12,10 @@ use crate::series::index::{
     get_db_index, get_timeseries_index, index_loaded_series, index_series_by_key,
     swap_timeseries_index_dbs,
 };
-use crate::series::{relink_renamed_series, try_get_timeseries_mut};
+use crate::series::{
+    adopt_pending_relinks, forget_pending_relinks_of_db, relink_renamed_series,
+    swap_pending_relink_dbs, try_get_timeseries_mut,
+};
 use std::os::raw::c_void;
 use std::sync::Mutex;
 use valkey_module::server_events::{
@@ -21,10 +25,12 @@ use valkey_module::server_events::{
 use valkey_module::{Context, NotifyEvent, ValkeyResult, logging, raw};
 use valkey_module_macros::{loading_event_handler, persistence_event_handler};
 
-/// Logs persistence activity. Nothing here touches a slot import's state: a save that fails (a
+/// Logs persistence activity and tracks whether a forkless save is running
+/// (`common::forkless`). Nothing here touches a slot import's state: a save that fails (a
 /// BGSAVE out of disk, say) says nothing about the import.
 #[persistence_event_handler]
 fn __persistence_event_handler(ctx: &Context, persistence_event: PersistenceSubevent) {
+    forkless::on_persistence_event(ctx, persistence_event);
     match persistence_event {
         PersistenceSubevent::RdbStart => ctx.log_notice("RDB persistence started"),
         PersistenceSubevent::AofStart => ctx.log_notice("AOF persistence started"),
@@ -75,6 +81,9 @@ fn handle_key_move(ctx: &Context, key: &[u8], old_db: i32) {
         logging::log_warning("Failed to load series for key move");
         return;
     };
+
+    // Its relinks that wait for a forkless save are recorded under the old db.
+    adopt_pending_relinks((old_db, key), new_db, &mut series);
 
     // MOVE deletes the source key, so `unlink` has normally retired it from the old db's
     // index already; the key-checked removal makes this a quiet no-op then.
@@ -232,8 +241,10 @@ unsafe extern "C" fn on_flush_event(
             // clear the delayed-keys map alone left the whole index dangling, every id pointing
             // at a key that no longer exists.
             clear_all_timeseries_indexes();
+            forget_pending_relinks_of_db(None);
         } else {
             clear_timeseries_index(fi.dbnum);
+            forget_pending_relinks_of_db(Some(fi.dbnum));
         }
     };
 
@@ -261,6 +272,7 @@ unsafe extern "C" fn on_swap_db_event(
         let to_db = ei.dbnum_second;
 
         swap_timeseries_index_dbs(from_db, to_db);
+        swap_pending_relink_dbs(from_db, to_db);
     }
 
     // This module has no `#[swapdb_event_handler]` today, so this list is empty and the call

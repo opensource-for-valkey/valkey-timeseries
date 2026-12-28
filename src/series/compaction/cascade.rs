@@ -1,10 +1,12 @@
 use super::engine::{CompactionContext, CompactionOp, apply_op, feed_open_bucket, is_all_appends};
+use super::links::{current_dest, links_back, may_be_dest};
 use super::{
     COMPACTION_FAILURES, COMPACTION_STATE_REBUILDS, CompactionRule, TEMP_VEC_LEN,
     rebuild_open_bucket_as_of,
 };
 use crate::common::block_on_keys::signal_timeseries_ready;
-use crate::common::context::notify_keyspace_event;
+use crate::common::context::{create_key_string, notify_keyspace_event};
+use crate::common::forkless::is_forkless_save_in_progress;
 use crate::common::logging::log_warning;
 use crate::common::threads::ParMutRayon;
 use crate::common::{Sample, Timestamp};
@@ -743,7 +745,7 @@ fn get_compaction_series<'a>(
         {
             Resolved::Stale
         } else {
-            resolve_destination(ctx, &series.key, rule, visited, &destinations)
+            resolve_destination(ctx, series, rule, visited, &destinations)
         };
         let (dest_key, dest) = match resolved {
             Resolved::Open(dest_key, dest) => (Some(dest_key), Some(dest)),
@@ -773,12 +775,19 @@ fn get_compaction_series<'a>(
 
 fn resolve_destination<'a>(
     ctx: &'a Context,
-    source_key: &[u8],
+    source: &TimeSeries,
     rule: &CompactionRule,
     visited: &Visited,
     opened: &Destinations<'a>,
 ) -> Resolved<'a> {
-    let dest_bytes = rule.dest.key();
+    // The rule may still name a destination by the key it had before a rename during a forkless
+    // save, which is holding back the relink (see `links::defer_relinks`).
+    let source_key: &[u8] = &source.key;
+    let Some(dest_bytes) = current_dest(ctx, source, rule) else {
+        // The rename overwrote this rule's destination.
+        return Resolved::Stale;
+    };
+    let dest_bytes = dest_bytes.as_ref();
     if dest_bytes == source_key || visited.contains(dest_bytes) {
         // A cycle: the series is already borrowed by this pass.
         return Resolved::Skip;
@@ -793,7 +802,23 @@ fn resolve_destination<'a>(
         return Resolved::Stale;
     }
 
-    let dest_key = rule.dest.to_key_string(ctx);
+    open_destination(ctx, source_key, create_key_string(ctx, dest_bytes))
+}
+
+/// Opens `dest_key` as the destination of the series under `source_key`, checking that it
+/// names that series as its source (or its old name, while a relink after a rename is pending).
+fn open_destination<'a>(
+    ctx: &'a Context,
+    source_key: &[u8],
+    dest_key: ValkeyString,
+) -> Resolved<'a> {
+    // Closing a key opened for writing marks it modified, written or not, and a forkless save
+    // then leaves it out. It was asked only about real destinations
+    // (`forkless::compaction_destinations`), so nothing else may be opened for writing.
+    if is_forkless_save_in_progress() && !may_be_dest(ctx, source_key, &dest_key) {
+        ctx.log_verbose("Compaction rule is stale; its destination is left alone");
+        return Resolved::Stale;
+    }
     let dest = match try_get_timeseries_mut(ctx, &dest_key, None) {
         Ok(Some(dest)) => dest,
         Err(err) if is_key_in_use(&err) => {
@@ -806,11 +831,7 @@ fn resolve_destination<'a>(
             return Resolved::Stale;
         }
     };
-    let links_back = dest
-        .src_series
-        .as_ref()
-        .is_some_and(|src| src.points_to(source_key));
-    if !links_back {
+    if !links_back(ctx, &dest, source_key) {
         ctx.log_verbose("Compaction destination no longer names this series as its source");
         return Resolved::Stale;
     }

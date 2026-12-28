@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ffi::CString;
 use std::os::raw::c_int;
 use valkey_module::{
@@ -62,6 +63,35 @@ pub fn is_real_user_client(ctx: &Context) -> bool {
         return false;
     }
     true
+}
+
+thread_local! {
+    /// Set while the module calls one of its internal commands on itself (see
+    /// [`as_module_internal_call`]).
+    static MODULE_INTERNAL_CALL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `call`, a `ValkeyModule_Call` of one of the module's internal commands, marked as the
+/// module's own, so that command's handler accepts it ([`is_module_internal_call`]).
+///
+/// The temporary client `ValkeyModule_Call` runs a command on has a client id like any other,
+/// so [`is_real_user_client`] can't tell it from a client's. The call runs the command inline
+/// on this thread, so nothing else runs while the flag is set.
+pub(crate) fn as_module_internal_call<R>(call: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MODULE_INTERNAL_CALL.set(self.0);
+        }
+    }
+    let _restore = Restore(MODULE_INTERNAL_CALL.replace(true));
+    call()
+}
+
+/// Whether the running command was called by the module itself, through
+/// [`as_module_internal_call`].
+pub(crate) fn is_module_internal_call() -> bool {
+    MODULE_INTERNAL_CALL.get()
 }
 
 /// Whether this server is a replica.

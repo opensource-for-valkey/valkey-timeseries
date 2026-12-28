@@ -425,15 +425,17 @@ where
         // stop waiting on the remaining shards. A shard that was too busy to take
         // its share, or whose database `SWAPDB` kept exchanging under its read,
         // likewise leaves the result incomplete, and the client should see that it
-        // can retry rather than a generic aggregate error. A shard that cannot
-        // select the request's database never runs its share at all, so its error
-        // is the answer too.
+        // can retry rather than a generic aggregate error. So does a shard that
+        // refused a write because a forkless save there hasn't captured what it
+        // would write. A shard that cannot select the request's database never
+        // runs its share at all, so its error is the answer too.
         if matches!(
             error.kind,
             ErrorKind::KeyPermissions
                 | ErrorKind::Permissions
                 | ErrorKind::Busy
                 | ErrorKind::DatabaseSwapped
+                | ErrorKind::ForklessSave
                 | ErrorKind::InvalidDb
         ) {
             self.abort_error = Some(error);

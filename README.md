@@ -189,6 +189,10 @@ To test the module with a Valkey, you can load the module in the following ways:
 valkey-server --loadmodule /path/to/libvalkey_timeseries.so
 ```
 
+#### Forkless saves (Valkey 9.2+)
+Off by default. To let the server save without forking, load the module with
+`ts-forkless-saves yes`; see [docs/topics/forkless-saves.md](docs/topics/forkless-saves.md).
+
 #### Using the Valkey command `MODULE LOAD`:
 ```
 1. Connect to a running Valkey instance using valkey-cli

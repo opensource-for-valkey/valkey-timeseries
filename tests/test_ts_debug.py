@@ -267,6 +267,7 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
             'ts-cluster-map-expiration-ms',
             'ts-outliers-max-samples',
             'ts-index-persist',
+            'ts-forkless-saves',
             'debug-mode',
         ]
 
@@ -426,7 +427,7 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
         assert before['ts-compaction-policy']['value'] == ''
         assert before['ts-decimal-digits']['value'] == 'none'
 
-        # ts-num-threads cannot be changed after startup; everything else can
+        # ts-num-threads (like ts-forkless-saves) cannot be changed after startup
         assert before['ts-num-threads']['mutable'] == 'no'
         assert before['ts-chunk-size-bytes']['mutable'] == 'yes'
 
@@ -1064,9 +1065,12 @@ class TestDebugMetrics(ValkeyTimeSeriesTestCaseDebugMode):
     SECTIONS = ['asm', 'chunk', 'clustermap', 'compaction', 'exec', 'fanout',
                 'index_reconciliation', 'rdb', 'blocked_read', 'string_interning', 'task']
     # Within a section, metrics are sorted by family name (a counter's name before `_total`).
-    RDB_METRICS = ['rdb_load_failures_total', 'rdb_load_repairs_total',
+    RDB_METRICS = ['rdb_forkless_create_refusals_total', 'rdb_forkless_expedites_total', 'rdb_forkless_replicated_unguarded_total',
+                   'rdb_forkless_retries_total',
+                   'rdb_load_failures_total', 'rdb_load_repairs_total',
                    'rdb_load_tolerated_total', 'rdb_loads_total',
-                   'rdb_save_failures_total', 'rdb_saves_total']
+                   'rdb_save_failures_total', 'rdb_save_forkless_skips_total',
+                   'rdb_saves_total']
     EXEC_METRICS = ['exec_analysis_queued', 'exec_analysis_rejected_total', 'exec_analysis_running',
                     'exec_fanout_queued', 'exec_fanout_rejected_total', 'exec_fanout_reply_queued',
                     'exec_fanout_reply_rejected_total', 'exec_fanout_reply_running', 'exec_fanout_running',
@@ -1074,7 +1078,7 @@ class TestDebugMetrics(ValkeyTimeSeriesTestCaseDebugMode):
     TASKS = ['retention_trim', 'tombstone_sweep', 'optimize_index', 'measure_index_memory']
     ASM_TASKS = ['optimize']
     TASK_FIELDS = ('started_total', 'completed_total', 'skipped_inflight_total',
-                   'spawn_failures_total', 'running', 'duration_seconds',
+                   'spawn_failures_total', 'forkless_deferrals_total', 'running', 'duration_seconds',
                    'last_completed_timestamp_seconds')
     HISTOGRAMS = {'fanout_duration_seconds'} | {
         f'task_{task}_duration_seconds' for task in TASKS
@@ -1175,7 +1179,7 @@ class TestDebugMetrics(ValkeyTimeSeriesTestCaseDebugMode):
         stats = self.debug_metrics('fanout')
         errors = [n for n in stats
                   if n.startswith('fanout_errors_') and n != 'fanout_errors_total']
-        assert len(errors) == 16, errors
+        assert len(errors) == 17, errors
         assert stats['fanout_errors_total'] == sum(stats[n] for n in errors)
         assert 'fanout_errors_timeout_total' in errors
         assert 'fanout_errors_database_swapped_total' in errors
@@ -1325,7 +1329,7 @@ class TestDebugMetrics(ValkeyTimeSeriesTestCaseDebugMode):
         # VERBOSE combines with a section filter, in either position.
         rdb = self.client.execute_command('TS._DEBUG', 'METRICS', 'verbose', 'rdb')
         assert [e[1].decode() for e in rdb] == self.RDB_METRICS
-        assert self.client.execute_command('TS._DEBUG', 'METRICS', 'rdb', 'VERBOSE')[0][1] == b'rdb_load_failures_total'
+        assert self.client.execute_command('TS._DEBUG', 'METRICS', 'rdb', 'VERBOSE')[0][1] == self.RDB_METRICS[0].encode()
 
     def test_cluster_needs_cluster_mode(self):
         # The error names the keyword that was given.

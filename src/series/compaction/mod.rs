@@ -24,6 +24,7 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, raw};
 mod cascade;
 mod compaction_policy;
 mod engine;
+mod forkless;
 mod links;
 mod twa;
 mod write_order;
@@ -34,14 +35,23 @@ pub use compaction_policy::*;
 pub use engine::CompactionOp;
 #[cfg(feature = "test-utils")]
 pub use engine::{bench_ingest_one, bench_rule};
+pub(crate) use forkless::compaction_destinations;
+pub use forkless::{compaction_writes_need_preparing, prepare_compaction_writes};
+pub(crate) use links::has_pending_relinks;
 use links::rule_may_be_live;
 pub use links::{
     MAX_COMPACTION_CHAIN_LENGTH, MAX_COMPACTION_RULES_PER_SOURCE, MAX_COMPACTION_TREE_RULES,
     check_new_rule_links,
 };
 pub(crate) use links::{
-    batch_feeds_itself, get_latest_compaction_sample, live_source_key, relink_renamed_series,
+    adopt_pending_relinks, forget_pending_relinks, forget_pending_relinks_of_db, links_to_save,
+    swap_pending_relink_dbs,
 };
+pub(crate) use links::{
+    batch_feeds_itself, get_latest_compaction_sample, live_rule_dest, live_source_key,
+    relink_renamed_series,
+};
+pub(crate) use links::{load_replicated_links, settle_pending_relinks, settle_written_series};
 pub(crate) use write_order::BatchOrder;
 
 /// Inline capacity of the per-pass buffers that hold one entry per rule: a source may have
@@ -430,7 +440,7 @@ impl TimeSeries {
     /// Not part of [`Self::remove_range_with_compaction`]: a replica or an AOF replay must apply
     /// the delete its primary already accepted.
     pub(crate) fn check_delete_start(&self, ctx: &Context, start_ts: Timestamp) -> TsdbResult<()> {
-        self.check_delete_start_with(start_ts, |rule| rule_may_be_live(ctx, &self.key, rule))
+        self.check_delete_start_with(start_ts, |rule| rule_may_be_live(ctx, self, rule))
     }
 
     fn check_delete_start_with(

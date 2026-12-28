@@ -1,4 +1,5 @@
 use crate::commands::fanout_codec::EnvelopeError;
+use crate::common::forkless::SAVE_IN_PROGRESS;
 use crate::error_consts;
 use crate::fanout::cluster_map::{NodeHealth, NodeInfo};
 use prost::Message;
@@ -71,12 +72,18 @@ pub enum ErrorKind {
     /// pointless. A peer too old to know this kind reports it as an invalid message.
     AnswerLost = 14,
 
+    /// A node refused a write share because a forkless save running there hasn't captured the
+    /// series it would write (`common::forkless::SAVE_IN_PROGRESS`). Retryable, and replied to
+    /// the client as it is, a `TRYAGAIN` error, which cluster clients retry. A peer too old to
+    /// know this kind reports it as an invalid message.
+    ForklessSave = 15,
+
     Custom = 255,
 }
 
 impl ErrorKind {
     /// Every kind, in the order `TS._DEBUG METRICS fanout` reports `fanout_errors_<kind>_total`.
-    pub(crate) const ALL: [ErrorKind; 16] = [
+    pub(crate) const ALL: [ErrorKind; 17] = [
         ErrorKind::InvalidMessage,
         ErrorKind::NodeUnreachable,
         ErrorKind::Timeout,
@@ -92,6 +99,7 @@ impl ErrorKind {
         ErrorKind::Busy,
         ErrorKind::DatabaseSwapped,
         ErrorKind::AnswerLost,
+        ErrorKind::ForklessSave,
         ErrorKind::Custom,
     ];
 
@@ -114,7 +122,8 @@ impl ErrorKind {
             ErrorKind::Busy => 12,
             ErrorKind::DatabaseSwapped => 13,
             ErrorKind::AnswerLost => 14,
-            ErrorKind::Custom => 15,
+            ErrorKind::ForklessSave => 15,
+            ErrorKind::Custom => 16,
         }
     }
 
@@ -136,6 +145,7 @@ impl ErrorKind {
             ErrorKind::Busy => "busy",
             ErrorKind::DatabaseSwapped => "database_swapped",
             ErrorKind::AnswerLost => "answer_lost",
+            ErrorKind::ForklessSave => "forkless_save",
             ErrorKind::Custom => "custom",
         }
     }
@@ -173,6 +183,7 @@ impl ErrorKind {
                 | Self::Permissions
                 | Self::Busy
                 | Self::DatabaseSwapped
+                | Self::ForklessSave
                 | Self::Timeout
         )
     }
@@ -194,6 +205,7 @@ impl ErrorKind {
             Self::Busy => BUSY_ERROR,
             Self::DatabaseSwapped => error_consts::DATABASE_SWAPPED_DURING_READ,
             Self::AnswerLost => error_consts::FANOUT_ANSWER_LOST,
+            Self::ForklessSave => SAVE_IN_PROGRESS,
             Self::Custom => "Custom error",
         }
     }
@@ -355,6 +367,7 @@ impl TryFrom<u8> for ErrorKind {
             12 => Ok(ErrorKind::Busy),
             13 => Ok(ErrorKind::DatabaseSwapped),
             14 => Ok(ErrorKind::AnswerLost),
+            15 => Ok(ErrorKind::ForklessSave),
             255 => Ok(ErrorKind::Custom),
             _ => {
                 let msg = format!("Invalid error kind: {value}");
@@ -440,6 +453,7 @@ fn convert_from_string(err: &str) -> FanoutError {
         UNSUPPORTED_FEATURES_ERROR => ErrorKind::UnsupportedFeatures.into(),
         INVALID_DB_ERROR => ErrorKind::InvalidDb.into(),
         BUSY_ERROR => ErrorKind::Busy.into(),
+        SAVE_IN_PROGRESS => ErrorKind::ForklessSave.into(),
         error_consts::DATABASE_SWAPPED_DURING_READ => ErrorKind::DatabaseSwapped.into(),
         NODE_UNREACHABLE_ERROR => ErrorKind::NodeUnreachable.into(),
         UNKNOWN_MESSAGE_TYPE_ERROR => ErrorKind::UnknownMessageType.into(),
@@ -641,6 +655,7 @@ mod tests {
             ErrorKind::Busy,
             ErrorKind::DatabaseSwapped,
             ErrorKind::AnswerLost,
+            ErrorKind::ForklessSave,
             ErrorKind::Custom,
         ];
 
@@ -681,7 +696,7 @@ mod tests {
     /// not `Permissions`.
     #[test]
     fn test_unknown_kind_keeps_message() {
-        for kind in [15, 151, 254, 256, (1 << 32) + 4, u64::MAX] {
+        for kind in [16, 151, 254, 256, (1 << 32) + 4, u64::MAX] {
             let error = FanoutError::deserialize(&encode_raw_error(kind, b"text")).unwrap();
             assert_eq!(error.kind, ErrorKind::InvalidMessage, "kind {kind}");
             assert_eq!(error.message, "text");
@@ -807,6 +822,23 @@ mod tests {
         }
     }
 
+    /// A shard whose forkless save refused its share fails the fan-out with its own `TRYAGAIN`,
+    /// which cluster clients retry, not the generic aggregate error, which none do. The share's
+    /// `ValkeyError` reaches here directly for the local share and with an "ERR " prefix after
+    /// the RPC round trip.
+    #[test]
+    fn a_forkless_save_refusal_stays_a_tryagain() {
+        for error in [
+            FanoutError::from(ValkeyError::Str(SAVE_IN_PROGRESS)),
+            convert_from_string(&format!("ERR {SAVE_IN_PROGRESS}")),
+        ] {
+            assert_eq!(error.kind, ErrorKind::ForklessSave);
+            assert!(error.kind.is_client_visible());
+            assert_eq!(error.to_string(), SAVE_IN_PROGRESS);
+            assert!(error.to_string().starts_with("TRYAGAIN "));
+        }
+    }
+
     /// A share abandoned between batches at its deadline is a timeout, not a shard failure, so
     /// the fan-out answers with the timeout error and counts it as one. The text stays for the
     /// logs, which would otherwise claim a shard did not reply.
@@ -913,8 +945,8 @@ mod tests {
         assert!(!ErrorKind::AnswerLost.is_client_visible());
         assert_eq!(ErrorKind::AnswerLost.metric_name(), "answer_lost");
         assert_eq!(ErrorKind::AnswerLost.metric_index(), 14);
-        assert_eq!(ErrorKind::Custom.metric_index(), 15);
-        assert_eq!(ErrorKind::ALL.len(), 16);
+        assert_eq!(ErrorKind::Custom.metric_index(), 16);
+        assert_eq!(ErrorKind::ALL.len(), 17);
     }
 
     #[test]
@@ -957,6 +989,7 @@ mod tests {
         assert_eq!(ErrorKind::Busy as u8, 12);
         assert_eq!(ErrorKind::DatabaseSwapped as u8, 13);
         assert_eq!(ErrorKind::AnswerLost as u8, 14);
+        assert_eq!(ErrorKind::ForklessSave as u8, 15);
         assert_eq!(ErrorKind::Custom as u8, 255);
     }
 }

@@ -168,6 +168,16 @@ fn initialize(ctx: &Context, args: &[ValkeyString]) -> Status {
         return Status::Err;
     }
 
+    // After the configs load: `ts-forkless-saves` is startup-only, and the server reads module
+    // options only while the module loads.
+    if config::is_forkless_saves_enabled() {
+        declare_module_options(ctx, common::module_options::HANDLE_FORKLESS);
+        ctx.log_notice(
+            "ts-forkless-saves: forkless saves enabled (Valkey 9.2+ with forkless-policy \
+             prefer-forkless); keep forkless-policy at require-fork on replicas",
+        );
+    }
+
     if let Err(e) = assign_command_acl_categories(ctx) {
         ctx.log_warning(&format!("Failed to assign command ACL categories: {e}"));
         return Status::Err;
@@ -256,6 +266,8 @@ valkey_module! {
         // declaration beside each handler, applied by `assign_command_acl_categories`.
         ["ts._debug", commands::ts_debug_cmd, "readonly", 0, 0, 0, "read timeseries admin"],
         ["ts._restore", commands::ts_restore_cmd, "write deny-oom", 1, 1, 1, "write timeseries admin"],
+        ["ts._expedite", commands::ts_expedite_cmd, "write", 1, -1, 1, "write timeseries admin"],
+        ["ts._relink", commands::ts_relink_cmd, "write", 1, 1, 1, "write timeseries admin"],
     ]
     event_handlers: [
         [@GENERIC @LOADED @TRIMMED: generic_key_events_handler]

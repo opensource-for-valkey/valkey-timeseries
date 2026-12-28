@@ -22,6 +22,23 @@ pub static LOAD_SUCCESS: AtomicU64 = AtomicU64::new(0);
 /// by the parser. The index is rebuilt from the keys instead.
 pub static LOAD_FAILURE: AtomicU64 = AtomicU64::new(0);
 
+/// Forkless saves that left the index out of the RDB (see `series::index::persistence`). A
+/// forkless save runs in the server process, so a plain atomic is enough.
+pub static SAVE_FORKLESS_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// Writes refused with `TRYAGAIN` because they would create a series while a forkless full sync
+/// runs (see `common::forkless::refuse_auto_create_during_forkless_full_sync`).
+pub static FORKLESS_CREATE_REFUSALS: AtomicU64 = AtomicU64::new(0);
+/// `TS._EXPEDITE` calls made during a forkless save, one per hash slot per command (see
+/// `common::forkless::expedite_undeclared_writes`).
+pub static FORKLESS_EXPEDITES: AtomicU64 = AtomicU64::new(0);
+/// Writes refused with `TRYAGAIN` because a forkless save hadn't captured every series they
+/// would write.
+pub static FORKLESS_RETRIES: AtomicU64 = AtomicU64::new(0);
+/// Writes from the primary that touched series their command doesn't declare while this node
+/// ran a forkless save: applied without coordinating with it, so the save can miss a series.
+pub static FORKLESS_REPLICATED_UNGUARDED: AtomicU64 = AtomicU64::new(0);
+
 /// Rules a loaded series broke and was brought back within, one per rule per series.
 pub static SERIES_REPAIRS: AtomicU64 = AtomicU64::new(0);
 /// Rules a series loaded from the server's own data still breaks, one per rule per series.
@@ -155,5 +172,30 @@ pub(super) fn register(registry: &mut Registry<'static>) {
             counter("save_failures")
                 .source(&save.failure)
                 .help("RDB saves that left the index aux field out because the index was locked, or whose write failed"),
+        )
+        .register(
+            counter("save_forkless_skips")
+                .source(&SAVE_FORKLESS_SKIPS)
+                .help("Forkless saves that left the index aux field out (the loader indexes key by key); not in rdb_saves_total"),
+        )
+        .register(
+            counter("forkless_create_refusals")
+                .source(&FORKLESS_CREATE_REFUSALS)
+                .help("Writes refused with TRYAGAIN because they would create a series while a forkless full sync runs"),
+        )
+        .register(
+            counter("forkless_expedites")
+                .source(&FORKLESS_EXPEDITES)
+                .help("Calls asking a forkless save to capture the series a write touches but does not declare, one per hash slot"),
+        )
+        .register(
+            counter("forkless_retries")
+                .source(&FORKLESS_RETRIES)
+                .help("Writes refused with TRYAGAIN because a forkless save had not yet captured every series they would write"),
+        )
+        .register(
+            counter("forkless_replicated_unguarded")
+                .source(&FORKLESS_REPLICATED_UNGUARDED)
+                .help("Writes from the primary that touched undeclared series during this node's forkless save, applied without coordinating with it"),
         );
 }

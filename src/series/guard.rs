@@ -62,7 +62,8 @@ pub struct SeriesGuardMut<'a> {
 /// command is running (a background task). The key is still there and still a series: a caller
 /// must not treat the refusal as the key being gone (dropping a rule, marking an id stale). The
 /// server only starts a forkless save when every module declares `HANDLE_FORKLESS`, which this
-/// module does not yet, so today no open is refused.
+/// one does with `ts-forkless-saves yes`; the module then expedites such keys first
+/// (`common::forkless`), so a refusal is the exception.
 pub fn is_key_in_use(err: &ValkeyError) -> bool {
     matches!(err, ValkeyError::Str(msg) if *msg == error_consts::KEY_IN_USE)
 }
@@ -84,7 +85,13 @@ impl<'a> SeriesGuardMut<'a> {
     /// Fails with [`error_consts::KEY_NOT_FOUND`] for a missing key, `WrongType` for another
     /// kind of value, and [`error_consts::KEY_IN_USE`] when the server refuses the writable open
     /// (see [`is_key_in_use`]).
+    ///
+    /// Hold the GIL from this open until the mutation is done, including mutations made on
+    /// pool workers while the opener holds it (retention trim). The key is closed before the
+    /// guard is used, so the GIL is what keeps a forkless save's thread off the series: the
+    /// server feeds that thread only from its main loop, which needs the GIL.
     pub fn from_key(ctx: &'a Context, key: &ValkeyString) -> ValkeyResult<Self> {
+        crate::common::threads::check_holds_gil();
         // A writable open fails only when the server returns no handle, which on Valkey 9.2+
         // means a forkless save holds the key; a missing key still gets a handle.
         let value_key = ctx

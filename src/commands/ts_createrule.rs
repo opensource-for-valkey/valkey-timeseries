@@ -9,7 +9,7 @@ use crate::parser::timestamp::parse_timestamp;
 use crate::series::request_types::AggregatorConfig;
 use crate::series::{
     CompactionRule, SeriesLink, check_new_rule_links, get_timeseries, get_timeseries_mut,
-    live_source_key,
+    live_source_key, settle_pending_relinks,
 };
 use std::ffi::CStr;
 use valkey_module::{Context, NextArg, VALKEY_OK, ValkeyError, ValkeyResult, ValkeyString};
@@ -83,6 +83,10 @@ pub fn ts_createrule_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
 
     let mut source_series = get_timeseries_mut(ctx, &source_key, None)?;
     let mut dest_series = get_timeseries_mut(ctx, &dest_key, None)?;
+
+    // A relink still waiting for a forkless save must not reach the new rule.
+    settle_pending_relinks(ctx, &mut source_series);
+    settle_pending_relinks(ctx, &mut dest_series);
 
     // Any rule `source` still holds for `dest` is stale (the live case was refused above: `dest`
     // was deleted and re-created, or overwritten). Drop it, or the old rule would shadow the new

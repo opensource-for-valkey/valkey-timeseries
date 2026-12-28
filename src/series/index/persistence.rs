@@ -6,20 +6,27 @@
 //! the payload is discarded and the index is rebuilt by the existing per-key `loaded` notification
 //! path (`index_series_by_key`).
 //!
-//! Fork safety: `aux_save` runs in the BGSAVE fork child, where a background task holding the
-//! postings write lock at fork time would deadlock the child. All db locks are acquired with
+//! Fork safety: in a fork save, `aux_save` runs in the fork child, where a background task holding
+//! the postings write lock at fork time would deadlock the child. All db locks are acquired with
 //! `try_read`; if any is contended we write nothing at all (`aux_save2` omits the aux field
 //! entirely) and the loader falls back to the rebuild path.
+//!
+//! Forkless saves (Valkey 9.2+): `aux_save` runs on the main thread, before the save thread sends
+//! any key, and the server asks modules to write only limited data there. The whole index would
+//! stall the server (~0.34 µs per series), and on a socket save it would be stale before the keys
+//! it describes arrive (the iterator sends each key as it is when reached, then the writes to keys
+//! already sent). So a forkless save writes no aux field, and the loader indexes key by key.
 
 use super::postings::serialization;
 use super::postings::{KeyType, Postings};
 use super::{TIMESERIES_INDEX, ensure_series_indexed_by_key, get_db_index};
 use crate::common::context::{create_key_string, get_current_db, set_current_db};
 use crate::common::encoding::{try_read_u8, try_read_uvarint, write_u8, write_uvarint};
+use crate::common::forkless::is_forkless_save_in_progress;
 use crate::common::hash::{BuildNoHashHasher, StableHasher};
 use crate::common::logging::{log_debug, log_notice, log_warning};
 use crate::common::metrics::index_reconciliation::RECONCILE;
-use crate::common::metrics::rdb::{LOAD_FAILURE, LOAD_SUCCESS, save_counters};
+use crate::common::metrics::rdb::{LOAD_FAILURE, LOAD_SUCCESS, SAVE_FORKLESS_SKIPS, save_counters};
 use crate::common::metrics::task::TaskRun;
 use crate::common::sync::read_lock;
 use crate::common::threads::LockGil;
@@ -29,6 +36,7 @@ use crate::series::{SeriesRef, TimeSeries};
 use std::os::raw::c_int;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use valkey_module::key::ValkeyKey;
 use valkey_module::{Context, KeysCursor, MODULE_CONTEXT, RedisModuleIO, ValkeyString, raw};
 
@@ -240,12 +248,20 @@ fn try_read_byte_slice_exact<'a>(buf: &mut &'a [u8], len: usize) -> PayloadResul
 // RDB aux save / load
 // ---------------------------------------------------------------------------
 
-/// `aux_save2` body. Runs in the BGSAVE fork child; must not block on locks.
-/// Writing nothing at all makes `aux_save2` omit the aux field from the RDB.
+/// `aux_save2` body. In a fork save it runs in the fork child and must not block on locks; in a
+/// forkless save it writes nothing (see the module docs). Writing nothing at all makes
+/// `aux_save2` omit the aux field from the RDB.
 ///
 /// Counts into the shared save counters, which the server process can read after the child
-/// exits. Neither counts a save with nothing to write (persistence off, or no series).
+/// exits. Neither counts a save with nothing to write (persistence off, or no series). Every
+/// forkless save counts in `rdb_save_forkless_skips_total` instead, `ts-index-persist` on or
+/// off, so that counter is the number of forkless saves.
 pub(crate) fn save_index_to_rdb(rdb: *mut RedisModuleIO) {
+    if is_forkless_save_in_progress() {
+        log_debug("Forkless save: leaving the postings index out of the RDB");
+        SAVE_FORKLESS_SKIPS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if !is_index_persist_enabled() {
         return;
     }
@@ -604,6 +620,9 @@ fn read_indexed_count(db: i32) -> u64 {
     postings.id_to_key.len() as u64
 }
 
+/// How often the repair scan checks whether a forkless save it is waiting out has ended.
+const FORKLESS_SAVE_POLL: Duration = Duration::from_millis(100);
+
 /// Post-sweep repair for a preloaded db whose digest disagreed with the loaded set. `reconcile_db`
 /// has just stale-marked every id that maps to no live key, so the index holds no phantom; what
 /// it may still lack is a loaded key the preload missed. Scan the db's keyspace and index
@@ -638,6 +657,13 @@ fn verify_and_repair_db(db: i32, loaded_count: u64, run: &TaskRun<'_>) {
         }
         // Lock per scan bucket so the main thread is not starved for the whole scan.
         let ctx = MODULE_CONTEXT.lock_gil();
+        // Indexing a key opens it for writing. During a forkless save, give the GIL back and
+        // wait for the save to end; the cursor keeps its place.
+        if run.defer_for_forkless_save() {
+            drop(ctx);
+            std::thread::sleep(FORKLESS_SAVE_POLL);
+            continue;
+        }
         let save_db = get_current_db(&ctx);
         set_current_db(&ctx, db);
         more = cursor.scan(&ctx, &scan_callback);

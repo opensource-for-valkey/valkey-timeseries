@@ -3,6 +3,7 @@ use crate::common::constants::METRIC_NAME_LABEL;
 use crate::common::context::{
     create_key_string, get_current_db, is_real_user_client, notify_keyspace_event,
 };
+use crate::common::forkless::refuse_auto_create_during_forkless_full_sync;
 use crate::common::rounding::{NO_ROUNDING_KEYWORD, RoundingStrategy};
 use crate::error_consts;
 use crate::fanout::{calculate_hash_slot, is_clustered};
@@ -17,7 +18,7 @@ use crate::series::index::{TimeSeriesIndex, get_db_index, next_timeseries_id};
 use crate::series::series_data_type::VK_TIME_SERIES_TYPE;
 use crate::series::{
     CompactionRule, SeriesGuard, SeriesGuardMut, SeriesLink, TimeSeries, TimeSeriesOptions,
-    create_compaction_rules_from_config,
+    create_compaction_rules_from_config, forget_pending_relinks,
 };
 use std::ops::Deref;
 use std::time::Duration;
@@ -172,6 +173,8 @@ pub fn create_series(
     ts.key = key.as_slice().into();
 
     let db = get_current_db(ctx);
+    // A policy may link the new series at once, before a relink for the one that had this key.
+    forget_pending_relinks(db, key.as_slice());
 
     ts._db = Some(db);
     let guard = get_db_index(db);
@@ -239,6 +242,11 @@ pub fn create_and_store_series<'a>(
     explicit_create: bool,
     add_compactions: bool,
 ) -> ValkeyResult<SeriesGuardMut<'a>> {
+    if !explicit_create {
+        // An auto-create propagates several commands, which aborts a primary feeding a forkless
+        // full sync. Refuse before anything is created or queued.
+        refuse_auto_create_during_forkless_full_sync(ctx)?;
+    }
     create_and_store_internal(ctx, key, options, explicit_create)?;
 
     let mut series = get_timeseries_mut(ctx, key, None)?;
@@ -419,8 +427,10 @@ fn add_default_compactions(
             ..base_config
         };
 
-        let value_key = ValkeyKeyWritable::open(ctx.ctx, &child_key)?;
-        if !value_key.is_empty() {
+        // Checked read-only first: closing a key opened for writing marks it modified, and
+        // during a forkless save that leaves a key the save hasn't reached out of it. This key
+        // isn't one the command declares, so the server can't capture it first.
+        if !ctx.open_key(&child_key).is_null() {
             // Not ours to write into (adopting it would accept input RTS rejects). Skipped on
             // every node alike — a replica applies no policy and receives no rule for it — so
             // the nodes stay consistent; the warning is the only trace, and an operator who
@@ -432,6 +442,7 @@ fn add_default_compactions(
             ctx.log_warning(&msg);
             continue;
         }
+        let value_key = ValkeyKeyWritable::open(ctx.ctx, &child_key)?;
 
         let destination = match create_series(&child_key, options, ctx) {
             Ok(dest_series) => dest_series,

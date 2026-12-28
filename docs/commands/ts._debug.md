@@ -215,7 +215,8 @@ Atomic slot migration (Valkey 9.0+). One task, with the same lifecycle names as 
 | `optimize` | Importing | Compact the posting lists a completed slot import grew |
 
 So `asm_optimize_started_total`, `asm_optimize_completed_total`,
-`asm_optimize_skipped_inflight_total`, `asm_optimize_spawn_failures_total`, `asm_optimize_running`,
+`asm_optimize_skipped_inflight_total`, `asm_optimize_spawn_failures_total`,
+`asm_optimize_forkless_deferrals_total`, `asm_optimize_running`,
 `asm_optimize_duration_seconds` and `asm_optimize_last_completed_timestamp_seconds`. The task only
 compacts: imported series are indexed as they arrive, hidden from reads, and published on the main
 thread when the import completes. One runs at a time. An import that completes during a run counts
@@ -323,8 +324,8 @@ As coordinator:
 | `fanout_duration_seconds` | histogram | Time from the start of an operation to its result |
 | `fanout_inflight` | gauge | RPCs with remote shares outstanding (see `TS._DEBUG INFLIGHT`) |
 | `fanout_errors_total` | counter | Shard errors of every kind, the local share included: the sum of the `fanout_errors_<kind>_total` counters |
-| `fanout_errors_<kind>_total` | counter | Shard errors by kind, the local share included. Kinds: `invalid_message`, `node_unreachable`, `timeout`, `unknown_message_type`, `permissions`, `key_permissions`, `serialization`, `bad_request_id`, `internal`, `cluster_map_mismatch`, `unsupported_features`, `invalid_db`, `busy`, `database_swapped`, `answer_lost`, `custom` |
-| `fanout_aborts_total` | counter | Operations ended early by an error returned as it is: a cluster-map mismatch, a permission denial, a busy shard, a node that stopped answering probes or lost track of its share |
+| `fanout_errors_<kind>_total` | counter | Shard errors by kind, the local share included. Kinds: `invalid_message`, `node_unreachable`, `timeout`, `unknown_message_type`, `permissions`, `key_permissions`, `serialization`, `bad_request_id`, `internal`, `cluster_map_mismatch`, `unsupported_features`, `invalid_db`, `busy`, `database_swapped`, `answer_lost`, `forkless_save`, `custom` |
+| `fanout_aborts_total` | counter | Operations ended early by an error returned as it is: a cluster-map mismatch, a permission denial, a busy shard, a forkless save's refusal, a node that stopped answering probes or lost track of its share |
 | `fanout_generic_error_replies_total` | counter | Operations answered with the generic "Internal error in fanout operation" reply after a shard failed with another kind |
 | `fanout_client_timeouts_total` | counter | Blocked clients answered with the timeout error |
 | `fanout_client_disconnects_total` | counter | Operations ended early because their client disconnected: the local share stops, the remote shares are sent cancels (reads only; a write runs to the end) |
@@ -403,6 +404,7 @@ identity; otherwise they mean what the [`task`](#task) lifecycle names mean.
 | `index_reconciliation_completed_total` | counter | Passes that returned without a panic or shutdown abort |
 | `index_reconciliation_skipped_inflight_total` | counter | Always 0: passes are not single-flight |
 | `index_reconciliation_spawn_failures_total` | counter | Threads that could not be started; these do not count as started passes |
+| `index_reconciliation_forkless_deferrals_total` | counter | Times the repair scan found a forkless save running and waited (it checks every 100 ms) |
 | `index_reconciliation_running` | gauge | Passes executing now |
 | `index_reconciliation_duration_seconds` | histogram | Pass time, including the keyspace sweep when the digest check does not skip it |
 | `index_reconciliation_last_completed_timestamp_seconds` | gauge | Unix timestamp of the most recent completed pass, or zero before any |
@@ -423,6 +425,11 @@ these counters with the server, so its saves are counted on the node that forked
 | `rdb_load_failures_total` | counter | Loads whose aux field was unreadable, of a foreign encoding version, or rejected by the parser; the index is rebuilt from the keys instead |
 | `rdb_saves_total` | counter | Saves with an aux field to write, failed ones included |
 | `rdb_save_failures_total` | counter | Saves that left the aux field out because the index was locked at fork time, or whose write failed |
+| `rdb_save_forkless_skips_total` | counter | Forkless saves (Valkey 9.2+), which leave the aux field out; the loader indexes each key as it loads. Not part of `rdb_saves_total` |
+| `rdb_forkless_create_refusals_total` | counter | Writes refused with `TRYAGAIN` because they would create a series (`TS.ADD`, `TS.INCRBY`/`TS.DECRBY`, `TS.ADDBULK` on a missing key) while a forkless save runs and a replica waits for a full sync |
+| `rdb_forkless_expedites_total` | counter | Calls asking a running forkless save to capture the series a write touches without declaring them (compaction destinations, `TS.MDEL` matches), one per hash slot |
+| `rdb_forkless_retries_total` | counter | Writes refused with `TRYAGAIN` because a forkless save had not yet captured every series they would write. Inside `MULTI`, a script or another module's call, every such write is refused while the save runs |
+| `rdb_forkless_replicated_unguarded_total` | counter | Writes from the primary that touched series their command doesn't name (compaction destinations, renamed series' partners) while this node ran a forkless save. Applied without coordinating with the save, so this node's snapshot can miss a series, and a series the save holds misses the write (see the forkless-saves topic); set `forkless-policy` to `require-fork` on replicas |
 | `rdb_load_repairs_total` | counter | Rules a loaded series broke and was repaired for, one per rule per series: empty chunks dropped, chunks out of order (but disjoint) sorted, an oversized chunk split, a chunk budget, `CHUNK_SIZE`, retention or rounding digits clamped, rounding to zero significant digits dropped, an `IGNORE` time window clamped or an `IGNORE` with an unparseable value window reset, a stray chunk encoding re-encoded or the series' encoding taken from its chunks, compaction state without an open bucket cleared or a bucket off its grid marked for rebuild |
 | `rdb_load_tolerated_total` | counter | Rules a series loaded from the server's own RDB, AOF or full sync still breaks, one per rule per series: negative timestamps, overlapping chunks, a chunk of another encoding kept because its stream does not decode fully. `RESTORE` and slot imports refuse these instead |
 
@@ -432,7 +439,8 @@ should not have, and a tolerated rule means the series still holds it.
 
 Successful loads are `rdb_loads_total - rdb_load_failures_total`, and likewise for saves. Neither
 load counter moves when `ts-index-persist` is off and the payload is discarded, and neither
-save counter moves for a save with nothing to write (persistence off, or no series). A failed load
+save counter moves for a save with nothing to write (persistence off, or no series) or for a
+forkless save, which `rdb_save_forkless_skips_total` counts instead. A failed load
 of a foreign encoding fails the whole RDB load; every other failure falls back to rebuilding the
 index from the keys.
 
@@ -508,12 +516,16 @@ Each task exposes the following names, with `<task>` replaced by its identity:
 | `task_<task>_completed_total` | counter | Runs that returned without a panic or shutdown abort; recoverable per-item errors can still occur |
 | `task_<task>_skipped_inflight_total` | counter | Attempts skipped because another run holds the single-flight guard |
 | `task_<task>_spawn_failures_total` | counter | Threads that could not be started; these do not count as started runs |
+| `task_<task>_forkless_deferrals_total` | counter | Batches put off because a forkless save was running; a run that waits counts each retry |
 | `task_<task>_running` | gauge | Task bodies executing, including time waiting for locks |
 | `task_<task>_duration_seconds` | histogram | Execution time including lock waits, panics and shutdown aborts |
 | `task_<task>_last_completed_timestamp_seconds` | gauge | Unix timestamp of the most recent normal completion, or zero before any completion |
 
 The periodic tasks skip an attempt while their previous run remains in flight; the full stale-ID
-sweep, which runs on its caller's thread, shares that guard. The generic fields are present for
+sweep, which runs on its caller's thread, shares that guard. Tasks that open series for writing
+(`retention_trim`, and the repair scan behind `index_reconciliation`) hold off while a forkless
+save runs: retention trim ends its run and resumes from the same place next tick, and the repair
+scan waits for the save to end. The generic fields are present for
 every task; fields that cannot apply (such as spawn failures for the full sweep) remain zero.
 A normal run can find nothing to do. Completion timestamps therefore show that a task is alive;
 work and pass counters show its progress. Timestamps and running gauges survive `METRICS RESET`.

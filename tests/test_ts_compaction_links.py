@@ -59,6 +59,36 @@ class TestCompactionLinks(ValkeyTimeSeriesTestCaseBase):
         self.add('src:renamed', (1000, 5))
         assert self.dest_samples('dst') == [(0, 3.0)]
 
+    @pytest.mark.parametrize('via', ['direct', 'multi', 'script'])
+    def test_relink_is_refused_to_clients(self, via):
+        """`TS._RELINK` is the module's own: it declares only the partner, so a client could
+        sever a link to a series it may not write. Refused however a client sends it, and the
+        pair keeps compacting. The module's own calls are covered by the forkless-save rename
+        tests."""
+        self.client.execute_command('TS.CREATE', 'src')
+        self.client.execute_command('TS.CREATE', 'dst')
+        self.create_rule('src', 'dst')
+        args = ('dst', 'src', 'elsewhere')
+
+        if via == 'direct':
+            with pytest.raises(ResponseError, match='internal command'):
+                self.client.execute_command('TS._RELINK', *args)
+        elif via == 'multi':
+            pipe = self.client.pipeline(transaction=True)
+            pipe.execute_command('TS._RELINK', *args)
+            with pytest.raises(ResponseError, match='internal command'):
+                pipe.execute()
+        else:
+            with pytest.raises(ResponseError, match='internal command'):
+                self.client.execute_command(
+                    'EVAL', "return redis.call('TS._RELINK', KEYS[1], ARGV[1], ARGV[2])",
+                    1, *args)
+
+        assert self.source_key('dst') == 'src'
+        assert self.rule_dests('src') == ['dst']
+        self.add('src', (0, 1), (1000, 2))
+        assert self.dest_samples('dst') == [(0, 1.0)]
+
     def test_rename_destination_keeps_rule(self):
         self.client.execute_command('TS.CREATE', 'src')
         self.client.execute_command('TS.CREATE', 'dst')

@@ -1,5 +1,5 @@
 use std::ffi::CString;
-use valkey_module::{Context, REDISMODULE_AUX_BEFORE_RDB};
+use valkey_module::{Context, REDISMODULE_AUX_BEFORE_RDB, ValkeyString};
 use valkey_module::{
     RedisModuleDefragCtx, RedisModuleDigest, RedisModuleString, native_types::ValkeyType,
 };
@@ -41,6 +41,47 @@ pub(crate) const MIN_TIMESERIES_TYPE_ENCODING_VERSION: i32 = 1;
 /// Whether this module can read a payload written with encoding version `enc_ver`.
 pub(crate) fn is_supported_encoding_version(enc_ver: i32) -> bool {
     (MIN_TIMESERIES_TYPE_ENCODING_VERSION..=TIMESERIES_TYPE_ENCODING_VERSION).contains(&enc_ver)
+}
+
+/// The encoding version an internal command names for the payload it carries, if this module can
+/// read it.
+pub(crate) fn parse_payload_version(arg: &ValkeyString) -> Option<i32> {
+    arg.parse_integer()
+        .ok()
+        .and_then(|version| i32::try_from(version).ok())
+        .filter(|version| is_supported_encoding_version(*version))
+}
+
+/// Serializes `series` as an RDB would hold it, in [`TIMESERIES_TYPE_ENCODING_VERSION`]. Main
+/// thread only.
+pub(crate) fn save_to_string(series: &TimeSeries) -> Option<ValkeyString> {
+    let raw_type = *VK_TIME_SERIES_TYPE.raw_type.borrow();
+    let value = std::ptr::from_ref(series).cast_mut().cast::<c_void>();
+    // `rdb_save` only reads the value.
+    let payload = unsafe {
+        raw::RedisModule_SaveDataTypeToString.unwrap()(std::ptr::null_mut(), value, raw_type)
+    };
+    if payload.is_null() {
+        return None;
+    }
+    // `ValkeyString::new` takes a reference of its own, so the one we were given is released.
+    let string = ValkeyString::new(None, payload);
+    unsafe { raw::RedisModule_FreeString.unwrap()(std::ptr::null_mut(), payload) };
+    Some(string)
+}
+
+/// Loads what [`save_to_string`] or `aof_rewrite` wrote in encoding version `enc_ver`. The series
+/// has no key or db yet.
+///
+/// The string carries no encoding version of its own: the plain `LoadDataTypeFromString` supplies
+/// 0, which `rdb_load_series`'s foreign-payload guard would (correctly) reject.
+pub(crate) fn load_from_string(payload: &ValkeyString, enc_ver: i32) -> Option<TimeSeries> {
+    let raw_type = *VK_TIME_SERIES_TYPE.raw_type.borrow();
+    let series: *mut c_void = unsafe {
+        raw::RedisModule_LoadDataTypeFromStringEncver.unwrap()(payload.inner, raw_type, enc_ver)
+    };
+    // `rdb_load` returns a `Box<TimeSeries>` leaked as a raw pointer; take ownership back.
+    (!series.is_null()).then(|| unsafe { *Box::from_raw(series.cast::<TimeSeries>()) })
 }
 
 pub static VK_TIME_SERIES_TYPE: ValkeyType = ValkeyType::new(
@@ -145,10 +186,11 @@ unsafe extern "C" fn rdb_load(rdb: *mut RedisModuleIO, enc_ver: c_int) -> *mut c
     }
 }
 
-/// Persists the postings index as an RDB aux field (`AUX_BEFORE_RDB`). Runs in the BGSAVE fork
-/// child, so all locking inside is non-blocking; on contention nothing is written and the loader
-/// falls back to the per-key rebuild. Registered as `aux_save2`, so writing nothing omits the aux
-/// field from the RDB entirely.
+/// Persists the postings index as an RDB aux field (`AUX_BEFORE_RDB`). In a fork save this runs
+/// in the fork child, so all locking inside is non-blocking; on contention nothing is written and
+/// the loader falls back to the per-key rebuild. A forkless save (main thread, Valkey 9.2+)
+/// writes nothing either. Registered as `aux_save2`, so writing nothing omits the aux field from
+/// the RDB entirely.
 unsafe extern "C" fn aux_save(rdb: *mut RedisModuleIO, when: c_int) {
     if when != REDISMODULE_AUX_BEFORE_RDB as c_int {
         return;
@@ -333,6 +375,11 @@ unsafe extern "C" fn aof_rewrite(
     // serialize the value directly through the type's own `rdb_save` callback, which needs no lock,
     // and emit `TS._RESTORE key <payload> <encoding-version>` — reconstructed by `ts_restore_cmd`
     // on replay.
+    //
+    // `raw_type` is a `RefCell`, borrowed here without the GIL. That's sound only because AOF
+    // rewrites and slot migrations still fork, even on a server running forkless saves (Valkey
+    // 9.2): a fork child has one thread. If either ever runs on a background thread, this borrow
+    // races the main thread's (`ts_restore_cmd`) and needs a `Sync` home.
     let raw_type = *VK_TIME_SERIES_TYPE.raw_type.borrow();
     let payload = unsafe {
         raw::RedisModule_SaveDataTypeToString.unwrap()(std::ptr::null_mut(), value, raw_type)

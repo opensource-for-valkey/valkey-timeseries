@@ -67,6 +67,11 @@ fn process_trim_internal(run: &TaskRun<'_>) {
         };
 
         let ctx = MODULE_CONTEXT.lock_gil();
+        // Trimming opens keys for writing. During a forkless save, end the run with the cursor
+        // where it is: the next tick resumes there, and expired samples stay hidden from reads.
+        if run.defer_for_forkless_save() {
+            break;
+        }
         let (subtotal, next_db) = trim_series(&ctx, db, cursor);
         processed += subtotal;
 

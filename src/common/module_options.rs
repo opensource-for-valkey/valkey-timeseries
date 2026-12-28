@@ -28,6 +28,16 @@ pub const HANDLE_ATOMIC_SLOT_MIGRATION: ModuleOptions = ModuleOptions::from_bits
     raw::VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION as c_int,
 );
 
+/// `VALKEYMODULE_OPTIONS_HANDLE_FORKLESS`.
+///
+/// Built from the header constant for the same reason as [`HANDLE_ATOMIC_SLOT_MIGRATION`]
+/// (`valkey-module` gates it behind `min-valkey-compatibility-version-9-2`); a server before 9.2
+/// ignores the bit. Declared only with `ts-forkless-saves yes` (`config::FORKLESS_SAVES`):
+/// opting in is the operator's choice, because a replica running its own forkless save can't
+/// coordinate the writes its primary sends (see `common::forkless`).
+pub const HANDLE_FORKLESS: ModuleOptions =
+    ModuleOptions::from_bits_retain(raw::VALKEYMODULE_OPTIONS_HANDLE_FORKLESS as c_int);
+
 static DECLARED_OPTIONS: AtomicI32 = AtomicI32::new(0);
 
 /// Adds `flags` to the module's declared options and re-applies the accumulated mask.
