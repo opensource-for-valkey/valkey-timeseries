@@ -178,7 +178,7 @@ pub(crate) fn get_latest_compaction_sample(ctx: &Context, series: &TimeSeries) -
 pub(crate) fn relink_renamed_series(ctx: &Context, series: &mut TimeSeries, old_key: &[u8]) {
     let db = get_current_db(ctx);
     // First, so a link a pending relink points at the series itself is dropped below.
-    adopt_pending_relinks(db, series, old_key);
+    adopt_pending_relinks((db, old_key), db, series);
     let new_key: &[u8] = &series.key;
     series.rules.retain(|rule| !rule.dest.points_to(new_key));
     if series
@@ -293,6 +293,13 @@ fn relink_partner(partner: &mut TimeSeries, old_key: &[u8], new_key: &[u8]) {
 //   Asked about the partner alone, it could send it, relinked, ahead of a RENAME it had queued,
 //   whose event on the replica would then relink it again.
 
+// A relink is for one series, but recorded under a key and a db. So it goes where its partner
+// goes: `RENAME` and `MOVE` adopt it ([`adopt_pending_relinks`]), `SWAPDB` changes its db
+// ([`swap_pending_relink_dbs`]). And it ends with its partner: another series that comes to the
+// key, created or restored, or another dataset, brings its own links
+// ([`forget_pending_relinks`], [`forget_pending_relinks_of_db`]). A `COPY` brings none, so a
+// relink left for the key finds nothing to change.
+
 /// A relink a forkless save made wait: once the partner's earlier relinks have run, `partner`, in
 /// `db`, names `old` instead of `new`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,44 +386,77 @@ fn follow_relinks<'a>(
     })
 }
 
-/// Brings the pending relinks up to date with `RENAME old_key <series.key>` in `db`, before the
-/// rename's own relinks are recorded.
-fn adopt_pending_relinks(db: i32, series: &mut TimeSeries, old_key: &[u8]) {
+/// Brings the pending relinks up to date with a `RENAME` or `MOVE` that took `series` from
+/// `from`, a db and a key, to `db` and its current key. For a rename, before its own relinks are
+/// recorded.
+pub(crate) fn adopt_pending_relinks(from: (i32, &[u8]), db: i32, series: &mut TimeSeries) {
     if !has_pending_relinks() {
         return;
     }
     let mut pending = lock(&PENDING_RELINKS);
-    adopt_relinks(&mut pending, db, series, old_key);
+    adopt_relinks(&mut pending, from, db, series);
     PENDING_COUNT.store(pending.len(), Ordering::Release);
 }
 
-/// [`adopt_pending_relinks`] over `pending`. For each relink in `db`:
+/// [`adopt_pending_relinks`] over `pending`:
 ///
-/// - one for the series the new key held before is dropped: the rename overwrote it.
-/// - one for the renamed series itself is applied to `series` now: the rename declared its key,
-///   so the save has captured it. What stays, under the new key, changes nothing and has the job
-///   send the links: a syncing replica may not have been sent the rename behind the relink.
+/// - a relink for `series` itself is applied to it now: the command declared its key, so the save
+///   has captured it. What stays, under the new key, changes nothing and has the job send the
+///   links: a syncing replica may not have been sent the rename behind the relink.
+/// - one for a series the new key held before is dropped: that series is gone.
+///
+/// In that order: for a `MOVE` in a `MULTI`, Valkey 9.1+ gives `from`'s db as the new one too.
 fn adopt_relinks(
     pending: &mut Vec<PendingRelink>,
+    (from_db, old_key): (i32, &[u8]),
     db: i32,
     series: &mut TimeSeries,
-    old_key: &[u8],
 ) {
     let new_key: Box<[u8]> = series.key.as_ref().into();
     pending.retain_mut(|relink| {
-        if relink.db != db {
-            return true;
-        }
-        if relink.partner == new_key {
-            return false;
-        }
-        if relink.partner.as_ref() == old_key {
+        if relink.db == from_db && relink.partner.as_ref() == old_key {
             relink_partner(series, &relink.old, &relink.new);
+            relink.db = db;
             relink.partner = new_key.clone();
             relink.old = relink.new.clone();
+            return true;
         }
-        true
+        relink.db != db || relink.partner != new_key
     });
+}
+
+/// Drops the relinks of `key` in `db` that still wait: a new series is about to take the key, or
+/// just has, and they were for the one before it.
+pub(crate) fn forget_pending_relinks(db: i32, key: &[u8]) {
+    take_pending_relinks(db, key);
+}
+
+/// Drops every relink that waits in `db`, or in any with `None`: its dataset was flushed.
+pub(crate) fn forget_pending_relinks_of_db(db: Option<i32>) {
+    if !has_pending_relinks() {
+        return;
+    }
+    let mut pending = lock(&PENDING_RELINKS);
+    pending.retain(|relink| db.is_some_and(|db| relink.db != db));
+    PENDING_COUNT.store(pending.len(), Ordering::Release);
+}
+
+/// Has the pending relinks follow their partners through `SWAPDB first second`.
+pub(crate) fn swap_pending_relink_dbs(first: i32, second: i32) {
+    if has_pending_relinks() {
+        swap_relink_dbs(&mut lock(&PENDING_RELINKS), first, second);
+    }
+}
+
+/// [`swap_pending_relink_dbs`] over `pending`.
+fn swap_relink_dbs(pending: &mut [PendingRelink], first: i32, second: i32) {
+    for relink in pending {
+        if relink.db == first {
+            relink.db = second;
+        } else if relink.db == second {
+            relink.db = first;
+        }
+    }
 }
 
 /// Whether any relink waits. A single load, so a write can ask outside a save.
@@ -1280,7 +1320,7 @@ mod tests {
         // RENAME dst ndst: the series it moves still names `src`.
         let mut dest = series_at("ndst");
         dest.src_series = Some(SeriesLink::from_key(b"src"));
-        adopt_relinks(&mut relinks, 0, &mut dest, b"dst");
+        adopt_relinks(&mut relinks, (0, b"dst"), 0, &mut dest);
         assert!(dest.src_series.as_ref().unwrap().points_to(b"nsrc"));
         // A syncing replica may lack the first relink, so `ndst`'s links are still to be sent.
         assert_eq!(relinks, [pending(0, "ndst", "nsrc", "nsrc")]);
@@ -1289,7 +1329,7 @@ mod tests {
         let mut relinks = vec![pending(0, "src", "dst", "ndst")];
         let mut source = series_at("nsrc");
         source.rules = vec![rule_to("dst")];
-        adopt_relinks(&mut relinks, 0, &mut source, b"src");
+        adopt_relinks(&mut relinks, (0, b"src"), 0, &mut source);
         let dests: Vec<&[u8]> = source.rules.iter().map(|r| r.dest.key()).collect();
         assert_eq!(dests, [b"ndst".as_slice()]);
         assert_eq!(relinks, [pending(0, "nsrc", "ndst", "ndst")]);
@@ -1313,7 +1353,7 @@ mod tests {
             // Unrelated.
             pending(0, "q", "x", "y"),
         ];
-        adopt_relinks(&mut relinks, 0, &mut series_at("c"), b"b");
+        adopt_relinks(&mut relinks, (0, b"b"), 0, &mut series_at("c"));
         assert_eq!(
             relinks,
             [
@@ -1321,6 +1361,47 @@ mod tests {
                 pending(1, "b", "a", "b"),
                 pending(1, "c", "x", "y"),
                 pending(0, "q", "x", "y"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_move_takes_the_relinks_of_its_series_to_the_other_db() {
+        let mut relinks = vec![
+            pending(0, "s", "a", "b"),
+            // Another series of the same name, gone from db 1 since.
+            pending(1, "s", "x", "y"),
+            pending(0, "q", "a", "b"),
+            pending(1, "q", "a", "b"),
+        ];
+        let mut series = series_at("s");
+        series.rules = vec![rule_to("a")];
+        adopt_relinks(&mut relinks, (0, b"s"), 1, &mut series);
+        assert!(series.rules[0].dest.points_to(b"b"));
+        assert_eq!(
+            relinks,
+            [
+                pending(1, "s", "b", "b"),
+                pending(0, "q", "a", "b"),
+                pending(1, "q", "a", "b"),
+            ]
+        );
+    }
+
+    #[test]
+    fn swapping_databases_swaps_the_relinks_of_both() {
+        let mut relinks = vec![
+            pending(0, "s", "a", "b"),
+            pending(1, "s", "a", "c"),
+            pending(2, "s", "a", "d"),
+        ];
+        swap_relink_dbs(&mut relinks, 0, 1);
+        assert_eq!(
+            relinks,
+            [
+                pending(1, "s", "a", "b"),
+                pending(0, "s", "a", "c"),
+                pending(2, "s", "a", "d"),
             ]
         );
     }

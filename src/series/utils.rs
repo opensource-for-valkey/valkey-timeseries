@@ -18,7 +18,7 @@ use crate::series::index::{TimeSeriesIndex, get_db_index, next_timeseries_id};
 use crate::series::series_data_type::VK_TIME_SERIES_TYPE;
 use crate::series::{
     CompactionRule, SeriesGuard, SeriesGuardMut, SeriesLink, TimeSeries, TimeSeriesOptions,
-    create_compaction_rules_from_config,
+    create_compaction_rules_from_config, forget_pending_relinks,
 };
 use std::ops::Deref;
 use std::time::Duration;
@@ -173,6 +173,8 @@ pub fn create_series(
     ts.key = key.as_slice().into();
 
     let db = get_current_db(ctx);
+    // A policy may link the new series at once, before a relink for the one that had this key.
+    forget_pending_relinks(db, key.as_slice());
 
     ts._db = Some(db);
     let guard = get_db_index(db);

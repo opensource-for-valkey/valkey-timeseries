@@ -44,6 +44,10 @@ pub use links::{
     check_new_rule_links,
 };
 pub(crate) use links::{
+    adopt_pending_relinks, forget_pending_relinks, forget_pending_relinks_of_db,
+    swap_pending_relink_dbs,
+};
+pub(crate) use links::{
     batch_feeds_itself, get_latest_compaction_sample, live_rule_dest, live_source_key,
     relink_renamed_series,
 };

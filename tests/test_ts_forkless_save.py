@@ -21,7 +21,7 @@ import shutil
 import time
 
 import pytest
-from valkey import ResponseError
+from valkey import ResponseError, Valkey
 from valkeytestframework.util.waiters import wait_for_equal, wait_for_true
 
 from common import SERVER_VERSION
@@ -692,6 +692,144 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
             assert rules_of(i) == expected, i
             for dest, _, _ in expected:
                 assert self.range_of(f"{dest}:{i}") == [[0, b"7"]], (i, dest)
+
+    def client_of(self, db):
+        """A client of its own for `db`: the shared one stays in database 0."""
+        return Valkey(host=self.server.bind_ip, port=self.server.port, db=db, socket_timeout=30)
+
+    def assert_rules_feed(self, client, expected):
+        """Once no relink waits, each `source: [destinations]` of `expected` lists exactly those
+        rules, each destination names the source, and a closed bucket reaches it."""
+        def actual():
+            return {
+                source: sorted(rule[0].decode() for rule in self.info(source, client)["rules"])
+                for source in expected
+            }
+
+        # The last retry comes up to 160 ms after the save ends. A wrong relink runs then too, so
+        # the links are compared only after it has had its turn.
+        time.sleep(0.4)
+        found = actual()
+        wrong = {s: found[s] for s in expected if found[s] != sorted(expected[s])}
+        assert not wrong, f"{len(wrong)} of {len(expected)} sources have wrong rules: " \
+                          f"{dict(list(wrong.items())[:4])}"
+        for source, dests in expected.items():
+            for dest in dests:
+                assert self.info(dest, client)["sourceKey"] == source.encode(), dest
+            client.execute_command("TS.ADD", source, 3 * BUCKET_MS, 1)
+            client.execute_command("TS.ADD", source, 100 * BUCKET_MS, 1)
+            for dest in dests:
+                reply = client.execute_command("TS.RANGE", dest, "-", "+")
+                assert reply and reply[-1][0] == 3 * BUCKET_MS, (source, dest, reply)
+
+    def finish_forkless_save(self):
+        self.client.config_set("rdb-key-save-delay", 0)
+        self.server.wait_for_save_done()
+        assert self.client.info("persistence")["rdb_last_bgsave_type"] == "forkless"
+
+    @pytest.mark.parametrize("saving", [False, True], ids=["no save", "save"])
+    @pytest.mark.parametrize("how", ["swapdb", "move", "move in the transaction"])
+    def test_a_relink_follows_its_partner_to_another_database(self, how, saving):
+        """A transaction renames every destination, then both ends of each rule go to database 1.
+        The source's relink waits under the database it was in, and has to go along: the rule
+        would keep naming the old key, and the next write drop it. Database 1's own pairs, under
+        the same names, come to database 0 with SWAPDB, where no relink may touch them."""
+        client, other = self.client, self.client_of(1)
+        count = RENAME_SERIES
+        self.create_rule_pairs("x", count)
+        if how == "swapdb":
+            for i in range(count):
+                for key in ("xsrc", "xdst"):
+                    other.execute_command("TS.CREATE", f"{key}:{i}")
+                other.execute_command(
+                    "TS.CREATERULE", f"xsrc:{i}", f"xdst:{i}", "AGGREGATION", "SUM", BUCKET_MS
+                )
+        if saving:
+            self.start_slow_forkless_save(RENAME_SAVE_DELAY_US)
+        pipe = client.pipeline(transaction=True)
+        for i in range(count):
+            pipe.execute_command("RENAME", f"xdst:{i}", f"xnew:{i}")
+            if how == "move in the transaction":
+                pipe.move(f"xsrc:{i}", 1)
+                pipe.move(f"xnew:{i}", 1)
+        if how == "swapdb":
+            pipe.execute_command("SWAPDB", 0, 1)
+        pipe.execute()
+        if how == "move":
+            for i in range(count):
+                client.move(f"xsrc:{i}", 1)
+                client.move(f"xnew:{i}", 1)
+        if saving:
+            self.finish_forkless_save()
+
+        self.assert_rules_feed(other, {f"xsrc:{i}": [f"xnew:{i}"] for i in range(count)})
+        if how == "swapdb":
+            self.assert_rules_feed(client, {f"xsrc:{i}": [f"xdst:{i}"] for i in range(count)})
+
+    @pytest.mark.parametrize("saving", [False, True], ids=["no save", "save"])
+    @pytest.mark.parametrize("how", ["restore", "policy source", "policy destination"])
+    def test_a_relink_ends_with_the_partner_it_was_for(self, how, saving):
+        """A transaction renames one end of every rule pair, then puts another series, with links
+        of its own, under the other end's key. The relink waiting for that key was for the series
+        that is gone: run on the new one, it takes a rule from the destination that rule names."""
+        client = self.client
+        count = 100
+        if how == "restore":
+            for i in range(count):
+                for key in ("osrc", "odst"):
+                    client.execute_command("TS.CREATE", f"{key}:{i}")
+                client.execute_command(
+                    "TS.CREATERULE", f"osrc:{i}", f"odst:{i}", "AGGREGATION", "SUM", BUCKET_MS
+                )
+            rollup = "odst:{}".format
+        else:
+            client.config_set("ts.ts-compaction-policy", "sum:10ms:0ms")
+            for i in range(count):
+                client.execute_command("TS.ADD", f"osrc:{i}", 0, 1)
+            suffix = self.info("osrc:0")["rules"][0][0].decode().removeprefix("osrc:0")
+            rollup = f"osrc:{{}}{suffix}".format
+        payloads = [(client.dump(f"osrc:{i}"), client.dump(rollup(i))) for i in range(count)]
+
+        if saving:
+            self.start_slow_forkless_save(RENAME_SAVE_DELAY_US)
+        for i in range(count):
+            pipe = client.pipeline(transaction=True)
+            if how == "policy destination":
+                # The new `osrc` makes a new rollup under the key the relink waits for.
+                pipe.execute_command("RENAME", f"osrc:{i}", f"oold:{i}")
+                pipe.execute_command("DEL", rollup(i))
+                pipe.execute_command("TS.ADD", f"osrc:{i}", 0, 1)
+            else:
+                pipe.execute_command("RENAME", rollup(i), f"oold:{i}")
+                if how == "restore":
+                    # Both ends of the pair, as they were dumped.
+                    pipe.execute_command("RESTORE", rollup(i), 0, payloads[i][1])
+                    pipe.execute_command("RESTORE", f"osrc:{i}", 0, payloads[i][0], "REPLACE")
+                else:
+                    pipe.execute_command("DEL", f"osrc:{i}")
+                    pipe.execute_command("TS.ADD", f"osrc:{i}", 0, 1)
+            pipe.execute()
+        if saving:
+            self.finish_forkless_save()
+        self.assert_rules_feed(client, {f"osrc:{i}": [rollup(i)] for i in range(count)})
+
+    @pytest.mark.parametrize("saving", [False, True], ids=["no save", "save"])
+    def test_a_relink_ends_with_the_dataset_it_was_for(self, saving):
+        """Loading another dataset empties this one first. A relink that still waits is not for
+        the series of the same names the load brings."""
+        client = self.client
+        self.create_rule_pairs("l", RENAME_SERIES)
+        client.execute_command("SAVE")
+        if saving:
+            self.start_slow_forkless_save(RENAME_SAVE_DELAY_US)
+        pipe = client.pipeline(transaction=True)
+        for i in range(RENAME_SERIES):
+            pipe.execute_command("RENAME", f"ldst:{i}", f"lnew:{i}")
+        pipe.execute()
+        client.execute_command("DEBUG", "RELOAD", "NOSAVE")
+        client.config_set("rdb-key-save-delay", 0)
+        self.server.wait_for_save_done()
+        self.assert_rules_feed(client, {f"lsrc:{i}": [f"ldst:{i}"] for i in range(RENAME_SERIES)})
 
     def test_a_rename_during_a_full_sync_relinks_on_the_replica(self):
         """During a full sync, every destination ends up naming the renamed source on both

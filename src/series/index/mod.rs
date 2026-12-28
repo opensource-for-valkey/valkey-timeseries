@@ -17,7 +17,9 @@ use valkey_module::{AclPermissions, Context, ValkeyResult, ValkeyString};
 use crate::common::hash::BuildNoHashHasher;
 use crate::common::threads::{BoundedExecutor, Capacity};
 use crate::series::index::postings::Postings;
-use crate::series::{SeriesGuardMut, SeriesRef, TimeSeries, try_get_timeseries_mut};
+use crate::series::{
+    SeriesGuardMut, SeriesRef, TimeSeries, forget_pending_relinks, try_get_timeseries_mut,
+};
 pub use batched_querier::*;
 pub use index_key::IndexKey;
 pub use key_list::KeyList;
@@ -192,7 +194,10 @@ pub fn get_series_key_by_id(ctx: &Context, id: SeriesRef) -> Option<ValkeyString
 
 /// Index a timeseries by its key under a fresh id. Looks up the series from the key, assigns
 /// the current database, and indexes it with [`index_loaded_series`].
+///
+/// The series just took the key, so a relink still waiting for the one before it is dropped.
 pub fn index_series_by_key(ctx: &Context, key: &[u8]) {
+    forget_pending_relinks(get_current_db(ctx), key);
     with_series_for_indexing(ctx, key, index_loaded_series);
 }
 
