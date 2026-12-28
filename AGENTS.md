@@ -142,6 +142,8 @@ Valkey module (Rust crate) exposing `TS.*` commands via `valkey_module!` in `src
   server, RESP2 + RESP3. Excluded from a plain `./build.sh`; opt in with `RTS_COMPAT=1` or
   `./build.sh compat`. Intentional mismatches go in `divergences.yml` as XFAIL-DIVERGENT — "reference
   errors, subject succeeds" always hard-fails and can't be registered away.
+- Label regexes: `src/labels/fixtures/go_regex.txt` records real Go's answers and `cargo test` compares
+  against them. Never edit it by hand; see [tools/go_regex/README.md](tools/go_regex/README.md).
 - Fuzzer (`tests/compat/test_compat_fuzz.py`, Hypothesis-driven): opt-in, not in the PR gate. Prefer
   `./fuzz.sh`; promote any shrunk failure into `tests/compat/corpus/<slug>.json` so it becomes a
   deterministic regression test (`test_compat_corpus.py`) in the same change as the fix.

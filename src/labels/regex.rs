@@ -17,8 +17,8 @@
 //! - `\<` and `\>` are the characters in Go and word boundaries in Rust, and Go spells a
 //!   negated Unicode class `\p{^Greek}` too.
 //!
-//! Escapes Go rejects are rejected. Other syntax Go rejects and Rust accepts (`(?x)`, class
-//! set operations written in Rust's syntax) is not; nothing Go accepts is affected by that.
+//! Syntax Go rejects is rejected, except that `\p{...}` takes every property name Rust knows.
+//! `tools/go_regex` checks both directions against Go.
 
 use crate::labels::regex_cache::{
     HeapSize, REGEX_CACHE_CAPACITY, REGEX_CACHE_MAX_BYTES, REGEX_CACHE_MAX_PATTERN_LEN, RegexCache,
@@ -51,7 +51,7 @@ const MAX_REPEAT_COUNT: u64 = 1000;
 /// Why a matcher regex was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RegexError {
-    /// Go would reject it too; the message says why.
+    /// Not accepted; the message says why.
     Syntax(String),
     /// Valid, but its compiled form is over [`REGEX_SIZE_LIMIT`].
     TooLarge,
@@ -146,7 +146,8 @@ pub(crate) fn compile_matcher(pattern: &str) -> Result<CompiledRegex, RegexError
 
 /// Parse a user's matcher pattern (Go syntax) into the tree [`compile_matcher`] compiles, for
 /// decomposition. It accepts and rejects exactly the patterns `compile_matcher` does, apart from
-/// the size limit, which only compiling can tell.
+/// the size limit, which only compiling can tell, and patterns that only the anchoring group nests
+/// past the parser's limit.
 pub(crate) fn parse_matcher_hir(pattern: &str) -> Result<Hir, RegexError> {
     let rust = go_to_rust_syntax(pattern)?;
     let ast = parse_ast(&rust)?;
@@ -198,9 +199,8 @@ fn check_repeat_counts(pattern: &str, ast: &Ast) -> Result<u64, RegexError> {
                 RepetitionKind::ZeroOrOne
                 | RepetitionKind::ZeroOrMore
                 | RepetitionKind::OneOrMore => 1,
-                RepetitionKind::Range(
-                    RepetitionRange::Exactly(n) | RepetitionRange::AtLeast(n),
-                ) => u64::from(*n),
+                RepetitionKind::Range(RepetitionRange::Exactly(n)) => u64::from(*n),
+                RepetitionKind::Range(RepetitionRange::AtLeast(n)) => u64::from(*n).max(1),
                 RepetitionKind::Range(RepetitionRange::Bounded(_, max)) => u64::from(*max),
             };
             let product = inner.saturating_mul(count);
@@ -209,7 +209,8 @@ fn check_repeat_counts(pattern: &str, ast: &Ast) -> Result<u64, RegexError> {
                 let op = &pattern[span.start.offset..span.end.offset];
                 return Err(RegexError::Syntax(format!("invalid repeat count: `{op}`")));
             }
-            product
+            // A count of 0 does not cancel the counts around it.
+            product.max(1)
         }
         Ast::Group(group) => check_repeat_counts(pattern, &group.ast)?,
         Ast::Alternation(alt) => max_repeat_count(pattern, &alt.asts)?,
@@ -258,13 +259,22 @@ fn perl_class(escape: char) -> Option<String> {
 pub(crate) fn go_to_rust_syntax(pattern: &str) -> Result<String, RegexError> {
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut rest = pattern;
+    // What is left from the last `:]` on. Where more than this is left, a search for `:]`
+    // succeeds, so no failed search repeats: the pass must stay linear in the pattern.
+    let posix_end = pattern
+        .rfind(":]")
+        .map_or(usize::MAX, |at| pattern.len() - at);
     while let Some(c) = rest.chars().next() {
         rest = &rest[c.len_utf8()..];
         match c {
             '\\' => (rest, _) = translate_escape(rest, false, &mut out)?,
+            '(' => {
+                out.push('(');
+                rest = translate_group_start(rest, &mut out)?;
+            }
             '[' => {
                 out.push('[');
-                rest = translate_class(rest, &mut out)?;
+                rest = translate_class(rest, posix_end, &mut out)?;
             }
             '{' => {
                 let len = repeat_len(rest);
@@ -292,6 +302,34 @@ pub(crate) fn go_to_rust_syntax(pattern: &str) -> Result<String, RegexError> {
         }
     }
     Ok(out)
+}
+
+/// Accept after a `(?` only what Go does: the flags `i`, `m`, `s` and `U`, or a group name of
+/// ASCII letters, digits and `_`. Rust has more of both. A name is dropped: matching does not
+/// use it, and the parser takes quadratic time over many. Returns what is left to translate.
+fn translate_group_start<'a>(rest: &'a str, out: &mut String) -> Result<&'a str, RegexError> {
+    let Some(header) = rest.strip_prefix('?') else {
+        return Ok(rest);
+    };
+    let name = header.strip_prefix("P<").or(header.strip_prefix('<'));
+    if let Some(name) = name {
+        let after = name.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        if after.len() < name.len()
+            && let Some(after) = after.strip_prefix('>')
+        {
+            // Not a bare `(`, which would join a `?` that follows.
+            out.push_str("?:");
+            return Ok(after);
+        }
+    } else if header
+        .trim_start_matches(['i', 'm', 's', 'U', '-'])
+        .starts_with([':', ')'])
+    {
+        return Ok(rest);
+    }
+    Err(RegexError::Syntax(
+        "invalid or unsupported Perl syntax: `(?`".to_string(),
+    ))
 }
 
 /// Translate the escape that follows a `\`, inside a class or outside one. Only Go's escapes
@@ -328,26 +366,35 @@ fn translate_escape<'a>(
                 // Go fails to parse it.
                 return Err(RegexError::Syntax("missing closing `\\E`".to_string()));
             };
-            out.push_str(&regex_syntax::escape(&rest[..end]));
+            let quoted = &rest[..end];
             rest = &rest[end + 2..];
+            // An empty quote leaves nothing behind, so a repeat after it would join what is
+            // before it: `a+\Q\E?` is `(a+)?` in Go and would become the lazy `a+?`.
+            if quoted.is_empty()
+                && (rest.starts_with(['?', '*', '+'])
+                    || rest.strip_prefix('{').is_some_and(|r| repeat_len(r) > 0))
+            {
+                return Err(RegexError::Syntax(
+                    "a repeat after an empty `\\Q\\E` is not supported".to_string(),
+                ));
+            }
+            out.push_str(&regex_syntax::escape(quoted));
         }
         'a' | 'f' | 'n' | 'r' | 't' | 'v' => out.extend(['\\', e]),
         'A' | 'z' if !in_class => out.extend(['\\', e]),
         'x' => {
             out.push_str(r"\x");
-            rest = copy_escape_argument(rest, 2, out);
+            rest = copy_escape_argument(rest, 2, out)?;
         }
         'p' | 'P' => {
             is_class = true;
             // `\p{^X}` is `\P{X}`, and `\P{^X}` is `\p{X}`.
             if let Some(name) = rest.strip_prefix("{^") {
                 out.push_str(if e == 'p' { r"\P{" } else { r"\p{" });
-                let len = name.find('}').map_or(name.len(), |end| end + 1);
-                out.push_str(&name[..len]);
-                rest = &name[len..];
+                rest = copy_through_brace(name, out)?;
             } else {
                 out.extend(['\\', e]);
-                rest = copy_escape_argument(rest, 1, out);
+                rest = copy_escape_argument(rest, 1, out)?;
             }
         }
         _ if regex_syntax::is_meta_character(e) => out.extend(['\\', e]),
@@ -366,23 +413,31 @@ fn translate_escape<'a>(
 /// the short form of `short_len` characters (`\pL`, `\x41`). Copied whole, a brace is not
 /// mistaken for a repeat and, in a class, none of its characters for a range end. Returns what
 /// follows it.
-fn copy_escape_argument<'a>(rest: &'a str, short_len: usize, out: &mut String) -> &'a str {
-    let len = if rest.starts_with('{') {
-        match rest.find('}') {
-            Some(end) => end + 1,
-            None => return rest,
-        }
-    } else {
-        rest.chars().take(short_len).map(char::len_utf8).sum()
-    };
+fn copy_escape_argument<'a>(
+    rest: &'a str,
+    short_len: usize,
+    out: &mut String,
+) -> Result<&'a str, RegexError> {
+    if rest.starts_with('{') {
+        return copy_through_brace(rest, out);
+    }
+    let len = rest.chars().take(short_len).map(char::len_utf8).sum();
     out.push_str(&rest[..len]);
-    &rest[len..]
+    Ok(&rest[len..])
+}
+
+fn copy_through_brace<'a>(rest: &'a str, out: &mut String) -> Result<&'a str, RegexError> {
+    let Some(end) = rest.find('}') else {
+        return Err(RegexError::Syntax("missing closing `}`".to_string()));
+    };
+    out.push_str(&rest[..=end]);
+    Ok(&rest[end + 1..])
 }
 
 /// A Go octal escape, `first` being the digit after the `\`: `\0` and up to two more octal
 /// digits, or `\1`-`\7` and one or two more (`\141` is `a`). A lone non-zero digit is a
-/// backreference, which Go rejects, so it is not one. Returns the character and what follows the
-/// escape.
+/// backreference, which Go rejects, so it is not an octal escape. Returns the character and
+/// what follows the escape.
 fn octal_escape(first: char, rest: &str) -> Option<(char, &str)> {
     let mut value = first.to_digit(8)?;
     let mut rest = rest;
@@ -443,7 +498,8 @@ fn repeat_len(rest: &str) -> usize {
 }
 
 /// Translate the inside of a bracket class, `rest` being what follows its `[`, through the
-/// closing `]`. Returns what follows the class.
+/// closing `]`. Returns what follows the class. `posix_end` is the length of the pattern from
+/// its last `:]` on.
 ///
 /// Go reads a class as a sequence of items, each a character, a range `a-z`, a class escape
 /// (`\d`, `\pL`), or a POSIX class `[:alpha:]`. A `]` first in the class is a character like any
@@ -452,7 +508,11 @@ fn repeat_len(rest: &str) -> usize {
 /// else is literal, so `[`, `&` and `~` are escaped (they open nested classes and set operations in
 /// Rust), and so is a `-` that is not a range operator, which keeps `--` from reading as a set
 /// difference.
-fn translate_class<'a>(mut rest: &'a str, out: &mut String) -> Result<&'a str, RegexError> {
+fn translate_class<'a>(
+    mut rest: &'a str,
+    posix_end: usize,
+    out: &mut String,
+) -> Result<&'a str, RegexError> {
     if let Some(r) = rest.strip_prefix('^') {
         out.push('^');
         rest = r;
@@ -470,10 +530,12 @@ fn translate_class<'a>(mut rest: &'a str, out: &mut String) -> Result<&'a str, R
         first = false;
         // The closing `:]` is looked for after the `[:`, so the two cannot share a `:`.
         if let Some(inner) = rest.strip_prefix("[:")
+            && inner.len() >= posix_end
             && let Some(end) = inner.find(":]")
         {
             let class = &rest[..end + 4];
-            let name = inner[..end].trim_start_matches('^');
+            let name = &inner[..end];
+            let name = name.strip_prefix('^').unwrap_or(name);
             if !POSIX_CLASSES.contains(&name) {
                 return Err(RegexError::Syntax(format!(
                     "invalid character class range: `{class}`"
@@ -524,6 +586,7 @@ fn class_item<'a>(rest: &'a str, out: &mut String) -> Result<(&'a str, bool), Re
 #[cfg(test)]
 mod tests {
     use super::{RegexError, compile_matcher, go_to_rust_syntax};
+    use crate::labels::regex_utils::parse_regex_matcher;
 
     #[test]
     fn test_translates_go_syntax() {
@@ -569,172 +632,141 @@ mod tests {
         assert!(go_to_rust_syntax(r"\Qa").is_err());
     }
 
-    /// Each pattern against `VALUES`, as Go's `regexp` (Prometheus' `^(?s:pattern)$`) answers:
-    /// `None` when Go rejects the pattern, else the values it matches. Observed by running Go
-    /// 1.22 on these exact inputs.
+    /// Go's own answers, written by `tools/go_regex` (see its README): which of the values on
+    /// the first line each pattern matches, or that Go rejects it.
     #[test]
-    fn test_matches_like_go() {
-        const VALUES: [&str; 19] = [
-            "a", "b", "-", "]", "\x0b", "\t", " ", "5", "x", "A", "K", "\u{212a}", "é", "\n", "&",
-            "~", "m", "\\", "Ω",
+    fn test_answers_are_gos() {
+        let mut lines = include_str!("fixtures/go_regex.txt").lines();
+        let values: Vec<String> = serde_json::from_str(lines.next().unwrap()).unwrap();
+        // Go accepts these and we report an error. filter-syntax.md lists each kind.
+        let nested = format!("{}a{}", "(".repeat(300), ")".repeat(300));
+        let rejected_here = [
+            r"\x{D800}",
+            r"\p{Cs}",
+            "a)(b",
+            "a(?i)*",
+            "(?ii)a",
+            "(?i-i)a",
+            "(?)a",
+            r"a+\Q\E?",
+            r"a*\Q\E*",
+            r"a\Q\E+",
+            r"a\Q\E{2}",
+            &nested,
         ];
-        let cases: &[(&str, Option<&[&str]>)] = &[
-            (r"[--b]", Some(&["a", "b", "-", "]", "5", "A", "K", "\\"])),
-            (r"[a-]", Some(&["a", "-"])),
-            (
-                r"[[:^alpha:]]",
-                Some(&[
-                    "-", "]", "\x0b", "\t", " ", "5", "\u{212a}", "é", "\n", "&", "~", "\\", "Ω",
-                ]),
-            ),
-            (r"[]a]", Some(&["a", "]"])),
-            (
-                r"[^]a]",
-                Some(&[
-                    "b", "-", "\x0b", "\t", " ", "5", "x", "A", "K", "\u{212a}", "é", "\n", "&",
-                    "~", "m", "\\", "Ω",
-                ]),
-            ),
-            (r"\s", Some(&["\t", " ", "\n"])),
-            (r"[\s]", Some(&["\t", " ", "\n"])),
-            (r"\pN", Some(&["5"])),
-            (r"[\p{Greek}x]", Some(&["x", "Ω"])),
-            (r"\x{41}", Some(&["A"])),
-            (r"(?i)k", Some(&["K", "\u{212a}"])),
-            (r"[^\D]", Some(&["5"])),
-            (
-                r"[\W\d]",
-                Some(&[
-                    "-", "]", "\x0b", "\t", " ", "5", "\u{212a}", "é", "\n", "&", "~", "\\", "Ω",
-                ]),
-            ),
-            (r"\w", Some(&["a", "b", "5", "x", "A", "K", "m"])),
-            (r"\\", Some(&["\\"])),
-            (r"[a&b]", Some(&["a", "b", "&"])),
-            (r"[a~b]", Some(&["a", "b", "~"])),
-            (r"[a-z&&[^m]]", Some(&[])),
-            (r"(?s-i:a)", Some(&["a"])),
-            (r"(?P<x>a)", Some(&["a"])),
-            (r"a{01}", Some(&[])),
-            (r"[a--b]", None),
-            (r"[[:foo:]]", None),
-            (r"\Qa", None),
-            (r"a\E", None),
-            (r"{2}", None),
-            (r"a{2}{3}", None),
-            (r"a**", None),
-            (r"a\", None),
-            (r"\1", None),
-            (r"[\b]", None),
-            (r"(a{2}){500}*", None),
+        // Go has no such property names; here they are an extension.
+        let extensions = [
+            r"\p{Alphabetic}",
+            r"\p{Emoji}",
+            r"\p{^Emoji}",
+            r"\p{sc=Greek}",
         ];
-        for (pattern, want) in cases {
-            let got = compile_matcher(pattern).ok().map(|re| {
-                VALUES
-                    .iter()
-                    .copied()
-                    .filter(|v| re.is_match(v))
-                    .collect::<Vec<&str>>()
-            });
-            assert_eq!(got.as_deref(), *want, "{pattern:?}");
-        }
-    }
-
-    /// Class items and escapes the translator once got wrong, against Go as above (Go 1.22 on
-    /// these exact inputs): a `]` first in a class starts a range; a `-` after a class escape
-    /// (`\d`, `\pL`) is literal, and a class cannot end a range; octal escapes are characters,
-    /// while a lone non-zero digit is a backreference Go rejects.
-    #[test]
-    fn test_class_ranges_and_octal_escapes_match_like_go() {
-        const VALUES: [&str; 17] = [
-            "a", "b", "m", "z", "]", "^", "_", "-", "5", "A", "M", "\n", "\x00", "\x01", "x\x00y",
-            "Ω", "ǿ",
-        ];
-        let cases: &[(&str, Option<&[&str]>)] = &[
-            (r"[]-a]", Some(&["a", "]", "^", "_"])),
-            (
-                r"[^]-a]",
-                Some(&[
-                    "b", "m", "z", "-", "5", "A", "M", "\n", "\x00", "\x01", "Ω", "ǿ",
-                ]),
-            ),
-            (r"[]-]", Some(&["]", "-"])),
-            (r"[\d-a-z]", Some(&["a", "b", "m", "z", "-", "5"])),
-            (
-                r"[\w-z]",
-                Some(&["a", "b", "m", "z", "_", "-", "5", "A", "M"]),
-            ),
-            (
-                r"[\pL-z]",
-                Some(&["a", "b", "m", "z", "-", "A", "M", "Ω", "ǿ"]),
-            ),
-            (
-                r"[\PL-z]",
-                Some(&["z", "]", "^", "_", "-", "5", "\n", "\x00", "\x01"]),
-            ),
-            (r"[\p{Greek}-z]", Some(&["z", "-", "Ω"])),
-            (r"[[:digit:]-z]", Some(&["z", "-", "5"])),
-            (r"[a-\d]", None),
-            (r"[a-\pL]", None),
-            (r"[\x41-\x5a]", Some(&["A", "M"])),
-            (r"\141", Some(&["a"])),
-            (r"[\141-\143]", Some(&["a", "b"])),
-            (r"\0", Some(&["\x00"])),
-            (r"\012", Some(&["\n"])),
-            (r"x\0y", Some(&["x\x00y"])),
-            (r"\777", Some(&["ǿ"])),
-            (r"[\0-\x01]", Some(&["\x00", "\x01"])),
-            (r"\1", None),
-            (r"\18", None),
-            (r"[\1]", None),
-            (r"\8", None),
-        ];
-        for (pattern, want) in cases {
-            let got = compile_matcher(pattern).ok().map(|re| {
-                VALUES
-                    .iter()
-                    .copied()
-                    .filter(|v| re.is_match(v))
-                    .collect::<Vec<&str>>()
-            });
-            assert_eq!(got.as_deref(), *want, "{pattern:?}");
-        }
-    }
-
-    /// The escapes of the public RE2 syntax reference, inside a class and out. Any other letter
-    /// or digit is an error, including those Rust gives a meaning of its own (`\u`).
-    #[test]
-    fn test_only_go_escapes_are_accepted() {
-        for (pattern, matching, other) in [
-            (r"\<a\>", "<a>", "a"),
-            (r"[\<\>]+", "<>", r"\"),
-            (r"\_\ \/", "_ /", "_/"),
-            (r"\A\a\f\t\n\r\v\z", "\x07\x0c\t\n\r\x0b", ""),
-            (r"[\a\f\t\n\r\v]{6}", "\x07\x0c\t\n\r\x0b", "aftnrv"),
-            (r"\p{^Greek}", "a", "Ω"),
-            (r"[\P{^Greek}]", "Ω", "a"),
-        ] {
-            let re = compile_matcher(pattern).unwrap_or_else(|e| panic!("{pattern:?}: {e}"));
-            assert!(re.is_match(matching), "{pattern:?} on {matching:?}");
-            assert!(!re.is_match(other), "{pattern:?} on {other:?}");
-        }
-        for escape in [
-            r"\c",
-            r"\e",
-            r"\u0041",
-            r"\U00000041",
-            r"\y",
-            r"\Z",
-            r"\8",
-            r"\é",
-        ] {
-            for pattern in [escape.to_string(), format!("[{escape}]")] {
-                assert!(compile_matcher(&pattern).is_err(), "{pattern:?}");
+        let distinct: std::collections::HashSet<_> = values.iter().collect();
+        assert!((60..=64).contains(&distinct.len()), "one bit a value");
+        assert_eq!(distinct.len(), values.len());
+        let (mut compared, mut errors) = (0, 0);
+        let mut listed = 0;
+        let mut wrong = Vec::new();
+        for line in lines {
+            let (pattern, mut go) = line.rsplit_once('\t').unwrap();
+            let is_extension = extensions.contains(&pattern);
+            if rejected_here.contains(&pattern) {
+                assert_ne!(go, "error", "{pattern:?} is no longer a difference");
+                go = "error";
+                listed += 1;
+            }
+            if is_extension {
+                assert_eq!(go, "error", "{pattern:?} is no longer an extension");
+                listed += 1;
+            }
+            let mask = |matches: &dyn Fn(&str) -> bool| {
+                let bit = |(i, v): (usize, &String)| u64::from(matches(v)) << i;
+                values.iter().enumerate().map(bit).sum::<u64>()
+            };
+            // Queries use the optimized matcher, so it must agree too, negated as well.
+            let ours = match (
+                compile_matcher(pattern),
+                parse_regex_matcher(pattern, true),
+                parse_regex_matcher(pattern, false),
+            ) {
+                (Err(_), Err(_), Err(_)) => {
+                    errors += 1;
+                    "error".to_string()
+                }
+                (Ok(re), Ok(equal), Ok(not_equal)) => {
+                    let answer = mask(&|v| re.is_match(v));
+                    let equal = mask(&|v| equal.matches(v));
+                    let not_equal = mask(&|v| !not_equal.matches(v));
+                    assert_eq!(
+                        (equal, not_equal),
+                        (answer, answer),
+                        "{pattern:?}: optimized"
+                    );
+                    compared += 1;
+                    if is_extension {
+                        continue;
+                    }
+                    format!("{answer:x}")
+                }
+                _ => "accepted by one path only".to_string(),
+            };
+            assert!(!is_extension, "{pattern:?}: {ours}");
+            if ours != go {
+                wrong.push(format!("{pattern:?}: Go {go}, here {ours}"));
             }
         }
-        // Assertions and quoting are not class items.
-        for pattern in [r"[\A]", r"[\z]", r"[\b]", r"[\B]", r"[\Qa\E]"] {
-            assert!(compile_matcher(pattern).is_err(), "{pattern:?}");
+        assert!(
+            compared >= 1900 && errors >= 700,
+            "only {compared} and {errors}"
+        );
+        assert_eq!(listed, rejected_here.len() + extensions.len());
+        assert!(
+            wrong.is_empty(),
+            "{} differ:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// The pattern is translated on the main thread, so the cost must not grow with the square
+    /// of its length.
+    #[test]
+    fn translating_a_pattern_is_linear() {
+        for (open, piece, valid) in [
+            ("[", "[:", true),
+            ("", "[[:a]", true),
+            ("", r"\p{", false),
+            ("", r"\p{^", false),
+            ("", r"\x{", false),
+            ("", "(?P<a", false),
+            ("", "(?i", false),
+            ("", "{1", true),
+            ("", r"\Q\E", true),
+        ] {
+            let start = std::time::Instant::now();
+            let read = go_to_rust_syntax(&format!("{open}{}", piece.repeat(250_000)));
+            assert!(start.elapsed().as_secs() < 5, "{piece}");
+            // `valid` as far as this step goes: the parser reports an unclosed `[`.
+            assert_eq!(read.is_ok(), valid, "{piece}");
+            if piece == "[:" {
+                assert_eq!(read.unwrap(), format!("[{}", r"\[:".repeat(250_000)));
+            }
+        }
+
+        // The parser keeps group names in a sorted list: worst when each new one goes first.
+        let named = |i: u32| format!("(?P<g{:06}>)", 999_999 - i);
+        let pattern = (0..200_000).map(named).collect::<String>() + "(?P<z>a)";
+        let start = std::time::Instant::now();
+        let matcher = parse_regex_matcher(&pattern, true).unwrap();
+        assert!(start.elapsed().as_secs() < 5, "group names");
+        assert!(matcher.matches("a") && !matcher.matches(""));
+    }
+
+    proptest::proptest! {
+        /// A panic aborts the server, and a client chooses the pattern.
+        #[test]
+        fn no_pattern_panics(pattern in proptest::prelude::any::<String>()) {
+            let _ = parse_regex_matcher(&pattern, true);
         }
     }
 

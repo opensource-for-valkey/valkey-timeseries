@@ -31,6 +31,23 @@ jobs:
       - name: Lint protobuf contracts
         run: buf lint
 
+  # The unit tests compare label regexes with Go's recorded answers; this checks the record.
+  go-regex-answers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: tools/go_regex/go.mod
+          cache: false
+
+      - name: Regenerate Go's answers and compare
+        run: |
+          go run -C tools/go_regex . > src/labels/fixtures/go_regex.txt
+          git diff --exit-code src/labels/fixtures/go_regex.txt
+
   audit:
     runs-on: ubuntu-latest
     steps:
