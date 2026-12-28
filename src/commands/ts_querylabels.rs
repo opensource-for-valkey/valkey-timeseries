@@ -70,7 +70,8 @@ pub fn ts_querylabels_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResul
 
 /// Decides where the read runs. Without `FILTER`, a caller who may read every key is answered
 /// from the label index, so that read is sized by index entries and has no series to plan. It
-/// checks the caller again when it runs, and reads the series if the access has gone.
+/// checks the caller again when it runs and once it has read, and reads the series instead if
+/// the access has gone.
 fn place_read(ctx: &Context, options: &QueryLabelsOptions) -> ValkeyResult<SeriesReadPlacement> {
     if options.matchers.is_empty() && check_metadata_permissions(ctx).is_ok() {
         let index = read_db_index(get_current_db(ctx));

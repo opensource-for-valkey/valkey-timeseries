@@ -188,12 +188,21 @@ pub fn query_labels_distinct_planned<S: GilSource + ?Sized>(
     selectors: &[SeriesSelector],
     label: Option<&str>,
 ) -> ValkeyResult<BTreeSet<String>> {
-    if plan.is_none() && selectors.is_empty() && may_read_every_key(src)? {
-        let index = read_db_index(src.db());
-        return match label {
-            None => every_label_name(&index),
-            Some(name) => every_label_value(&index, name),
-        };
+    if plan.is_none() && selectors.is_empty() {
+        let gone = || src.expired();
+        let answer = answer_from_index(
+            || may_read_every_key(src),
+            || {
+                let index = read_db_index(src.db());
+                match label {
+                    None => every_label_name(&index, &gone),
+                    Some(name) => every_label_value(&index, name, &gone),
+                }
+            },
+        )?;
+        if let Some(answer) = answer {
+            return Ok(answer);
+        }
     }
     let replan = || SeriesCursor::plan(src.db(), query_labels_selection(selectors), None);
     read_planned(plan, replan, |cursor| {
@@ -229,6 +238,23 @@ pub fn query_labels_distinct_planned<S: GilSource + ?Sized>(
         )?;
         Ok(result)
     })
+}
+
+/// What `scan` reads from the label index, or `None` when the caller may not read every key and
+/// the series must be read instead.
+///
+/// Access is checked again after the scan. Off the main thread nothing stops the caller's rules
+/// changing while it runs, and it reads names and values without knowing whose they are, so
+/// what it read is discarded if the access has gone.
+fn answer_from_index(
+    may_read_every_key: impl Fn() -> ValkeyResult<bool>,
+    scan: impl FnOnce() -> ValkeyResult<BTreeSet<String>>,
+) -> ValkeyResult<Option<BTreeSet<String>>> {
+    if !may_read_every_key()? {
+        return Ok(None);
+    }
+    let answer = scan()?;
+    Ok(may_read_every_key()?.then_some(answer))
 }
 
 /// Whether the caller's rules grant read access to every key. Checked under one short lock
@@ -487,4 +513,58 @@ pub fn count_matched_series<S: GilSource + ?Sized>(
         }
     };
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn the_index_answers_a_caller_who_keeps_access_to_every_key() {
+        let answer = answer_from_index(|| Ok(true), || Ok(names(&["env"])));
+        assert_eq!(answer.unwrap(), Some(names(&["env"])));
+    }
+
+    #[test]
+    fn the_index_is_not_read_for_a_caller_without_access_to_every_key() {
+        let answer = answer_from_index(|| Ok(false), || panic!("scanned"));
+        assert_eq!(answer.unwrap(), None);
+    }
+
+    /// The scan gives its locks back, so the rules can change under it: what it read may then
+    /// belong to series the caller can no longer read.
+    #[test]
+    fn an_index_answer_is_discarded_when_access_goes_during_the_scan() {
+        let access = std::cell::Cell::new(true);
+        let answer = answer_from_index(
+            || Ok(access.get()),
+            || {
+                access.set(false);
+                Ok(names(&["secret"]))
+            },
+        );
+        assert_eq!(answer.unwrap(), None);
+    }
+
+    /// The caller's user was deleted while the scan ran: an error, not the answer.
+    #[test]
+    fn an_index_answer_is_discarded_when_the_caller_is_gone_after_the_scan() {
+        let checks = std::cell::Cell::new(0);
+        let answer = answer_from_index(
+            || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 {
+                    Ok(true)
+                } else {
+                    Err(ValkeyError::Str(error_consts::ACL_USER_UNAVAILABLE))
+                }
+            },
+            || Ok(names(&["secret"])),
+        );
+        assert!(answer.is_err());
+    }
 }

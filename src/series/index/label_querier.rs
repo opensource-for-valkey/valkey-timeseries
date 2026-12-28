@@ -24,6 +24,7 @@ use crate::common::constants::METRIC_NAME_LABEL;
 use crate::common::strings::filter::{NoOpSearchMatcher, StringFilter};
 use crate::common::threads::GilSource;
 use crate::error::{TsdbError, TsdbResult};
+use crate::error_consts;
 use crate::labels::filters::SeriesSelector;
 use crate::series::index::key_buffer::KeyBuffer;
 use crate::series::request_types::MetaDateRangeFilter;
@@ -1407,8 +1408,14 @@ fn rank_label_names_in_holds(
 /// opened, so the caller must be allowed to read every key. Unlike a search
 /// ([`collect_unscoped_label_names`]) it has no result limit.
 ///
+/// Between holds it asks `gone` whether the requester has stopped waiting. A scan with more to
+/// read then fails with `FANOUT_REQUESTER_GAVE_UP`; one that has read everything is answered.
+///
 /// Must not be called with the postings lock held: the scan takes it a hold at a time.
-pub(super) fn every_label_name(index: &TimeSeriesIndex) -> ValkeyResult<BTreeSet<String>> {
+pub(super) fn every_label_name(
+    index: &TimeSeriesIndex,
+    gone: &dyn Fn() -> bool,
+) -> ValkeyResult<BTreeSet<String>> {
     index.read_without_swap(|| {
         let mut names = BTreeSet::new();
         let opts = NameScanOptions {
@@ -1416,10 +1423,15 @@ pub(super) fn every_label_name(index: &TimeSeriesIndex) -> ValkeyResult<BTreeSet
             need_cardinality: false,
             entries_per_hold: LABEL_SCAN_ENTRIES_PER_HOLD,
         };
+        let mut abandoned = false;
         scan_label_names_in_holds(index, opts, false, None, None, |name, _, _| {
-            names.insert(name.to_owned());
-            ControlFlow::Continue(())
+            let step = keep_unless_gone(&mut names, name.to_owned(), gone);
+            abandoned = step.is_break();
+            step
         });
+        if abandoned {
+            return Err(ValkeyError::Str(error_consts::FANOUT_REQUESTER_GAVE_UP));
+        }
         Ok(names)
     })
 }
@@ -1428,9 +1440,10 @@ pub(super) fn every_label_name(index: &TimeSeriesIndex) -> ValkeyResult<BTreeSet
 pub(super) fn every_label_value(
     index: &TimeSeriesIndex,
     label_name: &str,
+    gone: &dyn Fn() -> bool,
 ) -> ValkeyResult<BTreeSet<String>> {
     index.read_without_swap(|| {
-        let values = LabelValueScan::new(
+        let mut scan = LabelValueScan::new(
             index,
             label_name,
             false,
@@ -1445,8 +1458,29 @@ pub(super) fn every_label_value(
                 })
             },
         );
-        Ok(values.map(|result| result.value).collect())
+        let mut values = BTreeSet::new();
+        if scan
+            .try_for_each(|result| keep_unless_gone(&mut values, result.value, gone))
+            .is_break()
+        {
+            return Err(ValkeyError::Str(error_consts::FANOUT_REQUESTER_GAVE_UP));
+        }
+        Ok(values)
     })
+}
+
+/// Adds `item` to `items`, unless a hold's worth of items has been added since `gone` was last
+/// asked and it now says nobody is waiting for the rest.
+fn keep_unless_gone(
+    items: &mut BTreeSet<String>,
+    item: String,
+    gone: &dyn Fn() -> bool,
+) -> ControlFlow<()> {
+    if !items.is_empty() && items.len().is_multiple_of(LABEL_SCAN_ENTRIES_PER_HOLD) && gone() {
+        return ControlFlow::Break(());
+    }
+    items.insert(item);
+    ControlFlow::Continue(())
 }
 
 /// `collect_unscoped_label_names` answers a label name search from the label index alone.
@@ -1733,12 +1767,14 @@ mod tests {
         every_label_value, label_cardinality_in_holds, label_search_exceeds_inline_budget,
         rank_label_names_in_holds, scan_label_names_in_holds, whole_label_scan_exceeds,
     };
+    use crate::error_consts;
     use crate::labels::{Label, MetricName};
     use crate::series::TimeSeries;
     use crate::series::index::postings::Postings;
     use itertools::Itertools;
     use std::collections::BTreeSet;
     use std::ops::ControlFlow;
+    use valkey_module::{ValkeyError, ValkeyResult};
 
     /// One series on each side of an import: `imported` will be hidden, `local` stays visible.
     fn index_with_hidden_series() -> TimeSeriesIndex {
@@ -3163,13 +3199,19 @@ mod tests {
         let set = |items: &[&str]| -> BTreeSet<String> {
             items.iter().map(|item| item.to_string()).collect()
         };
-        assert_eq!(every_label_name(&index).unwrap(), set(&["env", "job"]));
-        assert_eq!(every_label_value(&index, "env").unwrap(), set(&["local"]));
         assert_eq!(
-            every_label_value(&index, "only_imported").unwrap(),
+            every_label_name(&index, &|| false).unwrap(),
+            set(&["env", "job"])
+        );
+        assert_eq!(
+            every_label_value(&index, "env", &|| false).unwrap(),
+            set(&["local"])
+        );
+        assert_eq!(
+            every_label_value(&index, "only_imported", &|| false).unwrap(),
             set(&[])
         );
-        assert_eq!(every_label_value(&index, "").unwrap(), set(&[]));
+        assert_eq!(every_label_value(&index, "", &|| false).unwrap(), set(&[]));
     }
 
     /// More names and values than a search may return, and than one lock hold reads.
@@ -3191,8 +3233,37 @@ mod tests {
 
         let mut expected = names;
         expected.insert("host".to_string());
-        assert_eq!(every_label_name(&index).unwrap(), expected);
-        assert_eq!(every_label_value(&index, "host").unwrap(), values);
+        assert_eq!(every_label_name(&index, &|| false).unwrap(), expected);
+        assert_eq!(
+            every_label_value(&index, "host", &|| false).unwrap(),
+            values
+        );
+    }
+
+    /// Once the requester has gone, a scan with more to read stops with an error, never a short
+    /// answer; one that was finishing anyway is answered, as a batched read is.
+    #[test]
+    fn a_whole_label_scan_stops_once_its_requester_has_gone() {
+        let numbered = |count: usize| {
+            let mut postings = Postings::default();
+            for id in 1..=count as u64 {
+                postings.add_posting_for_label_value(id, &format!("name{id}"), "x");
+                postings.add_posting_for_label_value(id, "host", &format!("h{id}"));
+            }
+            index_of(postings)
+        };
+        let gave_up = |result: ValkeyResult<BTreeSet<String>>| matches!(result, Err(ValkeyError::Str(msg)) if msg == error_consts::FANOUT_REQUESTER_GAVE_UP);
+
+        let large = numbered(LABEL_SCAN_ENTRIES_PER_HOLD + 1);
+        assert!(gave_up(every_label_name(&large, &|| true)));
+        assert!(gave_up(every_label_value(&large, "host", &|| true)));
+
+        let small = numbered(10);
+        assert_eq!(every_label_name(&small, &|| true).unwrap().len(), 11);
+        assert_eq!(
+            every_label_value(&small, "host", &|| true).unwrap().len(),
+            10
+        );
     }
 
     /// Names are sized by the whole index, values by their own label's entries alone.
