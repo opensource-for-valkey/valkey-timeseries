@@ -300,6 +300,43 @@ class TestForklessSaveCluster(ValkeyTimeSeriesClusterTestCaseDebugMode):
         differ = [key for key in keys if on_primary.get(key) != on_replica.get(key)]
         assert not differ, f"{len(differ)} of {len(keys)} series differ on the replica: {differ}"
 
+    def test_a_relink_outlasts_an_outage_of_the_cluster(self):
+        """A relink that waits for the save is retried, and while the cluster is down every
+        attempt fails: a node refuses its own module's writes then. Given up on, the partner
+        named the old key for good, and compaction dropped the rule."""
+        client = self.node()
+        tags = self.tags_on(SAVING, "o", 40)
+        self.create_rule_pairs(client, tags, "outage")
+        self.fill()
+
+        self.start_slow_save()
+        pipe = client.pipeline(transaction=False)
+        for tag in tags:
+            pipe.execute_command("RENAME", f"{{{tag}}}:src", f"{{{tag}}}:new")
+        # One slot nobody serves takes the cluster down for this node, until the slot's owner
+        # is heard from again.
+        pipe.execute_command("CLUSTER", "DELSLOTS", 16383)
+        pipe.execute()
+        self.finish_save()
+        log = self.get_replication_group(SAVING).primary.logfile
+        self.wait_for_logfile(log, "could not relink")
+        if client.cluster("INFO")["cluster_state"] != "ok":
+            owner = self.node(self.CLUSTER_SIZE - 1).execute_command("CLUSTER", "MYID").decode()
+            client.execute_command("CLUSTER", "SETSLOT", 16383, "NODE", owner)
+        wait_for_equal(lambda: client.cluster("INFO")["cluster_state"], "ok", timeout=30)
+
+        wait_for_true(
+            lambda: all(
+                info(client, f"{{{tag}}}:dst")[b"sourceKey"] == f"{{{tag}}}:new".encode()
+                for tag in tags
+            ),
+            timeout=15,
+        )
+        for tag in tags:
+            client.execute_command("TS.ADD", f"{{{tag}}}:new", 3 * BUCKET_MS, 1)
+        short = [tag for tag in tags if range_of(client, f"{{{tag}}}:dst")[-1][0] != 2 * BUCKET_MS]
+        assert not short, f"{len(short)} of {len(tags)} destinations lack bucket 20"
+
     def test_compaction_on_the_saving_shard_reaches_its_destinations(self):
         """A source write that closes a bucket writes the rule's destination, which `TS.ADD`
         doesn't name: the save captures it first. Every destination gets its bucket, a series

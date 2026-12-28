@@ -333,7 +333,7 @@ fn get_rules_info(ctx: &Context, series: &TimeSeries) -> ValkeyValue {
         .filter_map(|rule| {
             // The key's own bytes: a lossy conversion turned a binary key into one no command
             // can name.
-            let Some(dest_key) = live_rule_dest(ctx, &series.key, rule) else {
+            let Some(dest_key) = live_rule_dest(ctx, series, rule) else {
                 ctx.log_warning("Compaction rule has an invalid destination; omitting it");
                 return None;
             };

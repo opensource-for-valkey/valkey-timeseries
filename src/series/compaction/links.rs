@@ -39,12 +39,12 @@ pub(crate) fn live_source_key(ctx: &Context, series: &TimeSeries) -> Option<Valk
         Ok(Some(source)) if source
             .rules
             .iter()
-            .any(|rule| rule_feeds(ctx, &source.key, rule, &series.key))
+            .any(|rule| rule_feeds(ctx, &source, rule, &series.key))
     );
     feeds_series.then_some(source_key)
 }
 
-/// Whether `rule`, held by the series stored under `source_key`, may still have a destination:
+/// Whether `rule`, held by `source`, may still have a destination:
 /// false only when its key is known to be gone, to hold another kind of value, or to name another
 /// source, the test the cascade applies before writing. Anything that cannot be told counts as
 /// live: a destination in use, and a rule whose destination is the source itself, which the
@@ -54,33 +54,33 @@ pub(crate) fn live_source_key(ctx: &Context, series: &TimeSeries) -> Option<Valk
 /// A rule outlives its destination until a write next tries to open it, which an append inside
 /// the open bucket does not do. Anything that acts on a stored rule without opening its
 /// destination must ask.
-pub(super) fn rule_may_be_live(ctx: &Context, source_key: &[u8], rule: &CompactionRule) -> bool {
-    let Some(dest_key) = current_dest(ctx, source_key, rule) else {
+pub(super) fn rule_may_be_live(ctx: &Context, source: &TimeSeries, rule: &CompactionRule) -> bool {
+    let Some(dest_key) = current_dest(ctx, source, rule) else {
         return false;
     };
-    if dest_key.as_ref() == source_key {
+    if dest_key.as_ref() == source.key.as_ref() {
         return true;
     }
     match try_get_timeseries(ctx, &create_key_string(ctx, &dest_key), None) {
-        Ok(Some(dest)) => links_back(ctx, &dest, source_key),
+        Ok(Some(dest)) => links_back(ctx, &dest, &source.key),
         Ok(None) => false,
         Err(err) => is_key_in_use(&err),
     }
 }
 
-/// The key the rule writes, held by the series under `source_key`: its destination's name, or,
-/// for a destination renamed during a forkless save whose relink is still pending, the new name
-/// the cascade finds it under. `None` when neither names `source_key` as its source.
+/// The key that `rule`, held by `source`, writes: its destination's name, or, for a destination
+/// renamed during a forkless save whose relink is still pending, the new name the cascade finds
+/// it under. `None` when neither names `source` as its source.
 pub(crate) fn live_rule_dest(
     ctx: &Context,
-    source_key: &[u8],
+    source: &TimeSeries,
     rule: &CompactionRule,
 ) -> Option<ValkeyString> {
-    let dest_key = current_dest(ctx, source_key, rule)?;
+    let dest_key = current_dest(ctx, source, rule)?;
     let dest_key = create_key_string(ctx, &dest_key);
     let names_source = matches!(
         try_get_timeseries(ctx, &dest_key, None),
-        Ok(Some(dest)) if links_back(ctx, &dest, source_key)
+        Ok(Some(dest)) if links_back(ctx, &dest, &source.key)
     );
     names_source.then_some(dest_key)
 }
@@ -102,24 +102,24 @@ fn source_key_of(ctx: &Context, series: &TimeSeries) -> Option<ValkeyString> {
     Some(create_key_string(ctx, &src))
 }
 
-/// The key that `rule`, held by the series under `source_key`, writes to (see [`current_name`]).
+/// The key that `rule`, one of `source`'s, writes to (see [`current_name`]).
 pub(super) fn current_dest<'a>(
     ctx: &Context,
-    source_key: &[u8],
+    source: &TimeSeries,
     rule: &'a CompactionRule,
 ) -> Option<Cow<'a, [u8]>> {
     current_name(
         || get_current_db(ctx),
-        source_key,
+        &source.key,
         rule.dest.key(),
-        End::Dest,
+        End::Dest(&source.rules),
     )
 }
 
-/// Whether `rule`, held by the series under `parent_key`, feeds the series under `key`: by name,
-/// or by the name it had before a rename whose relink is still pending.
-fn rule_feeds(ctx: &Context, parent_key: &[u8], rule: &CompactionRule, key: &[u8]) -> bool {
-    current_dest(ctx, parent_key, rule).is_some_and(|dest| dest.as_ref() == key)
+/// Whether `rule`, held by `parent`, feeds the series under `key`: by name, or by the name it had
+/// before a rename whose relink is still pending.
+fn rule_feeds(ctx: &Context, parent: &TimeSeries, rule: &CompactionRule, key: &[u8]) -> bool {
+    current_dest(ctx, parent, rule).is_some_and(|dest| dest.as_ref() == key)
 }
 
 /// The still-open bucket of the rule that feeds `series`, a compaction destination (`LATEST`).
@@ -133,7 +133,7 @@ pub(crate) fn get_latest_compaction_sample(ctx: &Context, series: &TimeSeries) -
     let rule = parent
         .rules
         .iter()
-        .find(|rule| rule_feeds(ctx, &parent.key, rule, &series.key))?;
+        .find(|rule| rule_feeds(ctx, &parent, rule, &series.key))?;
     let (start, mut agg) = if rule.dirty {
         // Failed applications and load repairs leave the saved aggregator untrustworthy.
         // Rebuild a copy so LATEST is correct before the next write, without mutating state
@@ -346,16 +346,21 @@ const RELINK_COMMAND: &str = "TS._RELINK";
 const RELINK_RETRY: Duration = Duration::from_millis(5);
 /// The longest delay between retries.
 const RELINK_RETRY_MAX: Duration = Duration::from_millis(160);
+/// The delay after a round the server refused: the save doesn't decide when that ends.
+const RELINK_RETRY_FAILED: Duration = Duration::from_secs(1);
+/// A relink failed since relinks last had nothing left to do.
+static RELINK_FAILING: AtomicBool = AtomicBool::new(false);
 /// The delay before the next retry, in milliseconds (see [`next_retry_delay`]).
 static RETRY_DELAY_MS: AtomicU64 = AtomicU64::new(RELINK_RETRY.as_millis() as u64);
 
 /// Which end of a rule a link names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum End {
+#[derive(Debug, Clone, Copy)]
+pub(super) enum End<'r> {
     /// A destination's link to its source.
     Source,
-    /// A source's rule, naming its destination.
-    Dest,
+    /// A source's rule, naming its destination. With all the rules that source holds: whether a
+    /// relink drops one depends on the others.
+    Dest(&'r [CompactionRule]),
 }
 
 /// What `link`, held by the series under `holder`, names now: `link` itself, or, while relinks of
@@ -372,7 +377,7 @@ pub(super) fn current_name<'a>(
     db: impl FnOnce() -> i32,
     holder: &[u8],
     link: &'a [u8],
-    end: End,
+    end: End<'_>,
 ) -> Option<Cow<'a, [u8]>> {
     if !has_pending_relinks() {
         return Some(Cow::Borrowed(link));
@@ -381,25 +386,43 @@ pub(super) fn current_name<'a>(
     follow_relinks(&read_lock(&PENDING_RELINKS), db, holder, link, end)
 }
 
-/// [`current_name`] over `pending`: what [`relink_partner`] makes of `link`, one relink of
-/// `holder` after another.
+/// [`current_name`] over `pending`: what [`relink`] makes of `link`, one relink of `holder` after
+/// another. `None` for a rule that one drops: another rule of `holder` is then given its name.
 fn follow_relinks<'a>(
     pending: &[PendingRelink],
     db: i32,
     holder: &[u8],
     link: &'a [u8],
-    end: End,
+    end: End<'_>,
 ) -> Option<Cow<'a, [u8]>> {
     let mut renamed: Option<&[u8]> = None;
+    // The names `holder`'s rules have by now. Rules naming one key share their fate, so the one
+    // asked about needs no telling apart from another with its name.
+    let mut others: Vec<&[u8]> = Vec::new();
+    let mut followed = false;
     for relink in pending {
-        if relink.db != db || relink.partner.as_ref() != holder {
+        if relink.db != db || relink.partner.as_ref() != holder || relink.old == relink.new {
             continue;
         }
+        let (old, new) = (relink.old.as_ref(), relink.new.as_ref());
+        if let End::Dest(rules) = end
+            && !std::mem::replace(&mut followed, true)
+        {
+            others.extend(rules.iter().map(|rule| rule.dest.key()));
+        }
         let current = renamed.unwrap_or(link);
-        if relink.old.as_ref() == current {
-            renamed = Some(&relink.new);
-        } else if end == End::Dest && relink.new.as_ref() == current {
+        if old == current {
+            renamed = Some(new);
+        } else if new == current && others.contains(&old) {
             return None;
+        }
+        if others.contains(&old) {
+            others.retain(|name| *name != new);
+        }
+        for name in &mut others {
+            if *name == old {
+                *name = new;
+            }
         }
     }
     Some(match renamed {
@@ -705,18 +728,40 @@ fn waiting_partners(pending: &[PendingRelink]) -> Vec<WaitingPartner> {
     partners
 }
 
-/// Runs the relinks of one partner through [`RELINK_COMMAND`]. Returns `false` if the save still
-/// holds the partner.
+/// What became of one attempt to run a partner's relinks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    /// They ran, or the partner is gone: nothing is left to do.
+    Done,
+    /// The save still holds the partner.
+    Held,
+    /// The server refused the call, as it does while the cluster is down.
+    Failed,
+}
+
+/// Runs the relinks of one partner through [`RELINK_COMMAND`].
 ///
 /// The save is asked about the renamed series as well, though the command writes only the
 /// partner: a diskless sync that sent their RENAME must then send the partner as it was, wait
 /// until it has, and send this after both.
-fn relink_through_call(ctx: &Context, waiting: &WaitingPartner) -> bool {
-    let warn = |err: &dyn std::fmt::Display| {
-        log_warning(format!(
-            "TSDB: could not relink '{}' after a rename: {err}",
-            key_for_display(&waiting.partner)
-        ));
+fn relink_through_call(ctx: &Context, waiting: &WaitingPartner) -> Attempt {
+    let failed = |err: &dyn std::fmt::Display| {
+        // A node also refuses a call for a key it no longer serves, and always will.
+        let partner = create_key_string(ctx, &waiting.partner);
+        if matches!(
+            try_get_timeseries(ctx, &partner, None),
+            Ok(None) | Err(ValkeyError::WrongType)
+        ) {
+            return Attempt::Done;
+        }
+        // Once per outage: every partner is refused, again on every retry.
+        if !RELINK_FAILING.swap(true, Ordering::Relaxed) {
+            log_warning(format!(
+                "TSDB: could not relink '{}' after a rename, will retry: {err}",
+                key_for_display(&waiting.partner)
+            ));
+        }
+        Attempt::Failed
     };
     if is_forkless_save_in_progress() {
         let keys: Vec<ValkeyString> = std::iter::once(&waiting.partner)
@@ -725,8 +770,8 @@ fn relink_through_call(ctx: &Context, waiting: &WaitingPartner) -> bool {
             .collect();
         match expedite(ctx, &keys) {
             Ok(false) => {}
-            Ok(true) => return false,
-            Err(err) => warn(&err),
+            Ok(true) => return Attempt::Held,
+            Err(err) => return failed(&err),
         }
     }
     let options = CallOptionsBuilder::new()
@@ -737,12 +782,9 @@ fn relink_through_call(ctx: &Context, waiting: &WaitingPartner) -> bool {
     let reply: CallResult =
         as_module_internal_call(|| ctx.call_ext(RELINK_COMMAND, &options, &args));
     match reply {
-        Ok(_) => true,
-        Err(err) if is_in_use_reply(err.as_bytes()) => false,
-        Err(err) => {
-            warn(&err);
-            true
-        }
+        Ok(_) => Attempt::Done,
+        Err(err) if is_in_use_reply(err.as_bytes()) => Attempt::Held,
+        Err(err) => failed(&err),
     }
 }
 
@@ -755,10 +797,13 @@ fn arm_retry(ctx: &Context) {
 
 /// The delay before the retry after one that waited `delay`. A round calls [`RELINK_COMMAND`]
 /// once per waiting partner, so while the save lets none through, rounds come less often, up
-/// to [`RELINK_RETRY_MAX`]; one that relinked something starts again from [`RELINK_RETRY`].
-fn next_retry_delay(delay: Duration, progressed: bool) -> Duration {
+/// to [`RELINK_RETRY_MAX`]; one that relinked something starts again from [`RELINK_RETRY`]. One
+/// that `failed` comes after [`RELINK_RETRY_FAILED`].
+fn next_retry_delay(delay: Duration, progressed: bool, failed: bool) -> Duration {
     if progressed {
         RELINK_RETRY
+    } else if failed {
+        RELINK_RETRY_FAILED
     } else {
         (delay * 2).min(RELINK_RETRY_MAX)
     }
@@ -775,21 +820,26 @@ fn retry_pending_relinks(ctx: &Context, (): ()) {
 fn run_pending_relinks(ctx: &Context) {
     let saved_db = get_current_db(ctx);
     let waiting = waiting_partners(&read_lock(&PENDING_RELINKS));
-    let mut progressed = false;
+    let (mut progressed, mut failed) = (false, false);
     for partner in &waiting {
         set_current_db(ctx, partner.db);
-        if relink_through_call(ctx, partner) {
-            progressed = true;
-            // The command took them, unless the partner is gone.
-            take_pending_relinks(partner.db, &partner.partner);
+        match relink_through_call(ctx, partner) {
+            Attempt::Done => {
+                progressed = true;
+                // The command took them, unless the partner is gone.
+                take_pending_relinks(partner.db, &partner.partner);
+            }
+            Attempt::Held => {}
+            Attempt::Failed => failed = true,
         }
     }
     set_current_db(ctx, saved_db);
     let more = has_pending_relinks();
     let delay = if more {
         let delay = Duration::from_millis(RETRY_DELAY_MS.load(Ordering::Relaxed));
-        next_retry_delay(delay, progressed)
+        next_retry_delay(delay, progressed, failed)
     } else {
+        RELINK_FAILING.store(false, Ordering::Relaxed);
         // Nothing left waits: the next save's first retry comes at the shortest delay.
         RELINK_RETRY
     };
@@ -930,7 +980,7 @@ fn rule_node(ctx: &Context, key: &[u8]) -> ValkeyResult<Option<RuleNode>> {
 /// ([`current_name`]).
 fn node_of(
     series: &TimeSeries,
-    current: impl for<'a> Fn(&'a [u8], End) -> Option<Cow<'a, [u8]>>,
+    current: impl for<'a> Fn(&'a [u8], End<'_>) -> Option<Cow<'a, [u8]>>,
 ) -> RuleNode {
     RuleNode {
         source: series
@@ -941,7 +991,7 @@ fn node_of(
         dests: series
             .rules
             .iter()
-            .filter_map(|rule| current(rule.dest.key(), End::Dest))
+            .filter_map(|rule| current(rule.dest.key(), End::Dest(&series.rules)))
             .map(Cow::into_owned)
             .collect(),
     }
@@ -1076,7 +1126,7 @@ pub(crate) fn batch_feeds_itself<'a>(
 ) -> bool {
     let mut dests: Vec<Cow<[u8]>> = Vec::new();
     for series in batch {
-        dests.extend((series.rules.iter()).filter_map(|rule| current_dest(ctx, &series.key, rule)));
+        dests.extend((series.rules.iter()).filter_map(|rule| current_dest(ctx, series, rule)));
     }
     !dests.is_empty()
         && rules_reach_a_member(dests.iter().map(AsRef::as_ref), is_member, |key| {
@@ -1193,7 +1243,8 @@ mod tests {
             PENDING_COUNT.store(pending.len(), Ordering::Release);
         };
         let target = |db: i32, holder: &str, link: &str| -> Option<String> {
-            current_name(|| db, holder.as_bytes(), link.as_bytes(), End::Dest)
+            let rules = [rule_to(link)];
+            current_name(|| db, holder.as_bytes(), link.as_bytes(), End::Dest(&rules))
                 .map(|name| String::from_utf8(name.into_owned()).unwrap())
         };
 
@@ -1229,7 +1280,11 @@ mod tests {
             &'static [(&'static str, &'static str)],
             [Option<&'static str>; 2],
         );
-        let cases: [Case; 6] = [
+        let cases: [Case; 9] = [
+            // A name `p` has no rule for: its rule for the other key stays.
+            (&[("copy", "a")], [Some("a"), Some("b")]),
+            (&[("a", "b"), ("copy", "a")], [Some("b"), None]),
+            (&[("a", "b"), ("a", "b")], [Some("b"), None]),
             (&[("a", "b")], [Some("b"), None]),
             (&[("a", "b"), ("b", "a")], [Some("a"), None]),
             (&[("a", "b"), ("b", "c")], [Some("c"), None]),
@@ -1249,7 +1304,8 @@ mod tests {
             source.rules = vec![rule_to("a"), rule_to("b")];
             source.rules[1].bucket_duration = 50;
 
-            let followed = [b"a", b"b"].map(|link| follow_relinks(&log, 0, b"p", link, End::Dest));
+            let followed = [b"a", b"b"]
+                .map(|link| follow_relinks(&log, 0, b"p", link, End::Dest(&source.rules)));
             assert_eq!(
                 followed.each_ref().map(Option::as_deref),
                 expected.map(|name| name.map(str::as_bytes)),
@@ -1270,6 +1326,49 @@ mod tests {
                 expected.map(|name| name.map(str::as_bytes)),
                 "{renames:?}"
             );
+        }
+    }
+
+    /// The same for every log of up to four renames between four names, of which `p` has rules
+    /// for two and its source link for one.
+    #[test]
+    fn following_the_relinks_agrees_with_running_them() {
+        const NAMES: [&str; 4] = ["a", "b", "c", "d"];
+        let renames: Vec<(&str, &str)> = NAMES
+            .iter()
+            .flat_map(|old| NAMES.iter().map(move |new| (*old, *new)))
+            .collect();
+        let mut logs: Vec<Vec<PendingRelink>> = vec![Vec::new()];
+        let mut start = 0;
+        for _ in 0..4 {
+            let end = logs.len();
+            for i in start..end {
+                for (old, new) in &renames {
+                    let mut log = logs[i].clone();
+                    log.push(pending(0, "p", old, new));
+                    logs.push(log);
+                }
+            }
+            start = end;
+        }
+        for log in &logs {
+            let mut p = series_at("p");
+            p.rules = vec![rule_to("a"), rule_to("b")];
+            p.rules[1].bucket_duration = 50;
+            p.src_series = Some(SeriesLink::from_key(b"a"));
+            let name = |link: Option<Cow<[u8]>>| link.map(Cow::into_owned);
+            let rules = End::Dest(&p.rules);
+            let followed = [b"a", b"b"].map(|link| name(follow_relinks(log, 0, b"p", link, rules)));
+            let source = name(follow_relinks(log, 0, b"p", b"a", End::Source));
+            for relink in log {
+                relink_partner(&mut p, &relink.old, &relink.new);
+            }
+            let left = [10, 50].map(|bucket| {
+                let rule = p.rules.iter().find(|r| r.bucket_duration == bucket);
+                rule.map(|r| r.dest.key().to_vec())
+            });
+            assert_eq!(followed, left, "{log:?}");
+            assert_eq!(source.as_deref(), p.src_series.as_ref().map(|s| s.key()));
         }
     }
 
@@ -1344,11 +1443,17 @@ mod tests {
         let mut delay = RELINK_RETRY;
         let mut delays = Vec::new();
         for _ in 0..7 {
-            delay = next_retry_delay(delay, false);
+            delay = next_retry_delay(delay, false, false);
             delays.push(delay.as_millis());
         }
         assert_eq!(delays, [10, 20, 40, 80, 160, 160, 160]);
-        assert_eq!(next_retry_delay(delay, true), RELINK_RETRY);
+        assert_eq!(next_retry_delay(delay, true, false), RELINK_RETRY);
+        assert_eq!(next_retry_delay(delay, false, true), RELINK_RETRY_FAILED);
+        // Once the server accepts the calls again, back to the save's pace.
+        assert_eq!(
+            next_retry_delay(RELINK_RETRY_FAILED, false, false),
+            RELINK_RETRY_MAX
+        );
     }
 
     /// Empties the process-wide pending relinks when dropped, so a test that fails midway leaves
@@ -1406,7 +1511,7 @@ mod tests {
         assert_eq!(relinks, [pending(0, "nsrc", "ndst", "ndst")]);
         // What is left to send changes no link.
         assert_eq!(
-            follow_relinks(&relinks, 0, b"nsrc", b"ndst", End::Dest).as_deref(),
+            follow_relinks(&relinks, 0, b"nsrc", b"ndst", End::Dest(&source.rules)).as_deref(),
             Some(b"ndst".as_slice())
         );
     }

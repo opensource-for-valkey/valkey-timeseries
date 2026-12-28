@@ -347,6 +347,42 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
         assert {key: self.range_of(key) for key in keys} == at_start
         assert retries > 0, "no write had to wait for the save: the test proves nothing"
 
+    @pytest.mark.parametrize("saving", [False, True], ids=["no save", "save"])
+    def test_a_copy_renamed_over_its_original_takes_its_rule(self, saving):
+        """A restored copy of a destination names the original's source, which has no rule for
+        it. Renamed over the original, it takes that one's place under the source's rule. While
+        the relink waited, the rule was taken for one the rename had ended: TS.INFO left it out,
+        and TS.CREATERULE gave the destination a second source and let it feed its own."""
+        client = self.client
+        for i in range(SERIES):
+            for name in ("src", "dst", "other"):
+                client.execute_command("TS.CREATE", f"{name}:{i}")
+            client.execute_command(
+                "TS.CREATERULE", f"src:{i}", f"dst:{i}", "AGGREGATION", "SUM", BUCKET_MS
+            )
+            client.execute_command("RESTORE", f"copy:{i}", 0, client.dump(f"dst:{i}"))
+        if saving:
+            self.start_slow_forkless_save()
+
+        wrong = {}
+        for i in range(SERIES):
+            src, dst = f"src:{i}", f"dst:{i}"
+            # In one transaction, so the relink waits for all of it.
+            pipe = client.pipeline(transaction=True)
+            pipe.execute_command("RENAME", f"copy:{i}", dst)
+            pipe.execute_command("TS.INFO", src)
+            pipe.execute_command("TS.CREATERULE", f"other:{i}", dst, "AGGREGATION", "SUM", 100)
+            pipe.execute_command("TS.CREATERULE", dst, src, "AGGREGATION", "SUM", 100)
+            _, info, second, cycle = pipe.execute(raise_on_error=False)
+            rules = [rule[0] for rule in dict(zip(info[::2], info[1::2]))[b"rules"]]
+            if rules != [dst.encode()] or "already has a src rule" not in str(second) \
+                    or "circular dependency" not in str(cycle):
+                wrong[i] = (rules, second, cycle)
+        if saving:
+            client.config_set("rdb-key-save-delay", 0)
+            self.server.wait_for_save_done()
+        assert not wrong, f"{len(wrong)} of {SERIES}: {next(iter(wrong.values()))}"
+
     def test_a_transaction_is_refused_a_compaction_write(self):
         """Inside MULTI the command can't have the save capture its destinations first (that
         would reset the transaction's replication decision), so it refuses the write. A write

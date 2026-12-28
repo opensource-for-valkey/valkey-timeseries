@@ -744,7 +744,7 @@ fn get_compaction_series<'a>(
         {
             Resolved::Stale
         } else {
-            resolve_destination(ctx, &series.key, rule, visited, &destinations)
+            resolve_destination(ctx, series, rule, visited, &destinations)
         };
         let (dest_key, dest) = match resolved {
             Resolved::Open(dest_key, dest) => (Some(dest_key), Some(dest)),
@@ -774,14 +774,15 @@ fn get_compaction_series<'a>(
 
 fn resolve_destination<'a>(
     ctx: &'a Context,
-    source_key: &[u8],
+    source: &TimeSeries,
     rule: &CompactionRule,
     visited: &Visited,
     opened: &Destinations<'a>,
 ) -> Resolved<'a> {
     // The rule may still name a destination by the key it had before a rename during a forkless
     // save, which is holding back the relink (see `links::defer_relinks`).
-    let Some(dest_bytes) = current_dest(ctx, source_key, rule) else {
+    let source_key: &[u8] = &source.key;
+    let Some(dest_bytes) = current_dest(ctx, source, rule) else {
         // The rename overwrote this rule's destination.
         return Resolved::Stale;
     };

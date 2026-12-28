@@ -440,7 +440,7 @@ impl TimeSeries {
     /// Not part of [`Self::remove_range_with_compaction`]: a replica or an AOF replay must apply
     /// the delete its primary already accepted.
     pub(crate) fn check_delete_start(&self, ctx: &Context, start_ts: Timestamp) -> TsdbResult<()> {
-        self.check_delete_start_with(start_ts, |rule| rule_may_be_live(ctx, &self.key, rule))
+        self.check_delete_start_with(start_ts, |rule| rule_may_be_live(ctx, self, rule))
     }
 
     fn check_delete_start_with(

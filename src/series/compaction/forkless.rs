@@ -96,7 +96,7 @@ fn queue_destinations(
     for rule in &series.rules {
         // A destination renamed while its relink waits for the save is written under its new
         // name (see `links::current_name`).
-        if let Some(dest_key) = current_dest(ctx, &series.key, rule)
+        if let Some(dest_key) = current_dest(ctx, series, rule)
             && seen.insert(dest_key.as_ref().into())
         {
             pending.push(create_key_string(ctx, &dest_key));
