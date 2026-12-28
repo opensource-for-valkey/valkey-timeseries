@@ -60,8 +60,8 @@ covers only that. `TS.MDEL … LOCAL` waits only for the series it writes.
 Also in cluster mode, while a forkless save streams a full sync to a replica, a write that reaches
 series in more than one hash slot replies `TRYAGAIN` until the sync ends, and writes nothing:
 
-- `TS.MDEL … LOCAL` with a time range, when its matches are in several slots. Deleting whole
-  series isn't affected;
+- `TS.MDEL … LOCAL` with a time range, when its matches and their compaction destinations are in
+  several slots. Deleting whole series isn't affected;
 - a write to a series whose compaction rule has its destination in another slot of the same node.
   `TS.CREATERULE` can't create such a rule in a cluster, but series moved from a standalone server
   can hold one.
