@@ -209,8 +209,8 @@ class TestForklessSaveCluster(ValkeyTimeSeriesClusterTestCaseDebugMode):
         """A fanned-out TS.MDEL runs each shard's share outside the server's `call()`, so the
         saving shard refuses its share for as long as its save runs. The client gets that
         shard's `TRYAGAIN`, which cluster clients retry, not an aggregate internal error that no
-        client retries. The other shards may already have deleted their matches; a retry after
-        the save deletes the rest, and counts only those."""
+        client retries. The other shards delete their matches all the same, maybe after that reply;
+        a retry after the save deletes the rest, and counts only those."""
         cluster = self.cluster()
         keys_on = {}
         for shard in range(self.CLUSTER_SIZE):
@@ -229,6 +229,10 @@ class TestForklessSaveCluster(ValkeyTimeSeriesClusterTestCaseDebugMode):
         assert "forkless save" in str(refused.value)
         assert self.metric(SAVING, "rdb", "rdb_forkless_retries_total") > retries
         assert self.metric(COORDINATOR, "fanout", "fanout_errors_forkless_save_total") > refusals
+        # The refusal ends the command without waiting for the other shards. Each still runs the
+        # share it was sent, but a retry that overtook one would delete and count its keys.
+        others = [key for shard, keys in keys_on.items() if shard != SAVING for key in keys]
+        wait_for_true(lambda: not any(cluster.exists(key) for key in others))
         assert all(cluster.exists(key) for key in keys_on[SAVING])
         self.finish_save()
 
