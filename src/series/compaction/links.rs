@@ -23,7 +23,8 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use valkey_module::{
-    CallOptionsBuilder, CallResult, Context, Status, ValkeyError, ValkeyResult, ValkeyString,
+    CallOptionsBuilder, CallResult, Context, ContextFlags, Status, ValkeyError, ValkeyResult,
+    ValkeyString,
 };
 
 /// The key of the series that feeds `series`, while that source still has a rule for it.
@@ -663,8 +664,8 @@ fn take_relinks_of(
 }
 
 /// Records the relink of each of `partners` and has a post-notification job run them. Returns
-/// `false`, recording nothing, when the server refuses the job (a read-only replica), and the
-/// caller relinks inline.
+/// `false`, recording nothing, where the server runs no such jobs (a read-only replica, or while
+/// loading), and the caller relinks inline.
 fn defer_relinks(
     ctx: &Context,
     db: i32,
@@ -672,6 +673,13 @@ fn defer_relinks(
     old_key: &[u8],
     new_key: &[u8],
 ) -> bool {
+    // Asked first: the crate leaks the callback of a job the server refuses.
+    if ctx
+        .get_flags()
+        .intersects(ContextFlags::READONLY | ContextFlags::LOADING)
+    {
+        return false;
+    }
     let save = current_forkless_save();
     let recorded = {
         let mut pending = write_lock(&PENDING_RELINKS);
