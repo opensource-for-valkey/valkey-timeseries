@@ -105,16 +105,9 @@ crate::fanout::fanout_operation!(INDEX_MEMORY_FANOUT, IndexMemoryFanoutCommand);
 impl FanoutClientCommand for IndexMemoryFanoutCommand {
     type Request = IndexMemoryRequest;
     type Response = IndexMemoryResponse;
-    type Filter = ();
 
     fn name() -> &'static str {
         "cmd:index_memory"
-    }
-
-    fn filter(&self) {}
-
-    fn parse_filter(_: &IndexMemoryRequest) -> ValkeyResult<()> {
-        Ok(())
     }
 
     /// Walks the index without the GIL: it takes only the postings read locks, which rank
@@ -122,7 +115,6 @@ impl FanoutClientCommand for IndexMemoryFanoutCommand {
     fn get_local_response(
         ctx: &FanoutContext,
         req: IndexMemoryRequest,
-        (): (),
     ) -> ValkeyResult<IndexMemoryResponse> {
         // Each node gates its own internals, as it would for a direct TS._DEBUG call.
         ensure_debug_enabled()?;

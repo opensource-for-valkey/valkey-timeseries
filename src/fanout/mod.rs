@@ -42,8 +42,6 @@ pub(crate) use cluster_map::NUM_SLOTS;
 pub use cluster_map::{ClusterMap, ClusterNodesSource, FanoutTarget, NodeInfo};
 #[cfg(test)]
 pub(crate) use cluster_map::{NodeHealth, NodeRole, SocketAddress};
-#[cfg(test)]
-pub(crate) use registry::answer_peer;
 pub(crate) use registry::{
     FANOUT_OPERATIONS, RegisteredOperation, fanout_operation, registered_operation,
     validate_fanout_operations,

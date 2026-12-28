@@ -1,7 +1,7 @@
 use super::fanout_codec::generated::{
     LabelResultsSortOrder, LabelSearchRequest, LabelSearchResponse,
 };
-use crate::commands::fanout_codec::filters::parse_selectors;
+use crate::commands::fanout_codec::filters::{OptionalFilter, WithFilter};
 use crate::commands::fanout_codec::{
     LabelSearchAlgorithm, LabelSearchResult as FanoutLabelSearchResult, LabelSearchType,
 };
@@ -14,7 +14,6 @@ use crate::common::strings::filter::SearchAlgorithm;
 use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
-use crate::labels::filters::SelectorList;
 use crate::series::index::{
     LabelSearchResult as IndexLabelSearchResult, ResumePoint, SEARCH_RESULT_LIMIT_MAX, SearchHints,
     SearchResultOrdering, apply_search_hints,
@@ -47,26 +46,19 @@ impl LabelSearchFanoutCommand {
 crate::fanout::fanout_operation!(LABEL_SEARCH_FANOUT, LabelSearchFanoutCommand);
 
 impl FanoutClientCommand for LabelSearchFanoutCommand {
-    type Request = LabelSearchRequest;
+    type Request = OptionalFilter<LabelSearchRequest>;
     type Response = LabelSearchResponse;
-    type Filter = SelectorList;
 
     fn name() -> &'static str {
         "cmd:label_search"
     }
 
-    fn filter(&self) -> SelectorList {
-        self.args.series_filter.matchers.clone()
-    }
-
-    fn parse_filter(req: &Self::Request) -> ValkeyResult<SelectorList> {
-        parse_selectors(&req.filters)
-    }
-
     fn get_local_response(
         ctx: &FanoutContext,
-        req: LabelSearchRequest,
-        matchers: SelectorList,
+        WithFilter {
+            message: req,
+            filter: matchers,
+        }: Self::Request,
     ) -> ValkeyResult<LabelSearchResponse> {
         let threshold = u8::try_from(req.threshold)
             .ok()
@@ -169,7 +161,7 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
         })
     }
 
-    fn generate_request(&self) -> LabelSearchRequest {
+    fn generate_request(&self) -> Self::Request {
         let filters = self.args.series_filter.matchers.texts().to_vec();
 
         let label = self
@@ -195,7 +187,7 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
         }
         .into();
 
-        LabelSearchRequest {
+        let message = LabelSearchRequest {
             request_type: self.args.search_type.into(),
             label,
             search: self.args.search.clone(),
@@ -219,6 +211,10 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
                 .as_ref()
                 .filter(|_| self.args.sort_order == SearchResultOrdering::ScoreDesc)
                 .map(|r| r.score),
+        };
+        WithFilter {
+            message,
+            filter: self.args.series_filter.matchers.clone(),
         }
     }
 

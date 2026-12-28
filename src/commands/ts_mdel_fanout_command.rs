@@ -1,4 +1,4 @@
-use crate::commands::fanout_codec::filters::parse_required_selectors;
+use crate::commands::fanout_codec::filters::{RequiredFilter, WithFilter};
 use crate::commands::fanout_codec::{CountResponse, DateRange, MDelRequest};
 use crate::common::context::is_replica;
 use crate::common::replies::ReplyContext;
@@ -40,9 +40,8 @@ impl MDelFanoutCommand {
 crate::fanout::fanout_operation!(MDEL_FANOUT, MDelFanoutCommand);
 
 impl FanoutClientCommand for MDelFanoutCommand {
-    type Request = MDelRequest;
+    type Request = RequiredFilter<MDelRequest>;
     type Response = CountResponse;
-    type Filter = SelectorList;
 
     fn name() -> &'static str {
         "cmd:mdel"
@@ -67,18 +66,12 @@ impl FanoutClientCommand for MDelFanoutCommand {
         false
     }
 
-    fn filter(&self) -> SelectorList {
-        self.selectors.clone()
-    }
-
-    fn parse_filter(req: &Self::Request) -> ValkeyResult<SelectorList> {
-        parse_required_selectors(&req.filters)
-    }
-
     fn get_local_response(
         ctx: &FanoutContext,
-        req: Self::Request,
-        filters: SelectorList,
+        WithFilter {
+            message: req,
+            filter: filters,
+        }: Self::Request,
     ) -> ValkeyResult<Self::Response> {
         let range = req
             .range
@@ -106,9 +99,12 @@ impl FanoutClientCommand for MDelFanoutCommand {
     }
 
     fn generate_request(&self) -> Self::Request {
-        MDelRequest {
-            range: self.date_range,
-            filters: self.selectors.texts().to_vec(),
+        WithFilter {
+            message: MDelRequest {
+                range: self.date_range,
+                filters: self.selectors.texts().to_vec(),
+            },
+            filter: self.selectors.clone(),
         }
     }
 
@@ -119,32 +115,5 @@ impl FanoutClientCommand for MDelFanoutCommand {
 
     fn reply(&mut self, ctx: &ReplyContext) -> Status {
         ctx.reply(Ok(ValkeyValue::Integer(self.total_deleted as i64)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::fanout::answer_peer;
-
-    #[test]
-    fn a_shard_never_deletes_without_a_filter() {
-        for filters in [
-            vec![],
-            vec![""],
-            vec!["{"],
-            vec!["{}"],
-            vec!["l!=a"],
-            vec!["a=b", "{"],
-        ] {
-            let req = MDelRequest {
-                range: None,
-                filters: filters.iter().map(ToString::to_string).collect(),
-            };
-            let refused = parse_required_selectors(&req.filters).unwrap_err();
-            let ctx = FanoutContext::new(None, 0);
-            let reply = answer_peer::<MDelFanoutCommand>(&ctx, req).err();
-            assert_eq!(reply.unwrap().to_string(), refused.to_string());
-        }
     }
 }

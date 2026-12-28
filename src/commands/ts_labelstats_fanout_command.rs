@@ -1,4 +1,4 @@
-use super::fanout_codec::filters::parse_selectors;
+use super::fanout_codec::filters::{OptionalFilter, WithFilter};
 use super::fanout_codec::generated::{LabelValueCounts, StatsRequest, StatsResponse, ValueCount};
 use crate::commands::DEFAULT_STATS_RESULTS_LIMIT;
 use crate::commands::command_parser::LabelStatsOptions;
@@ -10,7 +10,6 @@ use crate::fanout::serialization::{Deserialized, Serialized};
 use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
-use crate::labels::filters::SelectorList;
 use crate::series::index::{LabelCensus, LabelScan, PostingsStats, StatsBuilder, read_db_index};
 use ahash::AHashMap;
 use prost::Message;
@@ -139,26 +138,18 @@ impl Default for LabelStatsFanoutCommand {
 crate::fanout::fanout_operation!(LABEL_STATS_FANOUT, LabelStatsFanoutCommand);
 
 impl FanoutClientCommand for LabelStatsFanoutCommand {
-    type Request = StatsRequest;
+    type Request = OptionalFilter<StatsRequest>;
     type Response = LabelStatsShare;
-    type Filter = SelectorList;
 
     fn name() -> &'static str {
         "cmd:label_stats"
     }
 
-    fn filter(&self) -> SelectorList {
-        self.options.filters.clone()
-    }
-
-    fn parse_filter(req: &Self::Request) -> ValkeyResult<SelectorList> {
-        parse_selectors(&req.filters)
-    }
-
     fn get_local_response(
         ctx: &FanoutContext,
-        _: StatsRequest,
-        matchers: SelectorList,
+        WithFilter {
+            filter: matchers, ..
+        }: Self::Request,
     ) -> ValkeyResult<LabelStatsShare> {
         {
             // A request whose requester gave up while this share waited for the lock stops here.
@@ -177,9 +168,12 @@ impl FanoutClientCommand for LabelStatsFanoutCommand {
         Ok(LabelStatsShare::counted(census.into()))
     }
 
-    fn generate_request(&self) -> StatsRequest {
-        StatsRequest {
-            filters: self.options.filters.texts().to_vec(),
+    fn generate_request(&self) -> Self::Request {
+        WithFilter {
+            message: StatsRequest {
+                filters: self.options.filters.texts().to_vec(),
+            },
+            filter: self.options.filters.clone(),
         }
     }
 

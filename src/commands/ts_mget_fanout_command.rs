@@ -1,12 +1,11 @@
 use super::fanout_codec::generated::{MGetValue, MultiGetRequest, MultiGetResponse};
-use crate::commands::fanout_codec::filters::parse_required_selectors;
+use crate::commands::fanout_codec::filters::{RequiredFilter, WithFilter};
 use crate::commands::read_mget_values;
 use crate::commands::utils::{get_multi_command_targets, reply_with_mget_values};
 use crate::common::logging::log_error;
 use crate::common::replies::ReplyContext;
 use crate::fanout::{FanoutClientCommand, FanoutTarget, NodeInfo};
 use crate::fanout::{FanoutCommandResult, FanoutContext};
-use crate::labels::filters::SelectorList;
 use crate::series::request_types::MGetRequest;
 use valkey_module::{Context, Status, ValkeyResult};
 
@@ -28,9 +27,8 @@ impl MGetFanoutCommand {
 crate::fanout::fanout_operation!(MGET_FANOUT, MGetFanoutCommand);
 
 impl FanoutClientCommand for MGetFanoutCommand {
-    type Request = MultiGetRequest;
+    type Request = RequiredFilter<MultiGetRequest>;
     type Response = MultiGetResponse;
-    type Filter = SelectorList;
 
     fn name() -> &'static str {
         "cmd:mget"
@@ -40,18 +38,12 @@ impl FanoutClientCommand for MGetFanoutCommand {
         get_multi_command_targets(ctx, &self.options.tags)
     }
 
-    fn filter(&self) -> SelectorList {
-        self.options.filters.clone()
-    }
-
-    fn parse_filter(req: &Self::Request) -> ValkeyResult<SelectorList> {
-        parse_required_selectors(&req.filters)
-    }
-
     fn get_local_response(
         ctx: &FanoutContext,
-        req: MultiGetRequest,
-        filters: SelectorList,
+        WithFilter {
+            message: req,
+            filter: filters,
+        }: Self::Request,
     ) -> ValkeyResult<MultiGetResponse> {
         let mreq = MGetRequest {
             with_labels: req.with_labels,
@@ -67,12 +59,15 @@ impl FanoutClientCommand for MGetFanoutCommand {
         })
     }
 
-    fn generate_request(&self) -> MultiGetRequest {
-        MultiGetRequest {
-            with_labels: self.options.with_labels,
-            filters: self.options.filters.texts().to_vec(),
-            selected_labels: self.options.selected_labels.clone(),
-            latest: self.options.latest,
+    fn generate_request(&self) -> Self::Request {
+        WithFilter {
+            message: MultiGetRequest {
+                with_labels: self.options.with_labels,
+                filters: self.options.filters.texts().to_vec(),
+                selected_labels: self.options.selected_labels.clone(),
+                latest: self.options.latest,
+            },
+            filter: self.options.filters.clone(),
         }
     }
 

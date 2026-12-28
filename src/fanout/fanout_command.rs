@@ -36,22 +36,11 @@ pub trait FanoutCommand: Default + Send + 'static {
     type Request: Serializable + Send + 'static;
     /// The response type.
     type Response: Serializable + Send;
-    /// The client's filter, parsed; `()` for an operation that has none.
-    type Filter: Send + 'static;
 
     /// Return the name of the fanout operation.
     fn name() -> &'static str;
 
-    /// The filter the command was built with. The coordinator parsed it before the fan-out,
-    /// so its own share uses it as it is.
-    fn filter(&self) -> Self::Filter;
-
-    /// A shard's filter, parsed from the text the coordinator sent.
-    fn parse_filter(req: &Self::Request) -> ValkeyResult<Self::Filter>;
-
     /// Handle a local request on the current node, returning the response or an error.
-    /// `filter` comes from [`Self::filter`] on the coordinator and from
-    /// [`Self::parse_filter`] on every other shard.
     ///
     /// Runs on a worker thread with the GIL *not* held. Implementations take it
     /// with [`FanoutContext::lock`], which selects the request's database and
@@ -59,11 +48,7 @@ pub trait FanoutCommand: Default + Send + 'static {
     /// the work that touches the keyspace or index: decode the request before
     /// locking and build the response after releasing, so the server stays
     /// responsive while the shard-local reply is materialized.
-    fn get_local_response(
-        ctx: &FanoutContext,
-        req: Self::Request,
-        filter: Self::Filter,
-    ) -> ValkeyResult<Self::Response>;
+    fn get_local_response(ctx: &FanoutContext, req: Self::Request) -> ValkeyResult<Self::Response>;
 
     /// Whether a share whose requester has given up may be abandoned: dropped unrun when it
     /// waited in the queue past the operation's timeout, or stopped part-way through its read.
@@ -179,10 +164,7 @@ where
     let outstanding = targets.len();
     let db = get_current_db(ctx);
 
-    let local_share = targets
-        .iter()
-        .find(|x| x.is_local())
-        .map(|local| (*local, op.filter()));
+    let local_node = targets.iter().find(|x| x.is_local()).copied();
 
     // The local share always runs off the main thread: `get_local_response`
     // takes the GIL itself, which this thread already holds, and running it on
@@ -192,13 +174,13 @@ where
     // whole operation. If the workers are saturated, nothing has run: dropping
     // `state` while it is still `Pending` discards the callback without
     // invoking it, as on an RPC setup failure below.
-    if outstanding == 1
-        && let Some((local, filter)) = local_share
+    if let Some(local) = local_node
+        && outstanding == 1
     {
         metrics::FANOUT_LOCAL_ONLY.incr();
         let state = Arc::new(FanoutState::new(op, outstanding, f, started));
         let cancel = FanoutCancel::new(&state, None);
-        return spawn_local_request(state, req, (local, filter), fanout_user, db, deadline, None)
+        return spawn_local_request(state, req, local, fanout_user, db, deadline, None)
             .map(|()| cancel)
             .map_err(|_| {
                 metrics::FANOUT_LOCAL_SHARE_BUSY.incr();
@@ -258,14 +240,14 @@ where
     // not started at all: the client has its error, and a write (`TS.MDEL`)
     // must not then change this shard behind it. Shares already sent to other
     // shards run to the end, as on any abort.
-    if let Some((local, filter)) = local_share
+    if let Some(local) = local_node
         && !state.is_completed()
     {
         let local_state = Arc::clone(&state);
         let spawned = spawn_local_request(
             local_state,
             req,
-            (local, filter),
+            local,
             fanout_user,
             db,
             deadline,
@@ -686,7 +668,7 @@ where
 fn spawn_local_request<OP, F>(
     state: Arc<FanoutState<OP, F>>,
     req: OP::Request,
-    (target, filter): (NodeInfo, OP::Filter),
+    target: NodeInfo,
     user: Option<String>,
     db: i32,
     deadline: Instant,
@@ -724,7 +706,7 @@ where
         // A panic in the handler would otherwise unwind past the share and leave
         // the fanout waiting on it; make it this share's failure instead.
         let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
-            OP::get_local_response(&fanout_ctx, req, filter)
+            OP::get_local_response(&fanout_ctx, req)
         }));
         let ends_early = match outcome {
             Ok(Ok(response)) => state.local_response_ends_early(response, &target),
@@ -750,11 +732,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fanout::answer_peer;
     use crate::fanout::cluster_map::{NodeHealth, NodeLocation, NodeRole, SocketAddress};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::mpsc::{self, Receiver};
-    use valkey_module::ValkeyError;
 
     #[derive(Clone, PartialEq, prost::Message)]
     struct Count {
@@ -771,19 +751,12 @@ mod tests {
     impl FanoutCommand for Sum {
         type Request = Count;
         type Response = Count;
-        type Filter = ();
 
         fn name() -> &'static str {
             "sum"
         }
 
-        fn filter(&self) {}
-
-        fn parse_filter(_: &Count) -> ValkeyResult<()> {
-            Ok(())
-        }
-
-        fn get_local_response(_: &FanoutContext, req: Count, (): ()) -> ValkeyResult<Count> {
+        fn get_local_response(_: &FanoutContext, req: Count) -> ValkeyResult<Count> {
             Ok(req)
         }
 
@@ -1050,20 +1023,13 @@ mod tests {
     impl FanoutCommand for SumWrite {
         type Request = Count;
         type Response = Count;
-        type Filter = ();
 
         fn name() -> &'static str {
             "sum_write"
         }
 
-        fn filter(&self) {}
-
-        fn parse_filter(_: &Count) -> ValkeyResult<()> {
-            Ok(())
-        }
-
-        fn get_local_response(ctx: &FanoutContext, req: Count, (): ()) -> ValkeyResult<Count> {
-            Sum::get_local_response(ctx, req, ())
+        fn get_local_response(ctx: &FanoutContext, req: Count) -> ValkeyResult<Count> {
+            Sum::get_local_response(ctx, req)
         }
 
         fn cancellable() -> bool {
@@ -1077,61 +1043,6 @@ mod tests {
         fn on_response(&mut self, resp: Count, target: &NodeInfo) -> FanoutCommandResult {
             self.0.on_response(resp, target)
         }
-    }
-
-    /// Adds its filter to the count it is sent. A peer's filter cannot be parsed.
-    #[derive(Default)]
-    struct Filtered(Sum);
-
-    impl FanoutCommand for Filtered {
-        type Request = Count;
-        type Response = Count;
-        type Filter = u64;
-
-        fn name() -> &'static str {
-            "filtered"
-        }
-
-        fn filter(&self) -> u64 {
-            40
-        }
-
-        fn parse_filter(_: &Count) -> ValkeyResult<u64> {
-            Err(ValkeyError::Str("parsed again"))
-        }
-
-        fn get_local_response(_: &FanoutContext, req: Count, filter: u64) -> ValkeyResult<Count> {
-            Ok(answer(req.count + filter))
-        }
-
-        fn generate_request(&self) -> Count {
-            answer(2)
-        }
-
-        fn on_response(&mut self, resp: Count, target: &NodeInfo) -> FanoutCommandResult {
-            self.0.on_response(resp, target)
-        }
-    }
-
-    /// The coordinator's own share runs with the filter it is given; a peer's is parsed.
-    #[test]
-    fn test_only_a_peer_parses_the_filter() {
-        let op = Filtered::default();
-        let (req, share) = (op.generate_request(), (node(0), op.filter()));
-        let (tx, rx) = mpsc::channel();
-        let done = move |op: Filtered, result: FanoutCommandResult| {
-            tx.send((op.0.total, result.is_ok())).unwrap();
-        };
-        let started = Instant::now();
-        let state = Arc::new(FanoutState::new(op, 1, done, started));
-        let deadline = started + Duration::from_secs(60);
-        assert!(spawn_local_request(state, req, share, None, 0, deadline, None).is_ok());
-        let reply = rx.recv_timeout(Duration::from_secs(60)).unwrap();
-        assert_eq!(reply, (42, true));
-
-        let ctx = FanoutContext::new(None, 0);
-        let refused = answer_peer::<Filtered>(&ctx, answer(2)).unwrap_err();
-        assert_eq!(refused.to_string(), "parsed again");
     }
 
     /// Runs a cancel built with no RPC id, which never touches the context it is given.

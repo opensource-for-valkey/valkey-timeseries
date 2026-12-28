@@ -5,7 +5,7 @@ use super::fanout_codec::generated::{
 };
 use crate::aggregators::EmptyFillBounds;
 use crate::aggregators::{PartialReducer, PartialState};
-use crate::commands::fanout_codec::filters::parse_required_selectors;
+use crate::commands::fanout_codec::filters::{RequiredFilter, WithFilter};
 use crate::commands::utils::{
     MRangeReplyShape, get_multi_command_targets, reply_with_mrange_series_results,
 };
@@ -18,7 +18,6 @@ use crate::fanout::serialization::{Deserialized, Serialized};
 use crate::fanout::{FanoutClientCommand, FanoutTarget, NodeInfo};
 use crate::fanout::{FanoutCommandResult, FanoutContext};
 use crate::iterators::{KWayMerge, RowReducer, SampleReducer, create_sample_iterator_adapter};
-use crate::labels::filters::SelectorList;
 use crate::series::chunks::{ChunkOps, TimeSeriesChunk, UncompressedChunk};
 use crate::series::mrange::{
     MRangeScope, SampleLimit, build_mrange_grouped_labels, collect_rows, decode_group_partials,
@@ -158,26 +157,19 @@ impl Deserialized for MRangeShare {
 crate::fanout::fanout_operation!(MRANGE_FANOUT, MRangeFanoutCommand);
 
 impl FanoutClientCommand for MRangeFanoutCommand {
-    type Request = MultiRangeRequest;
+    type Request = RequiredFilter<MultiRangeRequest>;
     type Response = MRangeShare;
-    type Filter = SelectorList;
 
     fn name() -> &'static str {
         "cmd:mrange"
     }
 
-    fn filter(&self) -> SelectorList {
-        self.options.filters.clone()
-    }
-
-    fn parse_filter(req: &Self::Request) -> ValkeyResult<SelectorList> {
-        parse_required_selectors(&req.filters)
-    }
-
     fn get_local_response(
         ctx: &FanoutContext,
-        req: MultiRangeRequest,
-        filters: SelectorList,
+        WithFilter {
+            message: req,
+            filter: filters,
+        }: Self::Request,
     ) -> ValkeyResult<MRangeShare> {
         let apply_group_reduce = req.apply_group_reduce;
         let mut options: MRangeOptions = (req, filters).try_into()?;
@@ -244,10 +236,13 @@ impl FanoutClientCommand for MRangeFanoutCommand {
         get_multi_command_targets(ctx, &self.options.tags)
     }
 
-    fn generate_request(&self) -> MultiRangeRequest {
-        let mut request = serialize_request(&self.options);
-        request.apply_group_reduce = self.pushdown_group;
-        request
+    fn generate_request(&self) -> Self::Request {
+        let mut message = serialize_request(&self.options);
+        message.apply_group_reduce = self.pushdown_group;
+        WithFilter {
+            message,
+            filter: self.options.filters.clone(),
+        }
     }
 
     fn on_response(&mut self, resp: Self::Response, _target: &NodeInfo) -> FanoutCommandResult {
@@ -1233,19 +1228,19 @@ mod tests {
         options.grouping = grouping_with(AggregationType::Avg);
         let command = MRangeFanoutCommand::new(options.clone());
         assert!(command.pushdown_group);
-        assert!(command.generate_request().apply_group_reduce);
+        assert!(command.generate_request().message.apply_group_reduce);
 
         // Decomposable reducer + AGGREGATION
         options.range.aggregation = Some(avg_aggregation(100));
         let command = MRangeFanoutCommand::new(options.clone());
         assert!(command.pushdown_group);
-        assert!(command.generate_request().apply_group_reduce);
+        assert!(command.generate_request().message.apply_group_reduce);
 
         // Non-decomposable reducer: per-series buckets
         options.grouping = grouping_with(AggregationType::Increase);
         let command = MRangeFanoutCommand::new(options.clone());
         assert!(!command.pushdown_group);
-        assert!(!command.generate_request().apply_group_reduce);
+        assert!(!command.generate_request().message.apply_group_reduce);
 
         // No grouping: never group-pushed
         options.grouping = None;
@@ -1474,11 +1469,13 @@ mod tests {
 
         let mut command = MRangeFanoutCommand::new(options);
         let request = command.generate_request();
-        assert!(request.exclude_empty, "shards are told to pre-filter");
+        assert!(
+            request.message.exclude_empty,
+            "shards are told to pre-filter"
+        );
         // The shard rebuilds its options from the request, so the flag has to
         // survive both directions of the codec for the pre-filter to happen.
-        let filters = MRangeFanoutCommand::parse_filter(&request).unwrap();
-        let options = MRangeOptions::try_from((request, filters)).unwrap();
+        let options = MRangeOptions::try_from((request.message, request.filter)).unwrap();
         assert!(options.exclude_empty);
 
         let responses = vec![
@@ -1493,7 +1490,7 @@ mod tests {
         let mut options = mrange_options(0, 500);
         options.exclude_empty = false;
         let mut command = MRangeFanoutCommand::new(options);
-        assert!(!command.generate_request().exclude_empty);
+        assert!(!command.generate_request().message.exclude_empty);
         let responses = vec![
             to_response(series_result("s", None, samples(&[(100, 1.0), (400, 4.0)]))),
             to_response(series_result("u", None, Vec::new())),
@@ -1543,7 +1540,7 @@ mod tests {
             command.pushdown_group,
             "group partial-state push-down applies column-wise"
         );
-        assert!(command.generate_request().apply_group_reduce);
+        assert!(command.generate_request().message.apply_group_reduce);
 
         // non-decomposable reducer: multi falls back to per-series buckets
         options.grouping = Some(RangeGroupingOptions {
@@ -1552,7 +1549,7 @@ mod tests {
         });
         let command = MRangeFanoutCommand::new(options.clone());
         assert!(!command.pushdown_group);
-        assert!(!command.generate_request().apply_group_reduce);
+        assert!(!command.generate_request().message.apply_group_reduce);
 
         // single aggregation with the same shape behaves identically
         options.range.aggregation = Some(avg_aggregation(100));

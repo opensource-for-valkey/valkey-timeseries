@@ -1,4 +1,4 @@
-use super::fanout_codec::filters::parse_selectors;
+use super::fanout_codec::filters::{OptionalFilter, WithFilter};
 use super::fanout_codec::generated::{LabelTotalsRequest, LabelTotalsResponse};
 use crate::commands::command_parser::LabelStatsOptions;
 use crate::commands::ts_labelstats::reply_with_label_totals;
@@ -8,7 +8,6 @@ use crate::common::replies::ReplyContext;
 use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
-use crate::labels::filters::SelectorList;
 use crate::series::index::{LabelScan, LabelTotals, PAIR_SKETCH_LG_K, read_db_index};
 use ahash::AHashSet;
 use datasketches::cpc::{CpcSketch, CpcUnion, CpcWrapper};
@@ -111,26 +110,19 @@ fn decode_pair_sketch(bytes: &[u8]) -> Result<CpcSketch, String> {
 crate::fanout::fanout_operation!(LABEL_TOTALS_FANOUT, LabelTotalsFanoutCommand);
 
 impl FanoutClientCommand for LabelTotalsFanoutCommand {
-    type Request = LabelTotalsRequest;
+    type Request = OptionalFilter<LabelTotalsRequest>;
     type Response = LabelTotalsResponse;
-    type Filter = SelectorList;
 
     fn name() -> &'static str {
         "cmd:label_totals"
     }
 
-    fn filter(&self) -> SelectorList {
-        self.options.filters.clone()
-    }
-
-    fn parse_filter(req: &Self::Request) -> ValkeyResult<SelectorList> {
-        parse_selectors(&req.filters)
-    }
-
     fn get_local_response(
         ctx: &FanoutContext,
-        req: LabelTotalsRequest,
-        matchers: SelectorList,
+        WithFilter {
+            message: req,
+            filter: matchers,
+        }: Self::Request,
     ) -> ValkeyResult<LabelTotalsResponse> {
         let series_only = req.series_only && matchers.is_empty();
         {
@@ -158,10 +150,13 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
         Ok(totals.into())
     }
 
-    fn generate_request(&self) -> LabelTotalsRequest {
-        LabelTotalsRequest {
-            filters: self.options.filters.texts().to_vec(),
-            series_only: self.series_only,
+    fn generate_request(&self) -> Self::Request {
+        WithFilter {
+            message: LabelTotalsRequest {
+                filters: self.options.filters.texts().to_vec(),
+                series_only: self.series_only,
+            },
+            filter: self.options.filters.clone(),
         }
     }
 

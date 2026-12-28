@@ -81,7 +81,7 @@ where
 {
     match OP::Request::deserialize(req_buf) {
         Ok(request) => {
-            let response = answer_peer::<OP>(ctx, request)?;
+            let response = OP::get_local_response(ctx, request)?;
             response.serialize(dest);
         }
         Err(e) => {
@@ -90,15 +90,6 @@ where
         }
     }
     Ok(())
-}
-
-/// Answer a request another node sent: its filter is parsed here, from the text it carries.
-pub(crate) fn answer_peer<OP: FanoutCommand>(
-    ctx: &FanoutContext,
-    request: OP::Request,
-) -> ValkeyResult<OP::Response> {
-    let filter = OP::parse_filter(&request)?;
-    OP::get_local_response(ctx, request, filter)
 }
 
 type Registry = AHashMap<&'static str, RegisteredOperation>;

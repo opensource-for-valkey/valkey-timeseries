@@ -1,10 +1,9 @@
 use super::fanout_codec::generated::{CountResponse, MetaQueryRequest};
-use crate::commands::fanout_codec::filters::parse_selectors;
+use crate::commands::fanout_codec::filters::{OptionalFilter, WithFilter};
 use crate::commands::utils::get_multi_command_targets;
 use crate::common::replies::ReplyContext;
 use crate::fanout::{FanoutClientCommand, FanoutTarget, NodeInfo};
 use crate::fanout::{FanoutCommandResult, FanoutContext};
-use crate::labels::filters::SelectorList;
 use crate::series::index::count_matched_series;
 use crate::series::request_types::MatchFilterOptions;
 use valkey_module::{Context, Status, ValkeyResult};
@@ -30,26 +29,19 @@ impl CardFanoutCommand {
 crate::fanout::fanout_operation!(CARD_FANOUT, CardFanoutCommand);
 
 impl FanoutClientCommand for CardFanoutCommand {
-    type Request = MetaQueryRequest;
+    type Request = OptionalFilter<MetaQueryRequest>;
     type Response = CountResponse;
-    type Filter = SelectorList;
 
     fn name() -> &'static str {
         "cmd:card"
     }
 
-    fn filter(&self) -> SelectorList {
-        self.options.matchers.clone()
-    }
-
-    fn parse_filter(req: &Self::Request) -> ValkeyResult<SelectorList> {
-        parse_selectors(&req.filters)
-    }
-
     fn get_local_response(
         ctx: &FanoutContext,
-        req: MetaQueryRequest,
-        matchers: SelectorList,
+        WithFilter {
+            message: req,
+            filter: matchers,
+        }: Self::Request,
     ) -> ValkeyResult<CountResponse> {
         // Range-filtered counts take the lock a batch at a time; index-only counts retain
         // their bitmap-cardinality fast path.
@@ -57,10 +49,13 @@ impl FanoutClientCommand for CardFanoutCommand {
         Ok(CountResponse { count })
     }
 
-    fn generate_request(&self) -> MetaQueryRequest {
-        MetaQueryRequest {
-            range: self.options.date_range.map(Into::into),
-            filters: self.options.matchers.texts().to_vec(),
+    fn generate_request(&self) -> Self::Request {
+        WithFilter {
+            message: MetaQueryRequest {
+                range: self.options.date_range.map(Into::into),
+                filters: self.options.matchers.texts().to_vec(),
+            },
+            filter: self.options.matchers.clone(),
         }
     }
 

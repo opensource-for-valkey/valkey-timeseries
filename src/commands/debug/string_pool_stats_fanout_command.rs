@@ -177,23 +177,15 @@ crate::fanout::fanout_operation!(STRING_POOL_STATS_FANOUT, StringPoolStatsFanout
 impl FanoutClientCommand for StringPoolStatsFanoutCommand {
     type Request = StringPoolStatsRequest;
     type Response = StringPoolStatsResponse;
-    type Filter = ();
 
     fn name() -> &'static str {
         "cmd:string_pool_stats"
-    }
-
-    fn filter(&self) {}
-
-    fn parse_filter(_: &StringPoolStatsRequest) -> ValkeyResult<()> {
-        Ok(())
     }
 
     /// Reads the pool without the GIL: it is lock-free and holds no keys.
     fn get_local_response(
         _ctx: &FanoutContext,
         req: StringPoolStatsRequest,
-        (): (),
     ) -> ValkeyResult<StringPoolStatsResponse> {
         // Each node gates its own internals, as it would for a direct TS._DEBUG call.
         ensure_debug_enabled()?;

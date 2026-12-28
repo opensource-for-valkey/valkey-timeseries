@@ -1,4 +1,4 @@
-use super::fanout_codec::filters::parse_selectors;
+use super::fanout_codec::filters::{OptionalFilter, WithFilter};
 use super::fanout_codec::{QueryLabelsRequest, QueryLabelsSubtype, StringListResponse};
 use super::utils::get_multi_command_targets;
 use crate::commands::command_parser::QueryLabelsOptions;
@@ -6,7 +6,6 @@ use crate::common::replies::{ReplyContext, reply_with_string_set};
 use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
-use crate::labels::filters::SelectorList;
 use crate::series::index::query_labels_distinct;
 use std::collections::BTreeSet;
 use valkey_module::{Context, Status, ValkeyError, ValkeyResult};
@@ -36,26 +35,19 @@ impl QueryLabelsFanoutCommand {
 crate::fanout::fanout_operation!(QUERY_LABELS_FANOUT, QueryLabelsFanoutCommand);
 
 impl FanoutClientCommand for QueryLabelsFanoutCommand {
-    type Request = QueryLabelsRequest;
+    type Request = OptionalFilter<QueryLabelsRequest>;
     type Response = StringListResponse;
-    type Filter = SelectorList;
 
     fn name() -> &'static str {
         "cmd:query_labels"
     }
 
-    fn filter(&self) -> SelectorList {
-        self.options.matchers.clone()
-    }
-
-    fn parse_filter(req: &Self::Request) -> ValkeyResult<SelectorList> {
-        parse_selectors(&req.filters)
-    }
-
     fn get_local_response(
         ctx: &FanoutContext,
-        req: QueryLabelsRequest,
-        matchers: SelectorList,
+        WithFilter {
+            message: req,
+            filter: matchers,
+        }: Self::Request,
     ) -> ValkeyResult<StringListResponse> {
         let subtype = QueryLabelsSubtype::try_from(req.subtype).map_err(|_| invalid_subtype())?;
         if subtype == QueryLabelsSubtype::Unspecified {
@@ -83,16 +75,19 @@ impl FanoutClientCommand for QueryLabelsFanoutCommand {
         get_multi_command_targets(ctx, &self.options.tags)
     }
 
-    fn generate_request(&self) -> QueryLabelsRequest {
+    fn generate_request(&self) -> Self::Request {
         let subtype = if self.options.label.is_none() {
             QueryLabelsSubtype::Labels
         } else {
             QueryLabelsSubtype::Values
         };
-        QueryLabelsRequest {
-            subtype: subtype.into(),
-            label: self.options.label.clone().unwrap_or_default(),
-            filters: self.options.matchers.texts().to_vec(),
+        WithFilter {
+            message: QueryLabelsRequest {
+                subtype: subtype.into(),
+                label: self.options.label.clone().unwrap_or_default(),
+                filters: self.options.matchers.texts().to_vec(),
+            },
+            filter: self.options.matchers.clone(),
         }
     }
 

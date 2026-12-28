@@ -266,23 +266,15 @@ crate::fanout::fanout_operation!(METRICS_FANOUT, MetricsFanoutCommand);
 impl FanoutClientCommand for MetricsFanoutCommand {
     type Request = DebugMetricsRequest;
     type Response = DebugMetricsResponse;
-    type Filter = ();
 
     fn name() -> &'static str {
         "cmd:debug_metrics"
-    }
-
-    fn filter(&self) {}
-
-    fn parse_filter(_: &DebugMetricsRequest) -> ValkeyResult<()> {
-        Ok(())
     }
 
     /// Reads atomics and the registries; takes no GIL and holds no keys.
     fn get_local_response(
         _ctx: &FanoutContext,
         req: DebugMetricsRequest,
-        (): (),
     ) -> ValkeyResult<DebugMetricsResponse> {
         ensure_debug_enabled()?;
         if req.reset {
