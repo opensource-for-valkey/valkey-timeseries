@@ -5,11 +5,13 @@ use crate::common::context::{
     as_module_internal_call, create_key_string, get_current_db, key_for_display, set_current_db,
 };
 use crate::common::forkless::{
-    expedite, is_forkless_save_in_progress, is_in_use_reply, note_unguarded_replicated_write,
+    current_forkless_save, expedite, is_forkless_save_in_progress, is_in_use_reply,
+    note_unguarded_replicated_write,
 };
 use crate::common::logging::log_warning;
-use crate::common::sync::lock;
+use crate::common::sync::{read_lock, write_lock};
 use crate::error_consts;
+use crate::is_main_thread;
 use crate::series::index::persistence::is_loading_active;
 use crate::series::series_data_type::{TIMESERIES_TYPE_ENCODING_VERSION, save_to_string};
 use crate::series::{
@@ -17,7 +19,7 @@ use crate::series::{
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use valkey_module::{
@@ -234,22 +236,33 @@ pub(crate) fn relink_renamed_series(ctx: &Context, series: &mut TimeSeries, old_
 /// held before the rename is dropped first, so it is not left with two rules for one key.
 /// Nothing changes when the keys are the same, whose rule that drop would otherwise take.
 fn relink_partner(partner: &mut TimeSeries, old_key: &[u8], new_key: &[u8]) {
+    relink(
+        &mut partner.rules,
+        &mut partner.src_series,
+        old_key,
+        new_key,
+    );
+}
+
+/// [`relink_partner`] over the partner's links alone.
+fn relink(
+    rules: &mut Vec<CompactionRule>,
+    src_series: &mut Option<SeriesLink>,
+    old_key: &[u8],
+    new_key: &[u8],
+) {
     if old_key == new_key {
         return;
     }
-    if partner
-        .rules
-        .iter()
-        .any(|rule| rule.dest.points_to(old_key))
-    {
-        partner.rules.retain(|rule| !rule.dest.points_to(new_key));
+    if rules.iter().any(|rule| rule.dest.points_to(old_key)) {
+        rules.retain(|rule| !rule.dest.points_to(new_key));
     }
-    for rule in partner.rules.iter_mut() {
+    for rule in rules.iter_mut() {
         if rule.dest.points_to(old_key) {
             rule.dest = SeriesLink::from_key(new_key);
         }
     }
-    if let Some(src) = partner.src_series.as_mut()
+    if let Some(src) = src_series.as_mut()
         && src.points_to(old_key)
     {
         *src = SeriesLink::from_key(new_key);
@@ -299,6 +312,9 @@ fn relink_partner(partner: &mut TimeSeries, old_key: &[u8], new_key: &[u8]) {
 // key, created or restored, or another dataset, brings its own links
 // ([`forget_pending_relinks`], [`forget_pending_relinks_of_db`]). A `COPY` brings none, so a
 // relink left for the key finds nothing to change.
+//
+// The log is in memory only, so a series is written out with the links it leaves
+// ([`links_to_save`]).
 
 /// A relink a forkless save made wait: once the partner's earlier relinks have run, `partner`, in
 /// `db`, names `old` instead of `new`.
@@ -308,9 +324,15 @@ struct PendingRelink {
     partner: Box<[u8]>,
     old: Box<[u8]>,
     new: Box<[u8]>,
+    /// The forkless save that was running at the rename (`current_forkless_save`): its snapshot
+    /// is from before it.
+    save: u32,
 }
 
-static PENDING_RELINKS: Mutex<Vec<PendingRelink>> = Mutex::new(Vec::new());
+/// Written on the main thread only. A forkless save's thread reads it (see [`links_to_save`]),
+/// and so may a fork child, which inherits that thread's lock with nobody to release it: a read
+/// lock doesn't block the child's own read, where a mutex would hang it.
+static PENDING_RELINKS: RwLock<Vec<PendingRelink>> = RwLock::new(Vec::new());
 /// `PENDING_RELINKS.len()`, so the compaction path's lookups cost a load when nothing waits.
 static PENDING_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// A retry timer is armed.
@@ -356,7 +378,7 @@ pub(super) fn current_name<'a>(
         return Some(Cow::Borrowed(link));
     }
     let db = db();
-    follow_relinks(&lock(&PENDING_RELINKS), db, holder, link, end)
+    follow_relinks(&read_lock(&PENDING_RELINKS), db, holder, link, end)
 }
 
 /// [`current_name`] over `pending`: what [`relink_partner`] makes of `link`, one relink of
@@ -393,7 +415,7 @@ pub(crate) fn adopt_pending_relinks(from: (i32, &[u8]), db: i32, series: &mut Ti
     if !has_pending_relinks() {
         return;
     }
-    let mut pending = lock(&PENDING_RELINKS);
+    let mut pending = write_lock(&PENDING_RELINKS);
     adopt_relinks(&mut pending, from, db, series);
     PENDING_COUNT.store(pending.len(), Ordering::Release);
 }
@@ -436,7 +458,7 @@ pub(crate) fn forget_pending_relinks_of_db(db: Option<i32>) {
     if !has_pending_relinks() {
         return;
     }
-    let mut pending = lock(&PENDING_RELINKS);
+    let mut pending = write_lock(&PENDING_RELINKS);
     pending.retain(|relink| db.is_some_and(|db| relink.db != db));
     PENDING_COUNT.store(pending.len(), Ordering::Release);
 }
@@ -444,7 +466,7 @@ pub(crate) fn forget_pending_relinks_of_db(db: Option<i32>) {
 /// Has the pending relinks follow their partners through `SWAPDB first second`.
 pub(crate) fn swap_pending_relink_dbs(first: i32, second: i32) {
     if has_pending_relinks() {
-        swap_relink_dbs(&mut lock(&PENDING_RELINKS), first, second);
+        swap_relink_dbs(&mut write_lock(&PENDING_RELINKS), first, second);
     }
 }
 
@@ -501,7 +523,7 @@ pub(crate) fn settle_written_series<'a>(
         return;
     }
     let db = get_current_db(ctx);
-    let mut waiting: HashSet<Box<[u8]>> = waiting_partners(&lock(&PENDING_RELINKS))
+    let mut waiting: HashSet<Box<[u8]>> = waiting_partners(&read_lock(&PENDING_RELINKS))
         .into_iter()
         .filter(|waiting| waiting.db == db)
         .map(|waiting| waiting.partner)
@@ -530,6 +552,52 @@ fn links_only(series: &TimeSeries) -> TimeSeries {
     }
 }
 
+/// The links `series`, in `db`, is to be written to an RDB or a `DUMP` with in place of its own:
+/// what its waiting relinks will leave. `None` when none wait, so its own do. (An AOF rewrite
+/// needs none of this: the relinks follow it into the AOF as [`RELINK_COMMAND`]s.)
+///
+/// The renamed series is written under its new name, and the relinks don't outlive the process,
+/// so its old name in a partner's link would never be put right. The exception is the forkless
+/// save the relinks wait for: its snapshot has the renamed series under the old name. That save
+/// runs on a thread of its own, which nothing else that writes a series does.
+pub(crate) fn links_to_save(
+    db: impl FnOnce() -> i32,
+    series: &TimeSeries,
+) -> Option<(Vec<CompactionRule>, Option<SeriesLink>)> {
+    let linked = !series.rules.is_empty() || series.src_series.is_some();
+    if !linked || !has_pending_relinks() {
+        return None;
+    }
+    let snapshot = if is_main_thread() {
+        0
+    } else {
+        current_forkless_save()
+    };
+    links_after_relinks(&read_lock(&PENDING_RELINKS), db(), series, snapshot)
+}
+
+/// [`links_to_save`] over `pending`, without the relinks of the save `snapshot` unless it is 0.
+fn links_after_relinks(
+    pending: &[PendingRelink],
+    db: i32,
+    series: &TimeSeries,
+    snapshot: u32,
+) -> Option<(Vec<CompactionRule>, Option<SeriesLink>)> {
+    let mut links = None;
+    for pending in pending {
+        if pending.db != db
+            || pending.partner.as_ref() != series.key.as_ref()
+            || (snapshot != 0 && pending.save == snapshot)
+        {
+            continue;
+        }
+        let (rules, src_series) =
+            links.get_or_insert_with(|| (series.rules.clone(), series.src_series.clone()));
+        relink(rules, src_series, &pending.old, &pending.new);
+    }
+    links
+}
+
 /// Gives `series` the links in `links`, made by [`links_only`].
 fn replace_links(series: &mut TimeSeries, links: TimeSeries) {
     series.rules = links.rules;
@@ -548,7 +616,7 @@ fn take_pending_relinks(db: i32, partner: &[u8]) -> Vec<PendingRelink> {
     if !has_pending_relinks() {
         return Vec::new();
     }
-    let mut pending = lock(&PENDING_RELINKS);
+    let mut pending = write_lock(&PENDING_RELINKS);
     let taken = take_relinks_of(&mut pending, db, partner);
     PENDING_COUNT.store(pending.len(), Ordering::Release);
     taken
@@ -577,14 +645,16 @@ fn defer_relinks(
     old_key: &[u8],
     new_key: &[u8],
 ) -> bool {
+    let save = current_forkless_save();
     let recorded = {
-        let mut pending = lock(&PENDING_RELINKS);
+        let mut pending = write_lock(&PENDING_RELINKS);
         let recorded = pending.len();
         pending.extend(partners.iter().map(|partner| PendingRelink {
             db,
             partner: partner.key().into(),
             old: old_key.into(),
             new: new_key.into(),
+            save,
         }));
         PENDING_COUNT.store(pending.len(), Ordering::Release);
         recorded
@@ -601,7 +671,7 @@ fn defer_relinks(
     }
     JOB_QUEUED.store(false, Ordering::Release);
     // Nothing ran in between: only this call's relinks follow `recorded`.
-    let mut pending = lock(&PENDING_RELINKS);
+    let mut pending = write_lock(&PENDING_RELINKS);
     pending.truncate(recorded);
     PENDING_COUNT.store(pending.len(), Ordering::Release);
     false
@@ -704,7 +774,7 @@ fn retry_pending_relinks(ctx: &Context, (): ()) {
 /// Tries every partner whose relinks wait, and arms the retry timer while any still does.
 fn run_pending_relinks(ctx: &Context) {
     let saved_db = get_current_db(ctx);
-    let waiting = waiting_partners(&lock(&PENDING_RELINKS));
+    let waiting = waiting_partners(&read_lock(&PENDING_RELINKS));
     let mut progressed = false;
     for partner in &waiting {
         set_current_db(ctx, partner.db);
@@ -1118,7 +1188,7 @@ mod tests {
     fn a_link_is_followed_through_the_pending_relinks_of_its_holder() {
         let _clear = ClearPendingRelinks;
         let push = |relink: PendingRelink| {
-            let mut pending = lock(&PENDING_RELINKS);
+            let mut pending = write_lock(&PENDING_RELINKS);
             pending.push(relink);
             PENDING_COUNT.store(pending.len(), Ordering::Release);
         };
@@ -1287,7 +1357,7 @@ mod tests {
 
     impl Drop for ClearPendingRelinks {
         fn drop(&mut self) {
-            let mut pending = lock(&PENDING_RELINKS);
+            let mut pending = write_lock(&PENDING_RELINKS);
             pending.clear();
             PENDING_COUNT.store(0, Ordering::Release);
         }
@@ -1305,6 +1375,7 @@ mod tests {
             partner: partner.as_bytes().into(),
             old: old.as_bytes().into(),
             new: new.as_bytes().into(),
+            save: 0,
         }
     }
 
@@ -1386,6 +1457,35 @@ mod tests {
                 pending(1, "q", "a", "b"),
             ]
         );
+    }
+
+    #[test]
+    fn a_series_is_saved_with_the_links_its_relinks_leave() {
+        let in_save = |save, relink| PendingRelink { save, ..relink };
+        let relinks = [
+            in_save(1, pending(0, "s", "a", "b")),
+            in_save(2, pending(0, "s", "b", "c")),
+            in_save(2, pending(0, "s", "p", "q")),
+            in_save(1, pending(1, "s", "a", "x")),
+            in_save(1, pending(0, "other", "a", "x")),
+        ];
+        let mut series = series_at("s");
+        // The first rename overwrites `b`.
+        series.rules = vec![rule_to("a"), rule_to("b")];
+        series.src_series = Some(SeriesLink::from_key(b"p"));
+        let saved = |series: &TimeSeries, snapshot| {
+            links_after_relinks(&relinks, 0, series, snapshot).map(|(rules, src)| {
+                let dests: Vec<Vec<u8>> = rules.iter().map(|r| r.dest.key().to_vec()).collect();
+                (dests, src.map(|src| src.key().to_vec()))
+            })
+        };
+        let links = |dest: &str, src: &str| Some((vec![dest.into()], Some(src.into())));
+        // Outside the save, every relink; in it, only those of an earlier one.
+        assert_eq!(saved(&series, 0), links("c", "q"));
+        assert_eq!(saved(&series, 2), links("b", "p"));
+        assert_eq!(saved(&series_at("unlinked"), 0), None);
+        // The series itself is left as it was.
+        assert_eq!(series.rules.len(), 2);
     }
 
     #[test]

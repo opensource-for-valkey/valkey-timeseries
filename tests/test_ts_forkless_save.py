@@ -21,7 +21,7 @@ import shutil
 import time
 
 import pytest
-from valkey import ResponseError, Valkey
+from valkey import ConnectionError, ResponseError, Valkey
 from valkeytestframework.util.waiters import wait_for_equal, wait_for_true
 
 from common import SERVER_VERSION
@@ -830,6 +830,52 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
         client.config_set("rdb-key-save-delay", 0)
         self.server.wait_for_save_done()
         self.assert_rules_feed(client, {f"lsrc:{i}": [f"ldst:{i}"] for i in range(RENAME_SERIES)})
+
+    def restart_after(self, *shutdown):
+        """Stops the server with the `shutdown` command and starts it on the file that left."""
+        with pytest.raises(ConnectionError):
+            self.client.execute_command(*shutdown)
+        self.server.server.wait(30)
+        self.server.server = None
+        self.server.start()
+        self.client = self.server.get_new_client()
+        wait_for_equal(lambda: self.client.info("persistence")["loading"], 0)
+
+    @pytest.mark.parametrize("saving", [False, True], ids=["no save", "save"])
+    @pytest.mark.parametrize("renamed", ["dst", "src"])
+    @pytest.mark.parametrize("how", ["shutdown", "dump"])
+    def test_a_series_is_written_out_with_the_links_its_relinks_leave(self, how, renamed, saving):
+        """The relinks of a rename that wait for one save are in memory only. Whatever else
+        writes a series out meanwhile holds the renamed end under its new name, so it has to
+        write the partner's link with that name too: nothing repairs it once it is loaded."""
+        client = self.client
+        self.create_rule_pairs("w", RENAME_SERIES)
+        partner = "wdst" if renamed == "src" else "wsrc"
+        if saving:
+            self.start_slow_forkless_save(RENAME_SAVE_DELAY_US)
+        pipe = client.pipeline(transaction=True)
+        for i in range(RENAME_SERIES):
+            pipe.execute_command("RENAME", f"w{renamed}:{i}", f"wnew:{i}")
+        if how == "dump":
+            for i in range(RENAME_SERIES):
+                pipe.dump(f"{partner}:{i}")
+        reply = pipe.execute()
+
+        if how == "shutdown":
+            self.restart_after("SHUTDOWN", "SAVE")
+        else:
+            if saving:
+                self.finish_forkless_save()
+            for i, payload in enumerate(reply[RENAME_SERIES:]):
+                client.restore(f"{partner}:{i}", 0, payload, replace=True)
+
+        client = self.client
+        client.config_set("rdb-key-save-delay", 0)
+        assert client.dbsize() == 2 * RENAME_SERIES
+        source, dest = ("wnew", "wdst") if renamed == "src" else ("wsrc", "wnew")
+        self.assert_rules_feed(
+            client, {f"{source}:{i}": [f"{dest}:{i}"] for i in range(RENAME_SERIES)}
+        )
 
     def test_a_rename_during_a_full_sync_relinks_on_the_replica(self):
         """During a full sync, every destination ends up naming the renamed source on both

@@ -6,7 +6,7 @@ use crate::series::chunks::{
     Chunk, ChunkEncoding, ChunkOps, MAX_CHUNK_SIZE, MAX_LOADED_CHUNK_BYTES, MIN_CHUNK_SIZE,
     TimeSeriesChunk, validate_chunk_size,
 };
-use crate::series::compaction::{CompactionRule, OpenBucketRepair};
+use crate::series::compaction::{CompactionRule, OpenBucketRepair, links_to_save};
 use crate::series::index::persistence::is_loading_active;
 use crate::series::seal_chunk;
 use crate::series::series_data_type::{
@@ -64,7 +64,7 @@ impl LoadTrust {
     }
 }
 
-pub fn rdb_save_series(series: &TimeSeries, rdb: *mut raw::RedisModuleIO) {
+pub(crate) fn rdb_save_series(series: &TimeSeries, rdb: *mut raw::RedisModuleIO) {
     raw::save_unsigned(rdb, series.id);
     series.labels.to_rdb(rdb);
 
@@ -83,9 +83,15 @@ pub fn rdb_save_series(series: &TimeSeries, rdb: *mut raw::RedisModuleIO) {
     }
 
     // rule related
-    SeriesLink::rdb_save_optional(series.src_series.as_ref(), rdb);
-    rdb_save_usize(rdb, series.rules.len());
-    for rule in series.rules.iter() {
+    let db = || unsafe { raw::RedisModule_GetDbIdFromIO.unwrap()(rdb) };
+    let relinked = links_to_save(db, series);
+    let (rules, src_series) = match &relinked {
+        Some((rules, src_series)) => (rules, src_series),
+        None => (&series.rules, &series.src_series),
+    };
+    SeriesLink::rdb_save_optional(src_series.as_ref(), rdb);
+    rdb_save_usize(rdb, rules.len());
+    for rule in rules {
         rule.rdb_save(rdb);
     }
 }

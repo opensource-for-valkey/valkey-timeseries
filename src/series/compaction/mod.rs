@@ -44,7 +44,7 @@ pub use links::{
     check_new_rule_links,
 };
 pub(crate) use links::{
-    adopt_pending_relinks, forget_pending_relinks, forget_pending_relinks_of_db,
+    adopt_pending_relinks, forget_pending_relinks, forget_pending_relinks_of_db, links_to_save,
     swap_pending_relink_dbs,
 };
 pub(crate) use links::{

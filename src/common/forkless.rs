@@ -66,6 +66,16 @@ pub fn is_forkless_save_in_progress() -> bool {
     TRACKER.in_progress(std::process::id)
 }
 
+/// The number of the forkless save in progress in this process, or 0 when none is. No two saves
+/// have the same one. Callable where [`is_forkless_save_in_progress`] is.
+pub(crate) fn current_forkless_save() -> u32 {
+    if is_forkless_save_in_progress() {
+        TRACKER.saves.load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
+
 /// Before a command writes series it does not declare, has the running forkless save capture
 /// them first. `keys` are the command's declared keys plus every series it may write besides
 /// them (compaction destinations, TS.MDEL matches): a superset is fine. Main thread, inside the
@@ -261,6 +271,8 @@ impl Drop for ForklessSaveForTest {
 struct ForklessSaveTracker {
     /// Pid of the process running a forkless save, or 0 when none is.
     save_pid: AtomicU32,
+    /// How many forkless saves have started, the one in progress included.
+    saves: AtomicU32,
     /// A synchronous save (`SyncRdbStart`/`SyncAofStart`) is open in this process. Its
     /// `Ended`/`Failed` closes it, not a forkless save. Shutdown cancels a forkless save (which
     /// stops asynchronously) and then saves synchronously, so the two can overlap.
@@ -271,6 +283,7 @@ impl ForklessSaveTracker {
     const fn new() -> Self {
         Self {
             save_pid: AtomicU32::new(0),
+            saves: AtomicU32::new(0),
             sync_save_open: AtomicBool::new(false),
         }
     }
@@ -292,7 +305,10 @@ impl ForklessSaveTracker {
             return;
         }
         match subevent {
-            PersistenceSubevent::RdbStart => self.save_pid.store(current_pid, Ordering::Release),
+            PersistenceSubevent::RdbStart => {
+                self.saves.fetch_add(1, Ordering::Release);
+                self.save_pid.store(current_pid, Ordering::Release);
+            }
             PersistenceSubevent::SyncRdbStart | PersistenceSubevent::SyncAofStart => {
                 self.sync_save_open.store(true, Ordering::Relaxed);
             }
