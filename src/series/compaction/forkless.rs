@@ -2,8 +2,8 @@
 //! series its command doesn't declare, so the save must capture them before the write starts.
 //! See [`crate::common::forkless::expedite_undeclared_writes`].
 
-use super::pending_rename_target;
-use crate::common::context::{create_key_string, get_current_db};
+use super::links::current_dest;
+use crate::common::context::create_key_string;
 use crate::common::forkless::{expedite_undeclared_writes, is_forkless_save_in_progress};
 use crate::series::{TimeSeries, try_get_timeseries};
 use ahash::AHashSet;
@@ -73,17 +73,13 @@ fn queue_destinations(
     seen: &mut AHashSet<Box<[u8]>>,
     pending: &mut Vec<ValkeyString>,
 ) {
-    let db = get_current_db(ctx);
     for rule in &series.rules {
-        if seen.insert(rule.dest.key().into()) {
-            pending.push(rule.dest.to_key_string(ctx));
-        }
         // A destination renamed while its relink waits for the save is written under its new
-        // name (see `links::pending_rename_target`).
-        if let Some(new_key) = pending_rename_target(|| db, &series.key, rule.dest.key())
-            && seen.insert(new_key.clone())
+        // name (see `links::current_name`).
+        if let Some(dest_key) = current_dest(ctx, &series.key, rule)
+            && seen.insert(dest_key.as_ref().into())
         {
-            pending.push(create_key_string(ctx, &new_key));
+            pending.push(create_key_string(ctx, &dest_key));
         }
     }
 }

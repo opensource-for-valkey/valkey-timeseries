@@ -1,11 +1,11 @@
 use super::engine::{CompactionContext, CompactionOp, apply_op, feed_open_bucket, is_all_appends};
-use super::links::{links_back, pending_rename_target};
+use super::links::{current_dest, links_back};
 use super::{
     COMPACTION_FAILURES, COMPACTION_STATE_REBUILDS, CompactionRule, TEMP_VEC_LEN,
     rebuild_open_bucket_as_of,
 };
 use crate::common::block_on_keys::signal_timeseries_ready;
-use crate::common::context::{create_key_string, get_current_db, notify_keyspace_event};
+use crate::common::context::{create_key_string, notify_keyspace_event};
 use crate::common::logging::log_warning;
 use crate::common::threads::ParMutRayon;
 use crate::common::{Sample, Timestamp};
@@ -779,7 +779,13 @@ fn resolve_destination<'a>(
     visited: &Visited,
     opened: &Destinations<'a>,
 ) -> Resolved<'a> {
-    let dest_bytes = rule.dest.key();
+    // The rule may still name a destination by the key it had before a rename during a forkless
+    // save, which is holding back the relink (see `links::defer_relinks`).
+    let Some(dest_bytes) = current_dest(ctx, source_key, rule) else {
+        // The rename overwrote this rule's destination.
+        return Resolved::Stale;
+    };
+    let dest_bytes = dest_bytes.as_ref();
     if dest_bytes == source_key || visited.contains(dest_bytes) {
         // A cycle: the series is already borrowed by this pass.
         return Resolved::Skip;
@@ -794,20 +800,7 @@ fn resolve_destination<'a>(
         return Resolved::Stale;
     }
 
-    let resolved = open_destination(ctx, source_key, rule.dest.to_key_string(ctx));
-    if !matches!(resolved, Resolved::Stale) {
-        return resolved;
-    }
-    // The destination was renamed during a forkless save, which is holding back the relink of
-    // this rule (see `links::defer_relinks`): the rule still names the old key. Only a stale
-    // destination asks, so the live path never looks up the selected db.
-    if let Some(new_key) = pending_rename_target(|| get_current_db(ctx), source_key, dest_bytes) {
-        if new_key.as_ref() == source_key || visited.contains(&new_key) {
-            return Resolved::Skip;
-        }
-        return open_destination(ctx, source_key, create_key_string(ctx, &new_key));
-    }
-    resolved
+    open_destination(ctx, source_key, create_key_string(ctx, dest_bytes))
 }
 
 /// Opens `dest_key` as the destination of the series under `source_key`, checking that it

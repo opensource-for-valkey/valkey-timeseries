@@ -550,6 +550,111 @@ class TestForklessSave(ValkeyTimeSeriesTestCaseBase):
         to release its partner when the second rename moves that partner."""
         self.rename_both_ends_during_the_save("b", transaction=False)
 
+    @pytest.mark.parametrize("renamed", ["dst", "src"])
+    def test_renaming_back_during_the_save_keeps_the_rule(self, renamed):
+        """A transaction renames one end of every rule pair and renames it back, so the first
+        rename's relink still waits at the second. The partner names the right key all along:
+        a relink of that key to itself dropped the source's rule."""
+        client = self.client
+        self.create_rule_pairs("u", RENAME_SERIES)
+        self.start_slow_forkless_save(RENAME_SAVE_DELAY_US)
+        for i in range(RENAME_SERIES):
+            pipe = client.pipeline(transaction=True)
+            pipe.execute_command("RENAME", f"u{renamed}:{i}", f"utmp:{i}")
+            pipe.execute_command("RENAME", f"utmp:{i}", f"u{renamed}:{i}")
+            pipe.execute()
+        client.config_set("rdb-key-save-delay", 0)
+        self.server.wait_for_save_done()
+        assert client.info("persistence")["rdb_last_bgsave_type"] == "forkless"
+
+        broken = [
+            i for i in range(RENAME_SERIES)
+            if self.info(f"udst:{i}")["sourceKey"] != f"usrc:{i}".encode()
+            or [rule[0] for rule in self.info(f"usrc:{i}")["rules"]] != [f"udst:{i}".encode()]
+        ]
+        assert not broken, f"{len(broken)} of {RENAME_SERIES} pairs lost their link: {broken[:10]}"
+        for i in range(RENAME_SERIES):
+            client.execute_command("TS.ADD", f"usrc:{i}", 3 * BUCKET_MS, 1)
+        short = [
+            i for i in range(RENAME_SERIES) if self.range_of(f"udst:{i}")[-1][0] != 2 * BUCKET_MS
+        ]
+        assert not short, f"{len(short)} of {RENAME_SERIES} destinations lack bucket 20"
+
+    # Each case runs in one transaction on a source with a SUM/10 rule to `a` and a MAX/50 rule to
+    # `b`, and gives the rules it must leave, as (destination, bucket, aggregator).
+    RELINK_ORDER = {
+        # The rename onto `b` drops its rule; the one after it must move `a`'s, not `b`'s.
+        "back": ([("RENAME", "a", "b"), ("RENAME", "b", "a")], [("a", 10, "SUM")]),
+        "onward": ([("RENAME", "a", "b"), ("RENAME", "b", "c")], [("c", 10, "SUM")]),
+        "swap": (
+            [("RENAME", "a", "tmp"), ("RENAME", "b", "a"), ("RENAME", "tmp", "b")],
+            [("a", 50, "MAX"), ("b", 10, "SUM")],
+        ),
+        # A rule made after a rename, under a name its relink mentions, is no part of it.
+        "new rule under the old name": (
+            [("RENAME", "a", "c"), ("TS.CREATE", "a"),
+             ("TS.CREATERULE", "s", "a", "AGGREGATION", "MIN", 20)],
+            [("a", 20, "MIN"), ("b", 50, "MAX"), ("c", 10, "SUM")],
+        ),
+        "new rule under the new name": (
+            [("RENAME", "a", "b"), ("DEL", "b"), ("TS.CREATE", "b"),
+             ("TS.CREATERULE", "s", "b", "AGGREGATION", "MIN", 20), ("RENAME", "b", "c")],
+            [("c", 20, "MIN")],
+        ),
+        "deleted rule": (
+            [("RENAME", "a", "b"), ("TS.DELETERULE", "s", "b")], [],
+        ),
+    }
+
+    @pytest.mark.parametrize("saving", [False, True], ids=["no save", "save"])
+    @pytest.mark.parametrize("case", RELINK_ORDER)
+    def test_renames_during_the_save_leave_the_rules_they_leave_without_one(self, case, saving):
+        """Relinks held back by a save run later, together, and must still act in the order of
+        the renames. Folding two renames of a series into one relink forgot that the first had
+        overwritten a destination, whose rule then replaced the live one."""
+        client = self.client
+        count = 50
+        commands, expected = self.RELINK_ORDER[case]
+        for i in range(count):
+            for key in "sab":
+                client.execute_command("TS.CREATE", f"{key}:{i}")
+            client.execute_command("TS.CREATERULE", f"s:{i}", f"a:{i}", "AGGREGATION", "SUM", 10)
+            client.execute_command("TS.CREATERULE", f"s:{i}", f"b:{i}", "AGGREGATION", "MAX", 50)
+        if saving:
+            self.start_slow_forkless_save()
+
+        def rules_of(i):
+            rules = self.info(f"s:{i}")["rules"]
+            return sorted((r[0].decode().split(":")[0], r[1], r[2].decode()) for r in rules)
+
+        keys = {"s", "a", "b", "c", "tmp"}
+        during = []
+        for i in range(count):
+            pipe = client.pipeline(transaction=True)
+            for command in commands:
+                pipe.execute_command(*(f"{arg}:{i}" if arg in keys else arg for arg in command))
+            # Inside the transaction no relink has run yet: TS.INFO has to follow them.
+            pipe.execute_command("TS.INFO", f"s:{i}")
+            flat = pipe.execute()[-1]
+            rules = dict(zip(flat[::2], flat[1::2]))[b"rules"]
+            during.append(
+                sorted((r[0].decode().split(":")[0], r[1], r[2].decode()) for r in rules)
+            )
+        if saving:
+            client.config_set("rdb-key-save-delay", 0)
+            self.server.wait_for_save_done()
+            assert client.info("persistence")["rdb_last_bgsave_type"] == "forkless"
+        wrong = {i: during[i] for i in range(count) if during[i] != expected}
+        assert not wrong, f"{len(wrong)} of {count} wrong inside the transaction: {wrong}"
+        # The last retry comes up to 160 ms after the save ends.
+        wait_for_true(lambda: all(rules_of(i) == expected for i in range(count)))
+        for i in range(count):
+            client.execute_command("TS.ADD", f"s:{i}", 1, 7)
+            client.execute_command("TS.ADD", f"s:{i}", 1000, 1)
+            assert rules_of(i) == expected, i
+            for dest, _, _ in expected:
+                assert self.range_of(f"{dest}:{i}") == [[0, b"7"]], (i, dest)
+
     def test_a_rename_during_a_full_sync_relinks_on_the_replica(self):
         """During a full sync, every destination ends up naming the renamed source on both
         sides. The primary relinks a destination the save holds only once it's sent; the

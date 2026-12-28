@@ -1,6 +1,6 @@
 use crate::common::context::notify_keyspace_event;
 use crate::error_consts;
-use crate::series::{get_timeseries_mut, try_get_timeseries_mut};
+use crate::series::{get_timeseries_mut, settle_pending_relinks, try_get_timeseries_mut};
 use std::ffi::CStr;
 use valkey_module::{Context, VALKEY_OK, ValkeyError, ValkeyResult, ValkeyString};
 
@@ -55,6 +55,10 @@ pub fn ts_deleterule_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
     let Some(mut dest_series) = try_get_timeseries_mut(ctx, dest_key, None)? else {
         return Err(ValkeyError::Str(error_consts::COMPACTION_RULE_NOT_FOUND));
     };
+
+    // While a relink waits for a forkless save, the rule still names a renamed key.
+    settle_pending_relinks(ctx, &mut source_series);
+    settle_pending_relinks(ctx, &mut dest_series);
 
     let Some(_rule) = source_series.remove_compaction_rule(dest_key.as_slice()) else {
         return Err(ValkeyError::Str(error_consts::COMPACTION_RULE_NOT_FOUND));
