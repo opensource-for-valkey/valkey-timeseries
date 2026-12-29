@@ -127,7 +127,7 @@ fn bench_compress(c: &mut Criterion) {
     group.finish();
 }
 
-/// Drains the iterator, which is how a range query reads a block.
+/// Drains the iterator, which is how range queries and rebuilds read a block.
 fn bench_codec_iter<C: TimestampCodec>(
     group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
     codec_name: &str,
@@ -162,7 +162,8 @@ fn bench_iter(c: &mut Criterion) {
     group.finish();
 }
 
-/// Materializes into a pre-allocated slice, which is how a rebuild reads a block.
+/// Materializes into a pre-allocated slice. No chunk path does this: reads and rebuilds both
+/// go through `iter`.
 fn bench_codec_decompress<C: TimestampCodec>(
     group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
     codec_name: &str,
