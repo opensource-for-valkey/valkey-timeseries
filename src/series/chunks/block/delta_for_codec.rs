@@ -77,29 +77,21 @@ impl TimestampCodec for DeltaForCodec {
         dst.extend_from_slice(&timestamps[0].to_le_bytes());
 
         let gap_count = timestamps.len() - 1;
-        for start in (0..gap_count).step_by(MINIBLOCK_VALUES) {
-            let end = (start + MINIBLOCK_VALUES).min(gap_count);
-            let first = timestamps[start + 1].wrapping_sub(timestamps[start]);
-            let (minimum, maximum) = (start + 1..end).fold((first, first), |bounds, index| {
-                let gap = timestamps[index + 1].wrapping_sub(timestamps[index]);
-                (bounds.0.min(gap), bounds.1.max(gap))
-            });
+        for first in (0..gap_count).step_by(MINIBLOCK_VALUES) {
+            let last = (first + MINIBLOCK_VALUES).min(gap_count);
+            // One more timestamp than gaps: neighbouring miniblocks share the timestamp that
+            // ends the last gap of one and starts the first gap of the next.
+            let miniblock = &timestamps[first..=last];
+            let (minimum, maximum) = gap_bounds(miniblock);
             // Residuals are `gap - minimum`, which is non-negative by construction but can
             // exceed `i64::MAX` when the gaps straddle the whole range - so they are
-            // carried, and packed, as unsigned. The largest residual is therefore the
-            // signed maximum minus the signed minimum, even when that subtraction wraps.
+            // packed as unsigned. The largest residual is therefore the signed maximum
+            // minus the signed minimum, even when that subtraction wraps.
             let width = bits_needed(maximum.wrapping_sub(minimum) as u64);
 
             write_signed_varint(dst, minimum);
             dst.push(width as u8);
-            pack(
-                (start..end).map(|index| {
-                    let gap = timestamps[index + 1].wrapping_sub(timestamps[index]);
-                    gap.wrapping_sub(minimum) as u64
-                }),
-                width,
-                dst,
-            );
+            pack(miniblock, minimum, width, dst);
         }
 
         Ok(TimestampBlockMetadata {
@@ -142,30 +134,61 @@ fn bits_needed(value: u64) -> u32 {
     u64::BITS - value.leading_zeros()
 }
 
-/// Appends `values` at `width` bits each, padding the tail out to a byte boundary.
+/// The gaps between neighbouring `timestamps`, in order.
+#[inline(always)]
+fn gaps(timestamps: &[i64]) -> impl ExactSizeIterator<Item = i64> + '_ {
+    timestamps
+        .iter()
+        .zip(&timestamps[1..])
+        .map(|(previous, next)| next.wrapping_sub(*previous))
+}
+
+/// The smallest and largest gap between neighbouring `timestamps`.
+///
+/// A plain loop over slices, with nothing carried between iterations but the bounds, so that
+/// the compiler can vectorize it.
+#[inline]
+fn gap_bounds(timestamps: &[i64]) -> (i64, i64) {
+    let mut minimum = i64::MAX;
+    let mut maximum = i64::MIN;
+    for gap in gaps(timestamps) {
+        minimum = minimum.min(gap);
+        maximum = maximum.max(gap);
+    }
+    (minimum, maximum)
+}
+
+/// Appends the distance of each gap between `timestamps` above `minimum`, at `width` bits,
+/// padding the tail out to a byte boundary.
 ///
 /// Byte-aligning every miniblock wastes under 7 bits per 128 timestamps and buys a decoder
 /// that can start each miniblock from a clean accumulator.
-fn pack(values: impl Iterator<Item = u64>, width: u32, dst: &mut Vec<u8>) {
+#[inline]
+fn pack(timestamps: &[i64], minimum: i64, width: u32, dst: &mut Vec<u8>) {
     if width == 0 {
         return;
     }
 
-    let mut buffer = 0u128;
-    let mut buffered_bits = 0u32;
-    for value in values {
-        buffer |= (value as u128) << buffered_bits;
-        buffered_bits += width;
-
-        while buffered_bits >= u8::BITS {
-            dst.push(buffer as u8);
-            buffer >>= u8::BITS;
-            buffered_bits -= u8::BITS;
+    let gaps = gaps(timestamps);
+    dst.reserve((gaps.len() * width as usize).div_ceil(8));
+    let mut word = 0u64;
+    let mut used_bits = 0u32;
+    for gap in gaps {
+        let residual = gap.wrapping_sub(minimum) as u64;
+        word |= residual << used_bits;
+        used_bits += width;
+        if used_bits >= u64::BITS {
+            dst.extend_from_slice(&word.to_le_bytes());
+            used_bits -= u64::BITS;
+            // The high bits of this residual that the full word had no room for.
+            word = if used_bits == 0 {
+                0
+            } else {
+                residual >> (width - used_bits)
+            };
         }
     }
-    if buffered_bits != 0 {
-        dst.push(buffer as u8);
-    }
+    dst.extend_from_slice(&word.to_le_bytes()[..used_bits.div_ceil(8) as usize]);
 }
 
 /// Reads the minimum and width at `cursor`, returning them with the offset of the payload.
@@ -372,6 +395,7 @@ impl ExactSizeIterator for DeltaForIterator<'_> {}
 #[cfg(test)]
 mod tests {
     use super::{DeltaForCodec, HEADER_LEN, MINIBLOCK_VALUES};
+    use crate::common::encoding::write_signed_varint;
     use crate::series::chunks::block::delta_bitpack_codec::DeltaBitpackCodec;
     use crate::series::chunks::block::types::TimestampCodec;
 
@@ -397,6 +421,39 @@ mod tests {
         let mut decompressed = vec![0; timestamps.len()];
         codec.decompress(&encoded, &mut decompressed).unwrap();
         assert_eq!(decompressed, timestamps, "decompress round trip");
+    }
+
+    /// The format written the obvious way: one value at a time, one bit at a time.
+    fn reference_encode(timestamps: &[i64]) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        let Some(first) = timestamps.first() else {
+            return encoded;
+        };
+        encoded.extend_from_slice(&(timestamps.len() as u32).to_le_bytes());
+        encoded.extend_from_slice(&first.to_le_bytes());
+
+        let gaps = timestamps
+            .windows(2)
+            .map(|pair| pair[1].wrapping_sub(pair[0]))
+            .collect::<Vec<_>>();
+        for miniblock in gaps.chunks(MINIBLOCK_VALUES) {
+            let minimum = *miniblock.iter().min().unwrap();
+            let maximum = *miniblock.iter().max().unwrap();
+            let width = u64::BITS - (maximum.wrapping_sub(minimum) as u64).leading_zeros();
+            write_signed_varint(&mut encoded, minimum);
+            encoded.push(width as u8);
+
+            let mut payload = vec![0u8; (miniblock.len() * width as usize).div_ceil(8)];
+            for (index, gap) in miniblock.iter().enumerate() {
+                let residual = gap.wrapping_sub(minimum) as u64;
+                for bit in 0..width as usize {
+                    let position = index * width as usize + bit;
+                    payload[position / 8] |= ((residual >> bit & 1) as u8) << (position % 8);
+                }
+            }
+            encoded.extend_from_slice(&payload);
+        }
+        encoded
     }
 
     /// Deterministic pseudo-random gaps; the point is the shape, not the distribution.
@@ -487,6 +544,53 @@ mod tests {
             assert_eq!(encoded[HEADER_LEN + 10], width as u8, "width {width}");
             round_trip(&timestamps);
         }
+    }
+
+    #[test]
+    fn encodes_the_reference_bytes_at_every_width_and_length() {
+        // The encoder packs whole words and flushes a partial one, so what matters is where
+        // a miniblock ends relative to a word: lengths on both sides of every boundary, at
+        // every width.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for width in 0..=u64::BITS {
+            let mask = u64::MAX.checked_shr(u64::BITS - width).unwrap_or(0);
+            for gaps in [0, 1, 2, 7, 8, 9, 63, 64, 65, 127, 128, 129, 256, 300] {
+                let mut timestamp = 1_700_000_000_000i64;
+                let mut timestamps = vec![timestamp];
+                for index in 0..gaps {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    // Both ends of the range, so each miniblock of two or more gaps is
+                    // exactly this wide.
+                    let residual = match index % MINIBLOCK_VALUES {
+                        0 => 0,
+                        1 => mask,
+                        _ => state & mask,
+                    };
+                    timestamp = timestamp.wrapping_add((residual as i64).wrapping_sub(17));
+                    timestamps.push(timestamp);
+                }
+                assert_eq!(
+                    encode(&timestamps),
+                    reference_encode(&timestamps),
+                    "width {width}, {gaps} gaps"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compress_appends_after_what_the_destination_holds() {
+        let timestamps = scatter(0xbeef, 200, 5000);
+        let mut encoded = vec![0xAB; 5];
+        let metadata = DeltaForCodec::new()
+            .compress(&timestamps, &mut encoded)
+            .unwrap();
+
+        assert_eq!(encoded[..5], [0xAB; 5]);
+        assert_eq!(encoded[5..], reference_encode(&timestamps));
+        assert_eq!(metadata.compressed_size, encoded.len() - 5);
     }
 
     #[test]
