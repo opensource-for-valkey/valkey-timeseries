@@ -550,11 +550,11 @@ fn can_use_unscoped_scan(select_hints: Option<&SelectHints>) -> bool {
     select_hints.map(|h| h.is_empty()).unwrap_or(true)
 }
 
-/// The most series a read that opens them may cover on the main thread. Applies to a
-/// scoped label search, `TS.QUERYLABELS`, `TS.QUERYINDEX`, and range-filtered `TS.CARD`;
-/// `TS.MGET` copies more per series and sets a limit of its own. Equal
-/// to one batch of the batched reader today, but a constant of its own so that retuning the
-/// batch size does not silently move this policy.
+/// The most series a read that opens or checks each of them may cover on the main thread.
+/// Applies to a scoped label search, `TS.QUERYLABELS`, `TS.QUERYINDEX`, and a `TS.CARD` the
+/// index cannot answer alone; `TS.MGET` copies more per series and sets a limit of its own.
+/// Equal to one batch of the batched reader today, but a constant of its own so that retuning
+/// the batch size does not silently move this policy.
 pub(crate) const INLINE_SERIES_READ_LIMIT: usize = 512;
 
 /// Whether a read that opens every series it matches should leave the main thread: it covers

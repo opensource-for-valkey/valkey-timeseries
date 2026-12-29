@@ -25,9 +25,9 @@ acl_categories!(TS_QUERYLABELS, "ts.querylabels", "read timeseries");
 /// list — or across every indexed series when `FILTER` is omitted. Each name or value
 /// appears at most once; the order is not defined.
 ///
-/// Unlike `TS.QUERYINDEX`, which reveals every matching key regardless of the caller's
-/// read access, `TS.QUERYLABELS` silently omits series the caller may not read, so label
-/// names and values belonging only to unreadable series do not appear in the result.
+/// Unlike `TS.QUERYINDEX`, which fails if the caller may not read every matching series,
+/// `TS.QUERYLABELS` silently omits series the caller may not read, so label names and values
+/// belonging only to unreadable series do not appear in the result.
 #[valkey_module_macros::command({
     name: "ts.querylabels",
     flags: [ReadOnly],

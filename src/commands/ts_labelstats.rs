@@ -44,27 +44,15 @@ pub fn ts_labelstats_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
     let options = parse_stats_command_args(&mut args)?;
 
     // Label statistics expose every label name and value in the keyspace, so they take
-    // the same all-keys gate as TS.LABELNAMES / TS.LABELVALUES. Unfiltered TOTALS without that
-    // access still report the series count, but nothing more: label and pair totals would let
-    // a caller who can write one key probe for label values in keys it cannot read.
-    let series_only = if options.totals && options.filters.is_empty() {
-        check_metadata_permissions(ctx).is_err()
-    } else {
-        check_metadata_permissions(ctx)?;
-        false
-    };
-
-    if options.totals && is_clustered(ctx) && !options.local {
-        return LabelTotalsFanoutCommand::new(options, series_only).exec(ctx);
-    }
-
-    if options.totals && series_only {
-        let series = read_db_index(get_current_db(ctx)).count() as u64;
-        reply_with_label_totals(&ReplyContext::new(ctx.ctx), series, None, false);
-        return Ok(ValkeyValue::NoReply);
-    }
+    // the same all-keys gate as TS.LABELNAMES / TS.LABELVALUES. TOTALS take it too: their series
+    // count is what a bare TS.CARD refuses, and label and pair totals would let a caller who can
+    // write one key probe for label values in keys it cannot read.
+    check_metadata_permissions(ctx)?;
 
     if is_clustered(ctx) && !options.local {
+        if options.totals {
+            return LabelTotalsFanoutCommand::new(options).exec(ctx);
+        }
         let operation = LabelStatsFanoutCommand::new(options);
         return operation.exec(ctx);
     }
@@ -136,7 +124,7 @@ impl LocalStats {
         match self {
             LocalStats::Totals(totals) => {
                 let distinct = (totals.label_names.len() as u64, totals.pair_count);
-                reply_with_label_totals(ctx, totals.series_count, Some(distinct), false);
+                reply_with_label_totals(ctx, totals.series_count, distinct, false);
             }
             LocalStats::Ranked(stats) => reply_with_postings_stats(ctx, stats),
         }
@@ -170,24 +158,22 @@ fn labelstats_local(ctx: &Context, options: LabelStatsOptions) -> ValkeyResult {
     Ok(ValkeyValue::NoReply)
 }
 
-/// The `TS.LABELSTATS TOTALS` reply: the series count, then the distinct label and pair totals
-/// when the caller may see them (`distinct`), and whether the pair total is an estimate (a
-/// cluster merge the shards' exact counts could not pin).
+/// The `TS.LABELSTATS TOTALS` reply: the series count, the `distinct` label and pair totals, and
+/// whether the pair total is an estimate (a cluster merge the shards' exact counts could not pin).
 pub(super) fn reply_with_label_totals(
     ctx: &ReplyContext,
     series: u64,
-    distinct: Option<(u64, u64)>,
+    distinct: (u64, u64),
     approximate: bool,
 ) {
-    ctx.reply_with_map(if distinct.is_some() { 4 } else { 2 });
+    let (labels, pairs) = distinct;
+    ctx.reply_with_map(4);
     ctx.reply_with_string("totalSeries");
     ctx.reply_with_integer(series as i64);
-    if let Some((labels, pairs)) = distinct {
-        ctx.reply_with_string("totalLabels");
-        ctx.reply_with_integer(labels as i64);
-        ctx.reply_with_string("totalLabelValuePairs");
-        ctx.reply_with_integer(pairs as i64);
-    }
+    ctx.reply_with_string("totalLabels");
+    ctx.reply_with_integer(labels as i64);
+    ctx.reply_with_string("totalLabelValuePairs");
+    ctx.reply_with_integer(pairs as i64);
     ctx.reply_with_string("approximate");
     ctx.reply_with_bool(approximate);
 }

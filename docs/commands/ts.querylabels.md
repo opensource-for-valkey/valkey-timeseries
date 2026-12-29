@@ -14,9 +14,9 @@ series match; when it is omitted, every indexed series in the current database m
 
 Each name or value appears at most once. The order of the reply is not part of the contract.
 
-Unlike [`TS.QUERYINDEX`](ts.queryindex.md), which reports every matching key, `TS.QUERYLABELS`
-silently omits series the caller may not read, so names and values belonging only to
-unreadable series never appear in the result.
+Unlike [`TS.QUERYINDEX`](ts.queryindex.md), which fails if any matching series is unreadable,
+`TS.QUERYLABELS` silently omits series the caller may not read, so names and values belonging
+only to unreadable series never appear in the result.
 
 ### Required arguments
 

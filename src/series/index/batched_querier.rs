@@ -213,12 +213,12 @@ fn filter_plans_cheaply(filter: &LabelFilter) -> bool {
     }
 }
 
-/// Resolve matching ids to key names without opening keys or checking per-key ACLs.
-/// Backs index-only `TS.QUERYINDEX` reads, which reveal every indexed match.
+/// Resolve matching ids to key names without opening keys. Backs `TS.QUERYINDEX` without a
+/// date range.
 ///
 /// "Indexed", not "series": unlike [`for_each_series`] and [`for_each_series_batch`], this
-/// reports what the index lists. It opens no key, so it applies no per-key `ACCESS` check and
-/// no date range. Use it only where revealing a key the caller may not read is the contract.
+/// reports what the index lists. It opens no key, so it applies no date range. It checks
+/// `ACCESS` on each name all the same, and fails on the first the caller may not read.
 ///
 /// `cursor` comes from [`SeriesCursor::plan`] or [`plan_if_cheap`] without a date range. Each
 /// batch of `batch_size` ids resolves under the module lock; ids deleted, stale or unknown
@@ -227,21 +227,73 @@ fn filter_plans_cheaply(filter: &LabelFilter) -> bool {
 /// lock through a releasing [`GilSource`].
 pub fn collect_indexed_keys<S: GilSource + ?Sized>(
     src: &S,
-    mut cursor: SeriesCursor,
+    cursor: SeriesCursor,
     batch_size: NonZeroUsize,
 ) -> ValkeyResult<KeyList> {
     let mut keys = KeyList::new();
     keys.reserve(cursor.remaining());
+    visit_indexed_keys(src, cursor, batch_size, |key| keys.push(key))?;
+    Ok(keys)
+}
+
+/// Count the keys [`collect_indexed_keys`] would list, with the same checks. Backs a filtered
+/// `TS.CARD` without a date range, for a caller who may not read every key.
+///
+/// It skips ids the index lists with no key, which `get_cardinality_by_selectors` counts until
+/// something marks them stale. While the index is out of step the two can therefore differ;
+/// this read marks the ones it meets.
+pub fn count_indexed_keys<S: GilSource + ?Sized>(
+    src: &S,
+    cursor: SeriesCursor,
+    batch_size: NonZeroUsize,
+) -> ValkeyResult<usize> {
+    let mut count = 0;
+    visit_indexed_keys(src, cursor, batch_size, |_key| count += 1)?;
+    Ok(count)
+}
+
+/// Call `f` with the name of every key `cursor` planned, checked as the caller: the engine of
+/// the index-only reads. See [`collect_indexed_keys`] for what they see and refuse.
+fn visit_indexed_keys<S: GilSource + ?Sized>(
+    src: &S,
+    cursor: SeriesCursor,
+    batch_size: NonZeroUsize,
+    f: impl FnMut(&[u8]),
+) -> ValkeyResult<()> {
+    visit_indexed_keys_with(
+        src,
+        cursor,
+        batch_size,
+        |ctx| KeyAccess::new(ctx, AclPermissions::ACCESS),
+        // A caller who may read every key is not charged for a string per name.
+        |ctx, access, key| access.is_unrestricted() || access.allows(&create_key_string(ctx, key)),
+        f,
+    )
+}
+
+/// [`visit_indexed_keys`] with the access check supplied: `resolve` gives the caller's access,
+/// asked for afresh in each batch, because the caller's rules can change whenever the lock is
+/// free, and `allows` tests one key name against it.
+fn visit_indexed_keys_with<S: GilSource + ?Sized, A>(
+    src: &S,
+    mut cursor: SeriesCursor,
+    batch_size: NonZeroUsize,
+    mut resolve: impl FnMut(&Context) -> A,
+    allows: impl Fn(&Context, &A, &[u8]) -> bool,
+    mut f: impl FnMut(&[u8]),
+) -> ValkeyResult<()> {
     while !cursor.is_done() {
         {
-            let _ctx = src.lock()?;
-            cursor.next_key_batch(batch_size.get(), &mut keys)?;
+            let ctx = src.lock()?;
+            // Before the batch takes the postings lock: this can run a server command.
+            let access = resolve(&ctx);
+            cursor.next_key_batch(batch_size.get(), |key| allows(&ctx, &access, key), &mut f)?;
         }
         if src.can_release() && !read_another_batch(src, &cursor)? {
             break;
         }
     }
-    Ok(keys)
+    Ok(())
 }
 
 /// Fails with [`error_consts::DATABASE_SWAPPED_DURING_READ`] unless database `db`'s index is
@@ -616,7 +668,9 @@ impl SeriesCursor {
         Ok(visited)
     }
 
-    /// Append a batch of live key names to `keys`, without touching the server keyspace.
+    /// Call `f` with each live key name of a batch, without touching the server keyspace. Fails
+    /// at the first name `allows` refuses. Both run under the postings read lock, so neither
+    /// may open a key or touch the index.
     ///
     /// The caller holds the module lock, although nothing here calls the module API: it is
     /// what keeps a command's index changes from interleaving with the copy. The postings read
@@ -628,19 +682,35 @@ impl SeriesCursor {
     /// of the other batched reads. The cost is one module-lock acquisition per batch: about
     /// 2,000 for a million matched keys at the default 512 ids per batch, each held only for
     /// the copy. Going GIL-free would need `RENAME`'s index change made atomic first.
-    fn next_key_batch(&mut self, max: usize, keys: &mut KeyList) -> ValkeyResult<()> {
+    fn next_key_batch(
+        &mut self,
+        max: usize,
+        mut allows: impl FnMut(&[u8]) -> bool,
+        mut f: impl FnMut(&[u8]),
+    ) -> ValkeyResult<()> {
         ensure_generation(self.db, self.generation)?;
         self.take_batch(max.max(1));
         let index = read_db_index(self.db);
         let mut stale = StaleIds::new();
-        {
+        let read = {
             let postings = index.get_postings();
             for_live_keys(&postings, &self.batch, &mut stale, |_id, key| {
-                keys.push(key)
-            });
-        }
+                if !allows(key) {
+                    // A refused read does no further work: the rest of the batch is not looked
+                    // at, not even for stale ids. Deliberately unlike `visit_batch`, which
+                    // resolves its whole batch before it checks a key.
+                    return ControlFlow::Break(());
+                }
+                f(key);
+                ControlFlow::Continue(())
+            })
+        };
+        // The postings lock is released: this takes it for writing.
         index.mark_ids_as_stale(&stale);
-        Ok(())
+        match read {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break(()) => Err(ValkeyError::Str(error_consts::PERMISSION_DENIED)),
+        }
     }
 
     /// Read up to `max` of the ids not yet read into `self.batch`, and count them as read.
@@ -791,29 +861,31 @@ fn resolve_live_series_keys(
     stale: &mut StaleIds,
 ) -> Vec<(SeriesRef, ValkeyString)> {
     let mut resolved = Vec::with_capacity(ids.len());
-    for_live_keys(postings, ids, stale, |id, key| {
+    let _ = for_live_keys(postings, ids, stale, |id, key| {
         resolved.push((id, create_key_string(ctx, key)));
+        ControlFlow::Continue(())
     });
     resolved
 }
 
 /// The server-free half of [`resolve_live_series_keys`]: `f` gets each live id's key,
-/// `stale` the ids the index lists with no key.
+/// `stale` the ids the index lists with no key. Ends early, with `Break`, when `f` does.
 fn for_live_keys(
     postings: &Postings,
     ids: &[SeriesRef],
     stale: &mut StaleIds,
-    mut f: impl FnMut(SeriesRef, &[u8]),
-) {
+    mut f: impl FnMut(SeriesRef, &[u8]) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     for &id in ids {
         if !postings.all_postings.contains(id) {
             continue;
         }
         match postings.get_key_by_id(id) {
-            Some(key) => f(id, key.as_bytes()),
+            Some(key) => f(id, key.as_bytes())?,
             None => stale.push(id),
         }
     }
+    ControlFlow::Continue(())
 }
 
 #[cfg(test)]
@@ -899,9 +971,11 @@ mod tests {
     fn live_keys(postings: &Postings, ids: &[SeriesRef]) -> (Vec<(SeriesRef, Vec<u8>)>, StaleIds) {
         let mut stale = StaleIds::new();
         let mut keys = Vec::new();
-        for_live_keys(postings, ids, &mut stale, |id, key| {
-            keys.push((id, key.to_vec()))
+        let read = for_live_keys(postings, ids, &mut stale, |id, key| {
+            keys.push((id, key.to_vec()));
+            ControlFlow::Continue(())
         });
+        assert!(read.is_continue());
         (keys, stale)
     }
 
@@ -979,7 +1053,9 @@ mod tests {
         let mut cursor = SeriesCursor::plan(DB, SeriesSelection::All, None).unwrap();
         let next_batch = |cursor: &mut SeriesCursor, max| {
             let mut keys = KeyList::new();
-            cursor.next_key_batch(max, &mut keys).unwrap();
+            cursor
+                .next_key_batch(max, |_| true, |key| keys.push(key))
+                .unwrap();
             keys.into_vecs()
         };
 
@@ -995,6 +1071,109 @@ mod tests {
         assert_eq!(next_batch(&mut cursor, 2), vec![b"binary:\xff\0".to_vec()]);
         assert!(cursor.is_done());
 
+        drop(index);
+        clear_timeseries_index(DB);
+    }
+
+    fn assert_denied<T: std::fmt::Debug>(result: ValkeyResult<T>) {
+        match result {
+            Err(ValkeyError::Str(msg)) => assert_eq!(msg, error_consts::PERMISSION_DENIED),
+            other => panic!("expected the read-permission error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_denied_key_fails_an_index_read() {
+        const DB: i32 = 7321;
+        clear_timeseries_index(DB);
+        let index = get_db_index(DB);
+        for (id, key) in [(1, "a"), (2, "secret"), (3, "b")] {
+            index.index_timeseries(&series(id, "cpu"), key.as_bytes());
+        }
+        let mut cursor = SeriesCursor::plan(DB, SeriesSelection::All, None).unwrap();
+        let mut keys = Vec::new();
+
+        let read = cursor.next_key_batch(3, |key| key != b"secret", |key| keys.push(key.to_vec()));
+
+        assert_denied(read);
+        assert_eq!(keys, vec![b"a".to_vec()]);
+        drop(index);
+        clear_timeseries_index(DB);
+    }
+
+    /// What the read learned before the denial is kept; it learns nothing after it.
+    #[test]
+    fn a_denied_index_read_stops_at_the_denied_key() {
+        const DB: i32 = 7322;
+        clear_timeseries_index(DB);
+        let index = get_db_index(DB);
+        index.index_timeseries(&series(2, "cpu"), b"secret");
+        for dangling in [1, 3] {
+            index
+                .get_postings_mut()
+                .add_posting_for_label_value(dangling, "__name__", "cpu");
+        }
+        let mut cursor = SeriesCursor::plan(DB, SeriesSelection::All, None).unwrap();
+        assert_eq!(cursor.remaining(), 3);
+
+        assert_denied(cursor.next_key_batch(3, |_| false, |_| panic!("listed a denied key")));
+
+        let listed: Vec<SeriesRef> = index.get_postings().all_postings.iter().collect();
+        assert_eq!(listed, vec![2, 3]);
+        drop(index);
+        clear_timeseries_index(DB);
+    }
+
+    /// A source that gives the lock back between batches, with no server behind it.
+    struct ReleasingSource {
+        ctx: Context,
+        db: i32,
+    }
+
+    impl GilSource for ReleasingSource {
+        type Guard<'s> = &'s Context;
+
+        fn lock(&self) -> ValkeyResult<&Context> {
+            Ok(&self.ctx)
+        }
+
+        fn db(&self) -> i32 {
+            self.db
+        }
+    }
+
+    /// The caller's rules can change while the lock is free, so what one batch was allowed
+    /// says nothing about the next.
+    #[test]
+    fn access_is_resolved_again_for_every_batch() {
+        const DB: i32 = 7323;
+        clear_timeseries_index(DB);
+        let index = get_db_index(DB);
+        index.index_timeseries(&series(1, "cpu"), b"first");
+        index.index_timeseries(&series(2, "cpu"), b"second");
+        let src = ReleasingSource {
+            ctx: Context::dummy(),
+            db: DB,
+        };
+        let cursor = SeriesCursor::plan(DB, SeriesSelection::All, None).unwrap();
+        let mut resolved = 0;
+        let mut keys = Vec::new();
+
+        let read = visit_indexed_keys_with(
+            &src,
+            cursor,
+            NonZeroUsize::MIN,
+            |_ctx| {
+                resolved += 1;
+                resolved == 1
+            },
+            |_ctx, access, _key| *access,
+            |key| keys.push(key.to_vec()),
+        );
+
+        assert_denied(read);
+        assert_eq!(keys, vec![b"first".to_vec()]);
+        assert_eq!(resolved, 2);
         drop(index);
         clear_timeseries_index(DB);
     }
@@ -1015,7 +1194,7 @@ mod tests {
     fn read_keys(mut cursor: SeriesCursor) -> ValkeyResult<Vec<Vec<u8>>> {
         let mut keys = KeyList::new();
         while !cursor.is_done() {
-            cursor.next_key_batch(1, &mut keys)?;
+            cursor.next_key_batch(1, |_| true, |key| keys.push(key))?;
         }
         Ok(keys.into_vecs())
     }

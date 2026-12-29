@@ -43,8 +43,8 @@ impl FanoutClientCommand for CardFanoutCommand {
             filter: matchers,
         }: Self::Request,
     ) -> ValkeyResult<CountResponse> {
-        // Range-filtered counts take the lock a batch at a time; index-only counts retain
-        // their bitmap-cardinality fast path.
+        // Counts that check each match, those with a range or for a caller who may not read
+        // every key, take the lock a batch at a time. The rest are a bitmap cardinality.
         let count = count_matched_series(ctx, req.range.map(Into::into), &matchers)? as u64;
         Ok(CountResponse { count })
     }

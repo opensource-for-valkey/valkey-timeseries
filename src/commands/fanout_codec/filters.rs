@@ -272,7 +272,7 @@ mod tests {
             check(QueryIndexFanoutCommand::new(matching(), vec![]), &parsed),
             check(MDelFanoutCommand::new(filters(), None, vec![]), &parsed),
             check(LabelStatsFanoutCommand::new(stats()), &parsed),
-            check(LabelTotalsFanoutCommand::new(stats(), false), &parsed),
+            check(LabelTotalsFanoutCommand::new(stats()), &parsed),
             check(MGetFanoutCommand::new(mget), &parsed),
             check(MRangeFanoutCommand::new(mrange), &parsed),
             check(QueryLabelsFanoutCommand::new(labels), &parsed),

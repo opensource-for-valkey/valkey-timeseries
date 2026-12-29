@@ -19,8 +19,6 @@ use valkey_module::{Context, Status, ValkeyResult};
 /// by the shards' exact counts: at least the largest, at most their sum.
 pub struct LabelTotalsFanoutCommand {
     options: LabelStatsOptions,
-    /// The caller may not read every key: report the series count alone.
-    series_only: bool,
     series_count: u64,
     label_names: AHashSet<String>,
     pairs: CpcUnion,
@@ -30,10 +28,9 @@ pub struct LabelTotalsFanoutCommand {
 }
 
 impl LabelTotalsFanoutCommand {
-    pub fn new(options: LabelStatsOptions, series_only: bool) -> Self {
+    pub fn new(options: LabelStatsOptions) -> Self {
         Self {
             options,
-            series_only,
             series_count: 0,
             label_names: AHashSet::new(),
             pairs: CpcUnion::new(PAIR_SKETCH_LG_K)
@@ -58,13 +55,10 @@ impl LabelTotalsFanoutCommand {
 
 impl Default for LabelTotalsFanoutCommand {
     fn default() -> Self {
-        Self::new(
-            LabelStatsOptions {
-                totals: true,
-                ..Default::default()
-            },
-            false,
-        )
+        Self::new(LabelStatsOptions {
+            totals: true,
+            ..Default::default()
+        })
     }
 }
 
@@ -120,29 +114,18 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
     fn get_local_response(
         ctx: &FanoutContext,
         WithFilter {
-            message: req,
-            filter: matchers,
+            filter: matchers, ..
         }: Self::Request,
     ) -> ValkeyResult<LabelTotalsResponse> {
-        let series_only = req.series_only && matchers.is_empty();
         {
             // Locking selects the request's database and checks the caller may use it (its
             // `db=` rules) on this node, so it runs for every request. A request whose
             // requester gave up while this share waited for the lock stops here.
             let ctx = ctx.lock_unexpired()?;
             // The coordinator checked its own node; each shard enforces its own ACL rules.
-            if !series_only {
-                check_metadata_permissions(&ctx)?;
-            }
+            check_metadata_permissions(&ctx)?;
         }
-        let index = read_db_index(ctx.db());
-        if series_only {
-            return Ok(LabelTotalsResponse {
-                series_count: index.count() as u64,
-                ..Default::default()
-            });
-        }
-        let totals = index.label_totals_by_selectors(
+        let totals = read_db_index(ctx.db()).label_totals_by_selectors(
             &matchers,
             true,
             LabelScan::Background(&|| ctx.expired()),
@@ -154,7 +137,6 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
         WithFilter {
             message: LabelTotalsRequest {
                 filters: self.options.filters.texts().to_vec(),
-                series_only: self.series_only,
             },
             filter: self.options.filters.clone(),
         }
@@ -166,9 +148,6 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
 
     fn on_response(&mut self, resp: Self::Response, _target: &NodeInfo) -> FanoutCommandResult {
         self.series_count = self.series_count.saturating_add(resp.series_count);
-        if self.series_only {
-            return Ok(());
-        }
         let sketch = decode_pair_sketch(&resp.pairs_sketch)
             .map_err(|e| format!("TSDB: invalid label totals sketch from shard: {e}"))?;
         self.pairs
@@ -181,12 +160,8 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
     }
 
     fn reply(&mut self, ctx: &ReplyContext) -> Status {
-        if self.series_only {
-            reply_with_label_totals(ctx, self.series_count, None, false);
-            return Status::Ok;
-        }
         let (series, labels, pairs, approximate) = self.merged_totals();
-        reply_with_label_totals(ctx, series, Some((labels, pairs)), approximate);
+        reply_with_label_totals(ctx, series, (labels, pairs), approximate);
         Status::Ok
     }
 }

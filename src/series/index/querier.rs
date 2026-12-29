@@ -25,7 +25,8 @@
 use super::label_querier::{every_label_name, every_label_value};
 use super::{
     DEFAULT_SERIES_BATCH_SIZE, KeyList, SeriesCursor, SeriesSelection, collect_indexed_keys,
-    for_each_planned_series, read_db_index, read_planned, read_timeseries_index,
+    count_indexed_keys, for_each_planned_series, read_db_index, read_planned,
+    read_timeseries_index,
 };
 use crate::common::Timestamp;
 use crate::common::acl::{KeyAccess, check_metadata_permissions};
@@ -144,7 +145,7 @@ pub fn series_by_selectors<'a>(
 /// `label` across the series matching `selectors` — or across every indexed series when
 /// `selectors` is empty. Backs `TS.QUERYLABELS`.
 ///
-/// Unlike `TS.QUERYINDEX` (which reveals every match regardless of read access) and
+/// Unlike `TS.QUERYINDEX` (which fails when any match is unreadable) and
 /// unlike the coarse all-or-nothing gate the label-search commands apply, this applies
 /// per-series `ACCESS` checks and *silently omits* series the caller may not read, so
 /// names/values belonging only to unreadable series never appear in the result.
@@ -265,8 +266,8 @@ fn may_read_every_key<S: GilSource + ?Sized>(src: &S) -> ValkeyResult<bool> {
 }
 
 /// Matching key names, copied out so they can outlive each batch's lock.
-/// Without a range this reads only the index and reveals matches regardless of key ACLs;
-/// with a range it opens each series and fails on the first unreadable match.
+/// Without a range this reads only the index; with a range it opens each series. Either way it
+/// fails on the first match the caller may not read.
 /// A fan-out share releases the module lock between batches; a main-thread caller keeps it.
 /// Must not be called while holding the lock through a releasing [`GilSource`].
 pub fn series_keys_by_selectors<S: GilSource + ?Sized>(
@@ -281,7 +282,7 @@ pub fn series_keys_by_selectors<S: GilSource + ?Sized>(
 /// ([`plan_if_cheap`](super::plan_if_cheap)) from `selectors` and `range`, which plan it again
 /// after a `SWAPDB` ([`read_planned`]). A plan with a date range opens and checks every key as
 /// [`for_each_series`](super::for_each_series) does; otherwise the keys are what the index
-/// lists.
+/// lists, each checked by name.
 pub fn series_keys_by_selectors_planned<S: GilSource + ?Sized>(
     src: &S,
     plan: Option<SeriesCursor>,
@@ -310,8 +311,9 @@ pub fn series_keys_by_selectors_planned<S: GilSource + ?Sized>(
 /// Cardinality-only counterpart of [`series_by_selectors`].
 ///
 /// Applies the same posting lookup, ACL (`ACCESS`) checks, and date-range predicate through
-/// the batched reader. A background caller gives the module lock back between batches and
-/// retains only the running count; a main-thread caller keeps its single lock hold.
+/// the batched reader; without a range it opens no series and checks each key by name. A
+/// background caller gives the module lock back between batches and retains only the running
+/// count; a main-thread caller keeps its single lock hold.
 pub fn count_series_by_selectors<S: GilSource + ?Sized>(
     src: &S,
     selectors: &[SeriesSelector],
@@ -331,6 +333,9 @@ pub fn count_series_by_selectors_planned<S: GilSource + ?Sized>(
 ) -> ValkeyResult<usize> {
     let replan = || SeriesCursor::plan(src.db(), SeriesSelection::Matching(selectors), range);
     read_planned(plan, replan, |cursor| {
+        if !cursor.has_date_range() {
+            return count_indexed_keys(src, cursor, DEFAULT_SERIES_BATCH_SIZE);
+        }
         let mut count = 0;
         for_each_planned_series(
             src,
@@ -478,33 +483,47 @@ fn filter_series_by_date_range<'a>(
     }
 }
 
+/// The count of the series matching `matchers`, or of every series when there are none, from the
+/// index alone. `None` when the caller may not read every key, so each match must be checked.
+///
+/// `None` is returned only when there are matchers: a bare count the caller may not have is
+/// an error. Callers rely on that, since a checked read without matchers would count nothing.
+///
+/// The access check and the count share one lock hold, so no rule change can fall between them.
+/// The lock is free again on return, for a batched read to take.
+pub fn try_count_from_index<S: GilSource + ?Sized>(
+    src: &S,
+    matchers: &[SeriesSelector],
+) -> ValkeyResult<Option<usize>> {
+    let ctx = src.lock()?;
+    // Reuses a fan-out request's already-resolved identity, when there is one, instead of
+    // resolving the ACL user by name here.
+    let may_read_every_key = KeyAccess::new(&ctx, AclPermissions::ACCESS).is_unrestricted();
+    match (may_read_every_key, matchers.is_empty()) {
+        (true, true) => Ok(Some(read_timeseries_index(&ctx).count())),
+        (true, false) => read_timeseries_index(&ctx)
+            .get_cardinality_by_selectors(matchers)
+            .map(Some),
+        (false, true) => Err(ValkeyError::Str(
+            error_consts::ALL_KEYS_READ_PERMISSION_ERROR,
+        )),
+        (false, false) => Ok(None),
+    }
+}
+
+/// The count behind `TS.CARD`. Fails unless the caller may read every series it matches,
+/// including those a range excludes.
 pub fn count_matched_series<S: GilSource + ?Sized>(
     src: &S,
     date_range: Option<MetaDateRangeFilter>,
     matchers: &[SeriesSelector],
 ) -> ValkeyResult<usize> {
     let count = match (date_range, matchers.is_empty()) {
-        (None, true) => {
-            let ctx = src.lock()?;
-            // check to see if the user can read all keys, otherwise error
-            // a bare TS.CARD is a request for the cardinality of the entire index. Reuses a
-            // fan-out request's already-resolved identity, when there is one, instead of
-            // resolving the ACL user by name here.
-            let access = KeyAccess::new(&ctx, AclPermissions::ACCESS);
-            if !access.is_unrestricted() {
-                return Err(ValkeyError::Str(
-                    error_consts::ALL_KEYS_READ_PERMISSION_ERROR,
-                ));
-            }
-            let index = read_timeseries_index(&ctx);
-            index.count()
-        }
-        (None, false) => {
-            // if we don't have a date range, we can simply count postings...
-            let ctx = src.lock()?;
-            let index = read_timeseries_index(&ctx);
-            index.get_cardinality_by_selectors(matchers)?
-        }
+        (None, _) => match try_count_from_index(src, matchers)? {
+            Some(count) => count,
+            // Only with matchers: see `try_count_from_index`.
+            None => count_series_by_selectors(src, matchers, None)?,
+        },
         (Some(range), false) => count_series_by_selectors(src, matchers, Some(range))?,
         _ => {
             // if we don't have a date range, we need at least one matcher, otherwise we

@@ -61,19 +61,20 @@ class TestTsCardBackground(ValkeyTimeSeriesTestCaseBase):
         reader = Valkey(host=self.server.bind_ip, port=self.server.port,
                         username='card-reader', password='password', socket_timeout=10)
         try:
-            # Index-only filtered counts keep their existing metadata visibility.
-            assert reader.execute_command('TS.CARD', 'FILTER', 'service=api') == 1025
             with pytest.raises(ResponseError, match='read permission'):
                 reader.execute_command('TS.CARD')
+            index_only = ('TS.CARD', 'FILTER', 'service=api')
             command = ('TS.CARD', 'FILTER_BY_RANGE', 1000, 2000, 'FILTER', 'service=api')
-            with pytest.raises(ResponseError, match='read permission'):
-                reader.execute_command(*command)
-            tx = reader.pipeline(transaction=True)
-            tx.execute_command(*command)
-            with pytest.raises(ResponseError, match='read permission'):
-                tx.execute()
+            for refused in (index_only, command):
+                with pytest.raises(ResponseError, match='read permission'):
+                    reader.execute_command(*refused)
+                tx = reader.pipeline(transaction=True)
+                tx.execute_command(*refused)
+                with pytest.raises(ResponseError, match='read permission'):
+                    tx.execute()
             # A later job sees the caller's updated permissions.
             self.client.execute_command('ACL', 'SETUSER', 'card-reader', '~secret')
+            assert reader.execute_command(*index_only) == 1025
             assert reader.execute_command(*command) == 512
             assert reader.execute_command(
                 'TS.CARD', 'FILTER_BY_RANGE', 'NOT', 1000, 2000, 'FILTER', 'service=api',
@@ -120,6 +121,31 @@ class TestTsCardBackgroundScheduling(ValkeyTimeSeriesTestCaseDebugMode):
         finally:
             small.close()
             large.close()
+
+    def test_only_a_restricted_callers_index_count_uses_the_lane(self):
+        populate(self.client, count=513)
+        self.client.execute_command(
+            'ACL', 'SETUSER', 'scoped', 'on', '>password', '+@all', '~series:*',
+        )
+        scoped = Valkey(host=self.server.bind_ip, port=self.server.port,
+                        username='scoped', password='password', socket_timeout=10)
+        try:
+            self.arm_analysis_job_panic(self.client)
+            command = ('TS.CARD', 'FILTER', 'service=api')
+            # A caller who may read every key is answered from the bitmap.
+            assert self.client.execute_command(*command) == 513
+            # Anyone else has each match checked: inline when few match, or when the client
+            # cannot block.
+            assert scoped.execute_command('TS.CARD', 'FILTER', 'instance=host0001') == 1
+            tx = scoped.pipeline(transaction=True)
+            tx.execute_command(*command)
+            assert tx.execute() == [513]
+            # All the reads above left the worker-only hook armed. This one uses the lane.
+            with pytest.raises(ResponseError, match='internal error'):
+                scoped.execute_command(*command)
+            assert scoped.execute_command(*command) == 513
+        finally:
+            scoped.close()
 
     def test_expensive_selectors_are_sized_by_database_before_planning(self):
         small = Valkey(host=self.server.bind_ip, port=self.server.port, db=1, socket_timeout=10)

@@ -151,14 +151,13 @@ ts_compaction` counts it in `ts_compaction_policy_skipped_total`.
 * `TS.INFO`: Retrieve detailed information and statistics about a specific time series.
 * `TS.QUERYINDEX`: Retrieve all series keys matching a label filter, preserving binary key names.
   Cluster queries read each shard in batches and can observe intervening writes.
-  Index-only queries reveal all matching keys; `FILTER_BY_RANGE` requires read access to every
-  matching series.
+  Requires read access to every matching series, with or without `FILTER_BY_RANGE`.
 * `TS.QUERYLABELS`: Retrieve all label names, or all values of a given label, for series matching a filter.
-* `TS.CARD`: Get the cardinality of the index for a specific label filter. `FILTER_BY_RANGE`
-  reads in batches in cluster mode and for large standalone reads, releasing the module lock
-  between batches; later batches can observe intervening writes. Range-filtered counts require
-  read access to every matching series. Filtered index-only counts have no per-key read checks;
-  bare counts require read access to all keys.
+* `TS.CARD`: Get the cardinality of the index for a specific label filter. Filtered counts
+  require read access to every matching series, with or without `FILTER_BY_RANGE`; bare counts
+  require read access to all keys. Counts that check each matching series read in batches in
+  cluster mode and for large standalone reads, releasing the module lock between batches; later
+  batches can observe intervening writes. See [`TS.CARD`](commands/ts.card.md) for which do.
 * `TS.LABELNAMES`: Get all label names used in the index.
 * `TS.METRICNAMES`: Get metric names in the index, optionally searched with fuzzy or substring matching.
 * `TS.LABELVALUES`: Get all values for a specific label name in the index.
@@ -188,14 +187,15 @@ Pages ordered by value or score carry a `next_cursor` while there are more resul
 On standalone servers, `TS.LABELNAMES`, `TS.LABELVALUES`, `TS.METRICNAMES` and
 `TS.QUERYLABELS` run on a bounded pool of background workers when the index size and query
 options suggest substantial work, and give the server back to other clients between batches.
-`TS.QUERYINDEX` and `TS.CARD FILTER_BY_RANGE` share these workers when estimated to read more than 512 series;
+`TS.QUERYINDEX` and `TS.CARD` counts that check each matching series share these workers when estimated to read more than 512 series;
 cheap filters use their exact match count, while expensive selectors use the database size.
 `TS.MGET` does the same above 512 series, or fewer when it replies labels: 256 with two
 `SELECTED_LABELS`, 85 with `WITHLABELS`. `TS.LABELSTATS` does above about 8,000 distinct
 label-value pairs, or 2,000 with `FILTER`, and sooner with a large `LIMIT`.
 The pool and its queue (256 jobs) are shared with `TS.OUTLIERS` and large `TS.JOIN`s, so long
 outlier or join jobs can delay large reads and the reverse. Small reads, transactions and scripts run inline, as do standalone
-`TS.CARD` counts without a range filter. Background reads can observe changes between batches
+`TS.CARD` counts without `FILTER_BY_RANGE` when the module can confirm that the caller may read
+all keys. Background reads can observe changes between batches
 rather than a database snapshot. A read of series fixes which series it visits when it is
 planned, on arrival for cheap filters, so one that waits in the queue misses series created in
 the meantime. If the queue is full, a large read returns an error so queued

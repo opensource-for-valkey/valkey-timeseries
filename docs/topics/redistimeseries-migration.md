@@ -204,15 +204,14 @@ valkey-timeseries enforces the calling user's ACL keyspace restrictions on label
 multi-series operations; RedisTimeSeries applies these less consistently. What a user whose
 key permissions are narrower than the set of matching series gets depends on the command:
 
-- `TS.MGET`, `TS.MRANGE`, `TS.MREVRANGE`, and `TS.QUERYINDEX … FILTER_BY_RANGE` fail with a
-  permission error if any matching series is unreadable.
+- `TS.MGET`, `TS.MRANGE`, `TS.MREVRANGE`, `TS.QUERYINDEX`, and `TS.CARD` with a `FILTER` fail
+  with a permission error if any matching series is unreadable. RedisTimeSeries's
+  `TS.QUERYINDEX` lists the unreadable keys instead, so a discovery tool that runs as a
+  restricted user needs a narrower filter or more read access here.
 - `TS.QUERYLABELS` silently omits unreadable series, so labels belonging only to them never
   appear.
 - The label-discovery commands (`TS.LABELNAMES`, `TS.LABELVALUES`, `TS.METRICNAMES`,
-  `TS.LABELSTATS`) require read access to every key (`TS.LABELSTATS TOTALS` without
-  `FILTER` answers such a user with the series count only).
-- `TS.QUERYINDEX` without `FILTER_BY_RANGE` reads only the label index and returns every
-  matching key name regardless of read access.
+  `TS.LABELSTATS`) and `TS.CARD` without a `FILTER` require read access to every key.
 
 A query that succeeded there may therefore fail, or return fewer labels, here.
 
@@ -233,8 +232,8 @@ may be the source of at most 8 live compaction rules. `COMPATIBILITY.md` gives t
 
 ### 8. Handle the queue-full error on large standalone reads
 
-With cluster mode disabled, a `TS.QUERYINDEX`, `TS.QUERYLABELS`, or range-filtered `TS.CARD`
-that reads more than 512 series runs on background workers and can be refused when their
+With cluster mode disabled, a `TS.QUERYINDEX`, `TS.QUERYLABELS`, or `TS.CARD` that reads or
+checks more than 512 series runs on background workers and can be refused when their
 queue is full. Treat that error as transient and retry it, rather than as an empty result.
 `TS.MGET` is never refused this way. These background reads are not point-in-time
 snapshots; issue the command inside `MULTI` where the reply must reflect a single instant.
