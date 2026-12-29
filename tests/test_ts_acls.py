@@ -729,20 +729,18 @@ class TestTimeSeriesACL(ValkeyTimeSeriesTestCaseBase):
             scoped.execute_command("TS.LABELSTATS")
         assert self.client.execute_command("TS.LABELSTATS") is not None
 
-    def test_restricted_users_get_only_the_series_count_from_totals(self):
-        """Without read access to every key, unfiltered TOTALS report the series count alone:
-        the label and pair totals would let a writer probe for other tenants' label values.
-        With FILTER, and for the full report, the all-keys gate refuses."""
+    def test_label_totals_need_read_access_to_every_key(self):
+        """TOTALS take the all-keys gate, with or without FILTER, as the full report and a bare
+        TS.CARD do: even the series count alone covers series the caller may not read."""
         self.client.execute_command("TS.CREATE", "abc:1", "LABELS", "team", "eng")
         self.client.execute_command("TS.CREATE", "hr:1", "LABELS", "salary", "yes")
         self.create_test_user("scoped_totals", "pw", ["+@all", "~abc*"])
         scoped = self.get_user_client("scoped_totals", "pw")
-        totals = parse_labelstats_totals(scoped.execute_command("TS.LABELSTATS", "TOTALS"))
-        assert totals == {"totalSeries": 2, "approximate": 0}
-        with pytest.raises(ResponseError, match="read permission"):
-            scoped.execute_command("TS.LABELSTATS", "TOTALS", "FILTER", "salary=yes")
-        with pytest.raises(ResponseError, match="read permission"):
-            scoped.execute_command("TS.LABELSTATS")
+        for command in [("TS.LABELSTATS", "TOTALS"),
+                        ("TS.LABELSTATS", "TOTALS", "FILTER", "salary=yes"),
+                        ("TS.LABELSTATS",), ("TS.CARD",)]:
+            with pytest.raises(ResponseError, match="read permission"):
+                scoped.execute_command(*command)
         full = parse_labelstats_totals(self.client.execute_command("TS.LABELSTATS", "TOTALS"))
         assert full == {"totalSeries": 2, "totalLabels": 2, "totalLabelValuePairs": 2, "approximate": 0}
 

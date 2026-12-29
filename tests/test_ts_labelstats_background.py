@@ -66,11 +66,10 @@ class TestTsLabelStatsBackground(ValkeyTimeSeriesTestCaseBase):
             'ACL', 'SETUSER', 'scoped', 'on', '>password', '+ts.labelstats', '~series:1*')
         scoped = connect(self.server, username='scoped', password='password')
         try:
-            for form in [(), ('FILTER', 'service=api'), ('TOTALS', 'FILTER', 'service=api')]:
+            for form in [(), ('FILTER', 'service=api'), ('TOTALS',),
+                         ('TOTALS', 'FILTER', 'service=api')]:
                 with pytest.raises(ResponseError, match='read permission'):
                     scoped.execute_command('TS.LABELSTATS', *form)
-            # Without all-keys access, unfiltered totals are the series count alone.
-            assert len(scoped.execute_command('TS.LABELSTATS', 'TOTALS')) == 4
             self.client.execute_command('ACL', 'SETUSER', 'scoped', 'allkeys')
             assert scoped.execute_command('TS.LABELSTATS') == self.client.execute_command(
                 'TS.LABELSTATS')

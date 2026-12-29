@@ -464,19 +464,18 @@ class TestTimeSeriesAclCluster(ValkeyTimeSeriesClusterTestCase):
         finally:
             reader.close()
 
-    def test_restricted_users_get_only_the_series_count_from_totals(self):
-        """Without read access to every key, unfiltered TOTALS report the cluster's series
-        count alone; TOTALS with FILTER keep the all-keys gate."""
+    def test_label_totals_need_read_access_to_every_key(self):
+        """TOTALS take the all-keys gate with or without FILTER, also when only the node that
+        is asked answers."""
         cluster = self.new_cluster_client()
         self._setup_per_shard_data(cluster)
         self._create_user_on_all_primaries('totals-reader', 'pw', '+ts.labelstats', PATTERN_SHARD0)
         for coordinator in range(self.CLUSTER_SIZE):
             reader = self._get_primary_user_client(coordinator, 'totals-reader', 'pw')
             try:
-                totals = parse_labelstats_totals(reader.execute_command('TS.LABELSTATS', 'TOTALS'))
-                assert totals == {'totalSeries': 3, 'approximate': 0}
-                with pytest.raises(ResponseError, match='permission'):
-                    reader.execute_command('TS.LABELSTATS', 'TOTALS', 'FILTER', 'name=cpu')
+                for args in ((), ('LOCAL',), ('HASHTAG', '0'), ('FILTER', 'name=cpu')):
+                    with pytest.raises(ResponseError, match='read permission'):
+                        reader.execute_command('TS.LABELSTATS', 'TOTALS', *args)
             finally:
                 reader.close()
 

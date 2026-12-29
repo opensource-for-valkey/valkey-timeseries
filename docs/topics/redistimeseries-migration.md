@@ -211,9 +211,7 @@ key permissions are narrower than the set of matching series gets depends on the
 - `TS.QUERYLABELS` silently omits unreadable series, so labels belonging only to them never
   appear.
 - The label-discovery commands (`TS.LABELNAMES`, `TS.LABELVALUES`, `TS.METRICNAMES`,
-  `TS.LABELSTATS`) require read access to every key (`TS.LABELSTATS TOTALS` without
-  `FILTER` answers such a user with the series count only).
-  `TS.CARD` without a `FILTER` requires the same.
+  `TS.LABELSTATS`) and `TS.CARD` without a `FILTER` require read access to every key.
 
 A query that succeeded there may therefore fail, or return fewer labels, here.
 

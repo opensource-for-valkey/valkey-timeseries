@@ -475,10 +475,6 @@ pub struct StatsRequest {
 pub struct LabelTotalsRequest {
     #[prost(string, repeated, tag = "1")]
     pub filters: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// The caller may not read every key: send only the series count. Set only
-    /// without filters; a shard gates anything else on all-keys read access.
-    #[prost(bool, tag = "2")]
-    pub series_only: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MultiRangeRequest {
