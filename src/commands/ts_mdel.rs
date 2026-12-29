@@ -6,7 +6,7 @@ use crate::commands::command_parser::{
 use crate::commands::ts_mdel_fanout_command::MDelFanoutCommand;
 use crate::error_consts;
 use crate::fanout::{FanoutClientCommand, is_clustered};
-use crate::labels::filters::SeriesSelector;
+use crate::labels::filters::SelectorList;
 use crate::series::{TimestampRange, delete_series_by_selectors};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
@@ -62,7 +62,7 @@ struct MDelArgs {
     date_range: Option<TimestampRange>,
     tags: Vec<String>,
     local: bool,
-    filters: Vec<SeriesSelector>,
+    filters: SelectorList,
 }
 
 /// Consumes `[HASHTAG hash_tag,... | LOCAL]` at the current position, in either order, and says
@@ -107,7 +107,7 @@ fn parse_mdel_filters(
     args: &mut CommandArgIterator,
     tags: &mut Vec<String>,
     local: &mut bool,
-) -> ValkeyResult<Vec<SeriesSelector>> {
+) -> ValkeyResult<SelectorList> {
     let filters =
         parse_series_selector_list(args, &[CommandArgToken::HashTag, CommandArgToken::Local])?;
     parse_mdel_scope(args, tags, local)?;

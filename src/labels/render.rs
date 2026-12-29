@@ -331,7 +331,7 @@ mod tests {
         }
     }
 
-    /// Selectors no parse produces, but other code (fan-out decoding, the planner) builds.
+    /// Selectors no parse produces, but other code (the planner) builds.
     #[test]
     fn test_built_selectors_render_to_equivalent_text() {
         let filter = |label: &str, matcher| LabelFilter {

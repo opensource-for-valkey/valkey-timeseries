@@ -1,7 +1,7 @@
 use super::fanout_codec::generated::{
     LabelResultsSortOrder, LabelSearchRequest, LabelSearchResponse,
 };
-use crate::commands::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers_list};
+use crate::commands::fanout_codec::filters::{OptionalFilter, WithFilter};
 use crate::commands::fanout_codec::{
     LabelSearchAlgorithm, LabelSearchResult as FanoutLabelSearchResult, LabelSearchType,
 };
@@ -46,7 +46,7 @@ impl LabelSearchFanoutCommand {
 crate::fanout::fanout_operation!(LABEL_SEARCH_FANOUT, LabelSearchFanoutCommand);
 
 impl FanoutClientCommand for LabelSearchFanoutCommand {
-    type Request = LabelSearchRequest;
+    type Request = OptionalFilter<LabelSearchRequest>;
     type Response = LabelSearchResponse;
 
     fn name() -> &'static str {
@@ -55,7 +55,10 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
 
     fn get_local_response(
         ctx: &FanoutContext,
-        req: LabelSearchRequest,
+        WithFilter {
+            message: req,
+            filter: matchers,
+        }: Self::Request,
     ) -> ValkeyResult<LabelSearchResponse> {
         let threshold = u8::try_from(req.threshold)
             .ok()
@@ -64,8 +67,6 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
 
         let search_type = LabelSearchType::try_from(req.request_type)
             .map_err(|_| ValkeyError::Str("TSDB: invalid label search request type"))?;
-
-        let matchers = deserialize_matchers_list(Some(req.filters))?;
 
         let wire_algorithm: LabelSearchAlgorithm = req.algorithm.try_into().map_err(|_| {
             ValkeyError::Str(
@@ -139,8 +140,6 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
             // the shard-local query.
             tags: Vec::new(),
             local: false,
-            // A shard issues no cursor: the coordinator does, from the merged page.
-            filter_texts: Vec::new(),
             resume_after,
             local_node: None,
         };
@@ -162,9 +161,8 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
         })
     }
 
-    fn generate_request(&self) -> LabelSearchRequest {
-        let filters = serialize_matchers_list(self.args.series_filter.matchers.as_ref())
-            .expect("serialize matchers list");
+    fn generate_request(&self) -> Self::Request {
+        let filters = self.args.series_filter.matchers.texts().to_vec();
 
         let label = self
             .args
@@ -189,7 +187,7 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
         }
         .into();
 
-        LabelSearchRequest {
+        let message = LabelSearchRequest {
             request_type: self.args.search_type.into(),
             label,
             search: self.args.search.clone(),
@@ -213,6 +211,10 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
                 .as_ref()
                 .filter(|_| self.args.sort_order == SearchResultOrdering::ScoreDesc)
                 .map(|r| r.score),
+        };
+        WithFilter {
+            message,
+            filter: self.args.series_filter.matchers.clone(),
         }
     }
 

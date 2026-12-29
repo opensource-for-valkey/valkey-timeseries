@@ -375,156 +375,22 @@ pub struct EnvelopeError {
     pub message: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct FilterListValue {
-    #[prost(string, repeated, tag = "1")]
-    pub values: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-}
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct FilterPredicateValue {
-    #[prost(oneof = "filter_predicate_value::LabelValue", tags = "1, 2, 3")]
-    pub label_value: ::core::option::Option<filter_predicate_value::LabelValue>,
-}
-/// Nested message and enum types in `FilterPredicateValue`.
-pub mod filter_predicate_value {
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
-    pub enum LabelValue {
-        #[prost(bool, tag = "1")]
-        Empty(bool),
-        #[prost(string, tag = "2")]
-        Single(::prost::alloc::string::String),
-        #[prost(message, tag = "3")]
-        List(super::FilterListValue),
-    }
-}
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct RegexFilterValue {
-    #[prost(string, tag = "1")]
-    pub regex: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub prefix: ::prost::alloc::string::String,
-    #[prost(string, tag = "3")]
-    pub suffix: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct LabelFilter {
-    #[prost(string, tag = "1")]
-    pub label: ::prost::alloc::string::String,
-    #[prost(enumeration = "MatcherOpType", tag = "2")]
-    pub op: i32,
-    #[prost(oneof = "label_filter::Matcher", tags = "3, 4")]
-    pub matcher: ::core::option::Option<label_filter::Matcher>,
-}
-/// Nested message and enum types in `LabelFilter`.
-pub mod label_filter {
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
-    pub enum Matcher {
-        #[prost(message, tag = "3")]
-        Value(super::FilterPredicateValue),
-        #[prost(message, tag = "4")]
-        Regex(super::RegexFilterValue),
-    }
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct FilterList {
-    #[prost(message, repeated, tag = "1")]
-    pub matchers: ::prost::alloc::vec::Vec<LabelFilter>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct OrMatcherList {
-    #[prost(message, repeated, tag = "1")]
-    pub filters: ::prost::alloc::vec::Vec<FilterList>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct SeriesSelector {
-    #[prost(oneof = "series_selector::Filters", tags = "1, 2")]
-    pub filters: ::core::option::Option<series_selector::Filters>,
-}
-/// Nested message and enum types in `SeriesSelector`.
-pub mod series_selector {
-    #[derive(Clone, PartialEq, ::prost::Oneof)]
-    pub enum Filters {
-        #[prost(message, tag = "1")]
-        AndFilters(super::FilterList),
-        #[prost(message, tag = "2")]
-        OrFilters(super::OrMatcherList),
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
-#[repr(i32)]
-pub enum MatcherOpType {
-    Unspecified = 0,
-    Equal = 1,
-    NotEqual = 2,
-    RegexEqual = 3,
-    RegexNotEqual = 4,
-    StartsWith = 5,
-    NotStartsWith = 6,
-    Contains = 7,
-    NotContains = 8,
-    MatchAll = 9,
-    MatchNone = 10,
-    HasLabel = 11,
-    LacksLabel = 12,
-}
-impl MatcherOpType {
-    /// String value of the enum field names used in the ProtoBuf definition.
-    ///
-    /// The values are not transformed in any way and thus are considered stable
-    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
-    pub fn as_str_name(&self) -> &'static str {
-        match self {
-            Self::Unspecified => "MATCHER_OP_TYPE_UNSPECIFIED",
-            Self::Equal => "MATCHER_OP_TYPE_EQUAL",
-            Self::NotEqual => "MATCHER_OP_TYPE_NOT_EQUAL",
-            Self::RegexEqual => "MATCHER_OP_TYPE_REGEX_EQUAL",
-            Self::RegexNotEqual => "MATCHER_OP_TYPE_REGEX_NOT_EQUAL",
-            Self::StartsWith => "MATCHER_OP_TYPE_STARTS_WITH",
-            Self::NotStartsWith => "MATCHER_OP_TYPE_NOT_STARTS_WITH",
-            Self::Contains => "MATCHER_OP_TYPE_CONTAINS",
-            Self::NotContains => "MATCHER_OP_TYPE_NOT_CONTAINS",
-            Self::MatchAll => "MATCHER_OP_TYPE_MATCH_ALL",
-            Self::MatchNone => "MATCHER_OP_TYPE_MATCH_NONE",
-            Self::HasLabel => "MATCHER_OP_TYPE_HAS_LABEL",
-            Self::LacksLabel => "MATCHER_OP_TYPE_LACKS_LABEL",
-        }
-    }
-    /// Creates an enum from field names used in the ProtoBuf definition.
-    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
-        match value {
-            "MATCHER_OP_TYPE_UNSPECIFIED" => Some(Self::Unspecified),
-            "MATCHER_OP_TYPE_EQUAL" => Some(Self::Equal),
-            "MATCHER_OP_TYPE_NOT_EQUAL" => Some(Self::NotEqual),
-            "MATCHER_OP_TYPE_REGEX_EQUAL" => Some(Self::RegexEqual),
-            "MATCHER_OP_TYPE_REGEX_NOT_EQUAL" => Some(Self::RegexNotEqual),
-            "MATCHER_OP_TYPE_STARTS_WITH" => Some(Self::StartsWith),
-            "MATCHER_OP_TYPE_NOT_STARTS_WITH" => Some(Self::NotStartsWith),
-            "MATCHER_OP_TYPE_CONTAINS" => Some(Self::Contains),
-            "MATCHER_OP_TYPE_NOT_CONTAINS" => Some(Self::NotContains),
-            "MATCHER_OP_TYPE_MATCH_ALL" => Some(Self::MatchAll),
-            "MATCHER_OP_TYPE_MATCH_NONE" => Some(Self::MatchNone),
-            "MATCHER_OP_TYPE_HAS_LABEL" => Some(Self::HasLabel),
-            "MATCHER_OP_TYPE_LACKS_LABEL" => Some(Self::LacksLabel),
-            _ => None,
-        }
-    }
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MultiGetRequest {
     #[prost(bool, tag = "1")]
     pub with_labels: bool,
     #[prost(string, repeated, tag = "2")]
     pub selected_labels: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    #[prost(message, repeated, tag = "3")]
-    pub filters: ::prost::alloc::vec::Vec<SeriesSelector>,
+    #[prost(string, repeated, tag = "3")]
+    pub filters: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(bool, tag = "4")]
     pub latest: bool,
 }
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct MDelRequest {
     #[prost(message, optional, tag = "1")]
     pub range: ::core::option::Option<DateRange>,
-    #[prost(message, repeated, tag = "2")]
-    pub filters: ::prost::alloc::vec::Vec<SeriesSelector>,
+    #[prost(string, repeated, tag = "2")]
+    pub filters: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// FILTER_BY_TS. A message rather than a bare `repeated` field so its presence survives the wire:
 /// an empty list means "match nothing", while an absent one means "no filter". It carries every
@@ -550,21 +416,21 @@ pub struct RangeRequest {
     #[prost(bool, tag = "6")]
     pub latest: bool,
 }
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct MetaQueryRequest {
     #[prost(message, optional, tag = "1")]
     pub range: ::core::option::Option<MetaDateRangeFilter>,
-    #[prost(message, repeated, tag = "2")]
-    pub filters: ::prost::alloc::vec::Vec<SeriesSelector>,
+    #[prost(string, repeated, tag = "2")]
+    pub filters: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct QueryLabelsRequest {
     #[prost(enumeration = "QueryLabelsSubtype", tag = "1")]
     pub subtype: i32,
     #[prost(string, tag = "2")]
     pub label: ::prost::alloc::string::String,
-    #[prost(message, repeated, tag = "3")]
-    pub filters: ::prost::alloc::vec::Vec<SeriesSelector>,
+    #[prost(string, repeated, tag = "3")]
+    pub filters: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LabelSearchRequest {
@@ -586,8 +452,8 @@ pub struct LabelSearchRequest {
     pub include_metadata: bool,
     #[prost(message, optional, tag = "8")]
     pub range: ::core::option::Option<MetaDateRangeFilter>,
-    #[prost(message, repeated, tag = "9")]
-    pub filters: ::prost::alloc::vec::Vec<SeriesSelector>,
+    #[prost(string, repeated, tag = "9")]
+    pub filters: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(enumeration = "LabelResultsSortOrder", tag = "10")]
     pub sort_order: i32,
     #[prost(uint32, tag = "11")]
@@ -599,16 +465,16 @@ pub struct LabelSearchRequest {
     #[prost(double, optional, tag = "13")]
     pub resume_score: ::core::option::Option<f64>,
 }
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StatsRequest {
-    #[prost(message, repeated, tag = "1")]
-    pub filters: ::prost::alloc::vec::Vec<SeriesSelector>,
+    #[prost(string, repeated, tag = "1")]
+    pub filters: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// TS.LABELSTATS TOTALS: the distinct totals only, no ranked lists.
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LabelTotalsRequest {
-    #[prost(message, repeated, tag = "1")]
-    pub filters: ::prost::alloc::vec::Vec<SeriesSelector>,
+    #[prost(string, repeated, tag = "1")]
+    pub filters: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// The caller may not read every key: send only the series count. Set only
     /// without filters; a shard gates anything else on all-keys read access.
     #[prost(bool, tag = "2")]
@@ -618,8 +484,8 @@ pub struct LabelTotalsRequest {
 pub struct MultiRangeRequest {
     #[prost(message, optional, tag = "1")]
     pub range: ::core::option::Option<RangeRequest>,
-    #[prost(message, repeated, tag = "2")]
-    pub filters: ::prost::alloc::vec::Vec<SeriesSelector>,
+    #[prost(string, repeated, tag = "2")]
+    pub filters: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "3")]
     pub grouping: ::core::option::Option<GroupingOptions>,
     #[prost(bool, tag = "4")]

@@ -8,8 +8,8 @@ use crate::common::time::current_time_millis;
 use crate::config::is_strict_rts_compat;
 use crate::error_consts;
 use crate::join::{AsOfJoinOptions, AsOfJoinStrategy, JoinOptions, JoinReducer, JoinType};
-use crate::labels::filters::SeriesSelector;
-use crate::labels::{Label, MAX_LABELS_PER_SERIES, parse_series_selector};
+use crate::labels::filters::{SelectorList, SeriesSelector};
+use crate::labels::{Label, MAX_LABELS_PER_SERIES};
 use crate::parser::number::parse_number;
 use crate::parser::{
     ParseError, metric_name::parse_metric_name as parse_metric, parse_nonnegative_duration_value,
@@ -784,8 +784,8 @@ pub fn validate_selector_list(selectors: &[SeriesSelector]) -> ValkeyResult<()> 
 pub fn parse_series_selector_list(
     args: &mut CommandArgIterator,
     stop_tokens: &[CommandArgToken],
-) -> ValkeyResult<Vec<SeriesSelector>> {
-    let mut matchers = vec![];
+) -> ValkeyResult<SelectorList> {
+    let mut matchers = SelectorList::default();
 
     while args.peek().is_some() {
         if let Some(token) = peek_token(args)
@@ -799,7 +799,7 @@ pub fn parse_series_selector_list(
             return Err(ValkeyError::Str(error_consts::INVALID_SERIES_SELECTOR));
         }
 
-        matchers.push(parse_series_selector(arg)?);
+        matchers.push(arg)?;
     }
 
     if matchers.is_empty() {
@@ -1189,13 +1189,13 @@ pub(super) const SCOPE_TOKENS: [CommandArgToken; 2] =
 ///
 /// Without the stop, a trailing `LOCAL` would parse as the metric-name selector
 /// `__name__="LOCAL"` and the command would fan out with a matcher that matches nothing.
-fn parse_selectors_until_scope(args: &mut CommandArgIterator) -> ValkeyResult<Vec<SeriesSelector>> {
-    let mut matchers = Vec::with_capacity(4);
+fn parse_selectors_until_scope(args: &mut CommandArgIterator) -> ValkeyResult<SelectorList> {
+    let mut matchers = SelectorList::default();
     while args.peek().is_some() {
         if peek_token(args).is_some_and(|token| SCOPE_TOKENS.contains(&token)) {
             break;
         }
-        matchers.push(parse_series_selector(args.next_str()?)?);
+        matchers.push(args.next_str()?)?;
     }
     Ok(matchers)
 }
@@ -1512,7 +1512,7 @@ pub(crate) fn parse_metadata_command_args(
         CommandArgToken::Local,
     ];
 
-    let mut matchers = Vec::with_capacity(4);
+    let mut matchers = SelectorList::default();
     let mut date_range: Option<MetaDateRangeFilter> = None;
     let mut tags = Vec::new();
     let mut local = false;
@@ -1525,7 +1525,7 @@ pub(crate) fn parse_metadata_command_args(
             }
             CommandArgToken::Filter => {
                 let m = parse_series_selector_list(args, &ARG_TOKENS)?;
-                matchers.extend(m);
+                matchers.append(m);
             }
             CommandArgToken::HashTag => {
                 tags = parse_hash_tags(args)?;
@@ -1631,7 +1631,7 @@ pub(super) fn parse_query_index_command_args(
 #[derive(Debug, Clone, Default)]
 pub struct QueryLabelsOptions {
     pub label: Option<String>,
-    pub matchers: Vec<SeriesSelector>,
+    pub matchers: SelectorList,
     pub tags: Vec<String>,
     /// `LOCAL`: answer from this node alone, skipping the cluster fan-out.
     pub local: bool,
@@ -1682,7 +1682,7 @@ pub(super) fn parse_query_labels_command_args(
     check_local_and_hashtag(local, &tags)?;
 
     // [FILTER filterExpr [filterExpr ...] [HASHTAG hash_tag,... | LOCAL]]
-    let mut matchers = Vec::new();
+    let mut matchers = SelectorList::default();
     if let Some(token) = peek_token(args)
         && token == CommandArgToken::Filter
     {
@@ -1714,7 +1714,7 @@ pub const MAX_STATS_RESULTS_LIMIT: usize = 1000;
 pub struct LabelStatsOptions {
     pub label: Option<String>,
     pub limit: usize,
-    pub filters: Vec<SeriesSelector>,
+    pub filters: SelectorList,
     /// Optional hash tags that scope only the cluster fan-out.
     pub tags: Vec<String>,
     /// `LOCAL`: answer from this node alone, skipping the cluster fan-out.

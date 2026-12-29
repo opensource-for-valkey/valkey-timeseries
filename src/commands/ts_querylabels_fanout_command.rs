@@ -1,4 +1,4 @@
-use super::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers_list};
+use super::fanout_codec::filters::{OptionalFilter, WithFilter};
 use super::fanout_codec::{QueryLabelsRequest, QueryLabelsSubtype, StringListResponse};
 use super::utils::get_multi_command_targets;
 use crate::commands::command_parser::QueryLabelsOptions;
@@ -35,7 +35,7 @@ impl QueryLabelsFanoutCommand {
 crate::fanout::fanout_operation!(QUERY_LABELS_FANOUT, QueryLabelsFanoutCommand);
 
 impl FanoutClientCommand for QueryLabelsFanoutCommand {
-    type Request = QueryLabelsRequest;
+    type Request = OptionalFilter<QueryLabelsRequest>;
     type Response = StringListResponse;
 
     fn name() -> &'static str {
@@ -44,13 +44,15 @@ impl FanoutClientCommand for QueryLabelsFanoutCommand {
 
     fn get_local_response(
         ctx: &FanoutContext,
-        req: QueryLabelsRequest,
+        WithFilter {
+            message: req,
+            filter: matchers,
+        }: Self::Request,
     ) -> ValkeyResult<StringListResponse> {
         let subtype = QueryLabelsSubtype::try_from(req.subtype).map_err(|_| invalid_subtype())?;
         if subtype == QueryLabelsSubtype::Unspecified {
             return Err(invalid_subtype());
         }
-        let matchers = deserialize_matchers_list(Some(req.filters))?;
         let label = if req.label.is_empty() {
             None
         } else {
@@ -73,17 +75,19 @@ impl FanoutClientCommand for QueryLabelsFanoutCommand {
         get_multi_command_targets(ctx, &self.options.tags)
     }
 
-    fn generate_request(&self) -> QueryLabelsRequest {
+    fn generate_request(&self) -> Self::Request {
         let subtype = if self.options.label.is_none() {
             QueryLabelsSubtype::Labels
         } else {
             QueryLabelsSubtype::Values
         };
-        QueryLabelsRequest {
-            subtype: subtype.into(),
-            label: self.options.label.clone().unwrap_or_default(),
-            filters: serialize_matchers_list(&self.options.matchers)
-                .expect("serialize matchers list"),
+        WithFilter {
+            message: QueryLabelsRequest {
+                subtype: subtype.into(),
+                label: self.options.label.clone().unwrap_or_default(),
+                filters: self.options.matchers.texts().to_vec(),
+            },
+            filter: self.options.matchers.clone(),
         }
     }
 

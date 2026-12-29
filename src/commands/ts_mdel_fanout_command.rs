@@ -1,4 +1,4 @@
-use crate::commands::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers_list};
+use crate::commands::fanout_codec::filters::{RequiredFilter, WithFilter};
 use crate::commands::fanout_codec::{CountResponse, DateRange, MDelRequest};
 use crate::common::context::is_replica;
 use crate::common::replies::ReplyContext;
@@ -6,13 +6,13 @@ use crate::error_consts;
 use crate::fanout::FanoutTarget;
 use crate::fanout::{FanoutClientCommand, NodeInfo};
 use crate::fanout::{FanoutCommandResult, FanoutContext};
-use crate::labels::filters::SeriesSelector;
+use crate::labels::filters::SelectorList;
 use crate::series::{TimestampRange, delete_series_by_selectors};
 use valkey_module::{Context, Status, ValkeyError, ValkeyResult, ValkeyValue};
 
 #[derive(Default)]
 pub struct MDelFanoutCommand {
-    selectors: Vec<SeriesSelector>,
+    selectors: SelectorList,
     date_range: Option<DateRange>,
     tags: Vec<String>,
     total_deleted: usize,
@@ -20,7 +20,7 @@ pub struct MDelFanoutCommand {
 
 impl MDelFanoutCommand {
     pub fn new(
-        selectors: Vec<SeriesSelector>,
+        selectors: SelectorList,
         date_range: Option<TimestampRange>,
         tags: Vec<String>,
     ) -> Self {
@@ -40,7 +40,7 @@ impl MDelFanoutCommand {
 crate::fanout::fanout_operation!(MDEL_FANOUT, MDelFanoutCommand);
 
 impl FanoutClientCommand for MDelFanoutCommand {
-    type Request = MDelRequest;
+    type Request = RequiredFilter<MDelRequest>;
     type Response = CountResponse;
 
     fn name() -> &'static str {
@@ -66,16 +66,17 @@ impl FanoutClientCommand for MDelFanoutCommand {
         false
     }
 
-    fn get_local_response(ctx: &FanoutContext, req: Self::Request) -> ValkeyResult<Self::Response> {
-        let filters = deserialize_matchers_list(Some(req.filters))
-            .map_err(|_e| ValkeyError::Str(error_consts::COMMAND_DESERIALIZATION_ERROR))?;
-
-        let range = if let Some(date_range) = req.range {
-            let ts = TimestampRange::from_timestamps(date_range.start, date_range.end)?;
-            Some(ts)
-        } else {
-            None
-        };
+    fn get_local_response(
+        ctx: &FanoutContext,
+        WithFilter {
+            message: req,
+            filter: filters,
+        }: Self::Request,
+    ) -> ValkeyResult<Self::Response> {
+        let range = req
+            .range
+            .map(|range| TimestampRange::from_timestamps(range.start, range.end))
+            .transpose()?;
 
         let ctx = ctx.lock()?;
 
@@ -98,12 +99,12 @@ impl FanoutClientCommand for MDelFanoutCommand {
     }
 
     fn generate_request(&self) -> Self::Request {
-        let filters = serialize_matchers_list(&self.selectors)
-            .expect("Failed to serialize selectors for MDelRequest");
-
-        MDelRequest {
-            range: self.date_range,
-            filters,
+        WithFilter {
+            message: MDelRequest {
+                range: self.date_range,
+                filters: self.selectors.texts().to_vec(),
+            },
+            filter: self.selectors.clone(),
         }
     }
 

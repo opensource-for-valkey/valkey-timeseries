@@ -25,6 +25,13 @@ pub(crate) struct RegisteredOperation {
     pub(super) cancellable: bool,
 }
 
+#[cfg(test)]
+impl RegisteredOperation {
+    pub(crate) fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
 /// Every operation a node answers, each declared next to its command with
 /// [`fanout_operation!`]. An entry is a constructor rather than the [`RegisteredOperation`]
 /// itself: [`FanoutCommand::name`] and [`FanoutCommand::cancellable`] are trait methods, which

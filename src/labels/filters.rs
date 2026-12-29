@@ -13,6 +13,7 @@ use std::default::Default;
 use std::fmt;
 use std::fmt::{Display, Formatter};
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 #[derive(Debug, Eq, PartialEq, Copy, Clone)]
 pub enum MatchOp {
@@ -210,30 +211,20 @@ impl PartialEq for PredicateValue {
 /// A compiled regex plus the prefilters derived from it. The fields are private because the
 /// prefilters must agree with the regex: the postings planner trusts `prefix` to narrow its
 /// scan, so a prefix the regex does not imply would drop matching series. Build one with
-/// [`Self::create`], [`Self::from_parts`] or [`Self::with_hints`].
+/// [`Self::create`] or [`Self::with_hints`].
 #[derive(Clone, Debug)]
 pub struct RegexMatcher {
     regex: CompiledRegex,
     prefix: Option<String>,
     suffix: Option<String>,
     required_literals: SmallVec<[String; 2]>,
-    /// The pattern as the user wrote it; the fan-out codec sends this, and a shard recompiles it.
+    /// The pattern as the user wrote it.
     value: String,
+    /// Whether the regex matches "", which a missing label reads as.
+    accepts_empty: bool,
 }
 
 impl RegexMatcher {
-    fn new(regex: CompiledRegex, value: String) -> Self {
-        Self::from_parts(regex, value, None)
-    }
-
-    /// Build a matcher for `value`, deriving the prefilter hints from it.
-    /// This parses `value` once; callers that already hold its parsed form use
-    /// [`Self::with_hints`].
-    pub(crate) fn from_parts(regex: CompiledRegex, value: String, prefix: Option<String>) -> Self {
-        let hints = regex_hints_for_pattern(&value, prefix.as_deref());
-        Self::with_hints(regex, value, prefix, hints)
-    }
-
     /// Build a matcher from hints the caller already derived from `value`.
     pub(crate) fn with_hints(
         regex: CompiledRegex,
@@ -241,10 +232,15 @@ impl RegexMatcher {
         prefix: Option<String>,
         hints: RegexHints,
     ) -> Self {
+        // On a clone: the first thread to match owns a regex's match cache, and every other
+        // thread then takes a slower path. The thread that parses may not be the one that reads.
+        let accepts_empty =
+            prefix.as_deref().unwrap_or_default().is_empty() && regex.clone().is_match("");
         Self {
             regex,
             value,
             prefix,
+            accepts_empty,
             suffix: hints.suffix,
             required_literals: hints.required_literals.into(),
         }
@@ -260,32 +256,16 @@ impl RegexMatcher {
         self.prefix.as_deref()
     }
 
-    /// A literal every matching value ends with, if one was found.
-    pub fn suffix(&self) -> Option<&str> {
-        self.suffix.as_deref()
-    }
-
-    /// Literals every matching value contains, in order, after the prefix.
-    pub fn required_literals(&self) -> &[String] {
-        &self.required_literals
-    }
-
     pub fn create(value: &str) -> Result<Self, ParseError> {
         let regex = compile_matcher(value)
             .map_err(|err| ParseError::InvalidRegex(format!("`{value}`: {err}")))?;
-        Ok(Self::new(regex, value.to_string()))
+        let hints = regex_hints_for_pattern(value, None);
+        Ok(Self::with_hints(regex, value.to_string(), None, hints))
     }
 
     pub fn is_match(&self, other: &str) -> bool {
         if other.is_empty() {
-            if self
-                .prefix
-                .as_ref()
-                .is_some_and(|prefix| !prefix.is_empty())
-            {
-                return false;
-            }
-            return self.regex.is_match("");
+            return self.accepts_empty;
         }
         // Fast-path: if a literal prefix is known, reject immediately without
         // running the full regex engine. The compiled regex already encodes the
@@ -426,7 +406,7 @@ pub enum PredicateMatch {
     /// complement of [`Self::HasLabel`]; like any matcher that accepts `""`, it can only
     /// remove series.
     LacksLabel,
-    // Boxed: a `RegexMatcher` is 168 bytes and most matchers are not regexes, so holding it
+    // Boxed: a `RegexMatcher` is large and most matchers are not regexes, so holding it
     // inline made every `LabelFilter` 200 bytes and every `SeriesSelector` over 1 KiB.
     RegexEqual(Box<RegexMatcher>),
     RegexNotEqual(Box<RegexMatcher>),
@@ -495,8 +475,8 @@ impl PredicateMatch {
     }
 
     /// Reject operands no matcher may hold: an empty needle, or no needles, for the prefix and
-    /// substring matchers. [`LabelFilter::create_with_value`] and the fan-out decoder both apply
-    /// this, so a constructed matcher's match functions can trust their operands.
+    /// substring matchers. [`LabelFilter::create_with_value`] applies this, so a constructed
+    /// matcher's match functions can trust their operands.
     pub(crate) fn validate(&self) -> Result<(), ParseError> {
         match self {
             PredicateMatch::StartsWith(value) | PredicateMatch::NotStartsWith(value) => {
@@ -930,6 +910,51 @@ impl From<Vec<LabelFilter>> for SeriesSelector {
     }
 }
 
+/// A command's selectors, parsed, each with the text it was parsed from. A cluster fan-out
+/// sends the texts, so every node runs the one parser on what the client wrote.
+/// [`Self::push`] is the only way to add a selector, so the two cannot disagree.
+///
+/// A clone shares the parsed selectors: it is a reference count, not a copy.
+#[derive(Debug, Default, Clone)]
+pub struct SelectorList(Arc<ParsedSelectors>);
+
+#[derive(Debug, Default, Clone)]
+struct ParsedSelectors {
+    selectors: Vec<SeriesSelector>,
+    texts: Vec<String>,
+}
+
+impl SelectorList {
+    /// Parse `text` and add it.
+    pub fn push(&mut self, text: &str) -> Result<(), ParseError> {
+        let selector = parse_series_selector(text)?;
+        let list = Arc::make_mut(&mut self.0);
+        list.selectors.push(selector);
+        list.texts.push(text.to_owned());
+        Ok(())
+    }
+
+    pub fn append(&mut self, other: Self) {
+        let mut other = Arc::unwrap_or_clone(other.0);
+        let list = Arc::make_mut(&mut self.0);
+        list.selectors.append(&mut other.selectors);
+        list.texts.append(&mut other.texts);
+    }
+
+    /// The selectors as written, one for each parsed selector.
+    pub fn texts(&self) -> &[String] {
+        &self.0.texts
+    }
+}
+
+impl Deref for SelectorList {
+    type Target = [SeriesSelector];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.selectors
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::labels::filters::{
@@ -1059,8 +1084,9 @@ mod tests {
 
     #[test]
     fn test_regex_matcher_with_prefix_does_not_match_empty_input() {
-        let mut matcher = RegexMatcher::create(".*").unwrap();
-        matcher.prefix = Some("server".to_string());
+        let regex = crate::labels::regex::compile_matcher(".*").unwrap();
+        let prefix = Some("server".to_string());
+        let matcher = RegexMatcher::with_hints(regex, ".*".into(), prefix, Default::default());
 
         assert!(!matcher.is_match(""));
         assert!(matcher.is_match("server"));

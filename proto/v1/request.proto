@@ -3,18 +3,20 @@ syntax = "proto3";
 package valkey_timeseries.fanout.v1;
 
 import "v1/common.proto";
-import "v1/filters.proto";
+
+// Every `filters` field holds the FILTER selectors as the client wrote them, one per entry.
+// Each node parses them with the command parser.
 
 message MultiGetRequest {
   bool with_labels = 1;
   repeated string selected_labels = 2;
-  repeated SeriesSelector filters = 3;
+  repeated string filters = 3;
   bool latest = 4;
 }
 
 message MDelRequest {
   DateRange range = 1;
-  repeated SeriesSelector filters = 2;
+  repeated string filters = 2;
 }
 
 // FILTER_BY_TS. A message rather than a bare `repeated` field so its presence survives the wire:
@@ -36,7 +38,7 @@ message RangeRequest {
 
 message MetaQueryRequest {
   MetaDateRangeFilter range = 1;
-  repeated SeriesSelector filters = 2;
+  repeated string filters = 2;
 }
 
 enum QueryLabelsSubtype {
@@ -48,7 +50,7 @@ enum QueryLabelsSubtype {
 message QueryLabelsRequest {
   QueryLabelsSubtype subtype = 1;
   string label = 2;
-  repeated SeriesSelector filters = 3;
+  repeated string filters = 3;
 }
 
 enum LabelSearchType {
@@ -87,7 +89,7 @@ message LabelSearchRequest {
   bool ignore_case = 6;
   bool include_metadata = 7;
   MetaDateRangeFilter range = 8;
-  repeated SeriesSelector filters = 9;
+  repeated string filters = 9;
   LabelResultsSortOrder sort_order = 10;
   uint32 limit = 11;
   // A cursor page's resume point: only results after it in sort_order are returned.
@@ -97,12 +99,12 @@ message LabelSearchRequest {
 }
 
 message StatsRequest {
-  repeated SeriesSelector filters = 1;
+  repeated string filters = 1;
 }
 
 // TS.LABELSTATS TOTALS: the distinct totals only, no ranked lists.
 message LabelTotalsRequest {
-  repeated SeriesSelector filters = 1;
+  repeated string filters = 1;
   // The caller may not read every key: send only the series count. Set only
   // without filters; a shard gates anything else on all-keys read access.
   bool series_only = 2;
@@ -110,7 +112,7 @@ message LabelTotalsRequest {
 
 message MultiRangeRequest {
   RangeRequest range = 1;
-  repeated SeriesSelector filters = 2;
+  repeated string filters = 2;
   GroupingOptions grouping = 3;
   bool with_labels = 4;
   repeated string selected_labels = 5;

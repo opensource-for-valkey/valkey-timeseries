@@ -1,4 +1,4 @@
-use super::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers_list};
+use super::fanout_codec::filters::{OptionalFilter, WithFilter};
 use super::fanout_codec::generated::{LabelValueCounts, StatsRequest, StatsResponse, ValueCount};
 use crate::commands::DEFAULT_STATS_RESULTS_LIMIT;
 use crate::commands::command_parser::LabelStatsOptions;
@@ -138,16 +138,19 @@ impl Default for LabelStatsFanoutCommand {
 crate::fanout::fanout_operation!(LABEL_STATS_FANOUT, LabelStatsFanoutCommand);
 
 impl FanoutClientCommand for LabelStatsFanoutCommand {
-    type Request = StatsRequest;
+    type Request = OptionalFilter<StatsRequest>;
     type Response = LabelStatsShare;
 
     fn name() -> &'static str {
         "cmd:label_stats"
     }
 
-    fn get_local_response(ctx: &FanoutContext, req: StatsRequest) -> ValkeyResult<LabelStatsShare> {
-        let matchers = deserialize_matchers_list(Some(req.filters))?;
-
+    fn get_local_response(
+        ctx: &FanoutContext,
+        WithFilter {
+            filter: matchers, ..
+        }: Self::Request,
+    ) -> ValkeyResult<LabelStatsShare> {
         {
             // A request whose requester gave up while this share waited for the lock stops here.
             let ctx = ctx.lock_unexpired()?;
@@ -165,10 +168,12 @@ impl FanoutClientCommand for LabelStatsFanoutCommand {
         Ok(LabelStatsShare::counted(census.into()))
     }
 
-    fn generate_request(&self) -> StatsRequest {
-        StatsRequest {
-            filters: serialize_matchers_list(&self.options.filters)
-                .expect("serialize matchers list"),
+    fn generate_request(&self) -> Self::Request {
+        WithFilter {
+            message: StatsRequest {
+                filters: self.options.filters.texts().to_vec(),
+            },
+            filter: self.options.filters.clone(),
         }
     }
 

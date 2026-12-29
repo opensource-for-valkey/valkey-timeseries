@@ -1,4 +1,4 @@
-use super::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers_list};
+use super::fanout_codec::filters::{OptionalFilter, WithFilter};
 use super::fanout_codec::generated::{LabelTotalsRequest, LabelTotalsResponse};
 use crate::commands::command_parser::LabelStatsOptions;
 use crate::commands::ts_labelstats::reply_with_label_totals;
@@ -110,7 +110,7 @@ fn decode_pair_sketch(bytes: &[u8]) -> Result<CpcSketch, String> {
 crate::fanout::fanout_operation!(LABEL_TOTALS_FANOUT, LabelTotalsFanoutCommand);
 
 impl FanoutClientCommand for LabelTotalsFanoutCommand {
-    type Request = LabelTotalsRequest;
+    type Request = OptionalFilter<LabelTotalsRequest>;
     type Response = LabelTotalsResponse;
 
     fn name() -> &'static str {
@@ -119,9 +119,11 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
 
     fn get_local_response(
         ctx: &FanoutContext,
-        req: LabelTotalsRequest,
+        WithFilter {
+            message: req,
+            filter: matchers,
+        }: Self::Request,
     ) -> ValkeyResult<LabelTotalsResponse> {
-        let matchers = deserialize_matchers_list(Some(req.filters))?;
         let series_only = req.series_only && matchers.is_empty();
         {
             // Locking selects the request's database and checks the caller may use it (its
@@ -148,11 +150,13 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
         Ok(totals.into())
     }
 
-    fn generate_request(&self) -> LabelTotalsRequest {
-        LabelTotalsRequest {
-            filters: serialize_matchers_list(&self.options.filters)
-                .expect("serialize matchers list"),
-            series_only: self.series_only,
+    fn generate_request(&self) -> Self::Request {
+        WithFilter {
+            message: LabelTotalsRequest {
+                filters: self.options.filters.texts().to_vec(),
+                series_only: self.series_only,
+            },
+            filter: self.options.filters.clone(),
         }
     }
 

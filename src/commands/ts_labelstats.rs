@@ -237,7 +237,6 @@ fn reply_with_posting_stat(ctx: &ReplyContext, stat: &PostingStat) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::series_selector::parse_series_selector;
 
     fn inline_pairs(options: &LabelStatsOptions) -> usize {
         (0..=INLINE_STATS_WORK)
@@ -249,17 +248,18 @@ mod tests {
     /// The documented cutoffs (docs/commands/ts.labelstats.md), in label-value pairs.
     #[test]
     fn the_inline_budget_falls_with_a_filter_and_the_limit() {
-        let options =
-            |limit, label: Option<&str>, totals, filter: Option<&str>| LabelStatsOptions {
+        let options = |limit, label: Option<&str>, totals, filter: Option<&str>| {
+            let mut options = LabelStatsOptions {
                 limit,
                 label: label.map(str::to_string),
                 totals,
-                filters: filter
-                    .map(|f| parse_series_selector(f).unwrap())
-                    .into_iter()
-                    .collect(),
                 ..Default::default()
             };
+            if let Some(filter) = filter {
+                options.filters.push(filter).unwrap();
+            }
+            options
+        };
         assert_eq!(inline_pairs(&options(10, None, false, None)), 8032);
         assert_eq!(inline_pairs(&options(10, Some("host"), false, None)), 7952);
         assert_eq!(inline_pairs(&options(10, None, false, Some("a=b"))), 2008);

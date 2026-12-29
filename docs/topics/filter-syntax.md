@@ -176,11 +176,18 @@ A pattern that is valid but compiles to more than 4 MiB is rejected with an erro
 too large. In practice this only happens with long repeats of large Unicode classes, such as
 `\pL{1000}`.
 
-Two kinds of pattern that Prometheus accepts are rejected:
+Some patterns that Prometheus accepts are rejected:
 
 - Patterns that only parse because Prometheus inserts the pattern into its own `^(?s:...)$`
   wrapper, such as an unbalanced `)(`.
-- A repeat applied to a bare flag group, such as `(?i)*`.
+- A repeat applied to a bare flag group, such as `a(?i)*`, or to an empty quote, such as `a\Q\E+`.
+- An empty flag group `(?)`, or one flag twice in a group, such as `(?ii)`.
+- Surrogate code points, such as `\x{D800}` and `\p{Cs}`.
+- Very deeply nested groups (more than about 250 levels).
+
+`\p{...}` also takes property names that Go does not have, such as `\p{Alphabetic}`. The characters in
+any `\p{...}` class follow the Unicode version of the regex library in this build, which can differ
+from that of a Prometheus server.
 
 ### Label Value Quoting
 
