@@ -780,10 +780,53 @@ class TestTimeSeriesACL(ValkeyTimeSeriesTestCaseBase):
         self.create_test_user("read_all", "pw", rules)
         client = self.get_user_client("read_all", "pw")
         assert client.execute_command("TS.LABELNAMES")[1] == [b"secret"]
+        assert client.execute_command("TS.QUERYINDEX", "secret=yes") == [b"meta:1"]
         # A rule change must not be answered from the cached grant.
         self.client.execute_command("ACL", "SETUSER", "read_all", "clearselectors", "resetkeys", "~abc*")
         with pytest.raises(ResponseError):
             client.execute_command("TS.LABELNAMES")
+        with pytest.raises(ResponseError, match="read permission"):
+            client.execute_command("TS.QUERYINDEX", "secret=yes")
+
+    # Reads the index answers without opening a series, with the reply for one match and for none.
+    INDEX_ONLY_READS = [
+        (("TS.QUERYINDEX",), [b"mine:1"], []),
+    ]
+
+    @pytest.mark.parametrize("command,readable,nothing", INDEX_ONLY_READS)
+    def test_index_only_reads_need_read_access_to_every_match(self, command, readable, nothing):
+        for key, tenant in [("secret:1", "acme"), ("mine:1", "bob"),
+                            ("mine:2", "mixed"), ("secret:2", "mixed")]:
+            self.client.execute_command("TS.CREATE", key, "LABELS", "tenant", tenant)
+        self.create_test_user("scoped", "pw", ["+@all", "%R~mine:*"])
+        self.create_test_user("writer", "pw", ["+@all", "%W~*"])
+        scoped = self.get_user_client("scoped", "pw")
+        for tenant in ("acme", "mixed"):
+            query = (*command, f"tenant={tenant}")
+            with pytest.raises(ResponseError, match="read permission"):
+                scoped.execute_command(*query)
+            tx = scoped.pipeline(transaction=True)
+            tx.execute_command(*query)
+            with pytest.raises(ResponseError, match="read permission"):
+                tx.execute()
+            with pytest.raises(ResponseError, match="read permission"):
+                scoped.eval("return redis.call(unpack(ARGV))", 0, *query)
+        assert scoped.execute_command(*command, "tenant=bob") == readable
+        assert scoped.execute_command(*command, "tenant=other") == nothing
+        with pytest.raises(ResponseError, match="read permission"):
+            self.get_user_client("writer", "pw").execute_command(*command, "tenant=bob")
+
+    @pytest.mark.parametrize("command,readable,nothing", INDEX_ONLY_READS)
+    def test_index_only_reads_check_the_whole_binary_key_name(self, command, readable, nothing):
+        self.client.execute_command("TS.CREATE", b"bin:\x00\xff", "LABELS", "kind", "readable")
+        # Cut at the NUL, this name would match the grant on "mine".
+        self.client.execute_command("TS.CREATE", b"mine\x00x", "LABELS", "kind", "denied")
+        self.create_test_user("binary", "pw", ["+@all", "%R~bin:*", "%R~mine"])
+        client = self.get_user_client("binary", "pw")
+        expected = [b"bin:\x00\xff"] if command[0] == "TS.QUERYINDEX" else 1
+        assert client.execute_command(*command, "kind=readable") == expected
+        with pytest.raises(ResponseError, match="read permission"):
+            client.execute_command(*command, "kind=denied")
 
     # 600 matching series: over the 512-series inline budget for TS.CARD, TS.QUERYINDEX and
     # TS.QUERYLABELS, and 600 `instance` values over the 256-entry budget for a SEARCH.
@@ -850,6 +893,8 @@ class TestTimeSeriesACLCommandRenamed(ValkeyTimeSeriesTestCaseBase):
         assert len(self.client.execute_command("TS.MGET", "FILTER", "secret=yes")) == 1
         # TS.QUERYLABELS has no such gate: it reads the series, checking each key.
         assert self.client.execute_command("TS.QUERYLABELS", "LABELS") == [b"secret"]
+        # Nor has TS.QUERYINDEX: it checks each matching key.
+        assert self.client.execute_command("TS.QUERYINDEX", "secret=yes") == [b"meta:1"]
 
         # A rule change is a new rule set, asked again, and refused the same way.
         self.client.execute_command(self.ACL, "SETUSER", "default", "+@all")

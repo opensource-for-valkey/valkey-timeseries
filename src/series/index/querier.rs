@@ -144,7 +144,7 @@ pub fn series_by_selectors<'a>(
 /// `label` across the series matching `selectors` — or across every indexed series when
 /// `selectors` is empty. Backs `TS.QUERYLABELS`.
 ///
-/// Unlike `TS.QUERYINDEX` (which reveals every match regardless of read access) and
+/// Unlike `TS.QUERYINDEX` (which fails when any match is unreadable) and
 /// unlike the coarse all-or-nothing gate the label-search commands apply, this applies
 /// per-series `ACCESS` checks and *silently omits* series the caller may not read, so
 /// names/values belonging only to unreadable series never appear in the result.
@@ -265,8 +265,8 @@ fn may_read_every_key<S: GilSource + ?Sized>(src: &S) -> ValkeyResult<bool> {
 }
 
 /// Matching key names, copied out so they can outlive each batch's lock.
-/// Without a range this reads only the index and reveals matches regardless of key ACLs;
-/// with a range it opens each series and fails on the first unreadable match.
+/// Without a range this reads only the index; with a range it opens each series. Either way it
+/// fails on the first match the caller may not read.
 /// A fan-out share releases the module lock between batches; a main-thread caller keeps it.
 /// Must not be called while holding the lock through a releasing [`GilSource`].
 pub fn series_keys_by_selectors<S: GilSource + ?Sized>(
@@ -281,7 +281,7 @@ pub fn series_keys_by_selectors<S: GilSource + ?Sized>(
 /// ([`plan_if_cheap`](super::plan_if_cheap)) from `selectors` and `range`, which plan it again
 /// after a `SWAPDB` ([`read_planned`]). A plan with a date range opens and checks every key as
 /// [`for_each_series`](super::for_each_series) does; otherwise the keys are what the index
-/// lists.
+/// lists, each checked by name.
 pub fn series_keys_by_selectors_planned<S: GilSource + ?Sized>(
     src: &S,
     plan: Option<SeriesCursor>,

@@ -86,15 +86,17 @@ names are binary-safe in standalone and cluster replies: invalid UTF-8 and
 interior NUL bytes are preserved, and distinct byte strings remain distinct
 results.
 
-What the query reads, and whose access it checks, depends on `FILTER_BY_RANGE`:
+What the query reads depends on `FILTER_BY_RANGE`:
 
-- **Without it**, the answer comes from the label index alone. No key is
-  opened and no sample data is read. Matching key names are returned whatever
-  the caller's per-key read access.
+- **Without it**, the answer comes from the label index. No key is opened and
+  no sample data is read.
 - **With it**, each matching series is opened, and the chunks that overlap
-  the range are checked for a sample. Every matching series must be readable,
-  even one the range would exclude. If any is not, the query fails with a
-  permission error.
+  the range are checked for a sample.
+
+Either way, every matching series must be readable by the caller, even one the
+range would exclude. If any is not, the query fails with a permission error.
+The error itself shows that some matching series exists, as it does for
+`TS.MGET`; to withhold that too, deny the user the command.
 
 In clustered deployments, the query is sent to all shards and the matching
 keys are merged into one reply.
@@ -184,6 +186,8 @@ TS.QUERYINDEX FILTER_BY_RANGE NOT 1609459200000 1609545600000 name=cpu
   be parsed.
 - `TSDB: LOCAL and HASHTAG are mutually exclusive` — Both were given.
 - `TSDB: invalid argument` — Something follows a trailing `HASHTAG` / `LOCAL`.
+- `TSDB: current user doesn't have read permission to one or more keys that match the specified filter`
+  — The caller cannot read every matching series.
 - A malformed selector produces a series-selector parsing error.
 
 ## Complexity
