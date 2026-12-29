@@ -18,10 +18,12 @@ use crate::series::chunks::{Chunk, ChunkEncoding, ChunkOps, TimeSeriesChunk};
 use crate::series::{DuplicatePolicy, SampleAddResult};
 use proptest::prelude::*;
 
-const ENCODINGS: [ChunkEncoding; 3] = [
+const ENCODINGS: [ChunkEncoding; 5] = [
     ChunkEncoding::Uncompressed,
     ChunkEncoding::Gorilla,
     ChunkEncoding::Chimp,
+    ChunkEncoding::Pco,
+    ChunkEncoding::Alp,
 ];
 
 /// Large enough that no encoding refuses a sample for capacity within one case.
@@ -42,7 +44,8 @@ const POLICIES: [DuplicatePolicy; 6] = [
 /// Values a codec must carry unchanged, bit for bit. The fixed ones are the edge cases of
 /// XOR encoding: a repeat (XOR zero), `0.0` next to `-0.0` (only the sign bit differs),
 /// NaNs with and without payloads, the infinities and subnormals. Small whole numbers make
-/// runs that take the codecs' short paths; arbitrary bit patterns cover everything else.
+/// runs that take the codecs' short paths, two-decimal values are what ALP factors into
+/// integers, and arbitrary bit patterns cover everything else (ALP stores them as exceptions).
 fn any_value() -> impl Strategy<Value = f64> {
     let specials = prop::sample::select(vec![
         0.0,
@@ -65,6 +68,7 @@ fn any_value() -> impl Strategy<Value = f64> {
     prop_oneof![
         4 => specials,
         3 => (0i32..100).prop_map(f64::from),
+        2 => (-10_000i32..10_000).prop_map(|cents| f64::from(cents) / 100.0),
         3 => any::<u64>().prop_map(f64::from_bits),
     ]
 }
