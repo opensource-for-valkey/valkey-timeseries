@@ -8,8 +8,8 @@ use crate::common::threads::GilSource;
 use crate::error_consts;
 use crate::fanout::{FanoutClientCommand, is_clustered};
 use crate::series::index::{
-    INLINE_SERIES_READ_LIMIT, SeriesCursor, SeriesSelection, count_matched_series,
-    count_series_by_selectors_planned,
+    INLINE_SERIES_READ_LIMIT, SeriesCursor, SeriesSelection, count_series_by_selectors_planned,
+    try_count_from_index,
 };
 use crate::series::request_types::MatchFilterOptions;
 use valkey_module::{
@@ -34,15 +34,16 @@ pub fn ts_card_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let mut args = args.into_iter().skip(1).peekable();
     let (options, tags, local) = parse_metadata_command_args(&mut args, false)?;
 
+    if options.date_range.is_some() && options.matchers.is_empty() {
+        return Err(ValkeyError::Str(error_consts::CARD_NEEDS_MATCHER));
+    }
+
     if is_clustered(ctx) && !local {
         if options.matchers.is_empty() {
             // A bare count is the sum of every shard's series count: exact, since each series
             // lives on one shard. Each shard checks the caller can read every key, as a
             // standalone bare count does; checking here as well refuses the caller before the
             // fan-out, with the standalone error rather than a wrapped shard error.
-            if options.date_range.is_some() {
-                return Err(ValkeyError::Str(error_consts::CARD_NEEDS_MATCHER));
-            }
             if !KeyAccess::new(ctx, AclPermissions::ACCESS).is_unrestricted() {
                 return Err(ValkeyError::Str(
                     error_consts::ALL_KEYS_READ_PERMISSION_ERROR,
@@ -53,11 +54,12 @@ pub fn ts_card_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         return operation.exec(ctx);
     }
 
-    // Index-only counts do not open series, so they stay inline, as does an invalid
-    // range-only request so it keeps its ordinary error.
-    if options.date_range.is_none() || options.matchers.is_empty() {
-        return count_matched_series(ctx, options.date_range, &options.matchers)
-            .map(ValkeyValue::from);
+    // A caller who may read every key is answered from the index, inline. For anyone else each
+    // match is checked, so the count is scheduled like a read.
+    if options.date_range.is_none()
+        && let Some(count) = try_count_from_index(ctx, &options.matchers)?
+    {
+        return Ok(ValkeyValue::from(count));
     }
 
     let selection = SeriesSelection::Matching(&options.matchers);

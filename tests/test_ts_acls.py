@@ -781,16 +781,19 @@ class TestTimeSeriesACL(ValkeyTimeSeriesTestCaseBase):
         client = self.get_user_client("read_all", "pw")
         assert client.execute_command("TS.LABELNAMES")[1] == [b"secret"]
         assert client.execute_command("TS.QUERYINDEX", "secret=yes") == [b"meta:1"]
+        assert client.execute_command("TS.CARD", "FILTER", "secret=yes") == 1
         # A rule change must not be answered from the cached grant.
         self.client.execute_command("ACL", "SETUSER", "read_all", "clearselectors", "resetkeys", "~abc*")
         with pytest.raises(ResponseError):
             client.execute_command("TS.LABELNAMES")
-        with pytest.raises(ResponseError, match="read permission"):
-            client.execute_command("TS.QUERYINDEX", "secret=yes")
+        for command in [("TS.QUERYINDEX",), ("TS.CARD", "FILTER")]:
+            with pytest.raises(ResponseError, match="read permission"):
+                client.execute_command(*command, "secret=yes")
 
     # Reads the index answers without opening a series, with the reply for one match and for none.
     INDEX_ONLY_READS = [
         (("TS.QUERYINDEX",), [b"mine:1"], []),
+        (("TS.CARD", "FILTER"), 1, 0),
     ]
 
     @pytest.mark.parametrize("command,readable,nothing", INDEX_ONLY_READS)
@@ -893,8 +896,9 @@ class TestTimeSeriesACLCommandRenamed(ValkeyTimeSeriesTestCaseBase):
         assert len(self.client.execute_command("TS.MGET", "FILTER", "secret=yes")) == 1
         # TS.QUERYLABELS has no such gate: it reads the series, checking each key.
         assert self.client.execute_command("TS.QUERYLABELS", "LABELS") == [b"secret"]
-        # Nor has TS.QUERYINDEX: it checks each matching key.
+        # Nor have TS.QUERYINDEX and a filtered TS.CARD: they check each matching key.
         assert self.client.execute_command("TS.QUERYINDEX", "secret=yes") == [b"meta:1"]
+        assert self.client.execute_command("TS.CARD", "FILTER", "secret=yes") == 1
 
         # A rule change is a new rule set, asked again, and refused the same way.
         self.client.execute_command(self.ACL, "SETUSER", "default", "+@all")

@@ -38,11 +38,8 @@ class TestTimeSeriesAclCluster(ValkeyTimeSeriesClusterTestCase):
 
     2. **Shard-side enforcement** - each fanout command applies the documented
        ACL policy on every shard:
-         * TS.QUERYINDEX, with or without FILTER_BY_RANGE -> fail closed on
-           unreadable matches.
-         * TS.CARD without a range filter -> an index lookup, reveals matches
-           regardless of the caller's per-key read access.
-         * TS.CARD with FILTER_BY_RANGE -> fail closed on unreadable matches.
+         * TS.QUERYINDEX and TS.CARD FILTER, with or without FILTER_BY_RANGE ->
+           fail closed on unreadable matches.
          * TS.MGET / TS.MRANGE / TS.MREVRANGE -> data-returning, fail closed if
            the filter matches any key the caller cannot read.
          * TS.MDEL -> destructive, fails closed if the filter matches any key the
@@ -225,15 +222,26 @@ class TestTimeSeriesAclCluster(ValkeyTimeSeriesClusterTestCase):
         with pytest.raises(ResponseError, match="read permission"):
             remote.execute_command("TS.QUERYINDEX", "LOCAL", "name=cpu")
 
-    def test_card_reveals_full_count_regardless_of_read_acl(self):
-        """TS.CARD counts index matches across all shards regardless of per-key
-        read access."""
+    def test_card_fails_closed_when_matching_unauthorized_keys(self):
+        """A filtered TS.CARD counts only when the caller can read every match. Only the nodes
+        that are asked, all of them or those LOCAL or HASHTAG picks, can refuse."""
         cluster = self.new_cluster_client()
         self._setup_per_shard_data(cluster)
         self._create_user_on_all_primaries("q", "pw", "+@timeseries", "+@read", PATTERN_SHARD1)
 
-        q = self._get_primary_user_client(0, "q", "pw")
-        assert int(q.execute_command("TS.CARD", "FILTER", "name=cpu")) == 3
+        for coordinator in range(self.CLUSTER_SIZE):
+            q = self._get_primary_user_client(coordinator, "q", "pw")
+            for scope in [(), ("HASHTAG", "1,3")]:
+                with pytest.raises(ResponseError, match="read permission"):
+                    q.execute_command("TS.CARD", *scope, "FILTER", "name=cpu")
+            assert q.execute_command("TS.CARD", "FILTER", "host=h1") == 1
+            assert q.execute_command("TS.CARD", "HASHTAG", "1", "FILTER", "name=cpu") == 1
+
+        local = self._get_primary_user_client(1, "q", "pw")
+        assert local.execute_command("TS.CARD", "LOCAL", "FILTER", "name=cpu") == 1
+        remote = self._get_primary_user_client(0, "q", "pw")
+        with pytest.raises(ResponseError, match="read permission"):
+            remote.execute_command("TS.CARD", "LOCAL", "FILTER", "name=cpu")
 
     def test_bare_card_needs_read_access_to_every_key(self):
         """A bare TS.CARD counts every series on every shard, so it needs read access to all
@@ -318,8 +326,12 @@ class TestTimeSeriesAclCluster(ValkeyTimeSeriesClusterTestCase):
 
         for coordinator in range(self.CLUSTER_SIZE):
             reader = self._get_primary_user_client(coordinator, 'card-reader', 'pw')
-            # The index-only count still reveals every match.
-            assert reader.execute_command('TS.CARD', 'FILTER', 'fleet=card-acl') == 1025
+            # The index-only count is checked the same way.
+            with pytest.raises(ResponseError, match='read permission'):
+                reader.execute_command('TS.CARD', 'FILTER', 'fleet=card-acl')
+            assert reader.execute_command(
+                'TS.CARD', 'FILTER', 'fleet=card-acl', 'access=allowed',
+            ) == 1024
             assert reader.execute_command(
                 'TS.CARD', 'FILTER_BY_RANGE', 1000, 1000,
                 'FILTER', 'fleet=card-acl', 'access=allowed',

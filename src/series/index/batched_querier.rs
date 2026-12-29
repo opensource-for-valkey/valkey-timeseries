@@ -236,6 +236,22 @@ pub fn collect_indexed_keys<S: GilSource + ?Sized>(
     Ok(keys)
 }
 
+/// Count the keys [`collect_indexed_keys`] would list, with the same checks. Backs a filtered
+/// `TS.CARD` without a date range, for a caller who may not read every key.
+///
+/// It skips ids the index lists with no key, which `get_cardinality_by_selectors` counts until
+/// something marks them stale. While the index is out of step the two can therefore differ;
+/// this read marks the ones it meets.
+pub fn count_indexed_keys<S: GilSource + ?Sized>(
+    src: &S,
+    cursor: SeriesCursor,
+    batch_size: NonZeroUsize,
+) -> ValkeyResult<usize> {
+    let mut count = 0;
+    visit_indexed_keys(src, cursor, batch_size, |_key| count += 1)?;
+    Ok(count)
+}
+
 /// Call `f` with the name of every key `cursor` planned, checked as the caller: the engine of
 /// the index-only reads. See [`collect_indexed_keys`] for what they see and refuse.
 fn visit_indexed_keys<S: GilSource + ?Sized>(
