@@ -743,7 +743,7 @@ fn discard_preloaded_indexes() {
 mod tests {
     use super::*;
     use crate::series::index::IndexKey;
-    use crate::series::index::postings::PostingsBitmap;
+    use crate::series::index::postings::{PostingList, PostingsBitmap};
 
     fn sample_postings() -> Postings {
         let mut postings = Postings::default();
@@ -753,11 +753,17 @@ mod tests {
         bmp_b.add_many(&[2, 3]);
         postings
             .label_index
-            .try_insert(IndexKey::for_label_value("region", "us-east-1"), bmp_a)
+            .try_insert(
+                IndexKey::for_label_value("region", "us-east-1"),
+                PostingList::from_bitmap(bmp_a),
+            )
             .unwrap();
         postings
             .label_index
-            .try_insert(IndexKey::for_label_value("service", "api"), bmp_b)
+            .try_insert(
+                IndexKey::for_label_value("service", "api"),
+                PostingList::from_bitmap(bmp_b),
+            )
             .unwrap();
         for (id, key) in [(1u64, "ts:one"), (2, "ts:two"), (3, "ts:three")] {
             postings
@@ -812,7 +818,10 @@ mod tests {
         only_two.add(2);
         postings
             .label_index
-            .try_insert(IndexKey::for_label_value("host", "h2"), only_two)
+            .try_insert(
+                IndexKey::for_label_value("host", "h2"),
+                PostingList::from_bitmap(only_two),
+            )
             .unwrap();
         // Removes id 2 from id_to_key/all_postings, leaves it in the label bitmaps.
         postings.mark_ids_as_stale(&[2]);
@@ -860,7 +869,7 @@ mod tests {
                 .label_index
                 .try_insert(
                     IndexKey::for_label_value("region", &format!("us-east-{i}")),
-                    bitmap,
+                    PostingList::from_bitmap(bitmap),
                 )
                 .unwrap();
             // Every posted id must be a member with a directory entry: the decoder rejects
@@ -893,7 +902,7 @@ mod tests {
             bitmap.add(i as u64 + 1);
             postings
                 .label_index
-                .try_insert(IndexKey::from(*key), bitmap)
+                .try_insert(IndexKey::from(*key), PostingList::from_bitmap(bitmap))
                 .unwrap();
             postings.all_postings.add(i as u64 + 1);
             postings
@@ -990,7 +999,10 @@ mod tests {
             bitmap.add(id);
             postings
                 .label_index
-                .try_insert(IndexKey::for_label_value(&name, &id.to_string()), bitmap)
+                .try_insert(
+                    IndexKey::for_label_value(&name, &id.to_string()),
+                    PostingList::from_bitmap(bitmap),
+                )
                 .unwrap();
             postings.all_postings.add(id);
             postings

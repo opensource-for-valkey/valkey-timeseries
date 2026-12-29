@@ -16,7 +16,7 @@
 //! Ids are grouped by slot, not by import job: a slot belongs to at most one import at a time, and
 //! the bitmaps live and die with the [`Postings`] that holds them, which a `FLUSHDB` drops whole.
 
-use super::{Postings, PostingsBitmap};
+use super::{PostingList, Postings, PostingsBitmap};
 use crate::fanout::calculate_hash_slot;
 use crate::series::SeriesRef;
 use range_set_blaze::RangeSetBlaze;
@@ -47,10 +47,10 @@ impl HiddenSet {
         self.ids.contains(id)
     }
 
-    /// How many of `postings`' ids are hidden.
+    /// How many of `list`'s ids are hidden.
     #[inline]
-    pub(super) fn count_in(&self, postings: &PostingsBitmap) -> u64 {
-        self.ids.and_cardinality(postings)
+    pub(super) fn count_in(&self, list: &PostingList) -> u64 {
+        list.and_cardinality(&self.ids)
     }
 
     /// Drops every hidden id from `postings`. No-op when nothing is hidden.
@@ -187,16 +187,15 @@ impl Postings {
         !self.stale_ids.is_empty() || !self.hidden_ids.is_empty()
     }
 
-    /// How many of `postings`' ids a read may see: neither tombstoned nor hidden. For the readers
+    /// How many of `list`'s ids a read may see: neither tombstoned nor hidden. For the readers
     /// that walk the term dictionary directly rather than through `Terms`.
-    pub(in crate::series::index) fn visible_cardinality(&self, postings: &PostingsBitmap) -> u64 {
+    pub(in crate::series::index) fn visible_cardinality(&self, list: &PostingList) -> u64 {
         if !self.masks_any_ids() {
-            return postings.cardinality();
+            return list.cardinality();
         }
-        postings
-            .cardinality()
-            .saturating_sub(self.stale_ids.stale_count_in(postings))
-            .saturating_sub(self.hidden_ids.count_in(postings))
+        list.cardinality()
+            .saturating_sub(self.stale_ids.stale_count_in(list))
+            .saturating_sub(self.hidden_ids.count_in(list))
     }
 
     /// Stops hiding `id`. Returns whether it was hidden. Callers run this before removing the

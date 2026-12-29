@@ -16,7 +16,7 @@
 
 use super::postings::Postings;
 use super::{
-    DEFAULT_SERIES_BATCH_SIZE, IndexKey, PostingsBitmap, SeriesCursor, SeriesSelection,
+    DEFAULT_SERIES_BATCH_SIZE, IndexKey, PostingList, SeriesCursor, SeriesSelection,
     TimeSeriesIndex, for_each_planned_series, read_db_index, read_planned,
 };
 use crate::common::acl::check_metadata_permissions;
@@ -627,7 +627,7 @@ pub(crate) fn label_search_exceeds_inline_budget(
         return postings.label_index.len() > entries_budget;
     };
 
-    let exceeds = |iter: &mut dyn Iterator<Item = (&IndexKey, &PostingsBitmap)>| {
+    let exceeds = |iter: &mut dyn Iterator<Item = (&IndexKey, &PostingList)>| {
         let mut live_entries = 0;
         // Bounded probe: at most budget + 1 entries, regardless of label cardinality.
         for (scanned, (_, map)) in iter.take(entries_budget.saturating_add(1)).enumerate() {
@@ -885,7 +885,7 @@ where
     fn read<'p>(
         &mut self,
         postings: &Postings,
-        entries: impl Iterator<Item = (&'p IndexKey, &'p PostingsBitmap)>,
+        entries: impl Iterator<Item = (&'p IndexKey, &'p PostingList)>,
     ) -> NameStep<'p> {
         for (key, map) in entries {
             self.read_this_hold += 1;
@@ -1147,7 +1147,7 @@ where
 /// return the key it stopped at, or `None` if the range ran out.
 fn buffer_label_values<'p, F>(
     postings: &Postings,
-    entries: impl Iterator<Item = (&'p IndexKey, &'p PostingsBitmap)>,
+    entries: impl Iterator<Item = (&'p IndexKey, &'p PostingList)>,
     check: &mut F,
     buffered: &mut VecDeque<LabelSearchResult>,
     (entries_per_hold, results_per_hold): (usize, usize),

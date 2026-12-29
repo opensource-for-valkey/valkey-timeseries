@@ -817,7 +817,7 @@ mod tests {
         let index = TimeSeriesIndex::new();
         let mut id = 1 << 32;
         for group in 0..20 {
-            for member in 0..32 {
+            for member in 0..64 {
                 let mut ts = create_series_from_metric_name(&format!(
                     r#"cpu{{group="g{group}",member="m{member}"}}"#
                 ));
@@ -835,7 +835,7 @@ mod tests {
             .label_index
             .iter()
             .filter(|(key, _)| key.as_str().starts_with("group="))
-            .map(|(_, bitmap)| bitmap.statistics().n_run_containers > 0)
+            .map(|(_, list)| list.to_bitmap().statistics().n_run_containers > 0)
             .collect();
         (groups.iter().filter(|&&runs| runs).count(), groups.len())
     }

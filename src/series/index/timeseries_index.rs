@@ -842,13 +842,13 @@ impl<'a> BatchIterator<'a> {
 
         let mut processed = 0usize;
         let mut last: Option<&IndexKey> = None;
-        for (key, bitmap) in inner.label_index.range::<IndexKey, _>(range) {
+        for (key, list) in inner.label_index.range::<IndexKey, _>(range) {
             if self.cursor.as_ref() == Some(key) {
                 continue;
             }
             let count = match matching.as_deref() {
-                Some(matching) => bitmap.and_cardinality(matching),
-                None => inner.visible_cardinality(bitmap),
+                Some(matching) => list.and_cardinality(matching),
+                None => inner.visible_cardinality(list),
             };
             if count > 0 {
                 processor(key, count);

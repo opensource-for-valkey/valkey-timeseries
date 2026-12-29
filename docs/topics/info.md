@@ -60,21 +60,21 @@ last measurement counts no bytes until it is measured again, and so does one cre
 |-------|------|------|-------------|
 | `ts_index_bytes` | gauge | bytes | The sum of the four parts below |
 | `ts_index_terms_bytes` | gauge | bytes | The term dictionary's keys, without the radix tree's node overhead |
-| `ts_index_postings_bytes` | gauge | bytes | The posting bitmaps, estimated from each bitmap's shape |
+| `ts_index_postings_bytes` | gauge | bytes | The posting lists: a short list's ids, exactly, and a bitmap estimated from its shape |
 | `ts_index_id_to_key_bytes` | gauge | bytes | The series id to key map, without the tree's node overhead. A key name the entry shares with its series is counted with the series (`MEMORY USAGE`), not here |
 | `ts_index_bookkeeping_bytes` | gauge | bytes | The all-series bitmap and the stale and hidden id sets |
-| `ts_index_roaring_bytes` | gauge | bytes | CRoaring's whole heap, counted by its allocator: exact, process-wide, and including bitmaps queries hold while they run. Not one of the parts |
+| `ts_index_roaring_bytes` | gauge | bytes | CRoaring's whole heap, counted by its allocator: exact, process-wide, and including bitmaps queries hold while they run. Short posting lists are plain arrays, so they are not in it. Not one of the parts |
 | `ts_index_terms` | gauge | terms | `label=value` pairs in the dictionary, summed over databases |
 | `ts_index_series` | gauge | series | Series in the index, summed over databases, including series a slot import has not published yet |
 | `ts_index_databases` | gauge | databases | Databases holding an index |
 | `ts_index_memory_measured_timestamp_seconds` | gauge | seconds | Unix time the last measurement of every database finished, or 0 before the first |
 | `ts_index_db<N>` | string | | One line per database holding an index: `series=<n>,terms=<n>,bytes=<n>`, three gauges a scraper parses out of the string |
 
-The byte figures are estimates, not bounds. The two trees report their entries' bytes but not
-their nodes, which reads low. The posting bitmaps are estimated from their shape: a list the index
-optimizer has just trimmed reads high, and one that removals have emptied reads low until the
-optimizer reaches it. For CRoaring's exact heap, read `ts_index_roaring_bytes`. The counts are
-current; the bytes are as last measured.
+The byte figures are estimates, not bounds. The two trees report their entries' bytes but not their
+nodes, which reads low. Posting lists long enough to be bitmaps are estimated from their shape: a
+list the index optimizer has just trimmed reads high, and one that removals have emptied reads low
+until the optimizer reaches it. For CRoaring's exact heap, read `ts_index_roaring_bytes`. The counts
+are current; the bytes are as last measured.
 
 Each `ts_index_db<N>` line has the shape of the server's `# Keyspace` lines:
 

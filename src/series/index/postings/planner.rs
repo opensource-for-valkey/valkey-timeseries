@@ -305,11 +305,18 @@ mod tests {
         }
     }
 
+    /// Series 1 to 200 under `job=api`: too long a list to be an array, so a read can borrow it.
+    fn long_job_api_list() -> Postings {
+        let mut postings = Postings::default();
+        for id in 1..=200 {
+            postings.add_posting_for_label_value(id, "job", "api");
+        }
+        postings
+    }
+
     #[test]
     fn subtracting_an_absent_value_keeps_the_base_borrowed() {
-        let mut postings = Postings::default();
-        postings.add_posting_for_label_value(1, "job", "api");
-        postings.add_posting_for_label_value(2, "job", "api");
+        let mut postings = long_job_api_list();
         postings.add_posting_for_label_value(2, "env", "prod");
 
         let filters = [
@@ -321,7 +328,7 @@ mod tests {
             .postings_for_label_filters(&filters)
             .unwrap();
         assert!(matches!(result, Cow::Borrowed(_)));
-        assert_eq!(result.iter().collect::<Vec<_>>(), vec![1, 2]);
+        assert!(result.iter().eq(1..=200));
 
         let filters = [
             filter("job", PredicateMatch::Equal(PredicateValue::from("api"))),
@@ -334,14 +341,13 @@ mod tests {
             .terms()
             .postings_for_label_filters(&filters)
             .unwrap();
-        assert_eq!(result.iter().collect::<Vec<_>>(), vec![1]);
+        assert!(result.iter().eq((1..=200).filter(|&id| id != 2)));
     }
 
     #[test]
     fn or_selector_with_one_non_empty_branch_stays_borrowed() {
-        let mut postings = Postings::default();
-        postings.add_posting_for_label_value(1, "job", "api");
-        postings.add_posting_for_label_value(2, "job", "web");
+        let mut postings = long_job_api_list();
+        postings.add_posting_for_label_value(201, "job", "web");
 
         let branch = |value: &str| {
             FilterList::from(vec![filter(
@@ -352,11 +358,11 @@ mod tests {
         let selector = SeriesSelector::Or(vec![branch("api"), branch("missing")]);
         let result = postings.postings_for_selector(&selector).unwrap();
         assert!(matches!(result, Cow::Borrowed(_)));
-        assert_eq!(result.iter().collect::<Vec<_>>(), vec![1]);
+        assert!(result.iter().eq(1..=200));
 
         let selector = SeriesSelector::Or(vec![branch("api"), branch("web")]);
         let result = postings.postings_for_selector(&selector).unwrap();
-        assert_eq!(result.iter().collect::<Vec<_>>(), vec![1, 2]);
+        assert!(result.iter().eq(1..=201));
     }
 
     #[test]

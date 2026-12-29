@@ -3,7 +3,7 @@
 //! Every mutation here maintains three pieces of state together — the `label=value` posting lists,
 //! `all_postings`, and the id directory — so that a partially indexed series is never observable.
 
-use super::{IndexKey, Postings, PostingsBitmap};
+use super::{IndexKey, PostingList, Postings};
 use crate::common::logging::log_warning;
 use crate::labels::{InternedLabel, SeriesLabel};
 use crate::series::index::asm::importing_slot;
@@ -34,9 +34,9 @@ impl Postings {
         ts_id: SeriesRef,
     ) -> bool {
         let key = IndexKey::for_label_value(label, value);
-        if let Some(bmp) = self.label_index.get_mut(&key) {
-            let removed = bmp.remove_checked(ts_id);
-            if removed && bmp.is_empty() {
+        if let Some(list) = self.label_index.get_mut(&key) {
+            let removed = list.remove_checked(ts_id);
+            if removed && list.is_empty() {
                 self.label_index.remove(&key);
             }
             return removed;
@@ -71,9 +71,7 @@ impl Postings {
                 false
             }
             Ok(ARTEntry::Vacant(entry)) => {
-                let mut bitmap = PostingsBitmap::new();
-                bitmap.add(ts_id);
-                entry.insert(bitmap);
+                entry.insert(PostingList::of(ts_id));
                 true
             }
             Err(_) => {

@@ -25,7 +25,7 @@
 //!
 //! Stale ids are not part of the format; see [`serialize`].
 
-use super::{HiddenSet, IndexKey, Postings, PostingsBitmap, PostingsIndex, StaleSet};
+use super::{HiddenSet, IndexKey, PostingList, Postings, PostingsBitmap, PostingsIndex, StaleSet};
 use crate::common::encoding::{
     try_read_byte_slice, try_read_u8, try_read_uvarint, write_byte_slice, write_u8, write_uvarint,
 };
@@ -263,9 +263,9 @@ pub(in crate::series::index) fn serialize(
     // The entries both passes write, decided without masking so the first pass copies nothing:
     // an entry survives iff stale masking leaves its bitmap non-empty.
     let live_entries = || {
-        postings.label_index.iter().filter(|(_, bitmap)| {
-            !bitmap.is_empty()
-                && (stale.is_empty() || bitmap.cardinality() > stale.stale_count_in(bitmap))
+        postings.label_index.iter().filter(|(_, list)| {
+            !list.is_empty()
+                && (stale.is_empty() || list.cardinality() > stale.stale_count_in(list))
         })
     };
 
@@ -298,9 +298,9 @@ pub(in crate::series::index) fn serialize(
     drop(groups);
 
     // Pass 2, the entries, in the same order, written in place.
-    for (key, bitmap) in live_entries() {
+    for (key, list) in live_entries() {
         let (_, suffix) = split_label_key(key);
-        let cleaned: Cow<PostingsBitmap> = stale.mask_cow(Cow::Borrowed(bitmap));
+        let cleaned: Cow<PostingsBitmap> = stale.mask_cow(list.to_bitmap());
         debug_assert!(!cleaned.is_empty(), "pass 1 counted an entry pass 2 drops");
         write_byte_slice(buf, suffix);
         write_bitmap(buf, &cleaned)?;
@@ -405,7 +405,7 @@ pub(in crate::series::index) fn deserialize(
             // whose prefix and suffix split the same bytes differently — would replace the
             // earlier bitmap and silently drop its membership, while the directory and
             // `all_postings` stay intact and the post-load digest still matches.
-            match label_index.try_insert(key, bitmap) {
+            match label_index.try_insert(key, PostingList::from_bitmap(bitmap)) {
                 Ok(None) => {}
                 Ok(Some(_)) => {
                     return Err(format!(
@@ -919,7 +919,10 @@ mod tests {
             let mut postings = Postings::default();
             let mut bitmap = PostingsBitmap::new();
             bitmap.add(1);
-            postings.label_index.try_insert(key, bitmap).unwrap();
+            postings
+                .label_index
+                .try_insert(key, PostingList::from_bitmap(bitmap))
+                .unwrap();
             postings.all_postings.add(1);
             postings.id_to_key.insert(1, b"k".to_vec().into());
             let mut buf = Vec::new();
@@ -945,7 +948,10 @@ mod tests {
         ] {
             let mut bitmap = PostingsBitmap::new();
             bitmap.add(id);
-            postings.label_index.try_insert(key, bitmap).unwrap();
+            postings
+                .label_index
+                .try_insert(key, PostingList::from_bitmap(bitmap))
+                .unwrap();
             postings.all_postings.add(id);
         }
         let long_key: super::super::KeyType = vec![b'k'; 100 * 1024].into();
@@ -980,7 +986,10 @@ mod tests {
             bitmap.add(i + 1);
             postings
                 .label_index
-                .try_insert(IndexKey::for_label_value(&name, &format!("{i}")), bitmap)
+                .try_insert(
+                    IndexKey::for_label_value(&name, &format!("{i}")),
+                    PostingList::from_bitmap(bitmap),
+                )
                 .unwrap();
             postings.all_postings.add(i + 1);
             postings.set_timeseries_key(i + 1, format!("{i}").as_bytes(), None);

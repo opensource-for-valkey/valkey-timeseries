@@ -14,8 +14,8 @@ impl Postings {
     /// This method processes at most `count` keys starting from `start_prefix`,
     /// performing the following optimizations on each bitmap:
     /// 1. Remove the bitmap if it is empty
-    /// 2. Call run_optimize() to optimize the bitmap's internal structure
-    /// 3. Call shrink_to_fit() to reduce memory overhead
+    /// 2. Put the list in the smaller of its two forms ([`PostingList`](super::PostingList))
+    /// 3. Call run_optimize() and shrink_to_fit() on one that is a bitmap
     ///
     /// ### Arguments
     /// * `start_prefix` - The key to start processing from (inclusive)
@@ -60,15 +60,14 @@ impl Postings {
         };
 
         // Collect keys to process
-        for (keys_read, (key, bitmap)) in
-            self.label_index.range_mut::<IndexKey, _>(range).enumerate()
+        for (keys_read, (key, list)) in self.label_index.range_mut::<IndexKey, _>(range).enumerate()
         {
             if keys_read > 0 && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 next_key = Some(key.clone());
                 break;
             }
 
-            if bitmap.is_empty() {
+            if list.is_empty() {
                 keys_to_delete.push(key.clone());
                 continue;
             }
@@ -78,7 +77,7 @@ impl Postings {
                 break;
             }
 
-            optimize_bitmap(bitmap);
+            list.optimize();
 
             keys_processed += 1;
         }

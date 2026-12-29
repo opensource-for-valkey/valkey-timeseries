@@ -7,7 +7,8 @@
 //! understates the module by an unbounded factor. [`index_memory_usage`] is what the module's
 //! `INFO` section reports.
 //!
-//! Byte buffers report their lengths. The roaring bitmaps report their container payload, and
+//! Byte buffers report their lengths, and so do the posting lists short enough to be arrays
+//! (`PostingList`). The roaring bitmaps report their container payload, and
 //! [`bitmap_heap_size`] adds the structure around it from CRoaring's layout: per container it
 //! costs more than the payload on a sparse posting list. The two structures that cannot be
 //! asked — the adaptive radix tree holding the term dictionary and the `BTreeMap` holding the
@@ -42,7 +43,8 @@ pub struct IndexMemory {
     pub series_count: usize,
     /// The term dictionary's keys.
     pub terms_bytes: usize,
-    /// The per-term posting bitmaps: container payload plus the bitmap structure around it.
+    /// The per-term posting lists: the ids of a short one, and of a bitmap its container
+    /// payload plus the structure around it.
     pub postings_bytes: usize,
     /// The `SeriesRef -> key` forward map.
     pub id_to_key_bytes: usize,
@@ -77,6 +79,19 @@ pub(super) fn bitmap_heap_size(bitmap: &PostingsBitmap) -> usize {
         + stats.n_bytes_run_containers
         + stats.n_bytes_bitset_containers;
     payload as usize + roaring64_structure_bytes(stats.n_containers as usize)
+}
+
+/// What [`bitmap_heap_size`] would say of a run-optimized bitmap of `ids` (ascending, no
+/// repeats), without building it.
+pub(super) fn bitmap_heap_size_of_ids(ids: &[SeriesRef]) -> usize {
+    let (mut containers, mut payload) = (0, 0);
+    for chunk in ids.chunk_by(|a, b| a >> 16 == b >> 16) {
+        let runs = chunk.chunk_by(|a, b| a + 1 == *b).count();
+        containers += 1;
+        // An array of 16-bit values, or a run count and (start, length) pairs.
+        payload += (2 * chunk.len()).min(2 + 4 * runs);
+    }
+    payload + roaring64_structure_bytes(containers)
 }
 
 // CRoaring's 64-bit bitmap (croaring-sys 5.5) keeps the high 48 bits of each value in an
@@ -262,11 +277,11 @@ impl Postings {
             cursor = match cursor {
                 WalkCursor::Terms(last) => {
                     let mut visited = 0;
-                    for (key, ids) in self.label_index.range::<IndexKey, _>(after(last)) {
+                    for (key, list) in self.label_index.range::<IndexKey, _>(after(last)) {
                         memory.term_count += 1;
                         // `+ 1`: `IndexKey::len` excludes the NUL sentinel the radix tree needs.
                         memory.terms_bytes += size_of::<IndexKey>() + key.len() + 1;
-                        memory.postings_bytes += bitmap_heap_size(ids);
+                        memory.postings_bytes += list.heap_size();
                         visited += 1;
                         if out_of_time(visited) {
                             return WalkCursor::Terms(Some(key.clone()));

@@ -10,7 +10,7 @@
 //! which are free when nothing is marked. Reads sourced from `all_postings` need no masking at
 //! all — [`Postings::mark_ids_as_stale`] evicts from that set eagerly.
 
-use super::{IndexKey, Postings, PostingsBitmap};
+use super::{IndexKey, PostingList, Postings, PostingsBitmap};
 use crate::common::metrics::task as metrics;
 use crate::series::SeriesRef;
 use std::borrow::Cow;
@@ -48,10 +48,18 @@ impl StaleSet {
                 .map_or(0, crate::series::index::memory::bitmap_heap_size)
     }
 
-    /// How many of `postings`' ids are stale. Cheaper than masking when only the count is wanted.
+    /// How many of `list`'s ids are stale. Cheaper than masking when only the count is wanted.
     #[inline]
-    pub(in crate::series::index) fn stale_count_in(&self, postings: &PostingsBitmap) -> u64 {
-        self.ids.and_cardinality(postings)
+    pub(in crate::series::index) fn stale_count_in(&self, list: &PostingList) -> u64 {
+        list.and_cardinality(&self.ids)
+    }
+
+    /// Drops every stale id from a stored `list`. No-op when nothing is marked.
+    #[inline]
+    fn drain(&self, list: &mut PostingList) {
+        if !self.ids.is_empty() {
+            list.andnot_inplace(&self.ids);
+        }
     }
 
     /// Drops every stale id from `postings`. No-op when nothing is marked.
@@ -81,7 +89,7 @@ impl StaleSet {
         }
     }
 
-    #[inline]
+    #[cfg(test)]
     pub(in crate::series::index) fn contains(&self, id: SeriesRef) -> bool {
         self.ids.contains(id)
     }
@@ -199,7 +207,7 @@ impl Postings {
         };
 
         let stale = &self.stale_ids;
-        for (keys_processed, (key, bitmap)) in
+        for (keys_processed, (key, list)) in
             self.label_index.range_mut::<IndexKey, _>(range).enumerate()
         {
             if keys_processed == count {
@@ -208,10 +216,10 @@ impl Postings {
                 break;
             }
 
-            // Remove stale IDs from the bitmap
-            let should_remove = if !bitmap.is_empty() {
-                stale.mask(bitmap);
-                bitmap.is_empty()
+            // Remove stale IDs from the list
+            let should_remove = if !list.is_empty() {
+                stale.drain(list);
+                list.is_empty()
             } else {
                 true
             };
@@ -314,17 +322,21 @@ mod tests {
         let raw = postings
             .label_index
             .get::<IndexKey>(&IndexKey::for_label_value("job", "web"))
-            .expect("posting list should exist");
+            .expect("posting list should exist")
+            .to_bitmap()
+            .into_owned();
 
-        let out = postings.stale_ids.mask_cow(Cow::Borrowed(raw));
+        let out = postings.stale_ids.mask_cow(Cow::Borrowed(&raw));
         assert!(matches!(out, Cow::Borrowed(_)), "no marks: stays borrowed");
 
         postings.mark_id_as_stale(1);
         let raw = postings
             .label_index
             .get::<IndexKey>(&IndexKey::for_label_value("job", "web"))
-            .expect("posting list should exist");
-        let out = postings.stale_ids.mask_cow(Cow::Borrowed(raw));
+            .expect("posting list should exist")
+            .to_bitmap()
+            .into_owned();
+        let out = postings.stale_ids.mask_cow(Cow::Borrowed(&raw));
         assert!(matches!(out, Cow::Owned(_)), "marks present: must copy");
         assert!(!out.contains(1));
         assert!(out.contains(2));

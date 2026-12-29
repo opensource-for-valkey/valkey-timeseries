@@ -5,6 +5,7 @@
 //!
 //! * [`mutation`] — indexing and un-indexing series, one at a time or in bulk.
 //! * [`directory`] — the `SeriesRef -> key` forward map.
+//! * [`posting_list`] — one term's ids: a sorted array while short, a bitmap past that.
 //! * [`terms`] — term-dictionary lookups: label key/prefix scans down to posting bitmaps.
 //! * [`predicate`] — translating a single `LabelFilter` into a bitmap.
 //! * [`planner`] — boolean set algebra assembling filters and selectors into one bitmap.
@@ -24,6 +25,7 @@ mod label_groups;
 mod maintenance;
 mod mutation;
 mod planner;
+mod posting_list;
 mod predicate;
 pub(in crate::series::index) mod serialization;
 mod stale;
@@ -33,6 +35,7 @@ mod terms;
 mod test_support;
 
 pub(in crate::series::index) use hidden::HiddenSet;
+pub use posting_list::PostingList;
 pub(in crate::series::index) use stale::StaleSet;
 
 use super::index_key::IndexKey;
@@ -47,7 +50,7 @@ pub(super) static EMPTY_BITMAP: LazyLock<PostingsBitmap> = LazyLock::new(Posting
 pub type PostingsBitmap = Bitmap64;
 // label
 // label=value
-pub type PostingsIndex = TreeMap<IndexKey, PostingsBitmap>;
+pub type PostingsIndex = TreeMap<IndexKey, PostingList>;
 
 /// A series' key name. One allocation is shared by the series (`TimeSeries::key`) and its
 /// directory entry (`Postings::id_to_key`): whichever side learns the name second clones the
