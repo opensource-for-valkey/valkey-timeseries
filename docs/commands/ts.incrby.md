@@ -10,7 +10,7 @@ TS.INCRBY key value
   [TIMESTAMP timestamp]
   [RETENTION duration]
   [DUPLICATE_POLICY policy]
-  [ENCODING <CHIMP|GORILLA|UNCOMPRESSED|COMPRESSED>]
+  [ENCODING <CHIMP|GORILLA|PCO|ALP|UNCOMPRESSED|COMPRESSED>]
   [CHUNK_SIZE chunkSize]
   [IGNORE ignoreMaxTimediff ignoreMaxValDiff]
   [SIGNIFICANT_DIGITS significantDigits | DECIMAL_DIGITS <decimalDigits|none>]

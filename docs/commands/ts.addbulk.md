@@ -10,7 +10,7 @@ TS.ADDBULK key data
   [RETENTION duration] 
   [DUPLICATE_POLICY policy] 
   [ON_DUPLICATE policy_ovr] 
-  [ENCODING CHIMP|GORILLA|UNCOMPRESSED|COMPRESSED] 
+  [ENCODING CHIMP|GORILLA|PCO|ALP|UNCOMPRESSED|COMPRESSED] 
   [CHUNK_SIZE chunkSize] 
   [IGNORE ignoreMaxTimediff ignoreMaxValDiff] 
   [SIGNIFICANT_DIGITS significantDigits | DECIMAL_DIGITS <decimalDigits|none>]
@@ -66,16 +66,15 @@ Override the duplicate policy for this command invocation only. Does not modify 
 
 </summary>
 
-<summary><code>ENCODING CHIMP|GORILLA|UNCOMPRESSED|COMPRESSED</code>
+<summary><code>ENCODING CHIMP|GORILLA|PCO|ALP|UNCOMPRESSED|COMPRESSED</code>
 
 Storage encoding:
 
 - `CHIMP` - Chimp compression (default, unless `ts-encoding` says otherwise)
 - `GORILLA` - Gorilla compression
+- `PCO`, `ALP` - Block encodings; see [`TS.CREATE`](ts.create.md)
 - `UNCOMPRESSED` - Raw storage
 - `COMPRESSED` - An alias for `CHIMP`
-
-Also accepts `CHIMP`, `GORILLA`, `PCO` and `ALP`; see [`TS.CREATE`](ts.create.md).
 
 </summary>
 

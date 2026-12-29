@@ -9,7 +9,7 @@ TS.ADD key timestamp value
  [RETENTION duration]
  [DUPLICATE_POLICY policy]
  [ON_DUPLICATE policy_ovr]
- [ENCODING <CHIMP|GORILLA|UNCOMPRESSED|COMPRESSED>]
+ [ENCODING <CHIMP|GORILLA|PCO|ALP|UNCOMPRESSED|COMPRESSED>]
  [CHUNK_SIZE chunkSize]
  [IGNORE ignoreMaxTimediff ignoreMaxValDiff]
  [SIGNIFICANT_DIGITS significantDigits | DECIMAL_DIGITS <decimalDigits|none>]

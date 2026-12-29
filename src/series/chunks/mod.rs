@@ -8,9 +8,9 @@ mod gorilla;
 #[cfg(test)]
 mod load_validation_tests;
 mod merge;
-mod pco;
 #[cfg(test)]
 mod model_oracle_tests;
+mod pco;
 #[cfg(test)]
 mod proptest_roundtrip;
 mod range_iter;
