@@ -186,8 +186,7 @@ fn process_series_with_compaction(
     // destinations were written, and a rule below one that skipped its cascade would take the
     // next sample for an append on state that never saw this one, with nothing marking it
     // `dirty`. A failed `RemoveRange` cascades its span too: a level recomputes from what its
-    // parent actually holds, so an unchanged parent leaves it unchanged. The first error is
-    // returned once the pass has run to its end.
+    // parent actually holds. The first error is returned once the pass has run to its end.
     let AppliedRules {
         outcomes,
         error: mut first_error,

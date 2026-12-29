@@ -460,6 +460,81 @@ class TestTsDelCompaction(ValkeyTimeSeriesTestCaseBase):
         assert self.get_compacted_samples(mid) == [[0, b'1'], [1000, b'32'], [2000, b'4'], [3000, b'8']]
         assert self.get_compacted_samples(dst) == [[0, b'33']]
 
+    @pytest.mark.parametrize('aggregation, command, value', [
+        ('avg', 'TS.DEL', 1006), ('avg', 'TS.MDEL', 1006), ('twa', 'TS.DEL', 1007.5),
+        ('increase', 'TS.DEL', 2)])
+    def test_del_that_empties_the_source_keeps_earlier_buckets(self, aggregation, command, value):
+        """Retention leaves only 200 live, so deleting it empties the source. The buckets
+        published from the expired samples stay; the deleted 999 is no baseline for the next."""
+        c = self.client
+        c.execute_command('TS.CREATE', 'temp', 'RETENTION', 100, 'LABELS', 'name', 'temp')
+        c.execute_command('TS.CREATE', 'temp:agg')
+        self.add_compaction_rule('temp', 'temp:agg', aggregation, 50)
+        for ts, v in ((0, 20), (20, 22), (40, 24), (60, 30), (80, 32), (200, 999)):
+            c.execute_command('TS.ADD', 'temp', ts, v)
+        kept = self.get_compacted_samples('temp:agg')
+        assert [ts for ts, _ in kept] == [0, 50]
+
+        args = ('temp', 200, 200) if command == 'TS.DEL' else (200, 200, 'FILTER', 'name=temp')
+        assert c.execute_command(command, *args) == 1
+        assert self.get_compacted_samples('temp:agg') == kept
+
+        for ts, v in ((310, 1005), (320, 1007), (350, 1009)):
+            c.execute_command('TS.ADD', 'temp', ts, v)
+        *old, (ts, new) = self.get_compacted_samples('temp:agg')
+        assert (old, ts, float(new)) == (kept, 300, value)
+
+    def test_del_that_empties_the_source_keeps_imported_history(self):
+        """The delete starts inside bucket 25, which goes; bucket 0 was never the source's."""
+        c = self.client
+        self.setup_source_and_dest_series('src', 'dst')
+        c.execute_command('TS.CREATERULE', 'src', 'dst', 'AGGREGATION', 'sum', 100, 25)
+        c.execute_command('TS.ADD', 'dst', 0, 7)
+        for ts in (30, 130):
+            c.execute_command('TS.ADD', 'src', ts, 1)
+        assert self.get_compacted_samples('dst') == [[0, b'7'], [25, b'1']]
+
+        assert c.execute_command('TS.DEL', 'src', 30, 130) == 2
+        assert self.get_compacted_samples('dst') == [[0, b'7']]
+
+    @pytest.mark.parametrize('bounds, deleted, left', [
+        (('-', '+'), 2, []),
+        (('-', 300), 1, []),
+        (('-', '-'), 0, [[0, b'7'], [300, b'1']]),
+        (('+', '+'), 0, [[0, b'7'], [300, b'1']])])
+    def test_del_reads_symbolic_bounds_as_range_does(self, bounds, deleted, left):
+        """`-` is timestamp 0 and `+` the largest one, not the first and last samples."""
+        c = self.client
+        self.setup_source_and_dest_series('src', 'dst')
+        self.add_compaction_rule('src', 'dst', 'sum', 100)
+        c.execute_command('TS.ADD', 'dst', 0, 7)
+        for ts in (300, 400):
+            c.execute_command('TS.ADD', 'src', ts, 1)
+        assert len(c.execute_command('TS.RANGE', 'src', *bounds)) == deleted
+        assert c.execute_command('TS.DEL', 'src', *bounds) == deleted
+        assert self.get_compacted_samples('dst') == left
+
+    @pytest.mark.parametrize('extra, start, end, left', [
+        pytest.param([], 400, 400, [], id='src-emptied'),
+        pytest.param([(410, 1)], 410, 410, [[400, b'16']], id='open-bucket-only'),
+        pytest.param([(410, 1)], 350, 400, [[400, b'1']], id='with-a-closed-bucket-that-has-no-samples'),
+    ])
+    def test_del_cascade_skips_a_level_whose_source_did_not_change(self, extra, start, end, left):
+        """The delete takes nothing out of mid, so dst's open bucket keeps mid's expired 100."""
+        src, mid, dst = self.build_chain('cas:empty', 50, 100, [
+            (0, 1), (50, 2), (100, 4), (150, 8), (400, 16), *extra])
+        for key, retention in ((src, 100), (mid, 40)):
+            self.client.execute_command('TS.ALTER', key, 'RETENTION', retention)
+        kept_mid = self.get_compacted_samples(mid)
+        assert kept_mid == [[150, b'8']]
+
+        assert self.client.execute_command('TS.DEL', src, start, end) == 1
+        assert self.get_compacted_samples(mid) == kept_mid
+        assert self.client.execute_command('TS.GET', dst, 'LATEST') == [100, b'12']
+        for ts in (600, 650):
+            self.client.execute_command('TS.ADD', src, ts, 1)
+        assert self.get_compacted_samples(dst) == [[0, b'3'], [100, b'12'], *left]
+
     def test_del_cascade_with_buckets_that_do_not_nest(self):
         """dst's 300 ms buckets do not nest in mid's 500 ms ones. Deleting src 400 changes mid's
         bucket 0, which sits in dst's bucket 0 — not in dst's bucket 300, where the deleted

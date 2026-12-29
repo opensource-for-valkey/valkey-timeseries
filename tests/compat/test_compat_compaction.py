@@ -1248,3 +1248,57 @@ class TestStrictReverseLatestAggregation:
             "TS.REVRANGE", "c:sr:dst", "-", 1200, "LATEST", "AGGREGATION", "avg", 500
         )
         assert [row[0] for row in reply] == [1000, 500, 0], reply
+
+
+class TestDelThatEmptiesTheSource:
+    def test_newest_expired_bucket_stays_published(self, diff):
+        """DIV-0076 (ungated): the reference re-opens the newest expired bucket until the next
+        append."""
+        src, dst = "c:emp:src", "c:emp:dst"
+        _rule(diff, src, dst, "avg", 50)
+        diff("TS.ALTER", src, "RETENTION", 100)
+        for ts, value in [(0, 20), (40, 24), (60, 30), (80, 32), (200, 999)]:
+            diff("TS.ADD", src, ts, value)
+        diff("TS.RANGE", dst, "-", "+")
+        diff("TS.DEL", src, 200, 200)
+        kept = {}
+        for client in (diff.reference, diff.subject):
+            rows = client.execute_command("TS.RANGE", dst, "-", "+")
+            kept[client] = [(ts, float(value)) for ts, value in rows]
+        assert kept == {diff.reference: [(0, 22)], diff.subject: [(0, 22), (50, 31)]}
+        diff("TS.ADD", src, 300, 1)
+        diff("TS.RANGE", dst, "-", "+")
+
+    def test_newest_imported_bucket_stays(self, diff):
+        """DIV-0076 (ungated): no source sample lies behind the imported buckets."""
+        src, dst = "c:emi:src", "c:emi:dst"
+        _rule(diff, src, dst, "sum", 100)
+        for ts, value in [(0, 5), (200, 7)]:
+            diff("TS.ADD", dst, ts, value)
+        for ts in (300, 400):
+            diff("TS.ADD", src, ts, 1)
+        diff("TS.DEL", src, 300, 400)
+        for ts in (600, 700):
+            diff("TS.ADD", src, ts, 1)
+        rows = {}
+        for client in (diff.reference, diff.subject):
+            reply = client.execute_command("TS.RANGE", dst, "-", "+")
+            rows[client] = [(ts, float(value)) for ts, value in reply]
+        assert rows == {
+            diff.reference: [(0, 5), (600, 1)],
+            diff.subject: [(0, 5), (200, 7), (600, 1)],
+        }
+
+    @pytest.mark.parametrize("bounds", [("-", "+"), ("-", 300), (0, "+")])
+    def test_del_from_minus_starts_at_timestamp_zero(self, diff, bounds):
+        """The destination holds a bucket older than the source's first sample."""
+        src, dst = "c:emz:src", "c:emz:dst"
+        _rule(diff, src, dst, "sum", 100)
+        diff("TS.ADD", dst, 0, 7)
+        for ts in (300, 400):
+            diff("TS.ADD", src, ts, 1)
+        diff("TS.DEL", src, *bounds)
+        diff("TS.RANGE", dst, "-", "+")
+        for ts in (600, 700):
+            diff("TS.ADD", src, ts, 1)
+        _probe(diff, src, dst)
