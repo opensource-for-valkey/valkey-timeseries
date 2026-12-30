@@ -3391,7 +3391,7 @@ mod tests {
     }
 
     fn plan_of(ids: impl IntoIterator<Item = u64>) -> super::SeriesCursor {
-        super::SeriesCursor::from_ids(0, crate::series::index::PostingsBitmap::from_iter(ids))
+        super::SeriesCursor::from_ids(0, crate::series::index::PostingList::from_iter(ids))
     }
 
     /// With a plan, a read is sized by what it matches, not by the database.

@@ -252,7 +252,8 @@ pub(in crate::series::index) fn serialize(
     // subset property hold on the written form — every label bitmap below is masked by the same
     // stale set that `all_postings` has already had removed. Hidden ids are written as ordinary
     // ones: their keys are in the snapshot too, and hiding them again is the load's job.
-    write_bitmap(buf, &postings.hidden_ids.union_with(&postings.all_postings))?;
+    let directory = postings.hidden_ids.union_with(&postings.all_postings);
+    write_bitmap(buf, &directory.to_bitmap())?;
 
     // label_index in tree iteration order (sorted): cache-friendly ART rebuild on load. Sorted
     // order is also what makes the grouping a single pass — a group's entries are necessarily
@@ -263,10 +264,10 @@ pub(in crate::series::index) fn serialize(
     // The entries both passes write, decided without masking so the first pass copies nothing:
     // an entry survives iff stale masking leaves its bitmap non-empty.
     let live_entries = || {
-        postings.label_index.iter().filter(|(_, list)| {
-            !list.is_empty()
-                && (stale.is_empty() || list.cardinality() > stale.stale_count_in(list))
-        })
+        postings
+            .label_index
+            .iter()
+            .filter(|(_, list)| stale.has_live(list))
     };
 
     // Pass 1, the group directory: (prefix, entry count) pairs, one per distinct label name.
@@ -300,10 +301,10 @@ pub(in crate::series::index) fn serialize(
     // Pass 2, the entries, in the same order, written in place.
     for (key, list) in live_entries() {
         let (_, suffix) = split_label_key(key);
-        let cleaned: Cow<PostingsBitmap> = stale.mask_cow(list.to_bitmap());
+        let cleaned = stale.mask_cow(Cow::Borrowed(list));
         debug_assert!(!cleaned.is_empty(), "pass 1 counted an entry pass 2 drops");
         write_byte_slice(buf, suffix);
-        write_bitmap(buf, &cleaned)?;
+        write_bitmap(buf, &cleaned.to_bitmap())?;
     }
 
     // id_to_key in ascending id order: ids share their high epoch bits and increment densely,
@@ -461,7 +462,7 @@ pub(in crate::series::index) fn deserialize(
         // Stale ids were subtracted at save time; the loaded index starts clean.
         stale_ids: StaleSet::default(),
         hidden_ids: HiddenSet::default(),
-        all_postings,
+        all_postings: PostingList::from_bitmap(all_postings),
     })
 }
 

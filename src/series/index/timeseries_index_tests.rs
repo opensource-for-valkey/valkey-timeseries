@@ -811,8 +811,9 @@ mod tests {
         }
     }
 
-    /// 20 groups of 32 series with consecutive ids: each group's posting list is a run that
-    /// `run_optimize` turns into a run container.
+    /// 20 groups of 64 series with consecutive ids: each group's posting list is a run that
+    /// the optimizer turns into a run container. 64, because a shorter run is smaller as an
+    /// array of ids (from 44 ids the bitmap wins) and the optimizer would leave it one.
     fn index_with_run_shaped_postings() -> TimeSeriesIndex {
         let index = TimeSeriesIndex::new();
         let mut id = 1 << 32;
@@ -860,6 +861,7 @@ mod tests {
             index
                 .get_postings()
                 .all_postings
+                .to_bitmap()
                 .statistics()
                 .n_run_containers
                 > 0

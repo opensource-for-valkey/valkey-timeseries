@@ -71,7 +71,7 @@ impl Postings {
                 false
             }
             Ok(ARTEntry::Vacant(entry)) => {
-                entry.insert(PostingList::of(ts_id));
+                entry.insert(PostingList::of(&[ts_id]));
                 true
             }
             Err(_) => {

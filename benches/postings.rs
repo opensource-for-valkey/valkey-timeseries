@@ -1,7 +1,8 @@
 //! Postings-index lookups: selector planning and the series-create uniqueness check.
 //!
-//! The cases are chosen around whether the result can borrow a stored bitmap or must
-//! materialise one, so a regression in either direction shows up as a size-dependent cost.
+//! The cases are chosen around whether the result can borrow a stored posting list or must
+//! build one, and whether a short list (a sorted array of ids) stays one through the query, so
+//! a regression in either direction shows up as a size-dependent cost.
 //! Results are read through `get_postings()` rather than `TimeSeriesIndex::postings_for_selector`,
 //! which always copies.
 
@@ -348,6 +349,86 @@ fn bench_host_list(c: &mut Criterion) {
     group.finish();
 }
 
+/// Labels for the short-list fleet. A `pod` is 20 series spread evenly over the fleet and a
+/// `rack` is 20 with consecutive ids, so the index stores both as arrays; `host` is one series.
+/// A tenth of the fleet, two series of every pod, is `mem`; odd ids are `prod`.
+fn short_list_labels(id: u64, size: u64) -> [(String, String); 5] {
+    let pods = size / 20;
+    let name = if (id / pods).is_multiple_of(10) {
+        "mem"
+    } else {
+        "cpu"
+    };
+    let env = if id.is_multiple_of(2) { "dev" } else { "prod" };
+    [
+        ("__name__".into(), name.into()),
+        ("env".into(), env.into()),
+        ("host".into(), format!("h{id}")),
+        ("pod".into(), format!("p{}", id % pods)),
+        ("rack".into(), format!("r{}", id / 20)),
+    ]
+}
+
+/// (case id, filters, series selected)
+const SHORT_LIST_CASES: &[(&str, &[&str], u64)] = &[
+    ("one_series", &[r#"__name__="mem""#, r#"host="h7""#], 1),
+    // control: one filter never intersects
+    ("one_series_alone", &[r#"host="h7""#], 1),
+    (
+        "spread_few_survive",
+        &[r#"__name__="mem""#, r#"pod="p7""#],
+        2,
+    ),
+    ("spread_all_survive", &[r#"pod="p7""#, r#"env="prod""#], 20),
+    ("spread_none_survive", &[r#"pod="p7""#, r#"env="dev""#], 0),
+    (
+        "spread_three_sets",
+        &[r#"__name__="mem""#, r#"pod="p7""#, r#"env="prod""#],
+        2,
+    ),
+    ("spread_minus", &[r#"pod="p7""#, r#"env!="dev""#], 20),
+    // controls: ids sharing a chunk are intersected as a bitmap
+    (
+        "adjacent_half_survive",
+        &[r#"rack="r3""#, r#"env="prod""#],
+        10,
+    ),
+    (
+        "adjacent_all_survive",
+        &[r#"__name__="mem""#, r#"rack="r3""#],
+        20,
+    ),
+];
+
+/// A short stored list (a pod, a rack, one host) intersected with long ones. At 10,000 series
+/// a pod's ids share one 65,536-id chunk, at 100,000 two and at 1,000,000 sixteen.
+fn bench_short_lists(c: &mut Criterion) {
+    let mut group = c.benchmark_group("postings_short_lists");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3));
+
+    for size in FLEET_SIZES {
+        let index = TimeSeriesIndex::new();
+        for id in 1..=size {
+            let mut ts = TimeSeries::new();
+            ts.id = id;
+            ts.labels = metric_name(&short_list_labels(id, size));
+            index.index_timeseries(&ts, format!("ts:{id}").as_bytes());
+        }
+        let postings = index.get_postings();
+        for &(case, filters, selected) in SHORT_LIST_CASES {
+            let matched = postings
+                .postings_for_selector(&parse_selector(&selector_text(filters)))
+                .unwrap()
+                .cardinality();
+            assert_eq!(matched, selected, "{case} at {size}");
+            bench_filters(&mut group, &postings, case, size, filters);
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_selectors,
@@ -355,6 +436,7 @@ criterion_group!(
     bench_same_label,
     bench_same_label_long_lists,
     bench_union_mixed,
-    bench_host_list
+    bench_host_list,
+    bench_short_lists
 );
 criterion_main!(benches);

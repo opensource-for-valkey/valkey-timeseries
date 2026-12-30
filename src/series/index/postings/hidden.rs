@@ -16,6 +16,7 @@
 //! Ids are grouped by slot, not by import job: a slot belongs to at most one import at a time, and
 //! the bitmaps live and die with the [`Postings`] that holds them, which a `FLUSHDB` drops whole.
 
+use super::posting_list::mask_cow;
 use super::{PostingList, Postings, PostingsBitmap};
 use crate::fanout::calculate_hash_slot;
 use crate::series::SeriesRef;
@@ -53,34 +54,29 @@ impl HiddenSet {
         list.and_cardinality(&self.ids)
     }
 
+    /// Whether `list` holds an id that is not hidden.
+    #[inline]
+    pub(super) fn has_shown(&self, list: &PostingList) -> bool {
+        !list.is_subset(&self.ids)
+    }
+
     /// Drops every hidden id from `postings`. No-op when nothing is hidden.
     #[inline]
-    pub(super) fn mask(&self, postings: &mut PostingsBitmap) {
+    pub(super) fn mask(&self, postings: &mut PostingList) {
         if !self.ids.is_empty() {
             postings.andnot_inplace(&self.ids);
         }
     }
 
-    /// [`HiddenSet::mask`] for a `Cow`: a borrowed input stays borrowed when nothing is hidden.
+    /// [`HiddenSet::mask`] for a `Cow`: a borrowed input stays borrowed when none of its ids is
+    /// hidden.
     #[inline]
-    pub(super) fn mask_cow<'a>(
-        &self,
-        postings: Cow<'a, PostingsBitmap>,
-    ) -> Cow<'a, PostingsBitmap> {
-        if self.ids.is_empty() {
-            return postings;
-        }
-        match postings {
-            Cow::Borrowed(bmp) => Cow::Owned(bmp.andnot(&self.ids)),
-            Cow::Owned(mut bmp) => {
-                bmp.andnot_inplace(&self.ids);
-                Cow::Owned(bmp)
-            }
-        }
+    pub(super) fn mask_cow<'a>(&self, postings: Cow<'a, PostingList>) -> Cow<'a, PostingList> {
+        mask_cow(postings, &self.ids)
     }
 
     /// `all` together with the hidden ids: every id in the directory.
-    pub(super) fn union_with<'a>(&self, all: &'a PostingsBitmap) -> Cow<'a, PostingsBitmap> {
+    pub(super) fn union_with<'a>(&self, all: &'a PostingList) -> Cow<'a, PostingList> {
         if self.ids.is_empty() {
             Cow::Borrowed(all)
         } else {
@@ -100,7 +96,7 @@ impl HiddenSet {
 
     /// Hides `id`, evicting it from `visible` (`all_postings`), which is passed in so that no
     /// caller can leave an id in both sets.
-    pub(super) fn hide(&mut self, id: SeriesRef, slot: u16, visible: &mut PostingsBitmap) {
+    pub(super) fn hide(&mut self, id: SeriesRef, slot: u16, visible: &mut PostingList) {
         visible.remove(id);
         self.ids.add(id);
         self.by_slot.entry(slot).or_default().add(id);
@@ -176,7 +172,7 @@ impl Postings {
             return 0;
         }
         let ids = self.hidden_ids.take_slots(slots);
-        self.all_postings |= &ids;
+        self.all_postings.or_inplace(&ids);
         ids.cardinality()
     }
 
@@ -252,8 +248,8 @@ mod tests {
         postings
     }
 
-    fn ids(bitmap: &PostingsBitmap) -> Vec<u64> {
-        bitmap.iter().collect()
+    fn ids(list: &PostingList) -> Vec<u64> {
+        list.iter().collect()
     }
 
     #[test]
@@ -287,6 +283,15 @@ mod tests {
         let prod = postings.label_index.get(&b"env=prod\0"[..]).unwrap();
         assert_eq!(prod.cardinality(), 2, "the bitmap itself still carries it");
         assert_eq!(postings.visible_cardinality(prod), 1);
+    }
+
+    #[test]
+    fn a_value_is_listed_until_its_series_are_all_hidden_or_stale() {
+        let mut postings = hidden_fixture();
+        assert_eq!(postings.get_label_values("env"), ["prod"]);
+        postings.mark_id_as_stale(LOCAL);
+        assert!(postings.get_label_values("env").is_empty());
+        assert!(!postings.get_label_names().contains("env"));
     }
 
     #[test]

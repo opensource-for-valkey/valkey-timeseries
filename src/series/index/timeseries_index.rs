@@ -9,7 +9,7 @@ use super::posting_stats::{
     LabelCensus, LabelTotals, LabelValues, PostingsStats, StatsBuilder, new_pair_sketch,
     sketch_pair,
 };
-use super::postings::{Postings, PostingsBitmap};
+use super::postings::{PostingList, Postings};
 use crate::common::acl::KeyAccess;
 use crate::common::context::create_key_string;
 use crate::common::sync::{read_lock, write_lock};
@@ -291,7 +291,7 @@ impl TimeSeriesIndex {
     /// Every visible series carrying all of `labels` (it may carry others too). A series whose
     /// label set *is* `labels` is among them; telling it apart needs the candidates' full label
     /// sets, which the index does not keep.
-    pub fn postings_by_labels<I>(&self, labels: I) -> PostingsBitmap
+    pub fn postings_by_labels<I>(&self, labels: I) -> PostingList
     where
         I: IntoIterator,
         I::Item: SeriesLabel,
@@ -303,7 +303,7 @@ impl TimeSeriesIndex {
     /// The series matching `selector`. Production reads go through `label_querier` and the
     /// selector planner directly; this and the two lookups below serve tests.
     #[cfg(test)]
-    pub fn postings_for_selector(&self, selector: &SeriesSelector) -> ValkeyResult<PostingsBitmap> {
+    pub fn postings_for_selector(&self, selector: &SeriesSelector) -> ValkeyResult<PostingList> {
         let inner = read_lock(&self.inner);
         Ok(inner.postings_for_selector(selector)?.into_owned())
     }
@@ -420,10 +420,7 @@ impl TimeSeriesIndex {
     ///
     /// For statistics, `None` means "the whole index", while
     /// `Some(empty)` means "a filter was applied and nothing matched".
-    fn matching_postings(
-        &self,
-        selectors: &[SeriesSelector],
-    ) -> ValkeyResult<Option<PostingsBitmap>> {
+    fn matching_postings(&self, selectors: &[SeriesSelector]) -> ValkeyResult<Option<PostingList>> {
         if selectors.is_empty() {
             return Ok(None);
         }
@@ -546,7 +543,7 @@ impl TimeSeriesIndex {
     #[cfg(test)]
     fn stats_restricted(
         &self,
-        matching: Option<&PostingsBitmap>,
+        matching: Option<&PostingList>,
         label: Option<&str>,
         limit: usize,
     ) -> PostingsStats {
@@ -558,13 +555,13 @@ impl TimeSeriesIndex {
     /// counted through its intersection with that set.
     fn collect_stats(
         &self,
-        matching: Option<&PostingsBitmap>,
+        matching: Option<&PostingList>,
         focus_label: Option<&str>,
         limit: usize,
         scan: LabelScan<'_>,
     ) -> ValkeyResult<PostingsStats> {
         let mut stats = StatsBuilder::new(focus_label, limit);
-        if matching.is_some_and(PostingsBitmap::is_empty) {
+        if matching.is_some_and(PostingList::is_empty) {
             // A filter matched nothing, so there are no series, no labels and no label-value pairs
             // to report. Still report the (empty) focus-label list when one was asked for.
             return Ok(stats.finish(0));
@@ -581,10 +578,10 @@ impl TimeSeriesIndex {
     /// [`TimeSeriesIndex::label_census_by_selectors`] over a resolved set of series.
     fn collect_census(
         &self,
-        matching: Option<&PostingsBitmap>,
+        matching: Option<&PostingList>,
         scan: LabelScan<'_>,
     ) -> ValkeyResult<LabelCensus> {
-        if matching.is_some_and(PostingsBitmap::is_empty) {
+        if matching.is_some_and(PostingList::is_empty) {
             return Ok(LabelCensus::default());
         }
         let series_count = self.series_count_within(matching);
@@ -608,7 +605,7 @@ impl TimeSeriesIndex {
     /// [`TimeSeriesIndex::label_totals_by_selectors`] over a resolved set of series.
     fn collect_totals(
         &self,
-        matching: Option<&PostingsBitmap>,
+        matching: Option<&PostingList>,
         with_sketch: bool,
         scan: LabelScan<'_>,
     ) -> ValkeyResult<LabelTotals> {
@@ -616,7 +613,7 @@ impl TimeSeriesIndex {
             pairs: with_sketch.then(new_pair_sketch),
             ..Default::default()
         };
-        if matching.is_some_and(PostingsBitmap::is_empty) {
+        if matching.is_some_and(PostingList::is_empty) {
             return Ok(totals);
         }
         totals.series_count = self.series_count_within(matching);
@@ -636,7 +633,7 @@ impl TimeSeriesIndex {
     /// How many visible series `matching` holds, or the index when it is `None`. `matching` may
     /// have been resolved under an earlier hold: `all_postings` holds what is visible now, so
     /// this also drops a series deleted since.
-    fn series_count_within(&self, matching: Option<&PostingsBitmap>) -> u64 {
+    fn series_count_within(&self, matching: Option<&PostingList>) -> u64 {
         let inner = read_lock(&self.inner);
         match matching {
             Some(matching) => inner.all_postings.and_cardinality(matching),
@@ -650,7 +647,7 @@ impl TimeSeriesIndex {
     /// between two batches depends on `scan`. A finished scan is never refused.
     fn scan_label_pairs(
         &self,
-        matching: Option<&PostingsBitmap>,
+        matching: Option<&PostingList>,
         scan: LabelScan<'_>,
         mut visit: impl FnMut(&str, &str, &IndexKey, u64),
     ) -> ValkeyResult<()> {
@@ -789,7 +786,7 @@ struct BatchIterator<'a> {
     index: &'a TimeSeriesIndex,
     /// When set, posting lists are counted through their intersection with this set rather than
     /// in full. See [`BatchIterator::new`].
-    matching: Option<&'a PostingsBitmap>,
+    matching: Option<&'a PostingList>,
     cursor: Option<IndexKey>,
     batch_size: usize,
     is_finished: bool,
@@ -804,7 +801,7 @@ impl<'a> BatchIterator<'a> {
     fn new(
         index: &'a TimeSeriesIndex,
         batch_size: usize,
-        matching: Option<&'a PostingsBitmap>,
+        matching: Option<&'a PostingList>,
     ) -> Self {
         Self {
             index,
@@ -926,7 +923,7 @@ mod tests {
             .map_or(0, |stat| stat.count)
     }
 
-    fn matching_all(index: &TimeSeriesIndex) -> PostingsBitmap {
+    fn matching_all(index: &TimeSeriesIndex) -> PostingList {
         let postings = index.get_postings();
         postings.all_postings.clone()
     }

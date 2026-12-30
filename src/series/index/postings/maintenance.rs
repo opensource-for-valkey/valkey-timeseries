@@ -4,7 +4,7 @@
 //! for long: each pass run-optimizes and shrinks the bitmaps it visits and drops any that have
 //! become empty, returning the key to resume from.
 
-use super::{IndexKey, Postings, PostingsBitmap};
+use super::{IndexKey, Postings};
 use std::ops::Bound;
 use std::time::{Duration, Instant};
 
@@ -47,7 +47,7 @@ impl Postings {
         let mut next_key = None;
 
         if start_prefix.is_none() {
-            optimize_bitmap(&mut self.all_postings);
+            self.all_postings.optimize();
         }
 
         let mut keys_to_delete = Vec::new();
@@ -94,14 +94,6 @@ impl Postings {
 /// Optimizes a bitmap in place for better memory usage and performance.
 /// This applies run_optimize() and shrink_to_fit() operations to the bitmap
 /// if it exists in the index.
-fn optimize_bitmap(bitmap: &mut PostingsBitmap) {
-    // Optimize the bitmap's internal structure
-    bitmap.run_optimize();
-
-    // Shrink to fit to reduce memory overhead
-    bitmap.shrink_to_fit();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

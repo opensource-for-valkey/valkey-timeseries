@@ -46,7 +46,7 @@ use super::get_db_index;
 use super::postings::Postings;
 use super::querier::{StaleIds, matches_date_range};
 use super::timeseries_index::SWAP_RETRY_ATTEMPTS;
-use super::{EMPTY_INDEX, KeyList, PostingsBitmap, read_db_index};
+use super::{EMPTY_INDEX, KeyList, PostingList, read_db_index};
 use crate::common::acl::KeyAccess;
 use crate::common::context::create_key_string;
 use crate::common::threads::GilSource;
@@ -513,7 +513,7 @@ pub struct SeriesCursor {
     db: i32,
     range: Option<MetaDateRangeFilter>,
     /// Every id the plan matched, read or not.
-    ids: PostingsBitmap,
+    ids: PostingList,
     /// The [`generation`](super::TimeSeriesIndex::generation) of the index `ids` came from.
     /// Each batch checks it first: after a `SWAPDB` or a flush the database's index holds
     /// other ids, so the rest of the plan would find nothing and the read would end short.
@@ -546,7 +546,7 @@ impl SeriesCursor {
         let postings = index.get_postings();
         let generation = index.generation();
         let ids = match selection {
-            SeriesSelection::Matching([]) => PostingsBitmap::new(),
+            SeriesSelection::Matching([]) => PostingList::new(),
             SeriesSelection::Matching(selectors) => {
                 postings.postings_for_selectors(selectors)?.into_owned()
             }
@@ -557,14 +557,14 @@ impl SeriesCursor {
 
     /// A plan of exactly `ids`, for tests that need one without a server-wide index.
     #[cfg(test)]
-    pub(crate) fn from_ids(db: i32, ids: PostingsBitmap) -> Self {
+    pub(crate) fn from_ids(db: i32, ids: PostingList) -> Self {
         Self::planned(db, None, ids, get_db_index(db).generation())
     }
 
     fn planned(
         db: i32,
         range: Option<MetaDateRangeFilter>,
-        ids: PostingsBitmap,
+        ids: PostingList,
         generation: u64,
     ) -> Self {
         let remaining = ids.cardinality() as usize;
@@ -915,7 +915,7 @@ mod tests {
 
     #[test]
     fn a_cursor_pages_through_its_bitmap() {
-        let ids = PostingsBitmap::from_iter([3, 5, 8, 13, 21, 1 << 40]);
+        let ids = PostingList::from_iter([3, 5, 8, 13, 21, 1 << 40]);
         let mut cursor = SeriesCursor::from_ids(0, ids);
         assert_eq!(cursor.remaining(), 6);
 
@@ -928,7 +928,7 @@ mod tests {
 
     #[test]
     fn an_empty_plan_is_done_at_once() {
-        let mut cursor = SeriesCursor::from_ids(0, PostingsBitmap::new());
+        let mut cursor = SeriesCursor::from_ids(0, PostingList::new());
         assert!(cursor.is_done());
         assert_eq!(cursor.take_batch(4), 0);
     }
@@ -937,7 +937,7 @@ mod tests {
     /// starts with them.
     #[test]
     fn ids_given_back_are_read_by_the_next_batch() {
-        let ids = PostingsBitmap::from_iter([1, 2, 3, 4, 5]);
+        let ids = PostingList::from_iter([1, 2, 3, 4, 5]);
         let mut cursor = SeriesCursor::from_ids(0, ids);
 
         assert_eq!(cursor.take_batch(3), 3);
@@ -949,7 +949,7 @@ mod tests {
 
     #[test]
     fn a_batch_read_in_full_gives_nothing_back() {
-        let ids = PostingsBitmap::from_iter([1, 2, 3]);
+        let ids = PostingList::from_iter([1, 2, 3]);
         let mut cursor = SeriesCursor::from_ids(0, ids);
 
         assert_eq!(cursor.take_batch(2), 2);
@@ -960,7 +960,7 @@ mod tests {
 
     #[test]
     fn finish_abandons_the_rest() {
-        let ids = PostingsBitmap::from_iter([1, 2, 3]);
+        let ids = PostingList::from_iter([1, 2, 3]);
         let mut cursor = SeriesCursor::from_ids(0, ids);
         cursor.take_batch(1);
         cursor.finish();
@@ -1278,7 +1278,7 @@ mod tests {
 
     /// A cursor with `ids` planned and none of them read yet.
     fn unread(ids: &[SeriesRef]) -> SeriesCursor {
-        SeriesCursor::from_ids(0, PostingsBitmap::from_iter(ids.iter().copied()))
+        SeriesCursor::from_ids(0, PostingList::from_iter(ids.iter().copied()))
     }
 
     #[test]
