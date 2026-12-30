@@ -11,14 +11,17 @@
 //! functions, operators, iterator and cursor of a `Bitmap64`, each written once here over the two
 //! forms, and each takes a list or a bare bitmap on its right. So the query layers combine lists
 //! as they would bitmaps, and what is left of a short list is still a short list: testing its ids
-//! against the other side builds no bitmap. The saved index body is the same for both forms, and
-//! lists holding the same ids are equal whatever their forms.
+//! against the other side builds no bitmap. Lists holding the same ids are equal whatever their
+//! forms. A saved list is written in the form it has ([`PostingList::write`]), and a loaded one
+//! takes the smaller.
 //!
 //! The ids stay whole 64-bit values rather than offsets from a base: each process mints under an
 //! epoch of its own (`ids.rs`), so a list that gained a series after a restart spans more than an
 //! offset could.
 
 use super::PostingsBitmap;
+use super::serialization::{DecodeResult, EncodeResult, read_bitmap, write_bitmap};
+use crate::common::encoding::{try_read_u8, try_read_uvarint, write_u8, write_uvarint};
 use crate::series::SeriesRef;
 use crate::series::index::memory::{bitmap_heap_size, bitmap_heap_size_of_ids};
 use ahash::AHashSet;
@@ -35,6 +38,10 @@ use std::ops::{
 /// chunks: 256 ids over 16 chunks cost the same either way. It would gain where ids are spread
 /// over many chunks, as on a node whose id range has grown through churn and slot moves.
 pub(super) const MAX_ARRAY_IDS: usize = 128;
+
+/// The byte ahead of a saved list, naming the form that follows.
+pub(super) const SAVED_ARRAY: u8 = 0;
+pub(super) const SAVED_BITMAP: u8 = 1;
 
 #[derive(Clone, Debug)]
 pub struct PostingList(Repr);
@@ -655,6 +662,32 @@ impl PostingList {
         }
     }
 
+    /// Appends the list to `buf` in the form it has: a byte naming the form, then the ids.
+    pub(super) fn write(&self, buf: &mut Vec<u8>) -> EncodeResult<()> {
+        match &self.0 {
+            Repr::Array(ids) => {
+                write_u8(buf, SAVED_ARRAY);
+                write_array(buf, ids)
+            }
+            Repr::Bitmap(bitmap) => {
+                write_u8(buf, SAVED_BITMAP);
+                write_bitmap(buf, bitmap)
+            }
+        }
+    }
+
+    /// Reads what [`Self::write`] wrote, advancing `buf` past it, into the smaller form. The
+    /// input is not trusted. An empty list is not an error here.
+    pub(super) fn read(buf: &mut &[u8]) -> DecodeResult<Self> {
+        let mut list = Self(match try_read_u8(buf).map_err(|e| e.to_string())? {
+            SAVED_ARRAY => Repr::Array(read_array(buf)?),
+            SAVED_BITMAP => Repr::Bitmap(read_bitmap(buf)?),
+            form => return Err(format!("unknown posting list form {form}")),
+        });
+        list.choose_form();
+        Ok(list)
+    }
+
     /// Bytes the list holds on the heap: exact for an array, estimated for a bitmap.
     pub fn heap_size(&self) -> usize {
         match &self.0 {
@@ -1104,6 +1137,45 @@ fn sort_ids(ids: &mut Vec<SeriesRef>) {
     }
 }
 
+/// Writes `arr`, strictly ascending, as varints: its length, the first id, then each id's distance
+/// from the one before it. Ids less than 128 apart take one byte each.
+fn write_array(buf: &mut Vec<u8>, arr: &[SeriesRef]) -> EncodeResult<()> {
+    debug_assert!(arr.len() <= MAX_ARRAY_IDS && is_ascending(arr));
+    write_uvarint(buf, arr.len() as u64);
+    let mut prev = 0;
+    for &id in arr {
+        write_uvarint(buf, id - prev);
+        prev = id;
+    }
+    Ok(())
+}
+
+/// Reads what [`write_array`] wrote, advancing `buf` past it. The input is not trusted: ids that
+/// are not strictly ascending, or more of them than an array holds, are an error.
+fn read_array(buf: &mut &[u8]) -> DecodeResult<Box<[SeriesRef]>> {
+    let count = try_read_uvarint(buf).map_err(|e| e.to_string())?;
+    // Checked before anything is allocated for them.
+    if count > MAX_ARRAY_IDS as u64 {
+        return Err(format!(
+            "id array: declared count {count} exceeds maximum {MAX_ARRAY_IDS}"
+        ));
+    }
+    let mut ids: Vec<SeriesRef> = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let delta = try_read_uvarint(buf).map_err(|e| e.to_string())?;
+        ids.push(match ids.last() {
+            None => delta,
+            Some(&prev) if delta == 0 => {
+                return Err(format!("id array: zero delta after id {prev}"));
+            }
+            Some(&prev) => prev
+                .checked_add(delta)
+                .ok_or_else(|| format!("id array: overflow after id {prev}"))?,
+        });
+    }
+    Ok(ids.into_boxed_slice())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1126,6 +1198,100 @@ mod tests {
 
     fn ids(list: &PostingList) -> Vec<u64> {
         list.to_bitmap().iter().collect()
+    }
+
+    fn encoded(ids: &[u64]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        write_array(&mut buf, ids).unwrap();
+        buf
+    }
+
+    #[test]
+    fn arrays_round_trip() {
+        let epoch = 0xABCDEF << 40;
+        let mut cases: Vec<Vec<u64>> = vec![
+            vec![],
+            vec![0],
+            vec![u64::MAX],
+            vec![7, 9],
+            vec![0, 1, u64::MAX],
+            (epoch..epoch + CUT).collect(),
+            scattered(CUT).collect(),
+            (1..=60).chain(epoch..epoch + 60).collect(),
+        ];
+        let mut rng = StdRng::seed_from_u64(1109);
+        for spread in [200, 1 << 20, u64::MAX] {
+            let set: BTreeSet<u64> = (0..CUT).map(|_| rng.random_range(0..spread)).collect();
+            cases.push(set.into_iter().collect());
+        }
+        for ids in cases {
+            let mut buf = encoded(&ids);
+            buf.extend_from_slice(b"tail");
+            let mut rest = buf.as_slice();
+            assert_eq!(&read_array(&mut rest).unwrap()[..], &ids[..]);
+            assert_eq!(rest, b"tail", "{ids:?}");
+        }
+    }
+
+    #[test]
+    fn nearby_ids_take_a_byte_each() {
+        let buf = encoded(&(0..CUT).map(|i| 1 + i * 127).collect::<Vec<_>>());
+        assert_eq!(
+            buf.len() as u64,
+            2 + CUT,
+            "two bytes of count, then the ids"
+        );
+    }
+
+    #[test]
+    fn reading_an_array_rejects_what_writing_never_emits() {
+        let error = |count: u64, deltas: &[u64]| {
+            let mut buf = Vec::new();
+            write_uvarint(&mut buf, count);
+            deltas.iter().for_each(|&d| write_uvarint(&mut buf, d));
+            read_array(&mut buf.as_slice()).unwrap_err()
+        };
+        assert!(error(CUT + 1, &[1; 129]).contains("exceeds maximum"));
+        assert!(error(u64::MAX, &[1]).contains("exceeds maximum"));
+        assert!(error(2, &[5, 0]).contains("zero delta"));
+        assert!(error(2, &[0, 0]).contains("zero delta"));
+        assert!(error(2, &[u64::MAX, 1]).contains("overflow"));
+
+        let whole = encoded(&[3, 900, 1 << 30, 1 << 50]);
+        for len in 0..whole.len() {
+            assert!(read_array(&mut &whole[..len]).is_err(), "{len} bytes");
+        }
+    }
+
+    /// A saved list loads as the same ids, in the form maintenance would give it, whichever form
+    /// it was saved in.
+    #[test]
+    fn a_saved_list_loads_in_its_smaller_form() {
+        for n in [0, 1, 2, 43, 44, 64, CUT, CUT + 1, 1000] {
+            for step in [1, 2, 700, 1 << 20] {
+                let ids: Vec<u64> = (0..n).map(|i| 5 + i * step).collect();
+                let mut settled = PostingList::of(&ids);
+                settled.optimize();
+                for saved in [
+                    PostingList::of(&ids),
+                    PostingList::from(PostingsBitmap::of(&ids)),
+                    settled.clone(),
+                ] {
+                    let mut buf = Vec::new();
+                    saved.write(&mut buf).unwrap();
+                    buf.extend_from_slice(b"tail");
+                    let mut rest = buf.as_slice();
+                    let loaded = PostingList::read(&mut rest).unwrap();
+                    assert_eq!(rest, b"tail");
+                    assert_holds(&loaded, &ids);
+                    assert_eq!(
+                        loaded.is_array(),
+                        settled.is_array(),
+                        "{n} ids {step} apart"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
