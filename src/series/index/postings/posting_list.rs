@@ -403,6 +403,8 @@ impl PostingList {
         let mut gathered: Vec<SeriesRef> = Vec::new();
         let mut array: Option<(&'a Self, &'a [SeriesRef])> = None;
         let mut bitmaps: Option<Cow<'a, Self>> = None;
+        // Merges into the owned union, and whether its runs are dealt with.
+        let (mut merges, mut settled) = (0u32, false);
         for list in lists {
             match &list.0 {
                 Repr::Array(ids) => {
@@ -425,6 +427,13 @@ impl PostingList {
                             None => Cow::Borrowed(list),
                             Some(Cow::Borrowed(one)) => Cow::Owned(one.or(list)),
                             Some(Cow::Owned(mut acc)) => {
+                                // Asked at the third bitmap, then ever less often: the list
+                                // with the runs may come later, and each answer costs a walk
+                                // of the containers.
+                                merges += 1;
+                                if !settled && merges.is_power_of_two() {
+                                    settled = acc.expand_many_runs();
+                                }
                                 acc.or_inplace(list);
                                 Cow::Owned(acc)
                             }
@@ -469,6 +478,26 @@ impl PostingList {
             Cow::Owned(all) => all | ids,
             Cow::Borrowed(one) => ids | one,
         })
+    }
+
+    /// Undoes the run-optimizing of a union that is about to be merged into again, when its run
+    /// containers average many runs: each id merged into one moves the runs after it. Returns
+    /// whether that settles it: the runs are gone, or every container is a flat bitset, which
+    /// merging leaves one.
+    ///
+    /// A container of a few long runs is cheaper to merge into as it is, and that is what series
+    /// created together leave. The two cost the same at about 500 runs, 4 bytes each.
+    fn expand_many_runs(&mut self) -> bool {
+        const MANY_RUNS_BYTES: u64 = 2000;
+        let Repr::Bitmap(bitmap) = &mut self.0 else {
+            return false;
+        };
+        let stats = bitmap.statistics();
+        let runs = stats.n_run_containers;
+        if runs == 0 {
+            return stats.n_bitset_containers == stats.n_containers;
+        }
+        stats.n_bytes_run_containers >= runs * MANY_RUNS_BYTES && bitmap.remove_run_compression()
     }
 
     /// Whether the list averages more ids per 65,536-id chunk of its range than roaring keeps as
@@ -1617,6 +1646,43 @@ mod tests {
             .map(std::ptr::from_ref)
             .collect();
         assert_eq!(left, [&many, &one, &same_ids, &one].map(std::ptr::from_ref));
+    }
+
+    /// Merging into a container of many runs moves the runs after each id, so a union of several
+    /// bitmaps expands it first. One of a few long runs stays packed: that is cheaper to merge.
+    #[test]
+    fn a_union_expands_only_containers_of_many_runs() {
+        let packed = |ids: &mut dyn Iterator<Item = u64>| {
+            let mut bitmap: PostingsBitmap = ids.collect();
+            bitmap.run_optimize();
+            assert!(bitmap.statistics().n_run_containers > 0);
+            PostingList::from(bitmap)
+        };
+        let runs = |list: &PostingList| list.to_bitmap().statistics().n_run_containers;
+        let few =
+            |first: u64| PostingList::from(PostingsBitmap::from_iter((first..9_000).step_by(90)));
+
+        let gapped = packed(&mut (0..9_000).filter(|id| id % 10 != 0));
+        let lists = [gapped, few(0), few(10), few(20)];
+        for count in 2..=lists.len() {
+            let union = PostingList::fast_or(&lists[..count]);
+            let want: BTreeSet<u64> = lists[..count].iter().flatten().collect();
+            assert_holds(&union, &want);
+            assert_eq!(runs(&union) == 0, count > 2, "{count} lists");
+        }
+
+        // The list with the runs need not come first.
+        let [gapped, a, b, c] = &lists;
+        let union = PostingList::fast_or([a, b, gapped, c]);
+        assert_eq!(runs(&union), 0);
+        assert_holds(&union, &lists.iter().flatten().collect::<BTreeSet<u64>>());
+
+        let blocks: Vec<PostingList> = (0..5)
+            .map(|i| packed(&mut (i * 2_000..i * 2_000 + 1_500)))
+            .collect();
+        let union = PostingList::fast_or(&blocks);
+        assert_eq!(runs(&union), 1);
+        assert_holds(&union, &blocks.iter().flatten().collect::<BTreeSet<u64>>());
     }
 
     /// Short lists joined to bitmaps, dense and sparse, that one list left or several.

@@ -295,34 +295,31 @@ fn bench_union_mixed(c: &mut Criterion) {
     for size in FLEET_SIZES {
         let index = TimeSeriesIndex::new();
         for id in 1..=size {
+            let mut labels = mixed_labels(id);
+            // Series created together: each value is one run of ids.
+            labels.push(("block".into(), format!("v{}", id * 8 / (size + 1))));
             let mut ts = TimeSeries::new();
             ts.id = id;
-            ts.labels = metric_name(&mixed_labels(id));
+            ts.labels = metric_name(&labels);
             index.index_timeseries(&ts, format!("ts:{id}").as_bytes());
         }
-        let postings = index.get_postings();
-        // `.*[^z]` walks every value and keeps each one.
-        bench_filters(
-            &mut group,
-            &postings,
-            "many_one_id",
-            size,
-            &[r#"tier=~".*[^z]""#],
-        );
-        bench_filters(
-            &mut group,
-            &postings,
-            "one_one_id",
-            size,
-            &[r#"tier1=~".*[^z]""#],
-        );
-        bench_filters(
-            &mut group,
-            &postings,
-            "sparse_one_id",
-            size,
-            &[r#"rare=~".*[^z]""#],
-        );
+        // As indexed, then as maintenance leaves the lists: run-optimized.
+        for state in ["", "_maintained"] {
+            if !state.is_empty() {
+                assert!(index.optimize_all(usize::MAX, Duration::from_secs(3600), || false));
+            }
+            let postings = index.get_postings();
+            // `.*[^z]` walks every value and keeps each one.
+            for (case, filter) in [
+                ("many_one_id", r#"tier=~".*[^z]""#),
+                ("one_one_id", r#"tier1=~".*[^z]""#),
+                ("sparse_one_id", r#"rare=~".*[^z]""#),
+                ("blocks", r#"block=~".*[^z]""#),
+            ] {
+                let case = format!("{case}{state}");
+                bench_filters(&mut group, &postings, &case, size, &[filter]);
+            }
+        }
     }
     group.finish();
 }
