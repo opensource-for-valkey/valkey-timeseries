@@ -774,6 +774,31 @@ mod tests {
         postings
     }
 
+    /// The body stores every list as a bitmap; loading picks each one's form again.
+    #[test]
+    fn a_loaded_list_has_the_form_that_suits_its_length() {
+        let sparse = |n: u64| -> Vec<u64> { (1..=n).map(|i| i * 70_000).collect() };
+        let mut postings = Postings::default();
+        for (value, ids) in [("short", sparse(20)), ("long", sparse(200))] {
+            for &id in &ids {
+                postings.add_posting_for_label_value(id, "pod", value);
+                postings.all_postings.add(id);
+                (postings.id_to_key).insert(id, format!("ts:{id}").into_bytes().into());
+            }
+        }
+
+        let mut body = Vec::new();
+        serialization::serialize(&mut body, &postings).unwrap();
+        let loaded = serialization::deserialize_standalone(&mut body.as_slice()).unwrap();
+        assert_postings_eq(&loaded, &postings);
+        let is_array = |value: &str| {
+            let key = IndexKey::for_label_value("pod", value);
+            loaded.label_index.get(&key).unwrap().is_array()
+        };
+        assert!(is_array("short"));
+        assert!(!is_array("long"));
+    }
+
     fn assert_postings_eq(a: &Postings, b: &Postings) {
         assert_eq!(a.id_to_key, b.id_to_key);
         assert_eq!(a.all_postings, b.all_postings);

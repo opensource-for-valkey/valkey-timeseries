@@ -461,7 +461,7 @@ fn bench_adjacent_ids(c: &mut Criterion) {
 
     const SIZE: u64 = 60_000;
     let index = TimeSeriesIndex::new();
-    for id in 1..=SIZE {
+    for id in 0..SIZE {
         // Each list starts at a multiple of 1,000.
         let run = ADJACENT_LENGTHS
             .get((id / 1000) as usize)

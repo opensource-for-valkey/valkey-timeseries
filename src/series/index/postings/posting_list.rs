@@ -21,6 +21,7 @@
 use super::PostingsBitmap;
 use crate::series::SeriesRef;
 use crate::series::index::memory::{bitmap_heap_size, bitmap_heap_size_of_ids};
+use ahash::AHashSet;
 use croaring::bitmap64::{Bitmap64Cursor, Bitmap64Iterator};
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -577,7 +578,7 @@ impl PostingList {
     /// one container, which beats an array from about 40 of them. Depends on the ids alone, so a
     /// list that has not changed keeps its form.
     fn choose_form(&mut self) {
-        match &self.0 {
+        match &mut self.0 {
             Repr::Array(ids) => {
                 if bitmap_heap_size_of_ids(ids) < size_of_val::<[SeriesRef]>(ids) {
                     self.0 = Repr::Bitmap(PostingsBitmap::of(ids));
@@ -588,6 +589,10 @@ impl PostingList {
                     let ids: Box<[SeriesRef]> = bitmap.iter().collect();
                     if bitmap_heap_size_of_ids(&ids) >= size_of_val::<[SeriesRef]>(&ids) {
                         self.0 = Repr::Array(ids);
+                    } else {
+                        // It is the smaller form only once its runs are packed, and a loaded
+                        // bitmap's are not.
+                        bitmap.run_optimize();
                     }
                 }
             }
@@ -603,7 +608,7 @@ impl PostingList {
     }
 
     #[cfg(test)]
-    pub(super) fn is_array(&self) -> bool {
+    pub(in crate::series::index) fn is_array(&self) -> bool {
         matches!(self.0, Repr::Array(_))
     }
 }
@@ -721,6 +726,20 @@ impl Cursor<'_> {
             CursorRepr::Bitmap(cursor) => cursor.read_many(dst),
         }
     }
+}
+
+/// `lists` without repeats, for a union that may be given one list many times: each repeat of a
+/// short list would be copied before the union drops it. Repeats that cost next to nothing are
+/// let through: a list of a few ids, and a bitmap, which is merged in place.
+pub(super) fn without_repeats<'a>(
+    lists: impl Iterator<Item = &'a PostingList>,
+) -> impl Iterator<Item = &'a PostingList> {
+    const FEW: usize = 4;
+    let mut seen: AHashSet<*const PostingList> = AHashSet::new();
+    lists.filter(move |&list| match &list.0 {
+        Repr::Array(ids) if ids.len() > FEW => seen.insert(std::ptr::from_ref(list)),
+        _ => true,
+    })
 }
 
 /// `list` without the ids `masked` holds: what a read may see of it. A borrowed list holding
@@ -1404,6 +1423,35 @@ mod tests {
             let union = PostingList::fast_or([&empty, &only, &empty]);
             assert!(matches!(union, Cow::Borrowed(list) if std::ptr::eq(list, &only)));
         }
+    }
+
+    /// A saved list is read back as a bitmap that has not been run-optimized. Whichever form is
+    /// kept is no larger than an array of the ids.
+    #[test]
+    fn a_loaded_short_list_is_no_larger_than_an_array() {
+        for n in 1..=CUT {
+            for step in [1, 2, 70_000] {
+                let ids: Vec<u64> = (0..n).map(|i| 5 + i * step).collect();
+                let loaded = PostingList::from_bitmap(PostingsBitmap::of(&ids));
+                assert_holds(&loaded, &ids);
+                assert!(
+                    loaded.heap_size() <= size_of_val(&ids[..]),
+                    "{n} ids {step} apart: {} bytes",
+                    loaded.heap_size()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repeats_of_all_but_the_shortest_lists_are_left_out() {
+        let (one, many) = (PostingList::of(&[7]), list(1..=100));
+        let same_ids = many.clone();
+        let given = [&many, &one, &many, &same_ids, &one, &many];
+        let left: Vec<*const PostingList> = without_repeats(given.into_iter())
+            .map(std::ptr::from_ref)
+            .collect();
+        assert_eq!(left, [&many, &one, &same_ids, &one].map(std::ptr::from_ref));
     }
 
     /// Short lists joined to bitmaps, dense and sparse, that one list left or several.

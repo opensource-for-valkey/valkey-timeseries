@@ -14,7 +14,7 @@
 //! whole answer and nothing in it is masked. No form is chosen here: the list's set functions
 //! decide how two of them are combined.
 
-use super::posting_list::intersection;
+use super::posting_list::{intersection, without_repeats};
 use super::{HiddenSet, PostingList, Postings, PostingsIndex, StaleSet};
 use crate::labels::SeriesLabel;
 use crate::series::index::key_buffer::KeyBuffer;
@@ -172,10 +172,28 @@ impl<'a> Terms<'a> {
             return self.postings_for_key(key.as_bytes());
         }
 
-        self.union_of(values.iter().filter_map(|value| {
+        self.union_of_values(name, values, |_| true)
+    }
+
+    /// Union of the lists of those `values` that pass `keep`.
+    fn union_of_values(
+        self,
+        name: &str,
+        values: &[String],
+        keep: impl Fn(&str) -> bool,
+    ) -> Cow<'a, PostingList> {
+        // Most values whose lists are gathered without looking for repeats: 64 KiB of ids at
+        // most, for less than looking costs.
+        const FEW_VALUES: usize = 64;
+        let lists = values.iter().filter(|v| keep(v)).filter_map(|value| {
             let key = KeyBuffer::for_label_value(name, value);
             self.index.get(key.as_bytes())
-        }))
+        });
+        if values.len() <= FEW_VALUES {
+            self.union_of(lists)
+        } else {
+            self.union_of(without_repeats(lists))
+        }
     }
 
     /// `postings_for_label_matching` returns postings having a label with the given name and a value
@@ -211,12 +229,7 @@ impl<'a> Terms<'a> {
         F: Fn(&str) -> bool,
     {
         match source {
-            ValueSource::Values(values) => {
-                self.union_of(values.iter().filter(|v| keep(v)).filter_map(|value| {
-                    let key = KeyBuffer::for_label_value(name, value);
-                    self.index.get(key.as_bytes())
-                }))
-            }
+            ValueSource::Values(values) => self.union_of_values(name, values, keep),
             ValueSource::Prefixes(prefixes) => {
                 // A prefix that extends another (or repeats it) lies inside that one's range,
                 // so only the shortest are walked. One union over every walk, not one per
@@ -521,6 +534,42 @@ mod tests {
             ids(&terms.postings_for_label_values("pod", &values)),
             [18, 19, 20]
         );
+    }
+
+    /// A query may name one value any number of times: past a few, only its first list is read.
+    #[test]
+    fn a_repeated_value_is_gathered_once() {
+        let mut postings = Postings::default();
+        for id in 1..=100 {
+            postings.add_posting_for_label_value(id, "pod", "a");
+        }
+        for id in 101..=105 {
+            postings.add_posting_for_label_value(id, "pod", "b");
+        }
+        postings.add_posting_for_label_value(106, "pod", "c");
+        let terms = postings.terms();
+        let named = |values: &[&str]| -> Vec<String> {
+            (values.iter().cycle().take(1_000))
+                .map(|v| v.to_string())
+                .collect()
+        };
+
+        // The stored list is still the whole answer, so it is borrowed.
+        let once = named(&["a"]);
+        let source = ValueSource::Values(&once);
+        for list in [
+            terms.postings_for_label_values("pod", &once),
+            terms.postings_for_values_where("pod", &source, |_| true),
+        ] {
+            assert!(matches!(list, Cow::Borrowed(_)));
+            assert_eq!(ids(&list), (1..=100).collect::<Vec<_>>());
+        }
+
+        let several = named(&["b", "a", "nope", "c"]);
+        for values in [&several[..], &several[..64], &several[..7]] {
+            let list = terms.postings_for_label_values("pod", values);
+            assert_eq!(ids(&list), (1..=106).collect::<Vec<_>>());
+        }
     }
 
     #[test]
