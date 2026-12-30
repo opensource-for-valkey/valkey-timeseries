@@ -26,7 +26,9 @@ use croaring::bitmap64::{Bitmap64Cursor, Bitmap64Iterator};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Sub, SubAssign};
+use std::ops::{
+    BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, RangeInclusive, Sub, SubAssign,
+};
 
 /// Longest list kept as an array. It bounds what inserting into the middle of one moves
 /// (1 KiB). A longer list gains little from an array while its ids fall in few 65,536-id
@@ -481,6 +483,20 @@ impl PostingList {
         }
     }
 
+    /// The range the ids fill, when they are consecutive and few enough for asking to be cheap.
+    ///
+    /// Past 4,096 ids a container that is not run-optimized is a flat bitset, and finding its
+    /// ends can cost as much as the intersection this is meant to save.
+    fn short_run(&self) -> Option<RangeInclusive<SeriesRef>> {
+        const MAX_RUN_IDS: u64 = 4096;
+        let len = self.cardinality();
+        if len > MAX_RUN_IDS {
+            return None;
+        }
+        let (first, last) = (self.minimum()?, self.maximum()?);
+        (last - first == len - 1).then_some(first..=last)
+    }
+
     pub fn add(&mut self, id: SeriesRef) {
         match &mut self.0 {
             Repr::Bitmap(bitmap) => bitmap.add(id),
@@ -875,7 +891,8 @@ fn is_ascending(ids: &[SeriesRef]) -> bool {
 ///
 /// A short list settles it alone: each of its ids is tested against all the others, so nothing
 /// is learnt about how long they are and no intermediate list is built. Only long lists are put
-/// in order, smallest first, and intersected in turn.
+/// in order, smallest first, and intersected in turn; a run of ids all of them hold is returned
+/// as it was given.
 pub(super) fn intersection<'a>(lists: &mut [Cow<'a, PostingList>]) -> Cow<'a, PostingList> {
     if let [only] = lists {
         return std::mem::take(only);
@@ -903,10 +920,19 @@ pub(super) fn intersection<'a>(lists: &mut [Cow<'a, PostingList>]) -> Cow<'a, Po
     lists.sort_by_cached_key(|list| list.cardinality());
     let mut lists = lists.iter_mut().map(std::mem::take);
     let mut found = lists.next().unwrap_or_default();
+    // Series created together have consecutive ids, and one look at a range tells whether a
+    // list holds them all. Then nothing is lost, and `found` stays as it is, borrowed or not.
+    let mut run = found.short_run();
     for list in lists {
         if found.is_empty() {
             break;
         }
+        if let (Some(ids), Repr::Bitmap(bitmap)) = (&run, &list.0)
+            && bitmap.contains_range(ids.clone())
+        {
+            continue;
+        }
+        run = None;
         // A borrowed first list gets a new one sized to what is left, not a copy to narrow.
         found = Cow::Owned(match found {
             Cow::Borrowed(first) => first.and(&list),
@@ -1409,6 +1435,92 @@ mod tests {
             assert_holds(&found, &want);
             if any_array {
                 assert!(found.is_array(), "a short list leaves a short list");
+            }
+        }
+    }
+
+    /// Long lists alone: a stored list the others hold is returned, not copied, wherever it is
+    /// given. One id missing from any of them and it is not.
+    #[test]
+    fn an_intersection_borrows_a_bitmap_every_other_list_holds() {
+        let bitmap = |ids: std::ops::Range<u64>| PostingList::from(PostingsBitmap::from_range(ids));
+        let few = bitmap(70_000..70_200);
+        let (more, most) = (bitmap(60_000..80_000), bitmap(0..200_000));
+        let mut gapped = most.clone();
+        gapped.remove(70_199);
+        for optimized in [false, true] {
+            let mut lists = [&few, &more, &most, &gapped].map(PostingList::clone);
+            if optimized {
+                lists.iter_mut().for_each(PostingList::optimize);
+            }
+            let [few, more, most, gapped] = &lists;
+            let borrowed = |given: &[&PostingList]| {
+                let mut given: Vec<Cow<PostingList>> =
+                    given.iter().map(|&list| Cow::Borrowed(list)).collect();
+                let found = intersection(&mut given);
+                (
+                    matches!(found, Cow::Borrowed(list) if std::ptr::eq(list, few)),
+                    found.cardinality(),
+                )
+            };
+            assert_eq!(borrowed(&[few, most]), (true, 200));
+            assert_eq!(borrowed(&[most, few]), (true, 200));
+            assert_eq!(borrowed(&[most, few, more]), (true, 200));
+            assert_eq!(borrowed(&[few, few]), (true, 200));
+            assert_eq!(borrowed(&[few, gapped]), (false, 199));
+            assert_eq!(borrowed(&[few, more, gapped]), (false, 199));
+        }
+    }
+
+    /// Runs of ids at the edges of a chunk, of the length limit and of the id space, against
+    /// lists that hold them all or lack one, in each order and ownership.
+    #[test]
+    fn intersecting_runs_of_ids_matches_a_set() {
+        let run = |first: u64, len: u64| (first..=first + (len - 1)).collect::<BTreeSet<u64>>();
+        let end = |len: u64| run(u64::MAX - (len - 1), len);
+        let without = |mut set: BTreeSet<u64>, id: u64| {
+            assert!(set.remove(&id));
+            set
+        };
+        let sets = [
+            run(1, 200),
+            run(0, 201),
+            run(1, 5_000),
+            without(run(1, 5_000), 1),
+            without(run(1, 5_000), 100),
+            without(run(1, 5_000), 200),
+            without(run(1, 200), 100),
+            run(65_400, 300),
+            run(65_000, 4_095),
+            run(65_000, 4_096),
+            run(65_000, 4_097),
+            without(run(60_000, 20_000), 65_536),
+            end(200),
+            end(5_000),
+            without(end(5_000), u64::MAX),
+        ];
+        for a_set in &sets {
+            for b_set in &sets {
+                let want: Vec<u64> = a_set.intersection(b_set).copied().collect();
+                for optimized in [false, true] {
+                    let [a, b] = [a_set, b_set].map(|set| {
+                        let mut list = forms(set).remove(0);
+                        if optimized {
+                            list.optimize();
+                        }
+                        list
+                    });
+                    for (own_a, own_b) in [(false, false), (true, false), (false, true)] {
+                        let cow = |list, own| match own {
+                            true => Cow::Owned(PostingList::clone(list)),
+                            false => Cow::Borrowed(list),
+                        };
+                        let mut lists = [cow(&a, own_a), cow(&b, own_b)];
+                        assert_holds(&intersection(&mut lists), &want);
+                        let mut lists = [cow(&a, own_a), cow(&b, own_b), cow(&a, own_b)];
+                        assert_holds(&intersection(&mut lists), &want);
+                    }
+                }
             }
         }
     }

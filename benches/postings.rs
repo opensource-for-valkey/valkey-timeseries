@@ -493,6 +493,57 @@ fn bench_adjacent_ids(c: &mut Criterion) {
     group.finish();
 }
 
+/// Lengths of the stored lists in [`bench_contained_bitmaps`], all too long for an array.
+const CONTAINED_LENGTHS: [u64; 4] = [200, 1_000, 4_000, 40_000];
+
+/// A stored bitmap intersected with a longer one holding all of it, all but its last id, or
+/// two thirds.
+/// `run` has consecutive ids and `odd` every other one. The benchmark parameter is the list's
+/// length, not the size of the fleet.
+fn bench_contained_bitmaps(c: &mut Criterion) {
+    let mut group = c.benchmark_group("postings_contained_bitmaps");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3));
+
+    const BLOCK: u64 = 100_000;
+    let index = TimeSeriesIndex::new();
+    for id in 0..BLOCK * CONTAINED_LENGTHS.len() as u64 {
+        let length = CONTAINED_LENGTHS[(id / BLOCK) as usize];
+        let at = id % BLOCK;
+        let mut pairs: Vec<(String, String)> = vec![("job".into(), "api".into())];
+        if at < length {
+            pairs.push(("run".into(), format!("n{length}")));
+        }
+        if at < 2 * length && at % 2 == 1 {
+            pairs.push(("odd".into(), format!("n{length}")));
+        }
+        if at != length - 1 && at != 2 * length - 1 {
+            pairs.push(("most".into(), "yes".into()));
+        }
+        pairs.push(("third".into(), (at / 2).is_multiple_of(3).to_string()));
+        let mut ts = TimeSeries::new();
+        ts.id = id + 1;
+        ts.labels = metric_name(&pairs);
+        index.index_timeseries(&ts, format!("ts:{id}").as_bytes());
+    }
+    let postings = index.get_postings();
+    for length in CONTAINED_LENGTHS {
+        for shape in ["run", "odd"] {
+            let list = format!(r#"{shape}="n{length}""#);
+            for (case, long) in [
+                ("all_survive", r#"job="api""#),
+                ("last_missing", r#"most="yes""#),
+                ("some_survive", r#"third="false""#),
+            ] {
+                let case = format!("{shape}_{case}");
+                bench_filters(&mut group, &postings, &case, length, &[&list, long]);
+            }
+        }
+    }
+    group.finish();
+}
+
 /// Long lists whose first two leave a handful of ids, then a third filter: what is left of two
 /// bitmaps is a bitmap, and the third is applied to it. `two` is the same without the third.
 fn bench_bitmap_chain(c: &mut Criterion) {
@@ -611,6 +662,7 @@ criterion_group!(
     bench_host_list,
     bench_short_lists,
     bench_adjacent_ids,
+    bench_contained_bitmaps,
     bench_bitmap_chain,
     bench_list_pairs
 );
