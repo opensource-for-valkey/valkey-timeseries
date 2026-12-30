@@ -497,6 +497,17 @@ impl PostingList {
         (last - first == len - 1).then_some(first..=last)
     }
 
+    /// Whether the list holds every id of `run`, which is not empty.
+    fn holds_run(&self, run: &RangeInclusive<SeriesRef>) -> bool {
+        match &self.0 {
+            // Ascending without repeats, so a run is held when its ends are its length apart.
+            Repr::Array(ids) => ids.binary_search(run.start()).is_ok_and(|at| {
+                ids.get(at + (run.end() - run.start()) as usize) == Some(run.end())
+            }),
+            Repr::Bitmap(bitmap) => bitmap.contains_range(run.clone()),
+        }
+    }
+
     pub fn add(&mut self, id: SeriesRef) {
         match &mut self.0 {
             Repr::Bitmap(bitmap) => bitmap.add(id),
@@ -891,8 +902,8 @@ fn is_ascending(ids: &[SeriesRef]) -> bool {
 ///
 /// A short list settles it alone: each of its ids is tested against all the others, so nothing
 /// is learnt about how long they are and no intermediate list is built. Only long lists are put
-/// in order, smallest first, and intersected in turn; a run of ids all of them hold is returned
-/// as it was given.
+/// in order, smallest first, and intersected in turn. Either way, a run of ids all of them hold
+/// is returned as it was given.
 pub(super) fn intersection<'a>(lists: &mut [Cow<'a, PostingList>]) -> Cow<'a, PostingList> {
     if let [only] = lists {
         return std::mem::take(only);
@@ -904,6 +915,12 @@ pub(super) fn intersection<'a>(lists: &mut [Cow<'a, PostingList>]) -> Cow<'a, Po
         })
         .min();
     if let Some((_, at)) = shortest {
+        // One look at a range instead of a test per id, and no copy. Pays from a single id up.
+        if let Some(run) = lists[at].short_run()
+            && (lists.iter().enumerate()).all(|(i, list)| i == at || list.holds_run(&run))
+        {
+            return std::mem::take(&mut lists[at]);
+        }
         let few = std::mem::take(&mut lists[at]);
         let (before, after) = (&lists[..at], &lists[at + 1..]);
         let in_all = |id| before.iter().chain(after).all(|list| list.contains(id));
@@ -927,9 +944,7 @@ pub(super) fn intersection<'a>(lists: &mut [Cow<'a, PostingList>]) -> Cow<'a, Po
         if found.is_empty() {
             break;
         }
-        if let (Some(ids), Repr::Bitmap(bitmap)) = (&run, &list.0)
-            && bitmap.contains_range(ids.clone())
-        {
+        if run.as_ref().is_some_and(|run| list.holds_run(run)) {
             continue;
         }
         run = None;
@@ -1472,6 +1487,31 @@ mod tests {
         }
     }
 
+    /// The same for a short list of consecutive ids, whichever form the others have.
+    #[test]
+    fn an_intersection_borrows_a_short_run_every_other_list_holds() {
+        let few = PostingList::from_iter(70_000..70_064);
+        let array = PostingList::from_iter(69_990..70_070);
+        let long = PostingList::from(PostingsBitmap::from_range(0..200_000));
+        let mut gapped = long.clone();
+        gapped.remove(70_063);
+        assert!(few.is_array() && array.is_array() && !long.is_array());
+        let kept = |given: &[&PostingList]| {
+            let mut given: Vec<Cow<PostingList>> =
+                given.iter().map(|&list| Cow::Borrowed(list)).collect();
+            let found = intersection(&mut given);
+            (
+                matches!(found, Cow::Borrowed(list) if std::ptr::eq(list, &few)),
+                found.cardinality(),
+            )
+        };
+        assert_eq!(kept(&[&few, &long]), (true, 64));
+        assert_eq!(kept(&[&long, &few]), (true, 64));
+        assert_eq!(kept(&[&long, &few, &array]), (true, 64));
+        assert_eq!(kept(&[&few, &gapped]), (false, 63));
+        assert_eq!(kept(&[&long, &gapped, &few]), (false, 63));
+    }
+
     /// Runs of ids at the edges of a chunk, of the length limit and of the id space, against
     /// lists that hold them all or lack one, in each order and ownership.
     #[test]
@@ -1485,6 +1525,14 @@ mod tests {
         let sets = [
             run(1, 200),
             run(0, 201),
+            run(1, 31),
+            run(1, 32),
+            run(1, 100),
+            without(run(1, 100), 50),
+            without(run(0, 120), 100),
+            run(65_500, 100),
+            end(100),
+            without(end(101), u64::MAX),
             run(1, 5_000),
             without(run(1, 5_000), 1),
             without(run(1, 5_000), 100),
@@ -1502,9 +1550,11 @@ mod tests {
         for a_set in &sets {
             for b_set in &sets {
                 let want: Vec<u64> = a_set.intersection(b_set).copied().collect();
-                for optimized in [false, true] {
+                // Each a bitmap, an array when it can be one, and the form maintenance picks.
+                for (form, optimized) in [(0, false), (1, false), (0, true)] {
                     let [a, b] = [a_set, b_set].map(|set| {
-                        let mut list = forms(set).remove(0);
+                        let mut forms = forms(set);
+                        let mut list = forms.swap_remove(form.min(forms.len() - 1));
                         if optimized {
                             list.optimize();
                         }
@@ -1518,6 +1568,9 @@ mod tests {
                         let mut lists = [cow(&a, own_a), cow(&b, own_b)];
                         assert_holds(&intersection(&mut lists), &want);
                         let mut lists = [cow(&a, own_a), cow(&b, own_b), cow(&a, own_b)];
+                        assert_holds(&intersection(&mut lists), &want);
+                        let bitmap = forms(b_set).swap_remove(0);
+                        let mut lists = [cow(&bitmap, own_b), cow(&a, own_a)];
                         assert_holds(&intersection(&mut lists), &want);
                     }
                 }
