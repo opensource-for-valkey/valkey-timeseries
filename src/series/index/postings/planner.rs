@@ -8,7 +8,8 @@
 //! one read of its values; see [`super::label_groups`].
 
 use super::label_groups::{MemberTests, Planned, Step, member_tests, plan, value_source};
-use super::terms::{Terms, ValueSource, intersection, union_cow};
+use super::posting_list::intersection;
+use super::terms::{Terms, ValueSource, union_cow};
 use super::{PostingList, Postings};
 use crate::labels::filters::{FilterList, LabelFilter, PredicateMatch, SeriesSelector};
 use smallvec::SmallVec;
@@ -150,14 +151,11 @@ impl<'a> Terms<'a> {
             }
         }
 
-        // Smallest first, to reduce the amount of work: a short list is tested against the
-        // others rather than intersected with them. See `PostingList::and`.
-        its.sort_by_cached_key(|it| it.cardinality());
         let base = match its.len() {
             // No intersecting filter: subtract from every series.
             0 => Cow::Borrowed(self.all()),
             // A single intersecting set stays borrowed if nothing is subtracted from it.
-            _ => intersection(its),
+            _ => intersection(&mut its),
         };
 
         let mut not_its = not_its.into_iter().filter(|not| !not.is_empty());

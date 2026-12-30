@@ -14,6 +14,7 @@
 //! whole answer and nothing in it is masked. No form is chosen here: the list's set functions
 //! decide how two of them are combined.
 
+use super::posting_list::intersection;
 use super::{HiddenSet, PostingList, Postings, PostingsIndex, StaleSet};
 use crate::labels::SeriesLabel;
 use crate::series::index::key_buffer::KeyBuffer;
@@ -255,20 +256,19 @@ impl<'a> Terms<'a> {
         // Look every list up before intersecting any: a new series nearly always carries one
         // unseen value, which this answers with key lookups alone.
         let labels = labels.into_iter();
-        let mut lists: SmallVec<[&'a PostingList; 8]> =
+        let mut lists: SmallVec<[Cow<'a, PostingList>; 8]> =
             SmallVec::with_capacity(labels.size_hint().0);
         for label in labels {
             let key = KeyBuffer::for_label_value(label.name(), label.value());
             match self.index.get(key.as_bytes()) {
-                Some(list) if !list.is_empty() => lists.push(list),
+                Some(list) if !list.is_empty() => lists.push(Cow::Borrowed(list)),
                 _ => return PostingList::new(),
             }
         }
 
-        // Smallest first, so the cost no longer depends on how the label names sort. Usually a
-        // per-series or per-host label pins a few candidates, and the rest are tested for them.
-        lists.sort_unstable_by_key(|list| list.cardinality());
-        let mut found = intersection(lists.into_iter().map(Cow::Borrowed)).into_owned();
+        // Usually a per-series or per-host label pins a few candidates, and the rest are tested
+        // for them, however the label names sort.
+        let mut found = intersection(&mut lists).into_owned();
         self.mask(&mut found);
         found
     }
@@ -330,31 +330,6 @@ pub(super) enum ValueSource<'f> {
     Prefixes(SmallVec<[&'f str; 2]>),
     /// Every value of the label.
     All,
-}
-
-/// The ids every one of `lists` holds. Smallest first is the least work: what is left of a short
-/// list is tested against the others, where two long ones are intersected whole.
-pub(super) fn intersection<'a>(
-    lists: impl IntoIterator<Item = Cow<'a, PostingList>>,
-) -> Cow<'a, PostingList> {
-    let mut lists = lists.into_iter();
-    let Some(mut found) = lists.next() else {
-        return Cow::Owned(PostingList::new());
-    };
-    for list in lists {
-        if found.is_empty() {
-            break;
-        }
-        // A borrowed first list gets a new one sized to what is left, not a copy to narrow.
-        found = Cow::Owned(match found {
-            Cow::Borrowed(first) => first.and(&list),
-            Cow::Owned(mut found) => {
-                found.and_inplace(&list);
-                found
-            }
-        });
-    }
-    found
 }
 
 /// `a | b`, borrowing whichever side is the whole answer and reusing an owned side's buffer

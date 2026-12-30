@@ -229,21 +229,16 @@ impl PostingList {
     /// The ids both hold.
     ///
     /// A short list is intersected by testing its ids against the other side, which leaves a
-    /// short list and builds no bitmap; see [`probing_pays`] for when it is not.
+    /// short list and builds no bitmap. That holds for ids sharing a chunk too: at
+    /// [`MAX_ARRAY_IDS`] or fewer, building their bitmap costs more than testing them all.
     pub fn and(&self, other: &(impl AsIds + ?Sized)) -> Self {
         match (self.ids(), other.as_ids()) {
-            (Ids::Array(a), Ids::Array(b)) => {
-                let (few, many) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-                filtered(few, |id| many.binary_search(&id).is_ok())
-            }
+            (Ids::Array(a), Ids::Array(b)) => match few_and_many(a, b) {
+                Some((few, many)) => filtered(few, |id| many.binary_search(&id).is_ok()),
+                None => Self::new(),
+            },
             (Ids::Array(ids), Ids::Bitmap(bitmap)) | (Ids::Bitmap(bitmap), Ids::Array(ids)) => {
-                if probing_pays(ids) {
-                    filtered(ids, |id| bitmap.contains(id))
-                } else {
-                    let mut found = PostingsBitmap::of(ids);
-                    found.and_inplace(bitmap);
-                    found.into()
-                }
+                filtered(ids, |id| bitmap.contains(id))
             }
             (Ids::Bitmap(a), Ids::Bitmap(b)) => a.and(b).into(),
         }
@@ -256,10 +251,8 @@ impl PostingList {
             (Repr::Array(mine), Ids::Array(theirs)) => {
                 retain(mine, |id| theirs.binary_search(&id).is_ok())
             }
-            (Repr::Array(mine), Ids::Bitmap(theirs)) if probing_pays(mine) => {
-                retain(mine, |id| theirs.contains(id))
-            }
-            _ => *self = self.and(&other),
+            (Repr::Array(mine), Ids::Bitmap(theirs)) => retain(mine, |id| theirs.contains(id)),
+            (Repr::Bitmap(_), Ids::Array(_)) => *self = self.and(&other),
         }
     }
 
@@ -341,8 +334,11 @@ impl PostingList {
     /// How many of the list's ids `other` holds.
     pub fn and_cardinality(&self, other: &(impl AsIds + ?Sized)) -> u64 {
         match (self.ids(), other.as_ids()) {
-            (Ids::Array(ids), set) | (set, Ids::Array(ids)) => {
-                ids.iter().filter(|&&id| set.contains(id)).count() as u64
+            (Ids::Array(a), Ids::Array(b)) => few_and_many(a, b).map_or(0, |(few, many)| {
+                (few.iter().filter(|id| many.binary_search(id).is_ok())).count() as u64
+            }),
+            (Ids::Array(ids), Ids::Bitmap(bitmap)) | (Ids::Bitmap(bitmap), Ids::Array(ids)) => {
+                ids.iter().filter(|&&id| bitmap.contains(id)).count() as u64
             }
             (Ids::Bitmap(a), Ids::Bitmap(b)) => a.and_cardinality(b),
         }
@@ -363,8 +359,10 @@ impl PostingList {
     /// Whether they share an id. Stops at the first one.
     pub fn intersect(&self, other: &(impl AsIds + ?Sized)) -> bool {
         match (self.ids(), other.as_ids()) {
-            (Ids::Array(ids), set) | (set, Ids::Array(ids)) => {
-                ids.iter().any(|&id| set.contains(id))
+            (Ids::Array(a), Ids::Array(b)) => few_and_many(a, b)
+                .is_some_and(|(few, many)| few.iter().any(|id| many.binary_search(id).is_ok())),
+            (Ids::Array(ids), Ids::Bitmap(bitmap)) | (Ids::Bitmap(bitmap), Ids::Array(ids)) => {
+                ids.iter().any(|&id| bitmap.contains(id))
             }
             (Ids::Bitmap(a), Ids::Bitmap(b)) => a.intersect(b),
         }
@@ -373,7 +371,10 @@ impl PostingList {
     /// Whether `other` holds every id of the list. Stops at the first it lacks.
     pub fn is_subset(&self, other: &(impl AsIds + ?Sized)) -> bool {
         match (self.ids(), other.as_ids()) {
-            (Ids::Array(ids), set) => ids.iter().all(|&id| set.contains(id)),
+            (Ids::Array(ids), Ids::Array(held)) => {
+                ids.len() <= held.len() && ids.iter().all(|id| held.binary_search(id).is_ok())
+            }
+            (Ids::Array(ids), Ids::Bitmap(held)) => ids.iter().all(|&id| held.contains(id)),
             // A bitmap with more ids than the array fails within the array's length, so this
             // never walks a long one.
             (Ids::Bitmap(bitmap), Ids::Array(ids)) => {
@@ -394,17 +395,26 @@ impl PostingList {
     /// once, and appended; a bitmap is built only when they outgrow an array.
     pub fn fast_or<'a>(lists: impl IntoIterator<Item = &'a Self>) -> Cow<'a, Self> {
         // One loop with one call to the iterator: a union may be over every value of a label, and
-        // the filter that picks them is inlined into it.
+        // the filter that picks them is inlined into it. Ids are copied only once a second array
+        // turns up.
         let mut gathered: Vec<SeriesRef> = Vec::new();
-        let mut last_array: Option<&'a Self> = None;
+        let mut array: Option<(&'a Self, &'a [SeriesRef])> = None;
         let mut bitmaps: Option<Cow<'a, Self>> = None;
         for list in lists {
             match &list.0 {
                 Repr::Array(ids) => {
-                    if !ids.is_empty() {
-                        gathered.extend_from_slice(ids);
-                        last_array = Some(list);
+                    if ids.is_empty() {
+                        continue;
                     }
+                    // One test for each list after the second: a walk can gather a million.
+                    if gathered.is_empty() {
+                        let Some((_, first)) = array else {
+                            array = Some((list, ids));
+                            continue;
+                        };
+                        gathered.extend_from_slice(first);
+                    }
+                    gathered.extend_from_slice(ids);
                 }
                 Repr::Bitmap(bitmap) => {
                     if !bitmap.is_empty() {
@@ -420,36 +430,54 @@ impl PostingList {
                 }
             }
         }
-        let Some(last_array) = last_array else {
+        let Some((only, first)) = array else {
             return bitmaps.unwrap_or_default();
         };
-        // As many ids as the last array holds: it is the only one.
-        if bitmaps.is_none() && last_array.cardinality() == gathered.len() as u64 {
-            return Cow::Borrowed(last_array);
-        }
-
-        sort_ids(&mut gathered);
-        // Only an array needs the repeats gone: a bitmap drops them as it is built.
-        let gathered: Self = if gathered.len() <= MAX_ARRAY_IDS {
-            gathered.dedup();
-            Self::from_sorted(gathered)
-        } else {
-            PostingsBitmap::of(&gathered).into()
+        let Some(bitmaps) = bitmaps else {
+            if gathered.is_empty() {
+                return Cow::Borrowed(only);
+            }
+            sort_ids(&mut gathered);
+            // Only an array needs the repeats gone: a bitmap drops them as it is built.
+            return Cow::Owned(if gathered.len() <= MAX_ARRAY_IDS {
+                gathered.dedup();
+                Self::from_sorted(gathered)
+            } else {
+                PostingsBitmap::of(&gathered).into()
+            });
         };
-        // Merge into whichever side is already owned: the accumulated union can be far larger
-        // than the gathered ids, and copying it into their list would cost a second union.
+        sort_ids(&mut gathered);
+        let ids = if gathered.is_empty() {
+            first
+        } else {
+            &gathered[..]
+        };
+        // An id added to a dense container sets a bit; added to a sparse one, it moves the ids
+        // after it. So many ids for a sparse bitmap get one of their own, merged in one pass.
+        if ids.len() <= MAX_ARRAY_IDS || bitmaps.is_dense() {
+            let mut all = bitmaps.into_owned();
+            all.add_many(ids);
+            return Cow::Owned(all);
+        }
+        let ids = Self::from(PostingsBitmap::of(ids));
+        // Into whichever side is already owned: the accumulated union can be far larger than
+        // the gathered ids, and copying it would cost a second union.
         Cow::Owned(match bitmaps {
-            None => gathered,
-            Some(Cow::Owned(mut acc)) => {
-                acc.or_inplace(&gathered);
-                acc
-            }
-            Some(Cow::Borrowed(one)) => {
-                let mut acc = gathered;
-                acc.or_inplace(one);
-                acc
-            }
+            Cow::Owned(all) => all | ids,
+            Cow::Borrowed(one) => ids | one,
         })
+    }
+
+    /// Whether the list averages more ids per 65,536-id chunk of its range than roaring keeps as
+    /// a sorted array (4,096), so that most of its containers are flat bitsets.
+    fn is_dense(&self) -> bool {
+        const MAX_SORTED_IDS: u64 = 4096;
+        match (self.minimum(), self.maximum()) {
+            (Some(min), Some(max)) => {
+                self.cardinality() / MAX_SORTED_IDS > (max >> 16) - (min >> 16)
+            }
+            _ => false,
+        }
     }
 
     pub fn add(&mut self, id: SeriesRef) {
@@ -522,9 +550,9 @@ impl PostingList {
                     }
                 }
                 if any {
-                    let left: Vec<SeriesRef> = (mine.iter().zip(gone))
-                        .filter_map(|(&id, gone)| (!gone).then_some(id))
-                        .collect();
+                    let mut left = std::mem::take(mine).into_vec();
+                    let mut gone = gone.iter();
+                    left.retain(|_| !gone.next().is_some_and(|&gone| gone));
                     *mine = left.into_boxed_slice();
                 }
             }
@@ -823,6 +851,68 @@ fn is_ascending(ids: &[SeriesRef]) -> bool {
     ids.windows(2).all(|w| w[0] < w[1])
 }
 
+/// The ids every one of `lists` holds: the list itself when there is only one, and none when
+/// there are none. Reorders `lists` and may take one out of it.
+///
+/// A short list settles it alone: each of its ids is tested against all the others, so nothing
+/// is learnt about how long they are and no intermediate list is built. Only long lists are put
+/// in order, smallest first, and intersected in turn.
+pub(super) fn intersection<'a>(lists: &mut [Cow<'a, PostingList>]) -> Cow<'a, PostingList> {
+    if let [only] = lists {
+        return std::mem::take(only);
+    }
+    let shortest = (lists.iter().enumerate())
+        .filter_map(|(at, list)| match &list.0 {
+            Repr::Array(ids) => Some((ids.len(), at)),
+            Repr::Bitmap(_) => None,
+        })
+        .min();
+    if let Some((_, at)) = shortest {
+        let few = std::mem::take(&mut lists[at]);
+        let (before, after) = (&lists[..at], &lists[at + 1..]);
+        let in_all = |id| before.iter().chain(after).all(|list| list.contains(id));
+        return Cow::Owned(match few {
+            Cow::Borrowed(PostingList(Repr::Array(ids))) => filtered(ids, in_all),
+            Cow::Owned(PostingList(Repr::Array(mut ids))) => {
+                retain(&mut ids, in_all);
+                PostingList(Repr::Array(ids))
+            }
+            _ => unreachable!("the shortest array"),
+        });
+    }
+
+    lists.sort_by_cached_key(|list| list.cardinality());
+    let mut lists = lists.iter_mut().map(std::mem::take);
+    let mut found = lists.next().unwrap_or_default();
+    for list in lists {
+        if found.is_empty() {
+            break;
+        }
+        // A borrowed first list gets a new one sized to what is left, not a copy to narrow.
+        found = Cow::Owned(match found {
+            Cow::Borrowed(first) => first.and(&list),
+            Cow::Owned(mut found) => {
+                found.and_inplace(&list);
+                found
+            }
+        });
+    }
+    found
+}
+
+/// Two arrays, the shorter first, to test its ids against the other. `None` when one ends before
+/// the other starts, or is empty: they share no id.
+#[inline]
+fn few_and_many<'i>(
+    a: &'i [SeriesRef],
+    b: &'i [SeriesRef],
+) -> Option<(&'i [SeriesRef], &'i [SeriesRef])> {
+    if a.last()? < b.first()? || b.last()? < a.first()? {
+        return None;
+    }
+    Some(if a.len() <= b.len() { (a, b) } else { (b, a) })
+}
+
 /// The ids of an array that pass `keep`, as a list: one allocation, of the size left.
 fn filtered(ids: &[SeriesRef], keep: impl Fn(SeriesRef) -> bool) -> PostingList {
     let kept: SmallVec<[SeriesRef; MAX_ARRAY_IDS]> =
@@ -884,27 +974,8 @@ fn flip(bitmap: &mut PostingsBitmap, ids: &[SeriesRef]) {
     }
 }
 
-/// Ids per 65,536-id chunk, on average, from which an array is intersected as a bitmap.
-const PROBE_MAX_IDS_PER_CHUNK: usize = 16;
-
-/// Whether testing each of `ids` (ascending) against a bitmap is cheaper than building their
-/// bitmap and intersecting that.
-///
-/// A test costs about 10 ns per id wherever the id falls. Ids sharing a chunk enter one
-/// container at about 7 ns each and are intersected a container at a time, so a long run of
-/// them is cheaper as a bitmap, by up to half when most ids survive. Scattered ids cost a
-/// container each to build (30 ns an id and up), and testing them wins by up to ten times when
-/// few survive.
-fn probing_pays(ids: &[SeriesRef]) -> bool {
-    if ids.len() < PROBE_MAX_IDS_PER_CHUNK {
-        return true;
-    }
-    let chunks = 1 + ids.windows(2).filter(|w| w[0] >> 16 != w[1] >> 16).count();
-    ids.len() < PROBE_MAX_IDS_PER_CHUNK * chunks
-}
-
 /// Fewest ids [`sort_ids`] orders through a bit per id in their range.
-const BITSET_SORT_MIN: usize = 1024;
+const BITSET_SORT_MIN: usize = 64;
 
 /// Sorts `ids`, the concatenation of many ascending lists. May drop repeats.
 ///
@@ -913,13 +984,17 @@ const BITSET_SORT_MIN: usize = 1024;
 /// of hundreds of thousands costs more than the union it feeds. The bitset is never larger than
 /// `ids` itself, which leaves a sparse range (few ids, or ids of several epochs) to the sort.
 fn sort_ids(ids: &mut Vec<SeriesRef>) {
+    if ids.len() < BITSET_SORT_MIN {
+        ids.sort();
+        return;
+    }
     let range = ids.iter().fold(None, |range, &id| match range {
         None => Some((id, id)),
         Some((min, max)) => Some((id.min(min), id.max(max))),
     });
     let Some((min, max)) = range else { return };
     let words = (max - min) / 64 + 1;
-    if ids.len() < BITSET_SORT_MIN || words > ids.len() as u64 {
+    if words > ids.len() as u64 {
         // Stable: it merges the ascending runs, where an unstable sort starts over.
         ids.sort();
         return;
@@ -1087,7 +1162,7 @@ mod tests {
             BTreeSet::new(),
             BTreeSet::from([7]),
             BTreeSet::from([3 << 20]),
-            // One chunk, many ids: intersected as a bitmap.
+            // One chunk, many ids.
             (1..=100).collect(),
             (50..=CUT + 60).collect(),
             scattered(40).collect(),
@@ -1285,41 +1360,124 @@ mod tests {
         assert_holds(&wide, &[1 << 20, 5 << 20]);
     }
 
+    /// Every way to hold each of three sets, borrowed and owned, in any order.
     #[test]
-    fn probing_pays_for_few_ids_or_ids_spread_over_chunks() {
-        let adjacent = |n: u64| (1..=n).collect::<Vec<u64>>();
-        assert!(probing_pays(&[]));
-        assert!(probing_pays(&adjacent(PROBE_MAX_IDS_PER_CHUNK as u64 - 1)));
-        assert!(!probing_pays(&adjacent(PROBE_MAX_IDS_PER_CHUNK as u64)));
-        assert!(!probing_pays(&adjacent(CUT)));
-        assert!(probing_pays(&scattered(CUT).collect::<Vec<_>>()));
-        let spaced = |step: u64| (0..CUT).map(|i| 1 + i * step).collect::<Vec<_>>();
-        assert!(!probing_pays(&spaced(1000)), "64 to a chunk");
-        assert!(probing_pays(&spaced(8192)), "8 to a chunk");
-        // Two chunks' worth of ids in two chunks is still too dense; in three it is not.
-        let per_chunk = PROBE_MAX_IDS_PER_CHUNK as u64;
-        let in_chunks = |chunks: u64| -> Vec<u64> {
-            (0..2 * per_chunk)
-                .map(|i| ((i % chunks) << 16) + i)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect()
-        };
-        assert!(!probing_pays(&in_chunks(2)));
-        assert!(probing_pays(&in_chunks(3)));
+    fn an_intersection_of_several_lists_holds_what_all_of_them_do() {
+        assert!(intersection(&mut []).is_empty());
+        let mut rng = StdRng::seed_from_u64(7);
+        let sets = catalog();
+        for _ in 0..4_000 {
+            let picked: Vec<&BTreeSet<u64>> = (0..rng.random_range(1..=4))
+                .map(|_| &sets[rng.random_range(0..sets.len())])
+                .collect();
+            let want: Vec<u64> = (picked[0].iter().copied())
+                .filter(|id| picked.iter().all(|set| set.contains(id)))
+                .collect();
+            let held: Vec<PostingList> = (picked.iter())
+                .map(|set| {
+                    let mut forms = forms(set);
+                    forms.swap_remove(rng.random_range(0..forms.len()))
+                })
+                .collect();
+            let mut lists: Vec<Cow<PostingList>> = (held.iter())
+                .map(|list| match rng.random_bool(0.5) {
+                    true => Cow::Borrowed(list),
+                    false => Cow::Owned(list.clone()),
+                })
+                .collect();
+            let any_array = held.iter().any(PostingList::is_array);
+            let found = intersection(&mut lists);
+            assert_holds(&found, &want);
+            if any_array {
+                assert!(found.is_array(), "a short list leaves a short list");
+            }
+        }
+    }
+
+    #[test]
+    fn a_union_borrows_the_only_list_that_holds_anything() {
+        let empty = PostingList::new();
+        for only in [
+            PostingList::of(&[3, 9]),
+            PostingList::from(PostingsBitmap::from_range(0..500)),
+        ] {
+            let union = PostingList::fast_or([&empty, &only, &empty]);
+            assert!(matches!(union, Cow::Borrowed(list) if std::ptr::eq(list, &only)));
+        }
+    }
+
+    /// Short lists joined to bitmaps, dense and sparse, that one list left or several.
+    #[test]
+    fn a_union_of_short_lists_and_bitmaps_holds_every_id() {
+        let dense: Vec<u64> = (0..60_000).collect();
+        let sparse: Vec<u64> = (0..200_000).step_by(100).collect();
+        let more: Vec<u64> = (7..200_000).step_by(90).collect();
+        let bitmap = |ids: &[u64]| PostingList::from(PostingsBitmap::of(ids));
+        assert!(bitmap(&dense).is_dense());
+        assert!(!bitmap(&sparse).is_dense());
+        assert!(!PostingList::new().is_dense());
+
+        for bitmaps in [
+            vec![&dense],
+            vec![&sparse],
+            vec![&sparse, &more],
+            vec![&dense, &sparse],
+        ] {
+            // One short list, a few, and more ids than an array holds.
+            for shorts in [1u64, 5, 40] {
+                let mut lists: Vec<PostingList> = (0..shorts)
+                    .map(|i| (0..20).map(|k| (shorts - i) * 5_003 + k * 11).collect())
+                    .collect();
+                lists.extend(bitmaps.iter().map(|ids| bitmap(ids)));
+                let want: BTreeSet<u64> = lists.iter().flatten().collect();
+                assert_holds(&PostingList::fast_or(&lists), &want);
+                lists.reverse();
+                assert_holds(&PostingList::fast_or(&lists), &want);
+            }
+        }
+    }
+
+    /// Ids sharing a chunk, at every length an array has, against a bitmap holding all, half or
+    /// none of them.
+    #[test]
+    fn intersecting_adjacent_ids_with_a_bitmap() {
+        let all = PostingList::from(PostingsBitmap::from_range(0..10_000));
+        let even = PostingList::from(PostingsBitmap::of(
+            &(0..10_000).step_by(2).collect::<Vec<u64>>(),
+        ));
+        let none = PostingList::from(PostingsBitmap::from_range(20_000..30_000));
+        for n in 0..=CUT {
+            let few = list(500..500 + n);
+            assert!(few.is_array());
+            for bitmap in [&all, &even, &none] {
+                assert!(!bitmap.is_array());
+                let want: Vec<u64> = (500..500 + n).filter(|&id| bitmap.contains(id)).collect();
+                assert_holds(&few.and(bitmap), &want);
+                assert_holds(&bitmap.and(&few), &want);
+                let mut narrowed = few.clone();
+                narrowed.and_inplace(bitmap);
+                assert_holds(&narrowed, &want);
+                let mut narrowed = bitmap.clone();
+                narrowed.and_inplace(&few);
+                assert_holds(&narrowed, &want);
+            }
+        }
     }
 
     #[test]
     fn sort_ids_orders_dense_sparse_and_multi_epoch_ids() {
         let scramble = |n: u64, spread: u64| (0..n).map(move |i| (i * 7919 % n) * spread + 1);
         let epoch = 5 << 40;
+        let min = BITSET_SORT_MIN as u64;
         let cases: Vec<Vec<u64>> = vec![
             vec![],
             vec![9],
             scramble(50, 1).collect(),
             // Either side of the bitset's length and density limits.
-            scramble(1023, 1).collect(),
-            scramble(1024, 1).collect(),
+            scramble(min - 1, 1).collect(),
+            scramble(min, 1).collect(),
+            scramble(min, 63).collect(),
+            scramble(min, 65).collect(),
             scramble(5_000, 63).collect(),
             scramble(5_000, 65).collect(),
             scramble(5_000, 1).chain(scramble(5_000, 1)).collect(),

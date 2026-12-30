@@ -51,6 +51,9 @@ impl HiddenSet {
     /// How many of `list`'s ids are hidden.
     #[inline]
     pub(super) fn count_in(&self, list: &PostingList) -> u64 {
+        if self.ids.is_empty() {
+            return 0;
+        }
         list.and_cardinality(&self.ids)
     }
 

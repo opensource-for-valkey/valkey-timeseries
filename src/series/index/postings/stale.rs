@@ -52,6 +52,9 @@ impl StaleSet {
     /// How many of `list`'s ids are stale. Cheaper than masking when only the count is wanted.
     #[inline]
     pub(in crate::series::index) fn stale_count_in(&self, list: &PostingList) -> u64 {
+        if self.ids.is_empty() {
+            return 0;
+        }
         list.and_cardinality(&self.ids)
     }
 
