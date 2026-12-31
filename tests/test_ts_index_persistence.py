@@ -189,6 +189,45 @@ class TestIndexPersistenceBasic(ValkeyTimeSeriesTestCaseBase):
         for key in keys:
             assert client.execute_command("EXISTS", key) == 1
 
+    @pytest.mark.parametrize("preloaded", [True, False])
+    def test_ids_go_on_after_a_restart(self, preloaded):
+        """Series created after a restart take the ids right after the loaded ones, whether the
+        index was preloaded or rebuilt key by key. Ids are not visible, but their spread is: a
+        list that gains one id per restart gains a container each time if every process draws
+        ids from a range of its own."""
+        def restart():
+            # Off, the save leaves the index out, so the load rebuilds it.
+            self.client.config_set("ts.ts-index-persist", "yes" if preloaded else "no")
+            self.client.execute_command("SAVE")
+            self.server.restart(remove_rdb=False, remove_nodes_conf=False, connect_client=True)
+            self.client = self.server.get_new_client()
+            wait_for_equal(lambda: self.server.is_rdb_done_loading(), True)
+
+        def postings_bytes():
+            self.client.config_set("ts.debug-mode", "yes")
+            flat = self.client.execute_command("TS._DEBUG", "INDEXMEMORY")
+            return dict(zip(flat[::2], flat[1::2]))[b"postingsBytes"]
+
+        def create(i):
+            # `all` is longer than a list kept as an array, so what it costs is its containers.
+            self.client.execute_command("TS.CREATE", f"ts:{i}", "LABELS", "all", "yes", "n", str(i))
+
+        for i in range(300):
+            create(i)
+        restart()
+        assert self.server.verify_string_in_logfile(PRELOADED_LOG) == preloaded
+        before = postings_bytes()
+
+        restarts = 4
+        for i in range(restarts):
+            create(300 + i)
+            restart()
+        assert self.client.execute_command("TS.CARD", "FILTER", "all=yes") == 300 + restarts
+
+        # A series costs 8 bytes in the list of its own label and at most 6 in `all`. A
+        # container of its own there would be 48 more, before its share of the tree over them.
+        assert postings_bytes() - before <= restarts * 14
+
     def test_deleted_series_do_not_reappear_after_restart(self):
         """Deleted series are gone from id_to_key at save time, so they cannot leak back in."""
         client = self.server.get_new_client()
@@ -597,6 +636,48 @@ class TestIndexPersistenceAof(ValkeyTimeSeriesTestCaseBase):
             lambda: client.execute_command("TS.QUERYINDEX", "region=r4"), [b"tz:4"]
         )
         assert client.execute_command("TS.CARD", "FILTER", "service=api") == 8
+
+    def test_a_loaded_key_the_index_missed_keeps_its_id_to_itself(self):
+        """A key the RDB base holds and its saved index does not, under the id right after the
+        index's highest. The repair scan that indexes it runs only after the command tail, so a
+        series the tail creates must not be given the same id."""
+        self.server.args["rdbchecksum"] = "no"
+        self.server.restart(remove_rdb=True, remove_nodes_conf=True, connect_client=True)
+        client = self.server.get_new_client()
+        client.config_set("appendonly", "yes")
+        wait_for_equal(lambda: client.info("persistence")["aof_rewrite_in_progress"], 0, timeout=30)
+        for i in range(3):
+            client.execute_command("TS.CREATE", f"ts:{i}", "LABELS", "name", f"old{i}")
+        self._bgrewriteaof_and_wait(client)
+        client.execute_command("TS.CREATE", "tail", "LABELS", "name", "tail")
+        # Reindexes `ts:2` under the id it was loaded with.
+        client.execute_command("TS.ALTER", "ts:2", "LABELS", "name", "altered")
+
+        self.server.exit(cleanup=False, remove_nodes_conf=False)
+        base = [f for f in os.listdir(self._aof_dir()) if f.endswith(".base.rdb")]
+        assert len(base) == 1, base
+        path = os.path.join(self._aof_dir(), base[0])
+        with open(path, "rb") as f:
+            data = bytearray(f.read())
+        # A module value starts with its type id, then the series id: an integer opcode (2) and
+        # a 64-bit length (0x81, big-endian). `ts:2` was created last, so its id is the highest.
+        at = data.find(b"ts:2") + 4
+        assert data[at] == 0x81 and data[at + 9:at + 11] == b"\x02\x81", data[at:at + 20]
+        series_id = int.from_bytes(data[at + 11:at + 19], "big")
+        data[at + 11:at + 19] = (series_id + 1).to_bytes(8, "big")
+        with open(path, "wb") as f:
+            f.write(bytes(data))
+
+        self.server.args["appendonly"] = "yes"
+        self.server.start(connect_client=True)
+        wait_for_true(lambda: self.server.verify_string_in_logfile("DB loaded from"))
+        client = self.server.get_new_client()
+        assert self.server.verify_string_in_logfile(PRELOADED_LOG)
+        wait_for_log(self.server, RECONCILE_LOG)
+        for name, key in [("altered", b"ts:2"), ("tail", b"tail"), ("old0", b"ts:0"), ("old1", b"ts:1")]:
+            wait_for_equal(
+                lambda: client.execute_command("TS.QUERYINDEX", f"name={name}"), [key], timeout=10
+            )
 
 
 class TestIndexPersistenceReplication(ReplicationTestCase):

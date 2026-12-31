@@ -226,8 +226,7 @@ fn with_series_for_indexing(
 /// import, `MOVE`, `COPY`) under a freshly generated id.
 ///
 /// The id is regenerated unconditionally: the roaring bitmaps in this module stay dense only
-/// while ids share their high (epoch) bits, which a serialized id from another node or process
-/// does not. If `key` is already indexed under the series' current id, that entry -- its
+/// while ids share their high (epoch) bits, which a serialized id from another node need not. If `key` is already indexed under the series' current id, that entry -- its
 /// `id_to_key` mapping, `all_postings` bit and label postings -- is removed first, so the old id
 /// cannot keep resolving to `key`. An id owned by a *different* key is left alone: that is
 /// another series (`RESTORE b <DUMP a>` with `a` live carries `a`'s id).
@@ -283,6 +282,8 @@ pub(in crate::series::index) fn index_series_keep_id(
                 series.key = key.into();
             }
             postings.index_timeseries(series, key);
+            // The ids minted from here on follow the ones this load kept.
+            ids::observe_loaded_id(series.id);
         }
     }
 }

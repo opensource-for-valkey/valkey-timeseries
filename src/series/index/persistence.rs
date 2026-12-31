@@ -11,6 +11,7 @@
 //! `try_read`; if any is contended we write nothing at all (`aux_save2` omits the aux field
 //! entirely) and the loader falls back to the rebuild path.
 
+use super::ids::{RESUMABLE_IDS_END, observe_loaded_id};
 use super::postings::serialization;
 use super::postings::{KeyType, Postings};
 use super::{TIMESERIES_INDEX, ensure_series_indexed_by_key, get_db_index};
@@ -28,7 +29,7 @@ use crate::series::series_data_type::VK_TIME_SERIES_TYPE;
 use crate::series::{SeriesRef, TimeSeries};
 use std::os::raw::c_int;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use valkey_module::key::ValkeyKey;
 use valkey_module::{Context, KeysCursor, MODULE_CONTEXT, RedisModuleIO, ValkeyString, raw};
 
@@ -42,6 +43,10 @@ const INDEX_AUX_MAGIC: &[u8; 4] = b"TSIX";
 /// `TIMESERIES_TYPE_ENCODING_VERSION`. Any mismatch discards the payload and falls back to the
 /// per-key rebuild.
 const INDEX_AUX_VERSION: u8 = 1;
+
+/// Id of the series deserialized last inside a load window; `0` once
+/// [`observe_loaded_key`] has taken it. The `loaded` event that follows names the key only.
+static LAST_DESERIALIZED_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Databases whose index was preloaded from the aux payload during the current load.
 /// Consumed by the post-load reconciliation pass (`LoadingSubevent::Ended`) or discarded
@@ -295,6 +300,11 @@ pub(crate) fn load_index_from_rdb(rdb: *mut RedisModuleIO) -> c_int {
             let preloaded = PRELOADED_DBS.pin();
             for (db, postings) in sections {
                 let series_count = postings.id_to_key.len();
+                // An id can be in the index and no longer in the keyspace, so the series alone
+                // do not say which ids are taken (see `observe_loaded_key`).
+                if let Some(highest) = highest_resumable_id(&postings) {
+                    observe_loaded_id(highest);
+                }
                 let index = get_db_index(db);
                 *index.write_inner() = postings;
                 preloaded.insert(db);
@@ -322,6 +332,7 @@ pub(crate) fn load_index_from_rdb(rdb: *mut RedisModuleIO) -> c_int {
 pub(crate) fn on_loading_started() {
     LOADING_ACTIVE.store(true, Ordering::SeqCst);
     LOADED_SERIES_STATS.pin().clear();
+    LAST_DESERIALIZED_ID.store(0, Ordering::Relaxed);
     // Defensive: any leftover preload state from an earlier load cycle is stale by now.
     PRELOADED_DBS.pin().clear();
 }
@@ -428,7 +439,24 @@ pub(crate) fn observe_series_rdb_load(rdb: *mut RedisModuleIO, series: &mut Time
         // A missing name degrades that db's digest to `incomplete` and forces the sweep rather
         // than producing a wrong match.
         note_series_loaded(db, key.map(|key| entry_hash(series.id, key)));
+        LAST_DESERIALIZED_ID.store(series.id, Ordering::Relaxed);
     }
+}
+
+/// Tells the id generator which id the key that was just loaded carries. For the `loaded` event
+/// of a key the preloaded index should cover: if it does not, the key is indexed only by the
+/// repair scan, and until then no new series may be given its id.
+///
+/// Not done as the series is deserialized, because a `RESTORE` in an AOF's command tail comes
+/// through there too. That one raises no `loaded` event, and its id is another node's perhaps.
+pub(super) fn observe_loaded_key() {
+    observe_loaded_id(LAST_DESERIALIZED_ID.swap(0, Ordering::Relaxed));
+}
+
+/// The highest id of `postings` that new ids may follow.
+fn highest_resumable_id(postings: &Postings) -> Option<SeriesRef> {
+    let mut ids = postings.id_to_key.range(..RESUMABLE_IDS_END);
+    ids.next_back().map(|(&id, _)| id)
 }
 
 /// The allocation the preloaded index already holds for this series' key name, if it has one.
@@ -773,6 +801,17 @@ mod tests {
             postings.all_postings.add(id);
         }
         postings
+    }
+
+    /// An id in the epoch no load resumes does not hide the ones below it.
+    #[test]
+    fn the_highest_resumable_id_is_below_the_reserved_epoch() {
+        let mut postings = Postings::default();
+        assert_eq!(highest_resumable_id(&postings), None);
+        for id in [7, RESUMABLE_IDS_END - 5, RESUMABLE_IDS_END, u64::MAX] {
+            postings.id_to_key.insert(id, b"k".as_slice().into());
+        }
+        assert_eq!(highest_resumable_id(&postings), Some(RESUMABLE_IDS_END - 5));
     }
 
     /// The body stores each list in the form it has; loading picks the smaller one again.
