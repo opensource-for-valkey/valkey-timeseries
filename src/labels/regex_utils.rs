@@ -1532,8 +1532,7 @@ mod test {
         }
     }
 
-    /// Every decomposition must accept exactly what the whole pattern accepts
-    /// when compiled by `compile_regex`, without decomposition.
+    /// `pattern` as a wildcard pattern, if it is one.
     fn wildcard(pattern: &str) -> Option<super::WildcardPattern> {
         super::WildcardPattern::from_hir(&super::parse_anchored_hir(pattern).unwrap())
     }
@@ -1608,6 +1607,8 @@ mod test {
         assert!(wildcards > 1000, "only {wildcards} patterns were wildcards");
     }
 
+    /// Every decomposition must accept exactly what the whole pattern accepts
+    /// when compiled by `compile_regex`, without decomposition.
     #[test]
     fn test_decomposition_agrees_with_direct_regex() {
         let patterns = [
