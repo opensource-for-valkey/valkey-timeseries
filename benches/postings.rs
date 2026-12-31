@@ -515,8 +515,12 @@ fn bench_contained_bitmaps(c: &mut Criterion) {
         if at < 2 * length && at % 2 == 1 {
             pairs.push(("odd".into(), format!("n{length}")));
         }
-        if at != length - 1 && at != 2 * length - 1 {
-            pairs.push(("most".into(), "yes".into()));
+        // Each shape has its own: the last id of `run` is in the middle of `odd`.
+        if at != length - 1 {
+            pairs.push(("most_run".into(), "yes".into()));
+        }
+        if at != 2 * length - 1 {
+            pairs.push(("most_odd".into(), "yes".into()));
         }
         pairs.push(("third".into(), (at / 2).is_multiple_of(3).to_string()));
         let mut ts = TimeSeries::new();
@@ -528,9 +532,10 @@ fn bench_contained_bitmaps(c: &mut Criterion) {
     for length in CONTAINED_LENGTHS {
         for shape in ["run", "odd"] {
             let list = format!(r#"{shape}="n{length}""#);
+            let most = format!(r#"most_{shape}="yes""#);
             for (case, long) in [
                 ("all_survive", r#"job="api""#),
-                ("last_missing", r#"most="yes""#),
+                ("last_missing", most.as_str()),
                 ("some_survive", r#"third="false""#),
             ] {
                 let case = format!("{shape}_{case}");
