@@ -775,7 +775,7 @@ mod tests {
         postings
     }
 
-    /// The body stores every list as a bitmap; loading picks each one's form again.
+    /// The body stores each list in the form it has; loading picks the smaller one again.
     #[test]
     fn a_loaded_list_has_the_form_that_suits_its_length() {
         let sparse = |n: u64| -> Vec<u64> { (1..=n).map(|i| i * 70_000).collect() };

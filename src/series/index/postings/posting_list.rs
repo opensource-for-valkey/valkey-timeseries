@@ -644,7 +644,10 @@ impl PostingList {
         match &mut self.0 {
             Repr::Array(ids) => {
                 if bitmap_heap_size_of_ids(ids) < size_of_val::<[SeriesRef]>(ids) {
-                    self.0 = Repr::Bitmap(PostingsBitmap::of(ids));
+                    // It is the smaller form only once its runs are packed.
+                    let mut bitmap = PostingsBitmap::of(ids);
+                    bitmap.run_optimize();
+                    self.0 = Repr::Bitmap(bitmap);
                 }
             }
             Repr::Bitmap(bitmap) => {
@@ -653,8 +656,7 @@ impl PostingList {
                     if bitmap_heap_size_of_ids(&ids) >= size_of_val::<[SeriesRef]>(&ids) {
                         self.0 = Repr::Array(ids);
                     } else {
-                        // It is the smaller form only once its runs are packed, and a loaded
-                        // bitmap's are not.
+                        // As above: a loaded bitmap's runs may not be packed.
                         bitmap.run_optimize();
                     }
                 }
@@ -1289,6 +1291,13 @@ mod tests {
                         settled.is_array(),
                         "{n} ids {step} apart"
                     );
+                    if n <= CUT {
+                        assert!(
+                            loaded.heap_size() <= 8 * ids.len(),
+                            "{n} ids {step} apart take {} bytes",
+                            loaded.heap_size()
+                        );
+                    }
                 }
             }
         }
