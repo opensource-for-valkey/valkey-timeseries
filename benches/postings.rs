@@ -654,6 +654,54 @@ fn bench_list_pairs(c: &mut Criterion) {
     group.finish();
 }
 
+/// Regexes made only of literals and wildcards, over one long value per series. The scan tests
+/// every value the prefix admits, so the cost per value shows, and it differs between a value
+/// that matches and one that fails: each shape has a case for the outcome it is worst at.
+const WILDCARD_CASES: &[(&str, &str)] = &[
+    ("suffix_all_match", r#"pod=~".*[.]com""#),
+    ("literal_suffix_all_match", r#"pod=~".*example.*com""#),
+    // The suffix decides these; searching for the literal first would be wasted.
+    ("literal_suffix_miss", r#"pod=~".*prod.*-canary""#),
+    ("absent_literal_suffix_miss", r#"pod=~".*foo.*-canary""#),
+    ("prefix_suffix_match", r#"pod=~"checkout.*com""#),
+    ("prefix_non_empty", r#"pod=~"checkout.+""#),
+    ("ordered_literals", r#"pod=~".*api.*prod.*""#),
+];
+
+fn bench_wildcard_regexes(c: &mut Criterion) {
+    let mut group = c.benchmark_group("postings_wildcard_regex");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3));
+
+    for size in [10_000u64, 100_000] {
+        let index = TimeSeriesIndex::new();
+        for id in 1..=size {
+            let service = [
+                "checkout-api",
+                "billing-worker",
+                "search-frontend",
+                "auth-gateway",
+            ][(id % 4) as usize];
+            let env = if id / 4 % 2 == 0 { "prod" } else { "staging" };
+            let hash = id.wrapping_mul(2_654_435_761) & 0xff_ffff;
+            let labels = [(
+                "pod".to_string(),
+                format!("{service}-{hash:06x}-{id:06}.{env}.example.com"),
+            )];
+            let mut ts = TimeSeries::new();
+            ts.id = id;
+            ts.labels = metric_name(&labels);
+            index.index_timeseries(&ts, format!("ts:{id}").as_bytes());
+        }
+        let postings = index.get_postings();
+        for &(case, filter) in WILDCARD_CASES {
+            bench_filters(&mut group, &postings, case, size, &[filter]);
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_selectors,
@@ -666,6 +714,7 @@ criterion_group!(
     bench_adjacent_ids,
     bench_contained_bitmaps,
     bench_bitmap_chain,
-    bench_list_pairs
+    bench_list_pairs,
+    bench_wildcard_regexes
 );
 criterion_main!(benches);
