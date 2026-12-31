@@ -8,7 +8,8 @@ use crate::labels::filters::{
 };
 use crate::labels::regex::{CompiledRegex, RegexError, compile_matcher, parse_matcher_hir};
 use crate::labels::regex_cache::{
-    MATCHER_CACHE_MAX_BYTES, PatternCache, REGEX_CACHE_CAPACITY, REGEX_CACHE_MAX_PATTERN_LEN,
+    HeapSize, MATCHER_CACHE_MAX_BYTES, PatternCache, REGEX_CACHE_CAPACITY,
+    REGEX_CACHE_MAX_PATTERN_LEN,
 };
 use crate::parser::{ParseError, ParseResult};
 use regex_syntax::hir::Class::{Bytes, Unicode};
@@ -85,14 +86,14 @@ fn decompose_matcher(expr: &str, is_equal: bool) -> ParseResult<PredicateMatch> 
 fn regex_predicate(
     expr: &str,
     inner: &Hir,
-    regex: CompiledRegex,
+    test: PatternTest,
     prefix: Option<String>,
     is_equal: bool,
 ) -> PredicateMatch {
     let hints = regex_hints(inner, prefix.as_deref());
-    // `regex` matches the entire string, prefix included; `expr` is kept for display.
+    // `test` covers the entire string, prefix included; `expr` is kept for display.
     let matcher = Box::new(RegexMatcher::with_hints(
-        regex,
+        test,
         expr.to_string(),
         prefix,
         hints,
@@ -111,10 +112,10 @@ fn decomposed_regex_to_predicate_match(
     is_equal: bool,
 ) -> PredicateMatch {
     match decomposed {
-        RegexDecomposition::PrefixWithRegex(prefix, regex) => {
-            regex_predicate(expr, inner, regex, Some(prefix), is_equal)
+        RegexDecomposition::PrefixWithRegex(prefix, test) => {
+            regex_predicate(expr, inner, test, Some(prefix), is_equal)
         }
-        RegexDecomposition::Regex(regex) => regex_predicate(expr, inner, regex, None, is_equal),
+        RegexDecomposition::Regex(test) => regex_predicate(expr, inner, test, None, is_equal),
         RegexDecomposition::Prefix(prefix) => {
             if is_equal {
                 PredicateMatch::StartsWith(prefix)
@@ -348,9 +349,9 @@ pub enum RegexDecomposition {
     /// The regex is exactly `.*literal.*` or `.*(a|b|c).*` after anchor normalization.
     Contains(PredicateValue),
     /// The regex is an anchored literal prefix followed by a (non-.*) remainder.
-    PrefixWithRegex(String, CompiledRegex),
-    /// The regex could not be simplified
-    Regex(CompiledRegex),
+    PrefixWithRegex(String, PatternTest),
+    /// No index lookup or prefix answers it: every value has to be tested.
+    Regex(PatternTest),
 }
 
 impl PartialEq for RegexDecomposition {
@@ -361,12 +362,9 @@ impl PartialEq for RegexDecomposition {
             (Prefix(a), Prefix(b)) => a == b,
             (Contains(a), Contains(b)) => a == b,
             (PrefixWithRegex(a_pref, a_re), PrefixWithRegex(b_pref, b_re)) => {
-                a_pref == b_pref && a_re.as_str() == b_re.as_str()
+                a_pref == b_pref && a_re == b_re
             }
-            // Compare two Regex variants by their pattern text. Compiled Regex
-            // does not implement PartialEq, so compare the original pattern
-            // strings exposed via `as_str()` which is what tests expect.
-            (Regex(a), Regex(b)) => a.as_str() == b.as_str(),
+            (Regex(a), Regex(b)) => a == b,
             _ => false,
         }
     }
@@ -400,8 +398,9 @@ fn parse_anchored_hir(expr: &str) -> Result<Hir, RegexError> {
 /// - **Literal prefix with a non-wildcard remainder** (`^foo.+bar`, `^foo.*bar`, `^foo.?bar`,
 ///   `^foo.bar`, `a{2,3}`) -> `RegexDecomposition::PrefixWithRegex(prefix, regex)`
 ///
-/// Anything else is `RegexDecomposition::Regex`. A `regex` is always compiled from `expr`
-/// itself, prefix included: printing the tree back to text can change what it means.
+/// Anything else is `RegexDecomposition::Regex`. Both carry a [`PatternTest`] for the whole
+/// value, prefix included. A regex is always compiled from `expr` itself: printing the tree
+/// back to text can change what it means.
 /// Returns `Err` if the compiled regex exceeds the size limit.
 fn decompose_parsed(expr: &str, inner: &Hir) -> Result<RegexDecomposition, RegexError> {
     // Prefix alternatives followed by `.*`, e.g. `^prod.*` or `(a|b).*`.
@@ -423,7 +422,7 @@ fn decompose_parsed(expr: &str, inner: &Hir) -> Result<RegexDecomposition, Regex
         }
         return Ok(RegexDecomposition::PrefixWithRegex(
             prefix,
-            compile_regex(expr)?,
+            PatternTest::new(expr, inner)?,
         ));
     }
 
@@ -447,7 +446,7 @@ fn decompose_parsed(expr: &str, inner: &Hir) -> Result<RegexDecomposition, Regex
         }
         return Ok(RegexDecomposition::PrefixWithRegex(
             prefix,
-            compile_regex(expr)?,
+            PatternTest::new(expr, inner)?,
         ));
     }
 
@@ -460,7 +459,7 @@ fn decompose_parsed(expr: &str, inner: &Hir) -> Result<RegexDecomposition, Regex
         return Ok(RegexDecomposition::Literals(or_values));
     }
 
-    Ok(RegexDecomposition::Regex(compile_regex(expr)?))
+    Ok(RegexDecomposition::Regex(PatternTest::new(expr, inner)?))
 }
 
 /// Compile a user's pattern (Go syntax), anchored at both ends, through the process-wide
@@ -696,15 +695,75 @@ impl WildcardPattern {
     }
 }
 
-/// Cheap checks `RegexMatcher::is_match` runs before, or instead of, the full regex.
+/// The exact test of a whole value against a pattern.
+#[derive(Debug, Clone)]
+pub enum PatternTest {
+    /// Literals and wildcards only: no regex is compiled, which would cost tens of
+    /// microseconds and several KiB for a pattern that never runs it.
+    Wildcard(WildcardPattern),
+    Regex(CompiledRegex),
+}
+
+impl PatternTest {
+    /// The test for `expr`, already parsed as `inner` (see [`parse_anchored_hir`]). Fails only
+    /// if a regex is needed and is over the size limit.
+    fn new(expr: &str, inner: &Hir) -> Result<Self, RegexError> {
+        match WildcardPattern::from_hir(inner) {
+            Some(wildcard) => Ok(Self::Wildcard(wildcard)),
+            None => compile_regex(expr).map(Self::Regex),
+        }
+    }
+
+    /// [`Self::new`] for a pattern that has not been parsed yet.
+    pub(crate) fn for_pattern(expr: &str) -> Result<Self, RegexError> {
+        Self::new(expr, &parse_anchored_hir(expr)?)
+    }
+
+    pub(crate) fn is_match(&self, value: &str) -> bool {
+        match self {
+            Self::Wildcard(wildcard) => wildcard.is_match(value),
+            Self::Regex(regex) => regex.is_match(value),
+        }
+    }
+
+    /// Whether "" matches, without claiming the regex's match cache for the calling thread: the
+    /// first thread to match owns it, and every other thread then takes a slower path. The
+    /// thread that parses may not be the one that reads.
+    pub(crate) fn matches_empty(&self) -> bool {
+        match self {
+            Self::Wildcard(wildcard) => wildcard.is_match(""),
+            Self::Regex(regex) => regex.clone().is_match(""),
+        }
+    }
+
+    /// Heap bytes held, for the matcher cache's budget.
+    pub(crate) fn heap_size(&self) -> usize {
+        match self {
+            Self::Wildcard(wildcard) => wildcard.heap_size(),
+            Self::Regex(regex) => regex.heap_size(),
+        }
+    }
+}
+
+impl PartialEq for PatternTest {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Wildcard(a), Self::Wildcard(b)) => a == b,
+            (Self::Regex(a), Self::Regex(b)) => a.as_str() == b.as_str(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PatternTest {}
+
+/// Cheap prefilters `RegexMatcher::is_match` runs before the full regex.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct RegexHints {
     /// Literals the value must contain, in order, after the prefix.
     pub(crate) required_literals: Vec<String>,
     /// A literal the value must end with.
     pub(crate) suffix: Option<String>,
-    /// The whole pattern, prefix included, when string searches alone decide it.
-    pub(crate) wildcard: Option<WildcardPattern>,
 }
 
 /// [`regex_hints`] for a pattern that has not been parsed yet. A pattern that
@@ -715,23 +774,17 @@ pub(crate) fn regex_hints_for_pattern(expr: &str, prefix: Option<&str>) -> Regex
         .unwrap_or_default()
 }
 
-/// Derive the hints from `inner`, the anchor-stripped pattern.
+/// Derive the prefilter hints from `inner`, the anchor-stripped pattern.
 ///
-/// With a `prefix`, the prefilters describe the remainder after it, and only when
+/// With a `prefix`, the hints describe the remainder after it, and only when
 /// `inner` starts with exactly that literal prefix; otherwise there are none.
 fn regex_hints(inner: &Hir, prefix: Option<&str>) -> RegexHints {
-    let prefilters = match prefix {
-        None => hints_from(inner),
-        Some(prefix) => match extract_anchored_prefix_or_remainder(inner) {
-            Some((actual, PrefixTail::Rest(remainder))) if actual == prefix => {
-                hints_from(&remainder)
-            }
-            _ => RegexHints::default(),
-        },
+    let Some(prefix) = prefix else {
+        return hints_from(inner);
     };
-    RegexHints {
-        wildcard: WildcardPattern::from_hir(inner),
-        ..prefilters
+    match extract_anchored_prefix_or_remainder(inner) {
+        Some((actual, PrefixTail::Rest(remainder))) if actual == prefix => hints_from(&remainder),
+        _ => RegexHints::default(),
     }
 }
 
@@ -739,7 +792,6 @@ fn hints_from(sre: &Hir) -> RegexHints {
     RegexHints {
         required_literals: extract_literal_sequence(sre).unwrap_or_default(),
         suffix: extract_trailing_literal_sequence(sre),
-        wildcard: None,
     }
 }
 

@@ -1,10 +1,8 @@
 use crate::common::constants::METRIC_NAME_LABEL;
 use crate::labels::parse_series_selector;
-use crate::labels::regex::CompiledRegex;
-use crate::labels::regex::compile_matcher;
 use crate::labels::regex_cache::HeapSize;
 use crate::labels::regex_utils::{
-    RegexHints, WildcardPattern, parse_regex_matcher, regex_hints_for_pattern,
+    PatternTest, RegexHints, parse_regex_matcher, regex_hints_for_pattern,
 };
 use crate::labels::render;
 use crate::parser::ParseError;
@@ -210,13 +208,13 @@ impl PartialEq for PredicateValue {
     }
 }
 
-/// A compiled regex plus the prefilters derived from it. The fields are private because the
-/// prefilters must agree with the regex: the postings planner trusts `prefix` to narrow its
+/// The test for a regex pattern plus the prefilters derived from it. The fields are private because the
+/// prefilters must agree with the pattern: the postings planner trusts `prefix` to narrow its
 /// scan, so a prefix the regex does not imply would drop matching series. Build one with
 /// [`Self::create`] or [`Self::with_hints`].
 #[derive(Clone, Debug)]
 pub struct RegexMatcher {
-    regex: CompiledRegex,
+    test: PatternTest,
     prefix: Option<String>,
     suffix: Option<String>,
     required_literals: SmallVec<[String; 2]>,
@@ -224,30 +222,25 @@ pub struct RegexMatcher {
     value: String,
     /// Whether the regex matches "", which a missing label reads as.
     accepts_empty: bool,
-    /// The whole pattern as literals and wildcards, when that decides it without the regex.
-    wildcard: Option<WildcardPattern>,
 }
 
 impl RegexMatcher {
     /// Build a matcher from hints the caller already derived from `value`.
     pub(crate) fn with_hints(
-        regex: CompiledRegex,
+        test: PatternTest,
         value: String,
         prefix: Option<String>,
         hints: RegexHints,
     ) -> Self {
-        // On a clone: the first thread to match owns a regex's match cache, and every other
-        // thread then takes a slower path. The thread that parses may not be the one that reads.
         let accepts_empty =
-            prefix.as_deref().unwrap_or_default().is_empty() && regex.clone().is_match("");
+            prefix.as_deref().unwrap_or_default().is_empty() && test.matches_empty();
         Self {
-            regex,
+            test,
             value,
             prefix,
             accepts_empty,
             suffix: hints.suffix,
             required_literals: hints.required_literals.into(),
-            wildcard: hints.wildcard,
         }
     }
 
@@ -262,17 +255,18 @@ impl RegexMatcher {
     }
 
     pub fn create(value: &str) -> Result<Self, ParseError> {
-        let regex = compile_matcher(value)
+        let test = PatternTest::for_pattern(value)
             .map_err(|err| ParseError::InvalidRegex(format!("`{value}`: {err}")))?;
         let hints = regex_hints_for_pattern(value, None);
-        Ok(Self::with_hints(regex, value.to_string(), None, hints))
+        Ok(Self::with_hints(test, value.to_string(), None, hints))
     }
 
     pub fn is_match(&self, other: &str) -> bool {
         if other.is_empty() {
             return self.accepts_empty;
         }
-        if let Some(wildcard) = &self.wildcard {
+        // Already a few string searches, which the prefilters would only repeat.
+        if let PatternTest::Wildcard(wildcard) = &self.test {
             return wildcard.is_match(other);
         }
         // Fast-path: if a literal prefix is known, reject immediately without
@@ -296,7 +290,7 @@ impl RegexMatcher {
         if !self.matches_required_literals(remainder) {
             return false;
         }
-        self.regex.is_match(other)
+        self.test.is_match(other)
     }
 
     pub(crate) fn cost(&self) -> usize {
@@ -340,7 +334,7 @@ impl Eq for RegexMatcher {}
 
 impl PartialEq for RegexMatcher {
     fn eq(&self, other: &Self) -> bool {
-        self.regex.as_str() == other.regex.as_str()
+        self.test == other.test
             && self.prefix == other.prefix
             && self.suffix == other.suffix
             && self.required_literals == other.required_literals
@@ -376,10 +370,9 @@ impl HeapSize for RegexMatcher {
                 .required_literals
                 .iter()
                 .map(String::capacity)
-                .sum::<usize>()
-            + self.wildcard.as_ref().map_or(0, WildcardPattern::heap_size);
+                .sum::<usize>();
         // Boxed inside `PredicateMatch`.
-        size_of::<Self>() + self.regex.heap_size() + strings
+        size_of::<Self>() + self.test.heap_size() + strings
     }
 }
 
@@ -970,6 +963,7 @@ mod tests {
         LabelFilter, MatchOp, PredicateMatch, PredicateValue, RegexMatcher,
         validate_contains_value, validate_starts_with_value,
     };
+    use crate::labels::regex_utils::PatternTest;
 
     #[test]
     fn test_match_anchoring() {
@@ -1093,9 +1087,9 @@ mod tests {
 
     #[test]
     fn test_regex_matcher_with_prefix_does_not_match_empty_input() {
-        let regex = crate::labels::regex::compile_matcher(".*").unwrap();
+        let test = PatternTest::for_pattern(".*").unwrap();
         let prefix = Some("server".to_string());
-        let matcher = RegexMatcher::with_hints(regex, ".*".into(), prefix, Default::default());
+        let matcher = RegexMatcher::with_hints(test, ".*".into(), prefix, Default::default());
 
         assert!(!matcher.is_match(""));
         assert!(matcher.is_match("server"));
@@ -1179,7 +1173,7 @@ mod tests {
     }
 
     #[test]
-    fn test_regex_matcher_uses_wildcard_pattern() {
+    fn test_wildcard_matcher_compiles_no_regex() {
         for pattern in [".*bar", "foo.+", "foo.*bar", ".*foo.*bar.*"] {
             for op in [MatchOp::RegexEqual, MatchOp::RegexNotEqual] {
                 let filter = LabelFilter::create(op, "instance", pattern).unwrap();
@@ -1188,7 +1182,11 @@ mod tests {
                 else {
                     panic!("expected regex matcher for {pattern}");
                 };
-                assert!(matcher.wildcard.is_some(), "{pattern}");
+                assert!(
+                    matches!(matcher.test, PatternTest::Wildcard(_)),
+                    "{pattern}"
+                );
+                assert!(!matcher.is_match(""), "{pattern}");
                 assert_eq!(filter.matches("foo-bar"), op == MatchOp::RegexEqual);
                 assert_eq!(filter.matches("other"), op == MatchOp::RegexNotEqual);
             }
