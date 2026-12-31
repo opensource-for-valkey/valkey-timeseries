@@ -9,3 +9,4 @@ mod render;
 pub use crate::parser::series_selector::*;
 pub use label::*;
 pub use metric_name::*;
+pub(crate) use regex_utils::MAX_SCAN_PREFIXES;

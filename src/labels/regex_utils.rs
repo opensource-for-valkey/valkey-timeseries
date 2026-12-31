@@ -13,7 +13,9 @@ use crate::labels::regex_cache::{
 };
 use crate::parser::{ParseError, ParseResult};
 use regex_syntax::hir::Class::{Bytes, Unicode};
+use regex_syntax::hir::literal::Extractor;
 use regex_syntax::hir::{Class, Hir, HirKind, Look};
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 // The most strings decomposition will build out of a character class, a concatenation's
@@ -24,6 +26,11 @@ const MAX_OR_VALUES: usize = 16;
 // unbounded string from an otherwise compact regex repetition. Larger patterns
 // fall back to the regular compiler, whose size limit applies.
 const MAX_REPETITION_PREFIX_BYTES: u64 = 4 * 1024;
+// The most index ranges one regex is read through.
+pub(crate) const MAX_SCAN_PREFIXES: usize = 64;
+// The most ranges worth splitting one range into by adding a character to its prefix. A seek
+// per range costs more than testing the few values it would skip.
+const MAX_PREFIX_SPLIT: usize = 4;
 
 /// Decomposed `=~` and `!~` matchers by pattern. A matcher depends only on its pattern and
 /// operator, and building one costs a regex-syntax parse (1–5 µs) plus, when no literal, prefix
@@ -90,7 +97,11 @@ fn regex_predicate(
     prefix: Option<String>,
     is_equal: bool,
 ) -> PredicateMatch {
-    let hints = regex_hints(inner, prefix.as_deref());
+    let mut hints = regex_hints(inner, prefix.as_deref());
+    // `!~` tests every value of the label, so it has no use for these.
+    if is_equal {
+        hints.scan_prefixes = scan_prefixes(inner, prefix.as_deref());
+    }
     // `test` covers the entire string, prefix included; `expr` is kept for display.
     let matcher = Box::new(RegexMatcher::with_hints(
         test,
@@ -764,6 +775,10 @@ pub(crate) struct RegexHints {
     pub(crate) required_literals: Vec<String>,
     /// A literal the value must end with.
     pub(crate) suffix: Option<String>,
+    /// Prefixes of which every matching value has one, when that says more than the literal
+    /// prefix alone; see [`scan_prefixes`]. Only `=~` reads the index by them, so
+    /// [`regex_predicate`] fills them in for it and [`regex_hints`] leaves them empty.
+    pub(crate) scan_prefixes: Vec<String>,
 }
 
 /// [`regex_hints`] for a pattern that has not been parsed yet. A pattern that
@@ -788,10 +803,77 @@ fn regex_hints(inner: &Hir, prefix: Option<&str>) -> RegexHints {
     }
 }
 
+fn without_last_char(s: &str) -> &str {
+    let mut chars = s.chars();
+    chars.next_back();
+    chars.as_str()
+}
+
+/// Prefixes that between them start every value `inner` matches, for reading only those ranges
+/// of the index: `api-` and `web-` for `(api|web)-[0-9]+`, or each spelling of `(?i)api.+`.
+/// Empty if there are none, or if they would not beat `prefix`, the literal prefix already
+/// known.
+fn scan_prefixes(inner: &Hir, prefix: Option<&str>) -> Vec<String> {
+    let mut extractor = Extractor::new();
+    extractor
+        .limit_class(MAX_OR_VALUES)
+        .limit_total(MAX_SCAN_PREFIXES);
+    let seq = extractor.extract(inner);
+    let Some(literals) = seq.literals() else {
+        return Vec::new();
+    };
+    let mut prefixes: Vec<&str> = Vec::with_capacity(literals.len());
+    for literal in literals {
+        // The extractor may cut a long literal inside a character. An empty prefix starts
+        // every value.
+        match std::str::from_utf8(literal.as_bytes()) {
+            Ok(literal) if !literal.is_empty() => prefixes.push(literal),
+            _ => return Vec::new(),
+        }
+    }
+    prefixes.sort_unstable();
+    prefixes.dedup();
+
+    // Where one character splits a prefix too finely, scan the shorter prefix's range instead.
+    // That only widens the read, so it never loses a value.
+    loop {
+        let mut children: BTreeMap<&str, usize> = BTreeMap::new();
+        for prefix in &prefixes {
+            *children.entry(without_last_char(prefix)).or_default() += 1;
+        }
+        children.retain(|parent, count| !parent.is_empty() && *count > MAX_PREFIX_SPLIT);
+        if children.is_empty() {
+            break;
+        }
+        for prefix in &mut prefixes {
+            let parent = without_last_char(prefix);
+            if children.contains_key(parent) {
+                *prefix = parent;
+            }
+        }
+        prefixes.sort_unstable();
+        prefixes.dedup();
+    }
+
+    let refines = match prefix {
+        None => !prefixes.is_empty(),
+        Some(prefix) => {
+            (2..=MAX_PREFIX_SPLIT).contains(&prefixes.len())
+                && prefixes.iter().all(|p| p.starts_with(prefix))
+        }
+    };
+    if refines {
+        prefixes.into_iter().map(str::to_string).collect()
+    } else {
+        Vec::new()
+    }
+}
+
 fn hints_from(sre: &Hir) -> RegexHints {
     RegexHints {
         required_literals: extract_literal_sequence(sre).unwrap_or_default(),
         suffix: extract_trailing_literal_sequence(sre),
+        scan_prefixes: Vec::new(),
     }
 }
 
@@ -1530,6 +1612,45 @@ mod test {
             RegexDecomposition::Regex(_) => {}
             other => panic!("unexpected decomposition: {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_scan_prefixes() {
+        let prefixes = |pattern: &str| match parse_regex_matcher(pattern, true).unwrap() {
+            PredicateMatch::RegexEqual(matcher) => matcher.prefixes().to_vec(),
+            other => panic!("{pattern} should stay a regex: {other:?}"),
+        };
+        for (pattern, expected) in [
+            ("(api|web)-[0-9]+", &["api-", "web-"][..]),
+            ("(api|web)-.+", &["api-", "web-"]),
+            ("api-.+|web[0-9]+", &["api-", "web"]),
+            ("api-0[1-3]-.+", &["api-01-", "api-02-", "api-03-"]),
+            ("(?i)ab.+", &["AB", "Ab", "aB", "ab"]),
+            ("(é|ab)+", &["ab", "é"]),
+            // One known prefix, and nothing worth splitting it by.
+            ("api-.+", &["api-"]),
+            ("api-[0-9a-f]+", &["api-"]),
+            ("api-[0-3][0-9]+", &["api-0", "api-1", "api-2", "api-3"]),
+            ("api-[0-3][0-3].+", &["api-"]),
+            ("(api|web)-[0-9a-f]+-x.+", &["api-", "web-"]),
+            // A class at the start has no shorter prefix to fall back to.
+            ("[0-4]+x", &["0", "1", "2", "3", "4"]),
+            // Some match starts with anything.
+            (".*foo", &[]),
+            ("[a-z]+foo", &[]),
+            ("(api|.+x)-[0-9]+", &[]),
+            ("(api)?[^x]", &[]),
+        ] {
+            assert_eq!(prefixes(pattern), expected, "{pattern}");
+        }
+        // `!~` reads no ranges, so it does not carry any.
+        match parse_regex_matcher("(api|web)-[0-9]+", false).unwrap() {
+            PredicateMatch::RegexNotEqual(matcher) => assert!(matcher.prefixes().is_empty()),
+            other => panic!("should stay a regex: {other:?}"),
+        }
+        // Too many to look up one by one.
+        let many: Vec<String> = (0..500).map(|i| format!("{i:03}")).collect();
+        assert!(prefixes(&format!("({})x+", many.join("|"))).len() <= super::MAX_SCAN_PREFIXES);
     }
 
     /// `pattern` as a wildcard pattern, if it is one.

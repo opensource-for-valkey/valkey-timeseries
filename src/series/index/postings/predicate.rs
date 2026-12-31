@@ -6,7 +6,7 @@
 //! semantics require "matches the inverse" rather than "does not match".
 
 use super::PostingList;
-use super::terms::{Terms, union_cow};
+use super::terms::{Terms, ValueSource, union_cow};
 use crate::error_consts::INTERNAL_ERROR;
 use crate::labels::filters::{LabelFilter, PredicateMatch, PredicateValue};
 use std::borrow::Cow;
@@ -188,14 +188,11 @@ fn handle_regex_equal_match<'a>(
         debug_assert!(false, "unexpected matcher type in handle_regex_equal_match");
         return Err(ValkeyError::Str(INTERNAL_ERROR));
     };
-    let res = if let Some(prefix) = re.prefix() {
-        postings.postings_by_prefix_and_predicate(&filter.label, prefix, |v| re.is_match(v))
-    } else {
-        let mut state = ();
-        postings
-            .postings_for_label_matching(&filter.label, &mut state, |value, _| re.is_match(value))
+    let source = match re.prefixes() {
+        [] => ValueSource::All,
+        prefixes => ValueSource::Prefixes(prefixes.iter().map(String::as_str).collect()),
     };
-    Ok(res)
+    Ok(postings.postings_for_values_where(&filter.label, &source, |v| re.is_match(v)))
 }
 
 fn handle_regex_not_equal_match<'a>(
@@ -283,7 +280,7 @@ fn handle_not_contains<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::labels::filters::MatchOp;
+    use crate::labels::filters::{MatchOp, SeriesSelector};
     use crate::series::index::postings::Postings;
 
     #[test]
@@ -387,6 +384,82 @@ mod tests {
         assert!(result.contains(1));
         assert!(result.contains(2));
         assert!(!result.contains(3));
+    }
+
+    /// Every short pattern against every short value, alone and sharing its label with a second
+    /// filter: reading only some ranges of the index must select what testing every value does.
+    #[test]
+    fn regex_prefix_ranges_select_what_a_full_scan_does() {
+        fn sequences(tokens: &[&str], max: usize) -> Vec<String> {
+            let mut all = vec![String::new()];
+            let mut from = 0;
+            for _ in 0..max {
+                let to = all.len();
+                for i in from..to {
+                    all.extend(
+                        tokens
+                            .iter()
+                            .map(|t| format!("{}{t}", all[i]))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                from = to;
+            }
+            all
+        }
+        let values = sequences(&["a", "b", "é", "A"], 4);
+        let mut postings = Postings::default();
+        for (id, value) in values.iter().enumerate().skip(1) {
+            postings.add_posting_for_label_value(id as u64, "l", value);
+        }
+        let excluded = LabelFilter::create(MatchOp::RegexNotEqual, "l", ".*AbA?.*").unwrap();
+        let tokens = [
+            "a",
+            "é",
+            "(a|b)",
+            "(ab|é)",
+            "[ab]",
+            "b?",
+            "a+",
+            ".*",
+            ".+",
+            "(?i:a)",
+            "(a.*|b.+)",
+            "|",
+        ];
+        let mut narrowed = 0;
+        for pattern in sequences(&tokens, 3).iter().skip(1) {
+            let filter = LabelFilter::create(MatchOp::RegexEqual, "l", pattern.as_str()).unwrap();
+            let regex = regex::Regex::new(&format!("^(?s:{pattern})$")).unwrap();
+            if regex.is_match("") {
+                continue;
+            }
+            if let PredicateMatch::RegexEqual(re) = &filter.matcher {
+                narrowed += usize::from(re.prefixes().len() > 1);
+            }
+            let ids = |filters: Vec<LabelFilter>| -> Vec<u64> {
+                let selector = SeriesSelector::with_filters(filters);
+                let found = postings.terms().postings_for_selector(&selector).unwrap();
+                found.iter().collect()
+            };
+            let expected = |keep: &dyn Fn(&str) -> bool| -> Vec<u64> {
+                let matching = values.iter().enumerate().skip(1);
+                matching
+                    .filter(|(_, v)| regex.is_match(v) && keep(v))
+                    .map(|(id, _)| id as u64)
+                    .collect()
+            };
+            assert_eq!(ids(vec![filter.clone()]), expected(&|_| true), "{pattern}");
+            assert_eq!(
+                ids(vec![filter, excluded.clone()]),
+                expected(&|v| !v.contains("Ab")),
+                "{pattern} with a second filter"
+            );
+        }
+        assert!(
+            narrowed > 100,
+            "only {narrowed} patterns had several prefixes"
+        );
     }
 
     fn inverse_fixture() -> Postings {

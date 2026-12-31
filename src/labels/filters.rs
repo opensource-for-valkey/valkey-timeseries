@@ -208,14 +208,18 @@ impl PartialEq for PredicateValue {
     }
 }
 
-/// The test for a regex pattern plus the prefilters derived from it. The fields are private because the
-/// prefilters must agree with the pattern: the postings planner trusts `prefix` to narrow its
-/// scan, so a prefix the regex does not imply would drop matching series. Build one with
-/// [`Self::create`] or [`Self::with_hints`].
+/// The test for a regex pattern plus the prefilters derived from it. The fields are private
+/// because the prefilters must agree with the pattern: the postings planner trusts
+/// [`Self::prefixes`] to narrow its scan, so prefixes the regex does not imply would drop
+/// matching series. Build one with [`Self::create`] or [`Self::with_hints`].
 #[derive(Clone, Debug)]
 pub struct RegexMatcher {
     test: PatternTest,
+    /// A literal every matching value starts with; `suffix` and `required_literals` are about
+    /// what follows it.
     prefix: Option<String>,
+    /// Set when the index can be narrowed further than by `prefix`; see [`Self::prefixes`].
+    scan_prefixes: Vec<String>,
     suffix: Option<String>,
     required_literals: SmallVec<[String; 2]>,
     /// The pattern as the user wrote it.
@@ -239,6 +243,7 @@ impl RegexMatcher {
             value,
             prefix,
             accepts_empty,
+            scan_prefixes: hints.scan_prefixes,
             suffix: hints.suffix,
             required_literals: hints.required_literals.into(),
         }
@@ -249,9 +254,14 @@ impl RegexMatcher {
         &self.value
     }
 
-    /// A literal every matching value starts with, if the decomposition found one.
-    pub fn prefix(&self) -> Option<&str> {
-        self.prefix.as_deref()
+    /// Prefixes of which every matching value has at least one, none of them empty; no
+    /// prefixes if the pattern does not limit how a value starts.
+    pub fn prefixes(&self) -> &[String] {
+        if self.scan_prefixes.is_empty() {
+            self.prefix.as_slice()
+        } else {
+            &self.scan_prefixes
+        }
     }
 
     pub fn create(value: &str) -> Result<Self, ParseError> {
@@ -293,9 +303,11 @@ impl RegexMatcher {
         self.test.is_match(other)
     }
 
-    pub(crate) fn cost(&self) -> usize {
+    /// The planner's rank for a read of this matcher. `narrowed` says whether prefixes limit
+    /// the values it tests.
+    fn cost(&self, narrowed: bool) -> usize {
         match (
-            self.prefix.is_some(),
+            narrowed,
             self.suffix.is_some(),
             self.required_literals.is_empty(),
         ) {
@@ -336,6 +348,7 @@ impl PartialEq for RegexMatcher {
     fn eq(&self, other: &Self) -> bool {
         self.test == other.test
             && self.prefix == other.prefix
+            && self.scan_prefixes == other.scan_prefixes
             && self.suffix == other.suffix
             && self.required_literals == other.required_literals
             && self.value == other.value
@@ -369,8 +382,10 @@ impl HeapSize for RegexMatcher {
             + self
                 .required_literals
                 .iter()
+                .chain(&self.scan_prefixes)
                 .map(String::capacity)
-                .sum::<usize>();
+                .sum::<usize>()
+            + self.scan_prefixes.capacity() * size_of::<String>();
         // Boxed inside `PredicateMatch`.
         size_of::<Self>() + self.test.heap_size() + strings
     }
@@ -510,8 +525,9 @@ impl PredicateMatch {
             // which is far more likely to select nothing on a high-cardinality label.
             PredicateMatch::HasLabel => 60,
             PredicateMatch::LacksLabel => 60,
-            PredicateMatch::RegexEqual(re) => re.cost(),
-            PredicateMatch::RegexNotEqual(re) => re.cost() + 5,
+            PredicateMatch::RegexEqual(re) => re.cost(!re.prefixes().is_empty()),
+            // Tests every value whatever it starts with; a known prefix only makes that cheaper.
+            PredicateMatch::RegexNotEqual(re) => re.cost(re.prefix.is_some()) + 5,
             PredicateMatch::StartsWith(value) => 10 + value.cost(),
             PredicateMatch::NotStartsWith(value) => 10 + value.cost(),
             PredicateMatch::Contains(value) => 20 + value.cost(),
@@ -981,6 +997,20 @@ mod tests {
         assert!(matcher.is_match("abc"));
         assert!(!matcher.is_match("xabc"));
         assert!(!matcher.is_match("abcx"));
+    }
+
+    /// `=~` reads only its prefixes' ranges, so several rank like one. `!~` reads every value.
+    #[test]
+    fn several_prefixes_cost_as_much_as_one() {
+        let cost = |op, pattern| LabelFilter::create(op, "l", pattern).unwrap().cost();
+        assert_eq!(
+            cost(MatchOp::RegexEqual, "(api|web)-[0-9]+"),
+            cost(MatchOp::RegexEqual, "api-[0-9]+")
+        );
+        assert_eq!(
+            cost(MatchOp::RegexNotEqual, "(api|web)-[0-9]+"),
+            cost(MatchOp::RegexNotEqual, "[a-z]+-[0-9]+")
+        );
     }
 
     /// A presence check unions every value's postings and is empty only when no series has
