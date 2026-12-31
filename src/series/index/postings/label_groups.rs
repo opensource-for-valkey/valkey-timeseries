@@ -21,6 +21,7 @@
 
 use super::predicate::inverse_walks_all_values;
 use super::terms::{ValueSource, minimal_prefixes};
+use crate::labels::MAX_SCAN_PREFIXES;
 use crate::labels::filters::{LabelFilter, PredicateMatch, PredicateValue};
 use smallvec::{SmallVec, smallvec};
 use std::collections::HashSet;
@@ -166,7 +167,8 @@ pub(super) struct GroupSource<'f> {
 }
 
 /// The values an intersecting group's read visits: the fewest values an equality member names,
-/// else a prefix a member requires (the longest single one, or the shortest list), else all.
+/// else a prefix a member requires (the longest single one, or the shortest list, unless another
+/// member requires a few longer prefixes that all lie in that one range), else all.
 pub(super) fn value_source<'f>(members: &[&'f LabelFilter]) -> GroupSource<'f> {
     let values = members
         .iter()
@@ -190,7 +192,7 @@ pub(super) fn value_source<'f>(members: &[&'f LabelFilter]) -> GroupSource<'f> {
         };
     }
 
-    let prefixes = members
+    let candidates: SmallVec<[_; 4]> = members
         .iter()
         .enumerate()
         .filter_map(|(k, f)| {
@@ -211,17 +213,34 @@ pub(super) fn value_source<'f>(members: &[&'f LabelFilter]) -> GroupSource<'f> {
             (!prefixes.is_empty() && prefixes.iter().all(|p| !p.is_empty()))
                 .then_some((prefixes, implied))
         })
-        // One range beats several; between single ranges, the longer prefix is the narrower.
-        .min_by_key(|(prefixes, _)| {
-            (
-                prefixes.len(),
-                std::cmp::Reverse(prefixes.first().map_or(0, |p| p.len())),
-            )
-        });
-    match prefixes {
+        .collect();
+    // One range beats several; between single ranges, the longer prefix is the narrower.
+    let shortest = candidates.iter().min_by_key(|(prefixes, _)| {
+        (
+            prefixes.len(),
+            std::cmp::Reverse(prefixes.first().map_or(0, |p| p.len())),
+        )
+    });
+    // But several ranges inside that one leave out some of what it reads: `api-01-`, `api-02-`
+    // against `api-`. Not a long list, whose seeks can cost more than the values they skip.
+    let inside = shortest.and_then(|(prefixes, _)| {
+        let [outer] = prefixes.as_slice() else {
+            return None;
+        };
+        candidates
+            .iter()
+            .filter(|(prefixes, _)| {
+                (2..=MAX_SCAN_PREFIXES).contains(&prefixes.len())
+                    && prefixes
+                        .iter()
+                        .all(|p| p.len() > outer.len() && p.starts_with(outer))
+            })
+            .min_by_key(|(prefixes, _)| prefixes.len())
+    });
+    match inside.or(shortest) {
         Some((prefixes, implied)) => GroupSource {
-            values: ValueSource::Prefixes(prefixes),
-            implied,
+            values: ValueSource::Prefixes(prefixes.clone()),
+            implied: *implied,
         },
         None => GroupSource {
             values: ValueSource::All,
@@ -538,6 +557,27 @@ mod tests {
             ]),
             r#"prefixes ["api-", "web-"]"#
         );
+        // Several ranges inside the single one read less than it does, in either order.
+        let few = || f(MatchOp::RegexEqual, "l", "api-0[1-3]-.+");
+        for outer in ["api-.*", "api-[0-9]+-x.*"] {
+            let outer = || f(MatchOp::RegexEqual, "l", outer);
+            for filters in [[few(), outer()], [outer(), few()]] {
+                assert_eq!(
+                    source(&filters),
+                    r#"prefixes ["api-01-", "api-02-", "api-03-"]"#
+                );
+            }
+        }
+        // Not when one of them reaches outside it, or only repeats it.
+        for several in ["(api-0|web)-[0-9]+", "(api-|api-1)[0-9]+"] {
+            assert_eq!(
+                source(&[
+                    f(MatchOp::RegexEqual, "l", several),
+                    f(MatchOp::RegexEqual, "l", "api-.*"),
+                ]),
+                r#"prefixes ["api-"]"#
+            );
+        }
         assert_eq!(
             source(&[
                 f(MatchOp::RegexEqual, "l", ".*a"),

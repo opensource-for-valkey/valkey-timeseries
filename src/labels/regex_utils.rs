@@ -27,7 +27,7 @@ const MAX_OR_VALUES: usize = 16;
 // fall back to the regular compiler, whose size limit applies.
 const MAX_REPETITION_PREFIX_BYTES: u64 = 4 * 1024;
 // The most index ranges one regex is read through.
-const MAX_SCAN_PREFIXES: usize = 64;
+pub(crate) const MAX_SCAN_PREFIXES: usize = 64;
 // The most ranges worth splitting one range into by adding a character to its prefix. A seek
 // per range costs more than testing the few values it would skip.
 const MAX_PREFIX_SPLIT: usize = 4;
@@ -97,7 +97,11 @@ fn regex_predicate(
     prefix: Option<String>,
     is_equal: bool,
 ) -> PredicateMatch {
-    let hints = regex_hints(inner, prefix.as_deref());
+    let mut hints = regex_hints(inner, prefix.as_deref());
+    // `!~` tests every value of the label, so it has no use for these.
+    if is_equal {
+        hints.scan_prefixes = scan_prefixes(inner, prefix.as_deref());
+    }
     // `test` covers the entire string, prefix included; `expr` is kept for display.
     let matcher = Box::new(RegexMatcher::with_hints(
         test,
@@ -772,7 +776,8 @@ pub(crate) struct RegexHints {
     /// A literal the value must end with.
     pub(crate) suffix: Option<String>,
     /// Prefixes of which every matching value has one, when that says more than the literal
-    /// prefix alone; see [`scan_prefixes`].
+    /// prefix alone; see [`scan_prefixes`]. Only `=~` reads the index by them, so
+    /// [`regex_predicate`] fills them in for it and [`regex_hints`] leaves them empty.
     pub(crate) scan_prefixes: Vec<String>,
 }
 
@@ -789,18 +794,12 @@ pub(crate) fn regex_hints_for_pattern(expr: &str, prefix: Option<&str>) -> Regex
 /// With a `prefix`, the hints describe the remainder after it, and only when
 /// `inner` starts with exactly that literal prefix; otherwise there are none.
 fn regex_hints(inner: &Hir, prefix: Option<&str>) -> RegexHints {
-    let prefilters = match prefix {
-        None => hints_from(inner),
-        Some(prefix) => match extract_anchored_prefix_or_remainder(inner) {
-            Some((actual, PrefixTail::Rest(remainder))) if actual == prefix => {
-                hints_from(&remainder)
-            }
-            _ => RegexHints::default(),
-        },
+    let Some(prefix) = prefix else {
+        return hints_from(inner);
     };
-    RegexHints {
-        scan_prefixes: scan_prefixes(inner, prefix),
-        ..prefilters
+    match extract_anchored_prefix_or_remainder(inner) {
+        Some((actual, PrefixTail::Rest(remainder))) if actual == prefix => hints_from(&remainder),
+        _ => RegexHints::default(),
     }
 }
 
@@ -1643,6 +1642,11 @@ mod test {
             ("(api)?[^x]", &[]),
         ] {
             assert_eq!(prefixes(pattern), expected, "{pattern}");
+        }
+        // `!~` reads no ranges, so it does not carry any.
+        match parse_regex_matcher("(api|web)-[0-9]+", false).unwrap() {
+            PredicateMatch::RegexNotEqual(matcher) => assert!(matcher.prefixes().is_empty()),
+            other => panic!("should stay a regex: {other:?}"),
         }
         // Too many to look up one by one.
         let many: Vec<String> = (0..500).map(|i| format!("{i:03}")).collect();
