@@ -3,7 +3,9 @@ use crate::labels::parse_series_selector;
 use crate::labels::regex::CompiledRegex;
 use crate::labels::regex::compile_matcher;
 use crate::labels::regex_cache::HeapSize;
-use crate::labels::regex_utils::{RegexHints, parse_regex_matcher, regex_hints_for_pattern};
+use crate::labels::regex_utils::{
+    RegexHints, WildcardPattern, parse_regex_matcher, regex_hints_for_pattern,
+};
 use crate::labels::render;
 use crate::parser::ParseError;
 use crate::parser::utils::quote_string;
@@ -222,6 +224,8 @@ pub struct RegexMatcher {
     value: String,
     /// Whether the regex matches "", which a missing label reads as.
     accepts_empty: bool,
+    /// The whole pattern as literals and wildcards, when that decides it without the regex.
+    wildcard: Option<WildcardPattern>,
 }
 
 impl RegexMatcher {
@@ -243,6 +247,7 @@ impl RegexMatcher {
             accepts_empty,
             suffix: hints.suffix,
             required_literals: hints.required_literals.into(),
+            wildcard: hints.wildcard,
         }
     }
 
@@ -266,6 +271,9 @@ impl RegexMatcher {
     pub fn is_match(&self, other: &str) -> bool {
         if other.is_empty() {
             return self.accepts_empty;
+        }
+        if let Some(wildcard) = &self.wildcard {
+            return wildcard.is_match(other);
         }
         // Fast-path: if a literal prefix is known, reject immediately without
         // running the full regex engine. The compiled regex already encodes the
@@ -368,7 +376,8 @@ impl HeapSize for RegexMatcher {
                 .required_literals
                 .iter()
                 .map(String::capacity)
-                .sum::<usize>();
+                .sum::<usize>()
+            + self.wildcard.as_ref().map_or(0, WildcardPattern::heap_size);
         // Boxed inside `PredicateMatch`.
         size_of::<Self>() + self.regex.heap_size() + strings
     }
@@ -1167,6 +1176,23 @@ mod tests {
         assert!(matcher.is_match("server-east-db"));
         assert!(!matcher.is_match("serverdb"));
         assert!(!matcher.is_match("server-east-cache"));
+    }
+
+    #[test]
+    fn test_regex_matcher_uses_wildcard_pattern() {
+        for pattern in [".*bar", "foo.+", "foo.*bar", ".*foo.*bar.*"] {
+            for op in [MatchOp::RegexEqual, MatchOp::RegexNotEqual] {
+                let filter = LabelFilter::create(op, "instance", pattern).unwrap();
+                let (PredicateMatch::RegexEqual(matcher) | PredicateMatch::RegexNotEqual(matcher)) =
+                    &filter.matcher
+                else {
+                    panic!("expected regex matcher for {pattern}");
+                };
+                assert!(matcher.wildcard.is_some(), "{pattern}");
+                assert_eq!(filter.matches("foo-bar"), op == MatchOp::RegexEqual);
+                assert_eq!(filter.matches("other"), op == MatchOp::RegexNotEqual);
+            }
+        }
     }
 
     #[test]

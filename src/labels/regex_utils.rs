@@ -585,13 +585,126 @@ fn extract_anchored_prefix_value(sre: &Hir) -> Option<PredicateValue> {
     validate_starts_with_value(&value).ok().map(|_| value)
 }
 
-/// Cheap prefilters `RegexMatcher::is_match` runs before the full regex.
+/// What may stand between two literals of a [`WildcardPattern`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gap {
+    /// Nothing: the literal is anchored where the previous part ended.
+    None,
+    /// `.*`
+    Any,
+    /// `.+`
+    NonEmpty,
+}
+
+/// A pattern made only of literals, `.*` and `.+`, such as `.*foo`, `foo.+` or `.*a.*b.*`.
+/// String searches decide it exactly, so a value never reaches the regex engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WildcardPattern {
+    /// Each literal with the gap before it. Never empty; only the first gap can be `None`.
+    parts: Vec<(Gap, String)>,
+    /// The gap after the last literal.
+    tail: Gap,
+}
+
+impl WildcardPattern {
+    /// `sre` (anchors already stripped) as a wildcard pattern, if it is one. Without a literal
+    /// it is not: `.*` and `.+` have matchers of their own.
+    fn from_hir(sre: &Hir) -> Option<Self> {
+        let subs = match sre.kind() {
+            HirKind::Concat(subs) => subs.as_slice(),
+            _ => std::slice::from_ref(sre),
+        };
+        let mut parts: Vec<(Gap, String)> = Vec::new();
+        let mut gap = Gap::None;
+        for sub in subs {
+            if let Some(literal) = get_literal(sub) {
+                match parts.last_mut() {
+                    // Captures split a literal the parser would otherwise merge.
+                    Some((_, last)) if gap == Gap::None => last.push_str(&literal),
+                    _ => parts.push((gap, literal)),
+                }
+                gap = Gap::None;
+            } else if is_dot_star(sub) {
+                if gap == Gap::None {
+                    gap = Gap::Any;
+                }
+            } else if is_dot_plus(sub) {
+                // `.+.+` needs two characters, which `Gap` does not count.
+                if gap == Gap::NonEmpty {
+                    return None;
+                }
+                gap = Gap::NonEmpty;
+            } else {
+                return None;
+            }
+        }
+        (!parts.is_empty()).then_some(Self { parts, tail: gap })
+    }
+
+    /// Whether the whole of `value` matches. The anchored ends are checked first: that is one
+    /// comparison each, where a literal between them has to be searched for. Gaps are unbounded,
+    /// so taking the leftmost occurrence of each of those leaves the most room for the rest: no
+    /// backtracking.
+    pub(crate) fn is_match(&self, value: &str) -> bool {
+        let mut rest = value;
+        let mut parts = self.parts.as_slice();
+        // The gap before whatever is consumed at the end: the suffix, or the end itself.
+        let mut last_gap = self.tail;
+
+        if let [(Gap::None, prefix), others @ ..] = parts {
+            let Some(after) = rest.strip_prefix(prefix.as_str()) else {
+                return false;
+            };
+            rest = after;
+            parts = others;
+        }
+        if self.tail == Gap::None
+            && let [others @ .., (gap, suffix)] = parts
+        {
+            let Some(before) = rest.strip_suffix(suffix.as_str()) else {
+                return false;
+            };
+            rest = before;
+            parts = others;
+            last_gap = *gap;
+        }
+        for (gap, literal) in parts {
+            if *gap == Gap::NonEmpty {
+                // Give `.+` its one character before searching.
+                let mut chars = rest.chars();
+                if chars.next().is_none() {
+                    return false;
+                }
+                rest = chars.as_str();
+            }
+            let Some((_, after)) = rest.split_once(literal.as_str()) else {
+                return false;
+            };
+            rest = after;
+        }
+        match last_gap {
+            Gap::None => rest.is_empty(),
+            Gap::Any => true,
+            Gap::NonEmpty => !rest.is_empty(),
+        }
+    }
+
+    /// Heap bytes held, for the matcher cache's budget.
+    pub(crate) fn heap_size(&self) -> usize {
+        self.parts.capacity() * size_of::<(Gap, String)>()
+            + self.parts.iter().map(|(_, l)| l.capacity()).sum::<usize>()
+    }
+}
+
+/// Cheap checks `RegexMatcher::is_match` runs before, or instead of, the full regex.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct RegexHints {
     /// Literals the value must contain, in order, after the prefix.
     pub(crate) required_literals: Vec<String>,
     /// A literal the value must end with.
     pub(crate) suffix: Option<String>,
+    /// The whole pattern, prefix included, when string searches alone decide it.
+    pub(crate) wildcard: Option<WildcardPattern>,
 }
 
 /// [`regex_hints`] for a pattern that has not been parsed yet. A pattern that
@@ -602,17 +715,23 @@ pub(crate) fn regex_hints_for_pattern(expr: &str, prefix: Option<&str>) -> Regex
         .unwrap_or_default()
 }
 
-/// Derive the prefilter hints from `inner`, the anchor-stripped pattern.
+/// Derive the hints from `inner`, the anchor-stripped pattern.
 ///
-/// With a `prefix`, the hints describe the remainder after it, and only when
+/// With a `prefix`, the prefilters describe the remainder after it, and only when
 /// `inner` starts with exactly that literal prefix; otherwise there are none.
 fn regex_hints(inner: &Hir, prefix: Option<&str>) -> RegexHints {
-    let Some(prefix) = prefix else {
-        return hints_from(inner);
+    let prefilters = match prefix {
+        None => hints_from(inner),
+        Some(prefix) => match extract_anchored_prefix_or_remainder(inner) {
+            Some((actual, PrefixTail::Rest(remainder))) if actual == prefix => {
+                hints_from(&remainder)
+            }
+            _ => RegexHints::default(),
+        },
     };
-    match extract_anchored_prefix_or_remainder(inner) {
-        Some((actual, PrefixTail::Rest(remainder))) if actual == prefix => hints_from(&remainder),
-        _ => RegexHints::default(),
+    RegexHints {
+        wildcard: WildcardPattern::from_hir(inner),
+        ..prefilters
     }
 }
 
@@ -620,6 +739,7 @@ fn hints_from(sre: &Hir) -> RegexHints {
     RegexHints {
         required_literals: extract_literal_sequence(sre).unwrap_or_default(),
         suffix: extract_trailing_literal_sequence(sre),
+        wildcard: None,
     }
 }
 
@@ -1362,6 +1482,80 @@ mod test {
 
     /// Every decomposition must accept exactly what the whole pattern accepts
     /// when compiled by `compile_regex`, without decomposition.
+    fn wildcard(pattern: &str) -> Option<super::WildcardPattern> {
+        super::WildcardPattern::from_hir(&super::parse_anchored_hir(pattern).unwrap())
+    }
+
+    /// Every string of up to `max` of `tokens`, the empty one first.
+    fn sequences(tokens: &[&str], max: usize) -> Vec<String> {
+        let mut all = vec![String::new()];
+        let mut from = 0;
+        for _ in 0..max {
+            let to = all.len();
+            for i in from..to {
+                for token in tokens {
+                    all.push(format!("{}{token}", all[i]));
+                }
+            }
+            from = to;
+        }
+        all
+    }
+
+    #[test]
+    fn test_wildcard_pattern_shapes() {
+        for pattern in [
+            ".*foo",
+            ".+foo",
+            "foo.+",
+            "foo.*bar",
+            "^.+foo.+$",
+            ".*a.*b.*",
+            ".*.+foo",
+            "f(o)o.+",
+            r".*\.com",
+        ] {
+            assert!(wildcard(pattern).is_some(), "{pattern}");
+        }
+        for pattern in [
+            ".*",
+            ".+",
+            ".+.+foo",
+            ".*foo.",
+            ".*fo?o",
+            "(?i).*foo",
+            ".*[0-9]",
+            ".*(a|bc)",
+            r".*\bfoo",
+            "[^a]*foo",
+        ] {
+            assert!(wildcard(pattern).is_none(), "{pattern}");
+        }
+    }
+
+    /// Every short pattern of literals and wildcards against every short value: overlapping and
+    /// repeated literals, multi-byte characters and newlines included.
+    #[test]
+    fn test_wildcard_pattern_agrees_with_regex() {
+        let values = sequences(&["a", "b", "é", "\n"], 4);
+        let mut wildcards = 0;
+        for pattern in sequences(&["a", "ab", "é", ".*", ".+", "(b)"], 4) {
+            let Some(wildcard) = wildcard(&pattern) else {
+                continue;
+            };
+            wildcards += 1;
+            let regex = super::compile_regex(&pattern).unwrap();
+            for value in &values {
+                assert_eq!(
+                    wildcard.is_match(value),
+                    regex.is_match(value),
+                    "{pattern:?} on {value:?}"
+                );
+            }
+        }
+        assert!(wildcards > 1000, "only {wildcards} patterns were wildcards");
+    }
+
     #[test]
     fn test_decomposition_agrees_with_direct_regex() {
         let patterns = [
