@@ -668,6 +668,63 @@ const WILDCARD_CASES: &[(&str, &str)] = &[
     ("ordered_literals", r#"pod=~".*api.*prod.*""#),
 ];
 
+/// Regexes that limit how a value starts to one of several prefixes, over the same values.
+const PREFIXES_CASES: &[(&str, &str)] = &[
+    (
+        "selective",
+        r#"pod=~"(checkout-api|auth-gateway)-00[0-9a-f]+-.+""#,
+    ),
+    ("half", r#"pod=~"(checkout|billing)-.+""#),
+    // The ranges cover the whole label, so splitting the scan can only cost.
+    ("every_value", r#"pod=~"(auth|billing|checkout|search)-.+""#),
+    ("ignore_case", r#"pod=~"(?i)checkout-.+""#),
+    ("no_match", r#"pod=~"(nope|nada)-[0-9]+""#),
+    (
+        "one_prefix_then_class",
+        r#"pod=~"checkout-api-[0-9a-f]+-.+""#,
+    ),
+];
+
+/// `size` series, each with a long `pod` value of its own under one of four services.
+fn pod_index(size: u64) -> TimeSeriesIndex {
+    let index = TimeSeriesIndex::new();
+    for id in 1..=size {
+        let service = [
+            "checkout-api",
+            "billing-worker",
+            "search-frontend",
+            "auth-gateway",
+        ][(id % 4) as usize];
+        let env = if id / 4 % 2 == 0 { "prod" } else { "staging" };
+        let hash = id.wrapping_mul(2_654_435_761) & 0xff_ffff;
+        let labels = [(
+            "pod".to_string(),
+            format!("{service}-{hash:06x}-{id:06}.{env}.example.com"),
+        )];
+        let mut ts = TimeSeries::new();
+        ts.id = id;
+        ts.labels = metric_name(&labels);
+        index.index_timeseries(&ts, format!("ts:{id}").as_bytes());
+    }
+    index
+}
+
+fn bench_regex_prefixes(c: &mut Criterion) {
+    let mut group = c.benchmark_group("postings_regex_prefixes");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3));
+
+    for size in [10_000, 100_000] {
+        let index = pod_index(size);
+        let postings = index.get_postings();
+        for &(case, filter) in PREFIXES_CASES {
+            bench_filters(&mut group, &postings, case, size, &[filter]);
+        }
+    }
+    group.finish();
+}
+
 fn bench_wildcard_regexes(c: &mut Criterion) {
     let mut group = c.benchmark_group("postings_wildcard_regex");
     group
@@ -675,25 +732,7 @@ fn bench_wildcard_regexes(c: &mut Criterion) {
         .measurement_time(Duration::from_secs(3));
 
     for size in [10_000u64, 100_000] {
-        let index = TimeSeriesIndex::new();
-        for id in 1..=size {
-            let service = [
-                "checkout-api",
-                "billing-worker",
-                "search-frontend",
-                "auth-gateway",
-            ][(id % 4) as usize];
-            let env = if id / 4 % 2 == 0 { "prod" } else { "staging" };
-            let hash = id.wrapping_mul(2_654_435_761) & 0xff_ffff;
-            let labels = [(
-                "pod".to_string(),
-                format!("{service}-{hash:06x}-{id:06}.{env}.example.com"),
-            )];
-            let mut ts = TimeSeries::new();
-            ts.id = id;
-            ts.labels = metric_name(&labels);
-            index.index_timeseries(&ts, format!("ts:{id}").as_bytes());
-        }
+        let index = pod_index(size);
         let postings = index.get_postings();
         for &(case, filter) in WILDCARD_CASES {
             bench_filters(&mut group, &postings, case, size, &[filter]);
@@ -715,6 +754,7 @@ criterion_group!(
     bench_contained_bitmaps,
     bench_bitmap_chain,
     bench_list_pairs,
-    bench_wildcard_regexes
+    bench_wildcard_regexes,
+    bench_regex_prefixes
 );
 criterion_main!(benches);

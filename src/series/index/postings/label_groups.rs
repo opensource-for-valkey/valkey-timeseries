@@ -194,9 +194,11 @@ pub(super) fn value_source<'f>(members: &[&'f LabelFilter]) -> GroupSource<'f> {
         .iter()
         .enumerate()
         .filter_map(|(k, f)| {
-            // A regex's literal prefix is only necessary, so its values still need the regex.
+            // A regex's prefixes are only necessary, so their values still need the regex.
             let (prefixes, implied): (SmallVec<[&str; 2]>, _) = match &f.matcher {
-                PredicateMatch::RegexEqual(re) => (smallvec![re.prefix()?], None),
+                PredicateMatch::RegexEqual(re) => {
+                    (re.prefixes().iter().map(String::as_str).collect(), None)
+                }
                 PredicateMatch::StartsWith(PredicateValue::String(prefix)) => {
                     (smallvec![prefix.as_str()], Some(k))
                 }
@@ -528,6 +530,13 @@ mod tests {
                 f(MatchOp::RegexEqual, "l", "api-.*"),
             ]),
             r#"prefixes ["api-"]"#
+        );
+        assert_eq!(
+            source(&[
+                f(MatchOp::RegexEqual, "l", ".*a"),
+                f(MatchOp::RegexEqual, "l", "(api|web)-[0-9]+"),
+            ]),
+            r#"prefixes ["api-", "web-"]"#
         );
         assert_eq!(
             source(&[
