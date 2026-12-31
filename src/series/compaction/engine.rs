@@ -23,7 +23,8 @@ pub(super) struct CompactionContext<'a> {
     pub(super) closed_bucket: bool,
     /// The span `[start, end]` of `dest` a [`CompactionOp::RemoveRange`] rewrote (recomputed from
     /// the parent, or retracted as re-opened), which `dest`'s own rules must resync. Set before
-    /// any of it is touched, so a removal that fails partway still names it.
+    /// any of it is touched, so a removal that fails partway still names it; `None` again when
+    /// the removal left `dest` as it was.
     pub(super) rewritten: Option<(Timestamp, Timestamp)>,
     /// Buckets whose sample was taken out of `dest` because nothing in them counts any more.
     /// That writes nothing to [`Self::written`], so `dest`'s own rules learn of it from here,
@@ -651,23 +652,33 @@ fn handle_compaction_range_removal(
     let span_end = ctx.rule.bucket_last(last_bucket_start);
     ctx.rewritten = Some((first_bucket_start, span_end));
 
+    let Some(last) = ctx.parent.last_sample else {
+        // No bucket is open. Closed buckets before the range can outlive their samples, so only
+        // those from the range on go.
+        ctx.rule.clear();
+        let removed = ctx.dest.remove_range(first_bucket_start, Timestamp::MAX)?;
+        ctx.rewritten = (removed > 0).then_some((first_bucket_start, Timestamp::MAX));
+        return Ok(());
+    };
+
     // Buckets from the one holding the parent's last sample onwards are open, not published: the
-    // resync below retracts and rebuilds them. With an empty parent it clears everything.
-    if let Some(last) = ctx.parent.last_sample {
-        let open_start = ctx.rule.calc_bucket_start(last.timestamp);
-        if first_bucket_start < open_start {
-            let to = span_end.min(open_start - 1);
-            recompute_closed_buckets(ctx, first_bucket_start, to)?;
-            let min_ts = ctx.parent.get_min_timestamp();
-            if let Some((_, successor_last)) = refresh_successor(ctx, to, |_| min_ts)? {
-                ctx.rewritten = Some((first_bucket_start, span_end.max(successor_last)));
-            }
+    // resync below retracts and rebuilds them.
+    let open_start = ctx.rule.calc_bucket_start(last.timestamp);
+    let mut removed = 0;
+    if first_bucket_start < open_start {
+        let to = span_end.min(open_start - 1);
+        removed += recompute_closed_buckets(ctx, first_bucket_start, to)?;
+        let min_ts = ctx.parent.get_min_timestamp();
+        if let Some((_, successor_last)) = refresh_successor(ctx, to, |_| min_ts)? {
+            ctx.rewritten = Some((first_bucket_start, span_end.max(successor_last)));
         }
     }
 
-    if let Some(retracted_from) = resync_open_bucket_after_removal(ctx)? {
-        ctx.rewritten = Some((first_bucket_start.min(retracted_from), Timestamp::MAX));
+    let reopened = resync_open_bucket_after_removal(ctx, open_start)?;
+    if reopened > 0 {
+        ctx.rewritten = Some((first_bucket_start.min(open_start), Timestamp::MAX));
     }
+    removed += reopened;
     let min_ts = ctx.parent.get_min_timestamp();
     twa::refresh_neighbors(
         ctx,
@@ -679,6 +690,11 @@ fn handle_compaction_range_removal(
         |_| Some(min_ts),
     )?;
 
+    // A resync rebuilds the next level's open bucket without the samples that expired here, so
+    // it runs only if this destination changed.
+    if removed == 0 && ctx.written.is_empty() && ctx.retracted.is_empty() {
+        ctx.rewritten = None;
+    }
     Ok(())
 }
 
@@ -690,19 +706,20 @@ fn handle_compaction_range_removal(
 /// than the number of buckets: `TS.DEL key 0 <huge>` on a rule with a small bucketDuration once
 /// walked every bucket in the range and blocked the server (a 1e10-bucket range took ~13s
 /// against RTS's 0.02s for the same two samples).
+///
+/// Returns how many destination samples it dropped.
 fn recompute_closed_buckets(
     ctx: &mut CompactionContext,
     from: Timestamp,
     to: Timestamp,
-) -> TsdbResult<()> {
-    if !ctx.dest.is_empty() {
-        ctx.dest.remove_range(from, to)?;
-    }
+) -> TsdbResult<usize> {
+    let removed = ctx.dest.remove_range(from, to)?;
 
     let parent = ctx.parent;
     let min_ts = parent.get_min_timestamp();
     if ctx.rule.aggregator.reads_neighbors() {
-        return twa::rebuild_span(ctx, from, to, min_ts);
+        twa::rebuild_span(ctx, from, to, min_ts)?;
+        return Ok(removed);
     }
     let mut aggregator = ctx.rule.aggregator.clone();
     // Seeded once: the per-bucket resets below carry a counter's baseline through the span.
@@ -730,7 +747,7 @@ fn recompute_closed_buckets(
         add_dest_bucket(ctx, open, value, BucketWrite::Recalculation)?;
     }
 
-    Ok(())
+    Ok(removed)
 }
 
 /// Re-establish the rule's open bucket from the source's surviving samples, retracting any
@@ -751,36 +768,18 @@ fn recompute_closed_buckets(
 /// removed range) is also what makes the re-opened bucket publish the right value when a later
 /// write closes it again: its surviving samples are simply re-aggregated.
 ///
-/// Returns where the retraction started when it removed any destination sample.
+/// Returns how many destination samples it dropped.
 fn resync_open_bucket_after_removal(
     ctx: &mut CompactionContext<'_>,
-) -> TsdbResult<Option<Timestamp>> {
-    let Some(last_sample) = ctx.parent.last_sample else {
-        // Source is empty, so no bucket can ever have closed: the destination holds nothing
-        // valid and there is no aggregation in progress.
-        ctx.rule.clear();
-        let removed = if ctx.dest.is_empty() {
-            0
-        } else {
-            ctx.dest.remove_range(Timestamp::MIN, Timestamp::MAX)?
-        };
-        // Timestamps are non-negative, so 0 is where the retraction starts — and, unlike
-        // `Timestamp::MIN`, a bound the next level's bucket arithmetic can take.
-        return Ok((removed > 0).then_some(0));
-    };
-
-    let (open_start, open_last) = ctx.rule.get_bucket_range(last_sample.timestamp);
-
+    open_start: Timestamp,
+) -> TsdbResult<usize> {
     // The re-opened bucket and anything after it are no longer closed.
-    let removed = if ctx.dest.is_empty() {
-        0
-    } else {
-        ctx.dest.remove_range(open_start, Timestamp::MAX)?
-    };
+    let removed = ctx.dest.remove_range(open_start, Timestamp::MAX)?;
 
+    let open_last = ctx.rule.bucket_last(open_start);
     recalculate_current_bucket(ctx, open_start, open_last, ctx.parent.get_min_timestamp())?;
 
-    Ok((removed > 0).then_some(open_start))
+    Ok(removed)
 }
 
 /// Start accumulating the bucket that begins at `bucket_start` from scratch. A counter
@@ -1732,7 +1731,10 @@ mod tests {
                 apply_op(&mut cctx, CompactionOp::RemoveRange { start, end }).unwrap();
                 cctx.rewritten
             };
-            let (start, end) = span.expect("a removal names the span it rewrote");
+            // As in the cascade, a level that lost nothing leaves the next one alone.
+            let Some((start, end)) = span else {
+                return;
+            };
             let mut cctx = CompactionContext::new(&self.mid, &mut self.dst, &mut self.to_dst);
             apply_op(&mut cctx, CompactionOp::RemoveRange { start, end }).unwrap();
         }

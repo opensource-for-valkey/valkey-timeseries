@@ -142,9 +142,9 @@ class TestTsDel(ValkeyTimeSeriesTestCaseBase):
         assert 1020 not in timestamps
 
     def test_del_propagates_resolved_bounds(self):
-        """TS.DEL propagates the bounds it resolved, not the ones it was given: `-`, `+`,
-        `*` and relative bounds re-resolved on a replica or an AOF replay against a
-        different clock or series would delete a different window."""
+        """TS.DEL propagates the bounds it resolved, not the ones it was given: `*` and relative
+        bounds resolved again on a replica or an AOF replay, against a different clock, would
+        delete a different window."""
         import glob
         import os
 
@@ -157,7 +157,7 @@ class TestTsDel(ValkeyTimeSeriesTestCaseBase):
         assert c.execute_command("TS.DEL", "del:resolved", "-", "+") == 3
 
         aof_dir = os.path.join(c.config_get("dir")["dir"], c.config_get("appenddirname")["appenddirname"])
-        expected = b"*4\r\n$6\r\nTS.DEL\r\n$12\r\ndel:resolved\r\n$4\r\n1000\r\n$4\r\n3000\r\n"
+        expected = b"*4\r\n$6\r\nTS.DEL\r\n$12\r\ndel:resolved\r\n$1\r\n0\r\n$19\r\n9223372036854775807\r\n"
 
         def aof_bytes():
             data = b""

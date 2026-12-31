@@ -26,11 +26,12 @@ that timestamp, if one exists.
 - Returns `0` when the range contains no samples; this is not an error.
 - Deletion can span multiple chunks.
 - If the series participates in compaction rules, affected destination series are updated to reflect the deletion.
+  A delete that empties the source keeps the rollup buckets before the one that holds `fromTimestamp`.
 - If the series has both compaction rules and a retention period, the range must start in a bucket the series still holds
   in full. For every rule, the bucket containing `fromTimestamp` must start at or after the oldest retained timestamp
   (the last sample's timestamp minus the retention period). Otherwise the command is refused and nothing is deleted,
-  because recomputing that bucket from the remaining samples would rewrite rollup history. `-` means timestamp 0 for
-  this check, so with wall-clock timestamps `TS.DEL key - +` is always refused on such a series.
+  because recomputing that bucket from the remaining samples would rewrite rollup history. `-` means timestamp 0,
+  so with wall-clock timestamps `TS.DEL key - +` is always refused on such a series.
   A rule whose destination was deleted, overwritten or given to another source does not count.
   Only the bucket's own samples count: a `twa` or counter bucket also reads the sample before it, and if that one has
   expired the bucket is recomputed without it, as [`TS.RANGE`](ts.range.md) over the source would.

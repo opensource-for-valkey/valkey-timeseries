@@ -1736,3 +1736,23 @@
     publishing a bucket of them would make a chain's rollups depend on how the writes were
     batched.
   since: 0.1.0
+
+# ⚠️ `behavior`-kind: needs owner sign-off in the PR that introduces it (§5.3).
+# Probed on redis:8.12 (2026-12-29). documentation_only: the delta is a missing row on a
+# destination, which no regex could scope away from real bugs. Pinned by
+# tests/compat/test_compat_compaction.py::TestDelThatEmptiesTheSource.
+- id: DIV-0076
+  command: TS.RANGE
+  kind: behavior
+  documentation_only: true
+  description: >
+    A `TS.DEL` removes the last live sample of a compaction source. RedisTimeSeries 8.12 also
+    takes the destination's newest bucket before the deleted range; we keep it. When expired
+    source samples lie behind that bucket, the reference still stores them and publishes the
+    bucket again at the next append (a `twa` bucket with a new value, since its next sample
+    changed). When a client wrote the bucket to the destination directly, the reference loses it.
+  rationale: >
+    Owner sign-off pending (behavior kind, §5.3). We drop expired samples before the delete, so
+    matching the reference would delete a published bucket for good, or need its chunk-granular
+    retention, as for DIV-0021.
+  since: 0.1.0
