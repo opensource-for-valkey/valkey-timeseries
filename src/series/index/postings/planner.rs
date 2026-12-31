@@ -1,4 +1,4 @@
-//! Boolean set algebra: assembling a list of filters or selectors into a single bitmap.
+//! Boolean set algebra: assembling a list of filters or selectors into a single posting list.
 //!
 //! Follows Prometheus's `PostingsForMatchers` strategy. Matchers are split into intersecting and
 //! subtracting sets, ordered so the intersecting ones run first (keeping the base of subtraction
@@ -8,8 +8,9 @@
 //! one read of its values; see [`super::label_groups`].
 
 use super::label_groups::{MemberTests, Planned, Step, member_tests, plan, value_source};
+use super::posting_list::intersection;
 use super::terms::{Terms, ValueSource, union_cow};
-use super::{EMPTY_BITMAP, Postings, PostingsBitmap};
+use super::{PostingList, Postings};
 use crate::labels::filters::{FilterList, LabelFilter, PredicateMatch, SeriesSelector};
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -21,7 +22,7 @@ impl<'a> Terms<'a> {
     pub(super) fn postings_for_label_filters(
         self,
         filters: &[LabelFilter],
-    ) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
+    ) -> ValkeyResult<Cow<'a, PostingList>> {
         if filters.is_empty() {
             return Ok(Cow::Borrowed(self.all()));
         }
@@ -31,14 +32,14 @@ impl<'a> Terms<'a> {
             if !filter.is_negative_matcher() && !filter.matches_empty() {
                 let it = self.postings_for_filter(filter)?;
                 if it.is_empty() {
-                    return Ok(Cow::Borrowed(&*EMPTY_BITMAP));
+                    return Ok(Cow::Owned(PostingList::new()));
                 }
                 return Ok(it);
             }
         }
 
-        let mut its: SmallVec<[_; 4]> = SmallVec::new();
-        let mut not_its: SmallVec<[Cow<PostingsBitmap>; 4]> = SmallVec::new();
+        let mut its: SmallVec<[Cow<PostingList>; 4]> = SmallVec::new();
+        let mut not_its: SmallVec<[Cow<PostingList>; 4]> = SmallVec::new();
 
         // A filter that accepts "" also selects the series without its label, so it can only
         // remove series (`not_its`, or nothing for `.*`). One that rejects "" needs the label
@@ -75,7 +76,7 @@ impl<'a> Terms<'a> {
                         }
                     };
                     if it.is_empty() {
-                        return Ok(Cow::Borrowed(&*EMPTY_BITMAP));
+                        return Ok(Cow::Owned(PostingList::new()));
                     }
                     its.push(it);
                     continue;
@@ -106,13 +107,13 @@ impl<'a> Terms<'a> {
                     continue;
                 }
                 PredicateMatch::MatchNone => {
-                    return Ok(Cow::Borrowed(&*EMPTY_BITMAP));
+                    return Ok(Cow::Owned(PostingList::new()));
                 }
                 // Every series carrying the label.
                 PredicateMatch::HasLabel => {
                     let it = self.postings_for_all_label_values(&filter.label);
                     if it.is_empty() {
-                        return Ok(Cow::Borrowed(&*EMPTY_BITMAP));
+                        return Ok(Cow::Owned(PostingList::new()));
                     }
                     its.push(it);
                 }
@@ -133,7 +134,7 @@ impl<'a> Terms<'a> {
                         self.postings_for_filter(filter)?
                     };
                     if it.is_empty() {
-                        return Ok(Cow::Borrowed(&*EMPTY_BITMAP));
+                        return Ok(Cow::Owned(PostingList::new()));
                     }
                     its.push(it);
                 }
@@ -153,15 +154,8 @@ impl<'a> Terms<'a> {
         let base = match its.len() {
             // No intersecting filter: subtract from every series.
             0 => Cow::Borrowed(self.all()),
-            // a single intersecting set stays borrowed if nothing is subtracted from it
-            1 => its
-                .pop()
-                .expect("index planner: intersecting set must have at least one element"),
-            _ => {
-                // sort by cardinality first to reduce the amount of work
-                its.sort_by_cached_key(|a| a.cardinality());
-                Cow::Owned(intersection(its))
-            }
+            // A single intersecting set stays borrowed if nothing is subtracted from it.
+            _ => intersection(&mut its),
         };
 
         let mut not_its = not_its.into_iter().filter(|not| !not.is_empty());
@@ -189,7 +183,7 @@ impl<'a> Terms<'a> {
     pub(super) fn postings_for_selector(
         self,
         selector: &SeriesSelector,
-    ) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
+    ) -> ValkeyResult<Cow<'a, PostingList>> {
         match &selector {
             SeriesSelector::And(filters) => self.postings_for_label_filters(filters),
             SeriesSelector::Or(filters) => self.process_or_matchers(filters),
@@ -199,9 +193,9 @@ impl<'a> Terms<'a> {
     pub(super) fn postings_for_selectors(
         self,
         selectors: &[SeriesSelector],
-    ) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
+    ) -> ValkeyResult<Cow<'a, PostingList>> {
         match selectors {
-            [] => Ok(Cow::Borrowed(&*EMPTY_BITMAP)),
+            [] => Ok(Cow::Owned(PostingList::new())),
             [selector] => {
                 let result = self.postings_for_selector(selector)?;
                 Ok(self.mask_cow(result))
@@ -211,8 +205,7 @@ impl<'a> Terms<'a> {
 
                 let mut result = first.into_owned();
                 for selector in &selectors[1..] {
-                    let bitmap = self.postings_for_selector(selector)?;
-                    result.and_inplace(&bitmap);
+                    result.and_inplace(&self.postings_for_selector(selector)?);
                 }
 
                 self.mask(&mut result);
@@ -222,15 +215,15 @@ impl<'a> Terms<'a> {
         }
     }
 
-    fn process_or_matchers(self, filters: &[FilterList]) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
+    fn process_or_matchers(self, filters: &[FilterList]) -> ValkeyResult<Cow<'a, PostingList>> {
         match filters {
             // A union of no groups is empty. The parser never builds one, and it must not widen
             // to every series.
-            [] => Ok(Cow::Borrowed(&*EMPTY_BITMAP)),
+            [] => Ok(Cow::Owned(PostingList::new())),
             [filters] => self.postings_for_label_filters(filters),
             _ => filters
                 .iter()
-                .try_fold(Cow::Borrowed(&*EMPTY_BITMAP), |acc, matchers| {
+                .try_fold(Cow::Owned(PostingList::new()), |acc, matchers| {
                     Ok(union_cow(acc, self.postings_for_label_filters(matchers)?))
                 }),
         }
@@ -243,7 +236,7 @@ impl Postings {
     pub fn postings_for_label_filters<'a>(
         &'a self,
         filters: &[LabelFilter],
-    ) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
+    ) -> ValkeyResult<Cow<'a, PostingList>> {
         let terms = self.terms();
         let result = terms.postings_for_label_filters(filters)?;
         Ok(terms.mask_cow(result))
@@ -252,49 +245,21 @@ impl Postings {
     pub fn postings_for_selector<'a>(
         &'a self,
         selector: &SeriesSelector,
-    ) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
+    ) -> ValkeyResult<Cow<'a, PostingList>> {
         self.terms().postings_for_selector(selector)
     }
 
     pub fn postings_for_selectors<'a>(
         &'a self,
         selectors: &[SeriesSelector],
-    ) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
+    ) -> ValkeyResult<Cow<'a, PostingList>> {
         self.terms().postings_for_selectors(selectors)
     }
 }
 
-fn intersection<'a, I>(its: I) -> PostingsBitmap
-where
-    I: IntoIterator<Item = Cow<'a, PostingsBitmap>>,
-{
-    let mut its = its.into_iter();
-    let Some(first) = its.next() else {
-        return PostingsBitmap::new();
-    };
-    let Some(second) = its.next() else {
-        return first.into_owned();
-    };
-    // A borrowed `first` gets a fresh bitmap sized to the intersection rather than a full clone;
-    // an owned one is narrowed in place.
-    let mut result = match first {
-        Cow::Borrowed(first) => first.and(&second),
-        Cow::Owned(mut first) => {
-            first.and_inplace(&second);
-            first
-        }
-    };
-    for it in its {
-        if result.is_empty() {
-            break;
-        }
-        result.and_inplace(&it);
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::IndexKey;
     use super::*;
     use crate::labels::filters::{MatchOp, PredicateValue};
 
@@ -305,11 +270,219 @@ mod tests {
         }
     }
 
+    /// Series 1 to 200 under `job=api`: too long a list to be an array, so a read can borrow it.
+    fn long_job_api_list() -> Postings {
+        let mut postings = Postings::default();
+        for id in 1..=200 {
+            postings.add_posting_for_label_value(id, "job", "api");
+        }
+        postings
+    }
+
+    /// What a filter of [`short_list_fleet`] asks of one label.
+    #[derive(Clone, Copy, Debug)]
+    enum Want {
+        Is(&'static str),
+        IsNot(&'static str),
+        OneOf(&'static [&'static str]),
+        Present,
+        Absent,
+    }
+
+    impl Want {
+        fn accepts(self, value: Option<&str>) -> bool {
+            match self {
+                Want::Is(want) => value == Some(want),
+                Want::IsNot(want) => value != Some(want),
+                Want::OneOf(wants) => value.is_some_and(|value| wants.contains(&value)),
+                Want::Present => value.is_some(),
+                Want::Absent => value.is_none(),
+            }
+        }
+
+        fn filter(self, label: &str) -> LabelFilter {
+            let label = label.to_string();
+            match self {
+                Want::Is(value) => LabelFilter::equals(label, value),
+                Want::IsNot(value) => LabelFilter::not_equals(label, value),
+                Want::OneOf(values) => filter(
+                    &label,
+                    PredicateMatch::Equal(PredicateValue::from(
+                        values.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+                    )),
+                ),
+                Want::Present => filter(&label, PredicateMatch::HasLabel),
+                Want::Absent => filter(&label, PredicateMatch::LacksLabel),
+            }
+        }
+    }
+
+    type Labels = std::collections::HashMap<&'static str, String>;
+
+    /// 600 series, the first 300 with consecutive ids and the rest a chunk apart, so a `pod`
+    /// (20 series) is an array of either kind. `team` (4) and `zone` (60, on every fifth series)
+    /// are arrays too; `env` (300) and `job` (200) are bitmaps. Some series are stale and some
+    /// hidden, their ids still in the lists. Returns the visible series beside the index.
+    fn short_list_fleet() -> (Postings, Vec<(u64, Labels)>) {
+        let mut postings = Postings::default();
+        let mut series = Vec::new();
+        for i in 0..600u64 {
+            let id = if i < 300 {
+                1 + i
+            } else {
+                (1 << 20) + (i - 300) * 70_000
+            };
+            let mut labels = Labels::from([
+                ("pod", format!("p{}", i / 20)),
+                ("team", format!("t{}", i % 150)),
+                ("env", ["prod", "dev"][(i % 2) as usize].to_string()),
+                ("job", format!("j{}", i % 3)),
+            ]);
+            if i % 5 == 0 {
+                labels.insert("zone", format!("z{}", i % 2));
+            }
+            for (name, value) in &labels {
+                postings.add_posting_for_label_value(id, name, value);
+            }
+            postings.all_postings.add(id);
+            series.push((id, labels));
+        }
+        let id_of = |i: usize| series[i].0;
+        // In `p0`, `p1` (consecutive ids) and `p15` (a chunk apart); `p2` and `p16` likewise.
+        let stale = [id_of(5), id_of(25), id_of(310)];
+        let hidden = [id_of(45), id_of(330)];
+        postings.mark_ids_as_stale(&stale);
+        for id in hidden {
+            postings.hidden_ids.hide(id, 0, &mut postings.all_postings);
+        }
+        series.retain(|(id, _)| !stale.contains(id) && !hidden.contains(id));
+        (postings, series)
+    }
+
+    #[test]
+    fn intersections_with_short_lists_match_a_scan_of_the_series() {
+        use Want::*;
+        let (postings, series) = short_list_fleet();
+        let key = |name: &str, value: &str| IndexKey::for_label_value(name, value);
+        for (name, value, array) in [
+            ("pod", "p0", true),
+            ("pod", "p15", true),
+            ("team", "t5", true),
+            ("zone", "z0", true),
+            ("env", "prod", false),
+            ("job", "j0", false),
+        ] {
+            let list = postings.label_index.get(&key(name, value)).unwrap();
+            assert_eq!(list.is_array(), array, "{name}={value}");
+        }
+
+        // `t5` has a series in each of `p0`, `p7`, `p15` and `p22`.
+        let others: &[&[(&str, Want)]] = &[
+            &[],
+            &[("env", Is("prod"))],
+            &[("env", Is("prod")), ("job", Is("j0"))],
+            &[("env", IsNot("dev"))],
+            &[("env", Is("prod")), ("job", IsNot("j1"))],
+            &[("job", IsNot("j1")), ("env", IsNot("dev"))],
+            &[("team", Is("t5"))],
+            &[("team", Is("t6")), ("env", Is("dev"))],
+            &[("team", OneOf(&["t5", "t6", "t7"]))],
+            &[("team", OneOf(&["t5", "t6"])), ("env", Is("prod"))],
+            &[("zone", Present)],
+            &[("zone", Absent)],
+            &[("zone", Is("z0")), ("job", Is("j0"))],
+            &[("zone", Is("z1")), ("env", IsNot("dev"))],
+            &[("env", Is("nope"))],
+        ];
+        let pods = [
+            "p0", "p1", "p2", "p7", "p14", "p15", "p16", "p22", "p29", "nope",
+        ];
+        let mut cases: Vec<Vec<(&str, Want)>> = Vec::new();
+        for pod in pods {
+            for other in others {
+                // Either order: the planner sorts its steps, and must not depend on theirs.
+                cases.push([&[("pod", Is(pod))], *other].concat());
+                cases.push([*other, &[("pod", Is(pod))]].concat());
+            }
+        }
+        cases.push(vec![("team", Is("t5")), ("env", Is("prod"))]);
+        cases.push(vec![("team", Is("t5")), ("pod", OneOf(&["p0", "p15"]))]);
+        cases.push(vec![("zone", Is("z0")), ("env", Is("dev"))]);
+        cases.push(vec![("zone", Is("z0")), ("team", Is("t5"))]);
+
+        let terms = postings.terms();
+        for case in cases {
+            let filters: Vec<LabelFilter> = case.iter().map(|(l, want)| want.filter(l)).collect();
+            let mut expected: Vec<u64> = series
+                .iter()
+                .filter(|(_, labels)| {
+                    case.iter()
+                        .all(|(l, want)| want.accepts(labels.get(l).map(String::as_str)))
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            expected.sort_unstable();
+            let found = terms.postings_for_label_filters(&filters).unwrap();
+            assert_eq!(found.iter().collect::<Vec<_>>(), expected, "{case:?}");
+        }
+    }
+
+    /// Three series a chunk apart under `host=a`, and with every other series under `job=api`.
+    fn short_host_list() -> Postings {
+        let mut postings = long_job_api_list();
+        for id in [1 << 20, 2 << 20, 3 << 20] {
+            postings.add_posting_for_label_value(id, "host", "a");
+            postings.add_posting_for_label_value(id, "job", "api");
+            postings.all_postings.add(id);
+        }
+        postings
+    }
+
+    #[test]
+    fn an_equality_on_a_short_list_is_answered_with_the_stored_list() {
+        let postings = short_host_list();
+        let key = IndexKey::for_label_value("host", "a");
+        let stored = postings.label_index.get::<IndexKey>(&key).unwrap();
+        assert!(stored.is_array());
+
+        let filters = [LabelFilter::equals("host".to_string(), "a")];
+        let result = postings
+            .terms()
+            .postings_for_label_filters(&filters)
+            .unwrap();
+        assert!(matches!(result, Cow::Borrowed(list) if std::ptr::eq(list, stored)));
+    }
+
+    #[test]
+    fn a_short_list_stays_one_through_an_intersection_and_a_subtraction() {
+        let mut postings = short_host_list();
+        postings.add_posting_for_label_value(2 << 20, "env", "dev");
+
+        let filters = [
+            LabelFilter::equals("job".to_string(), "api"),
+            LabelFilter::equals("host".to_string(), "a"),
+            LabelFilter::not_equals("env".to_string(), "dev"),
+        ];
+        let result = postings
+            .terms()
+            .postings_for_label_filters(&filters)
+            .unwrap();
+        assert!(result.is_array(), "no bitmap is built of three ids");
+        assert_eq!(result.iter().collect::<Vec<_>>(), [1 << 20, 3 << 20]);
+
+        // Nor of what a stale id leaves of them.
+        postings.mark_id_as_stale(1 << 20);
+        let result = postings
+            .terms()
+            .postings_for_label_filters(&filters)
+            .unwrap();
+        assert!(result.is_array());
+        assert_eq!(result.iter().collect::<Vec<_>>(), [3 << 20]);
+    }
+
     #[test]
     fn subtracting_an_absent_value_keeps_the_base_borrowed() {
-        let mut postings = Postings::default();
-        postings.add_posting_for_label_value(1, "job", "api");
-        postings.add_posting_for_label_value(2, "job", "api");
+        let mut postings = long_job_api_list();
         postings.add_posting_for_label_value(2, "env", "prod");
 
         let filters = [
@@ -321,7 +494,7 @@ mod tests {
             .postings_for_label_filters(&filters)
             .unwrap();
         assert!(matches!(result, Cow::Borrowed(_)));
-        assert_eq!(result.iter().collect::<Vec<_>>(), vec![1, 2]);
+        assert!(result.iter().eq(1..=200));
 
         let filters = [
             filter("job", PredicateMatch::Equal(PredicateValue::from("api"))),
@@ -334,14 +507,13 @@ mod tests {
             .terms()
             .postings_for_label_filters(&filters)
             .unwrap();
-        assert_eq!(result.iter().collect::<Vec<_>>(), vec![1]);
+        assert!(result.iter().eq((1..=200).filter(|&id| id != 2)));
     }
 
     #[test]
     fn or_selector_with_one_non_empty_branch_stays_borrowed() {
-        let mut postings = Postings::default();
-        postings.add_posting_for_label_value(1, "job", "api");
-        postings.add_posting_for_label_value(2, "job", "web");
+        let mut postings = long_job_api_list();
+        postings.add_posting_for_label_value(201, "job", "web");
 
         let branch = |value: &str| {
             FilterList::from(vec![filter(
@@ -352,11 +524,11 @@ mod tests {
         let selector = SeriesSelector::Or(vec![branch("api"), branch("missing")]);
         let result = postings.postings_for_selector(&selector).unwrap();
         assert!(matches!(result, Cow::Borrowed(_)));
-        assert_eq!(result.iter().collect::<Vec<_>>(), vec![1]);
+        assert!(result.iter().eq(1..=200));
 
         let selector = SeriesSelector::Or(vec![branch("api"), branch("web")]);
         let result = postings.postings_for_selector(&selector).unwrap();
-        assert_eq!(result.iter().collect::<Vec<_>>(), vec![1, 2]);
+        assert!(result.iter().eq(1..=201));
     }
 
     #[test]

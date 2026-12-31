@@ -20,12 +20,14 @@
 //!    written grouped by their shared `name=` prefix, emitted once per group rather than once
 //!    per entry — the on-disk analogue of the prefix sharing the ART gives us in memory. Label
 //!    *value* cardinality is what grows (hosts, instances); the set of label *names* is small
-//!    and schema-bound, so a name with k values costs one copy of the name instead of k.
+//!    and schema-bound, so a name with k values costs one copy of the name instead of k. Each
+//!    entry is a key suffix and a posting list: one byte for the list's form, then varint id
+//!    deltas for a short list or a bitmap for a long one ([`PostingList::write`]).
 //! 4. **Id directory**, ascending, as varint id deltas paired with key names.
 //!
 //! Stale ids are not part of the format; see [`serialize`].
 
-use super::{HiddenSet, IndexKey, Postings, PostingsBitmap, PostingsIndex, StaleSet};
+use super::{HiddenSet, IndexKey, PostingList, Postings, PostingsBitmap, PostingsIndex, StaleSet};
 use crate::common::encoding::{
     try_read_byte_slice, try_read_u8, try_read_uvarint, write_byte_slice, write_u8, write_uvarint,
 };
@@ -90,11 +92,12 @@ const MAX_BITMAP_BLOB_BYTES: usize = 256 * 1024 * 1024;
 /// *once* and the decoder rebuilds it *per entry*, so `n` minimum-size entries under one long
 /// prefix cost `n * MIN_ENTRY_BYTES` bytes of payload but `n * prefix.len()` bytes of memory.
 ///
-/// Prefix sharing is real compression, so the honest ratio is above 1 — but not by much, because
-/// a group's per-entry cost is dominated by its bitmap, which no amount of sharing shrinks. Real
-/// schemas sit well under 1; 16 leaves room for a pathologically long label name over
-/// single-byte values.
-const MAX_KEY_EXPANSION_RATIO: usize = 16;
+/// Prefix sharing is real compression, so an honest payload can expand too, but not by much: an
+/// entry carries its value and at least one id (ten bytes, with the epoch in its high bits), and
+/// each series its key name, none of which sharing shrinks. Real schemas sit well under 1. A
+/// 200-byte label name over short values, one series each, reaches about 9; 32 leaves room for
+/// longer ones.
+const MAX_KEY_EXPANSION_RATIO: usize = 32;
 
 /// The label-key bytes still allowed to be reconstructed, out of [`MAX_KEY_EXPANSION_RATIO`]
 /// times a whole payload.
@@ -141,14 +144,9 @@ impl KeyBudget {
 /// Cheapest possible group-directory entry: a one-byte zero length and a one-byte count.
 const MIN_GROUP_BYTES: usize = 2;
 
-/// Cheapest possible label entry: a one-byte zero-length suffix, a one-byte blob length, and the
-/// smallest non-empty portable `Bitmap64` the encoder writes: an 8-byte bucket count, a 4-byte
-/// high word, and a 15-byte roaring32 holding a single run container (run cookie, run flags,
-/// key/cardinality, run count, one run). That is the shape `run_optimize` gives any bucket that
-/// is one run of four or more consecutive ids — ordinary for series created together — and it
-/// undercuts the 18-byte single-element array container by three bytes. Pinned by
-/// `min_entry_bytes_is_the_cheapest_encoder_shape`.
-const MIN_ENTRY_BYTES: usize = 1 + 1 + 27;
+/// Cheapest possible label entry: a one-byte zero-length suffix, a one-byte list form, a one-byte
+/// id count and a one-byte id. Pinned by `min_entry_bytes_is_the_cheapest_encoder_shape`.
+const MIN_ENTRY_BYTES: usize = 4;
 
 /// Cheapest possible id-directory entry: a one-byte delta varint and a one-byte zero length.
 const MIN_ID_ENTRY_BYTES: usize = 2;
@@ -252,7 +250,8 @@ pub(in crate::series::index) fn serialize(
     // subset property hold on the written form — every label bitmap below is masked by the same
     // stale set that `all_postings` has already had removed. Hidden ids are written as ordinary
     // ones: their keys are in the snapshot too, and hiding them again is the load's job.
-    write_bitmap(buf, &postings.hidden_ids.union_with(&postings.all_postings))?;
+    let directory = postings.hidden_ids.union_with(&postings.all_postings);
+    write_bitmap(buf, &directory.to_bitmap())?;
 
     // label_index in tree iteration order (sorted): cache-friendly ART rebuild on load. Sorted
     // order is also what makes the grouping a single pass — a group's entries are necessarily
@@ -263,10 +262,10 @@ pub(in crate::series::index) fn serialize(
     // The entries both passes write, decided without masking so the first pass copies nothing:
     // an entry survives iff stale masking leaves its bitmap non-empty.
     let live_entries = || {
-        postings.label_index.iter().filter(|(_, bitmap)| {
-            !bitmap.is_empty()
-                && (stale.is_empty() || bitmap.cardinality() > stale.stale_count_in(bitmap))
-        })
+        postings
+            .label_index
+            .iter()
+            .filter(|(_, list)| stale.has_live(list))
     };
 
     // Pass 1, the group directory: (prefix, entry count) pairs, one per distinct label name.
@@ -298,12 +297,12 @@ pub(in crate::series::index) fn serialize(
     drop(groups);
 
     // Pass 2, the entries, in the same order, written in place.
-    for (key, bitmap) in live_entries() {
+    for (key, list) in live_entries() {
         let (_, suffix) = split_label_key(key);
-        let cleaned: Cow<PostingsBitmap> = stale.mask_cow(Cow::Borrowed(bitmap));
+        let cleaned = stale.mask_cow(Cow::Borrowed(list));
         debug_assert!(!cleaned.is_empty(), "pass 1 counted an entry pass 2 drops");
         write_byte_slice(buf, suffix);
-        write_bitmap(buf, &cleaned)?;
+        cleaned.write(buf)?;
     }
 
     // id_to_key in ascending id order: ids share their high epoch bits and increment densely,
@@ -381,12 +380,12 @@ pub(in crate::series::index) fn deserialize(
                 return Err("label index entry with a NUL byte in its label".to_string());
             }
 
-            let bitmap = read_bitmap(buf)?;
-            // `serialize` drops entries whose bitmap is empty, before and after stale masking,
-            // so an empty one here is corrupt. Rejecting it is also what keeps MIN_ENTRY_BYTES
-            // honest: an 8-byte empty blob is the cheapest entry an amplifying payload can use.
-            if bitmap.is_empty() {
-                return Err("empty bitmap in label index entry".to_string());
+            let list = PostingList::read(buf)?;
+            // `serialize` drops entries whose list is empty, before and after stale masking, so
+            // an empty one here is corrupt. Rejecting it is also what keeps MIN_ENTRY_BYTES
+            // honest: an empty array is a byte shorter than any entry the encoder writes.
+            if list.is_empty() {
+                return Err("empty posting list in label index entry".to_string());
             }
             // `id_to_key` is the authoritative membership set and `all_postings` tracks it, so an
             // id here that is absent from it exists nowhere else in the index: it would survive
@@ -395,7 +394,7 @@ pub(in crate::series::index) fn deserialize(
             // Rejecting rather than intersecting keeps decode a pure round-trip — the payload is
             // reproduced exactly or discarded — and discarding is already the soft path back to a
             // keyspace rebuild.
-            if !bitmap.is_subset(&all_postings) {
+            if !list.is_subset(&all_postings) {
                 return Err(format!(
                     "label index entry {} holds ids absent from all_postings",
                     key.as_str()
@@ -405,7 +404,7 @@ pub(in crate::series::index) fn deserialize(
             // whose prefix and suffix split the same bytes differently — would replace the
             // earlier bitmap and silently drop its membership, while the directory and
             // `all_postings` stay intact and the post-load digest still matches.
-            match label_index.try_insert(key, bitmap) {
+            match label_index.try_insert(key, list) {
                 Ok(None) => {}
                 Ok(Some(_)) => {
                     return Err(format!(
@@ -461,7 +460,7 @@ pub(in crate::series::index) fn deserialize(
         // Stale ids were subtracted at save time; the loaded index starts clean.
         stale_ids: StaleSet::default(),
         hidden_ids: HiddenSet::default(),
-        all_postings,
+        all_postings: PostingList::from_bitmap(all_postings),
     })
 }
 
@@ -475,16 +474,8 @@ pub(in crate::series::index) fn deserialize_standalone(buf: &mut &[u8]) -> Decod
 
 #[cfg(test)]
 mod tests {
+    use super::super::posting_list::{SAVED_ARRAY, SAVED_BITMAP};
     use super::*;
-
-    /// The smallest blob `write_bitmap` can ever emit for a live entry.
-    fn min_bitmap_blob() -> Vec<u8> {
-        let mut bitmap = PostingsBitmap::new();
-        bitmap.add(1);
-        let mut blob = Vec::new();
-        let _ = bitmap.serialize_into_vec::<Portable>(&mut blob);
-        blob
-    }
 
     fn bitmap_of(ids: &[u64]) -> PostingsBitmap {
         let mut bitmap = PostingsBitmap::new();
@@ -492,14 +483,21 @@ mod tests {
         bitmap
     }
 
-    /// The `all_postings` every entry built from [`min_bitmap_blob`] is a subset of, so a test
+    /// `ids` as a label entry's list in bitmap form, whatever form the encoder would pick.
+    fn saved_bitmap(ids: &[u64]) -> Vec<u8> {
+        let mut buf = vec![SAVED_BITMAP];
+        write_bitmap(&mut buf, &bitmap_of(ids)).unwrap();
+        buf
+    }
+
+    /// The `all_postings` that `saved_bitmap(&[1])` is a subset of, so a test
     /// exercising some other check is not preempted by the subset check.
     fn live_ids() -> PostingsBitmap {
         bitmap_of(&[1])
     }
 
     /// Encodes a body directly, so a test can declare counts and lengths the encoder would never
-    /// produce. `groups` carries each prefix with its *declared* entry count, which the `entries`
+    /// produce. Each entry is a key suffix and an encoded list. `groups` carries each prefix with its *declared* entry count, which the `entries`
     /// that follow need not actually back.
     fn hostile_body(
         all_postings: &PostingsBitmap,
@@ -516,9 +514,9 @@ mod tests {
             write_byte_slice(&mut buf, prefix);
             write_uvarint(&mut buf, *count);
         }
-        for (suffix, blob) in entries {
+        for (suffix, list) in entries {
             write_byte_slice(&mut buf, suffix);
-            write_byte_slice(&mut buf, blob);
+            buf.extend_from_slice(list);
         }
         write_uvarint(&mut buf, declared_id_count);
         let mut prev = 0u64;
@@ -570,19 +568,17 @@ mod tests {
         );
     }
 
-    /// [`MIN_ENTRY_BYTES`] is important for the entry-count check, and it is derived from a
-    /// croaring format detail. Pin it against what the encoder actually writes, for every shape
-    /// that can be the cheapest: if it exceeds any of them, valid snapshots are rejected.
+    /// [`MIN_ENTRY_BYTES`] is important for the entry-count check. Pin it against what the encoder
+    /// writes for every shape that can be the cheapest: if it exceeds any of them, valid snapshots
+    /// are rejected.
     #[test]
     fn min_entry_bytes_is_the_cheapest_encoder_shape() {
-        let entry_len = |bitmap: &PostingsBitmap| {
+        let entry_len = |list: PostingList| {
             let mut entry = Vec::new();
             write_byte_slice(&mut entry, b"");
-            write_bitmap(&mut entry, bitmap).unwrap();
+            list.write(&mut entry).unwrap();
             entry.len()
         };
-
-        let singleton_array = bitmap_of(&[1]);
         let mut single_run = bitmap_of(&[1, 2, 3, 4]);
         assert!(
             single_run.run_optimize(),
@@ -590,20 +586,57 @@ mod tests {
         );
 
         let shapes = [
-            ("singleton array", entry_len(&singleton_array)),
-            ("single run", entry_len(&single_run)),
+            PostingList::of(&[1]),
+            bitmap_of(&[1]).into(),
+            single_run.into(),
         ];
-        for (shape, len) in shapes {
-            assert!(
-                MIN_ENTRY_BYTES <= len,
-                "{shape} entry is {len} bytes, under MIN_ENTRY_BYTES ({MIN_ENTRY_BYTES})"
-            );
-        }
-        let cheapest = shapes.iter().map(|(_, len)| *len).min().unwrap();
         assert_eq!(
-            cheapest, MIN_ENTRY_BYTES,
-            "MIN_ENTRY_BYTES must equal the cheapest encodable label entry"
+            shapes.map(entry_len).into_iter().min(),
+            Some(MIN_ENTRY_BYTES)
         );
+    }
+
+    /// The two forms in one body, with ids of two epochs, and a stale id in each.
+    #[test]
+    fn round_trips_short_and_long_lists() {
+        let mut postings = Postings::default();
+        let epoch = 0xABCDEF_u64 << 40;
+        for id in (1..=300).chain(epoch..epoch + 300) {
+            postings.add_posting_for_label_value(id, "job", "all");
+            postings.add_posting_for_label_value(id, "pod", &format!("p{}", id % 50));
+            postings.set_timeseries_key(id, format!("ts:{id}").as_bytes(), None);
+        }
+        postings.mark_id_as_stale(7);
+
+        let mut buf = Vec::new();
+        serialize(&mut buf, &postings).unwrap();
+        let mut slice = buf.as_slice();
+        let loaded = deserialize_standalone(&mut slice).expect("body should round-trip");
+
+        assert!(slice.is_empty(), "decoder must consume exactly the body");
+        assert_eq!(loaded.all_postings, postings.all_postings);
+        assert_eq!(loaded.label_index.len(), 51);
+        for ((ka, va), (kb, vb)) in loaded.label_index.iter().zip(postings.label_index.iter()) {
+            assert_eq!(ka, kb);
+            assert_eq!(va, &vb.andnot(&bitmap_of(&[7])), "{}", ka.as_str());
+        }
+    }
+
+    /// What `deserialize` rejects in an entry's list, beyond what reading an array checks.
+    #[test]
+    fn rejects_a_bad_array_entry() {
+        for (list, expected) in [
+            (vec![SAVED_ARRAY, 0], "empty posting list"),
+            (vec![SAVED_ARRAY, 2, 1, 1], "absent from all_postings"),
+            (vec![SAVED_ARRAY, 2, 1, 0], "zero delta"),
+            // Where the form is now, a body written before there was one has a blob length.
+            (vec![27, 1, 1], "unknown posting list form 27"),
+        ] {
+            let entries = [(b"web".to_vec(), list)];
+            let body = hostile_body(&live_ids(), &[(b"job=".to_vec(), 1)], &entries, 0, &[]);
+            let err = decode_err(&body);
+            assert!(err.contains(expected), "unexpected rejection: {err}");
+        }
     }
 
     /// The shape the cron's `run_optimize` leaves behind: a handful of series created together,
@@ -643,9 +676,9 @@ mod tests {
     fn rejects_amplifying_payload() {
         let mut prefix = vec![b'x'; 16 * 1024];
         prefix.push(b'=');
-        let blob = min_bitmap_blob();
+        let list = saved_bitmap(&[1]);
         let entries: Vec<(Vec<u8>, Vec<u8>)> = (0..2_000u64)
-            .map(|i| (format!("{i:06}").into_bytes(), blob.clone()))
+            .map(|i| (format!("{i:06}").into_bytes(), list.clone()))
             .collect();
 
         let body = hostile_body(
@@ -666,9 +699,9 @@ mod tests {
     #[test]
     fn rejects_lossy_utf8_expansion() {
         let prefix = vec![0xFFu8; 600];
-        let blob = min_bitmap_blob();
+        let list = saved_bitmap(&[1]);
         let entries: Vec<(Vec<u8>, Vec<u8>)> = (0..50u64)
-            .map(|i| (format!("{i:02}").into_bytes(), blob.clone()))
+            .map(|i| (format!("{i:02}").into_bytes(), list.clone()))
             .collect();
 
         let body = hostile_body(
@@ -693,7 +726,7 @@ mod tests {
     fn rejects_a_long_prefix_fanned_out_before_building_the_key() {
         let prefix = vec![b'x'; 64 * 1024];
         let entries: Vec<(Vec<u8>, Vec<u8>)> = (0..64)
-            .map(|i| (format!("{i:02}").into_bytes(), min_bitmap_blob()))
+            .map(|i| (format!("{i:02}").into_bytes(), saved_bitmap(&[1])))
             .collect();
         let body = hostile_body(
             &live_ids(),
@@ -745,22 +778,23 @@ mod tests {
         assert!(err.contains("id directory"), "unexpected rejection: {err}");
     }
 
-    /// `serialize` never emits one, and it is the cheapest entry an amplifying payload can use.
+    /// `serialize` never emits one.
     /// The suffix is long enough that the body clears the entry-count budget, so the empty
     /// bitmap is what the decoder rejects rather than the cheaper check that runs before it.
     #[test]
     fn rejects_empty_label_bitmap() {
-        let mut empty_blob = Vec::new();
-        let _ = PostingsBitmap::new().serialize_into_vec::<Portable>(&mut empty_blob);
         let body = hostile_body(
             &live_ids(),
             &[(b"job=".to_vec(), 1)],
-            &[(vec![b'w'; 24], empty_blob)],
+            &[(vec![b'w'; 24], saved_bitmap(&[]))],
             0,
             &[],
         );
         let err = decode_err(&body);
-        assert!(err.contains("empty bitmap"), "unexpected rejection: {err}");
+        assert!(
+            err.contains("empty posting list"),
+            "unexpected rejection: {err}"
+        );
     }
 
     /// A label bitmap may only name ids `all_postings` knows about. One that does not would reach
@@ -771,8 +805,8 @@ mod tests {
         let body = hostile_body(
             &bitmap_of(&[2]),
             &[(b"job=".to_vec(), 1)],
-            // `min_bitmap_blob` holds id 1, which `all_postings` above does not.
-            &[(vec![b'w'; 24], min_bitmap_blob())],
+            // the list holds id 1, which `all_postings` above does not.
+            &[(vec![b'w'; 24], saved_bitmap(&[1]))],
             0,
             &[],
         );
@@ -781,12 +815,6 @@ mod tests {
             err.contains("absent from all_postings"),
             "unexpected rejection: {err}"
         );
-    }
-
-    fn blob_of(ids: &[u64]) -> Vec<u8> {
-        let mut blob = Vec::new();
-        let _ = bitmap_of(ids).serialize_into_vec::<Portable>(&mut blob);
-        blob
     }
 
     /// A directory id that `all_postings` lacks would answer `has_id` while every
@@ -813,7 +841,7 @@ mod tests {
         let body = hostile_body(
             &live_ids(),
             &[(b"job=".to_vec(), 1)],
-            &[(b"web".to_vec(), min_bitmap_blob())],
+            &[(b"web".to_vec(), saved_bitmap(&[1]))],
             0,
             &[],
         );
@@ -854,8 +882,8 @@ mod tests {
             &all,
             &[(b"job=".to_vec(), 2)],
             &[
-                (b"web".to_vec(), blob_of(&[1])),
-                (b"web".to_vec(), blob_of(&[2])),
+                (b"web".to_vec(), saved_bitmap(&[1])),
+                (b"web".to_vec(), saved_bitmap(&[2])),
             ],
             2,
             &ids,
@@ -864,8 +892,8 @@ mod tests {
             &all,
             &[(b"jo".to_vec(), 1), (b"job=".to_vec(), 1)],
             &[
-                (b"b=web".to_vec(), blob_of(&[1])),
-                (b"web".to_vec(), blob_of(&[2])),
+                (b"b=web".to_vec(), saved_bitmap(&[1])),
+                (b"web".to_vec(), saved_bitmap(&[2])),
             ],
             2,
             &ids,
@@ -919,7 +947,10 @@ mod tests {
             let mut postings = Postings::default();
             let mut bitmap = PostingsBitmap::new();
             bitmap.add(1);
-            postings.label_index.try_insert(key, bitmap).unwrap();
+            postings
+                .label_index
+                .try_insert(key, PostingList::from_bitmap(bitmap))
+                .unwrap();
             postings.all_postings.add(1);
             postings.id_to_key.insert(1, b"k".to_vec().into());
             let mut buf = Vec::new();
@@ -945,7 +976,10 @@ mod tests {
         ] {
             let mut bitmap = PostingsBitmap::new();
             bitmap.add(id);
-            postings.label_index.try_insert(key, bitmap).unwrap();
+            postings
+                .label_index
+                .try_insert(key, PostingList::from_bitmap(bitmap))
+                .unwrap();
             postings.all_postings.add(id);
         }
         let long_key: super::super::KeyType = vec![b'k'; 100 * 1024].into();
@@ -980,7 +1014,10 @@ mod tests {
             bitmap.add(i + 1);
             postings
                 .label_index
-                .try_insert(IndexKey::for_label_value(&name, &format!("{i}")), bitmap)
+                .try_insert(
+                    IndexKey::for_label_value(&name, &format!("{i}")),
+                    PostingList::from_bitmap(bitmap),
+                )
                 .unwrap();
             postings.all_postings.add(i + 1);
             postings.set_timeseries_key(i + 1, format!("{i}").as_bytes(), None);

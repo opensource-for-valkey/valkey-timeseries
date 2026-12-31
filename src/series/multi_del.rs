@@ -5,14 +5,13 @@ use crate::common::threads::{ParMutRayon, request_par_threads};
 use crate::config::num_threads;
 use crate::error::{TsdbError, TsdbResult};
 use crate::labels::filters::SeriesSelector;
-use crate::series::index::{PostingsBitmap, read_timeseries_index, with_timeseries_postings};
+use crate::series::index::{PostingList, read_timeseries_index, with_timeseries_postings};
 use crate::series::{
     SeriesGuardMut, SeriesRef, TimeSeries, TimestampRange, batch_feeds_itself, is_key_in_use,
     resync_rules_after_removal, try_get_timeseries_mut,
 };
 use ahash::AHashSet;
 use blart::AsBytes;
-use croaring::bitmap64::Bitmap64Iterator;
 use orx_parallel::Par;
 use smallvec::SmallVec;
 use std::ops::Deref;
@@ -90,7 +89,7 @@ fn handle_delete_range(
     // we iterate over ids instead of keys to be able to do parallel deletions
     let ids = with_timeseries_postings(ctx, |index| {
         let ids = index.postings_for_selectors(filters)?.into_owned();
-        Ok::<PostingsBitmap, ValkeyError>(ids)
+        Ok::<PostingList, ValkeyError>(ids)
     })?;
 
     let num_threads = usize::max(num_threads(), 2);
@@ -236,7 +235,7 @@ fn finish_removal(
 
 fn fetch_series_batch<'a>(
     ctx: &'a Context,
-    cursor: &mut Bitmap64Iterator<'_>,
+    cursor: &mut impl Iterator<Item = SeriesRef>,
     batch_size: usize,
 ) -> (Vec<SeriesGuardMut<'a>>, Vec<ValkeyString>) {
     // Resolves the caller's identity once (reusing a fan-out request's already-resolved

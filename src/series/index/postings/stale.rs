@@ -10,7 +10,8 @@
 //! which are free when nothing is marked. Reads sourced from `all_postings` need no masking at
 //! all — [`Postings::mark_ids_as_stale`] evicts from that set eagerly.
 
-use super::{IndexKey, Postings, PostingsBitmap};
+use super::posting_list::mask_cow;
+use super::{IndexKey, PostingList, Postings, PostingsBitmap};
 use crate::common::metrics::task as metrics;
 use crate::series::SeriesRef;
 use std::borrow::Cow;
@@ -48,40 +49,50 @@ impl StaleSet {
                 .map_or(0, crate::series::index::memory::bitmap_heap_size)
     }
 
-    /// How many of `postings`' ids are stale. Cheaper than masking when only the count is wanted.
+    /// How many of `list`'s ids are stale. Cheaper than masking when only the count is wanted.
     #[inline]
-    pub(in crate::series::index) fn stale_count_in(&self, postings: &PostingsBitmap) -> u64 {
-        self.ids.and_cardinality(postings)
+    pub(in crate::series::index) fn stale_count_in(&self, list: &PostingList) -> u64 {
+        if self.ids.is_empty() {
+            return 0;
+        }
+        list.and_cardinality(&self.ids)
+    }
+
+    /// Whether `list` holds an id that is not stale.
+    #[inline]
+    pub(in crate::series::index) fn has_live(&self, list: &PostingList) -> bool {
+        if self.ids.is_empty() {
+            !list.is_empty()
+        } else {
+            !list.is_subset(&self.ids)
+        }
+    }
+
+    /// Drops every stale id from a stored `list`. No-op when nothing is marked.
+    #[inline]
+    fn drain(&self, list: &mut PostingList) {
+        if !self.ids.is_empty() {
+            list.andnot_inplace(&self.ids);
+        }
     }
 
     /// Drops every stale id from `postings`. No-op when nothing is marked.
     #[inline]
-    pub(super) fn mask(&self, postings: &mut PostingsBitmap) {
-        if !self.ids.is_empty() {
-            postings.andnot_inplace(&self.ids);
-        }
+    pub(super) fn mask(&self, postings: &mut PostingList) {
+        self.drain(postings);
     }
 
-    /// [`StaleSet::mask`] for a `Cow`: a borrowed input stays borrowed when nothing is marked,
-    /// and an owned one is filtered in place rather than copied.
+    /// [`StaleSet::mask`] for a `Cow`: a borrowed input stays borrowed when none of its ids is
+    /// marked, and an owned one is filtered in place rather than copied.
     #[inline]
     pub(in crate::series::index) fn mask_cow<'a>(
         &self,
-        postings: Cow<'a, PostingsBitmap>,
-    ) -> Cow<'a, PostingsBitmap> {
-        if self.ids.is_empty() {
-            return postings;
-        }
-        match postings {
-            Cow::Borrowed(bmp) => Cow::Owned(bmp.andnot(&self.ids)),
-            Cow::Owned(mut bmp) => {
-                bmp.andnot_inplace(&self.ids);
-                Cow::Owned(bmp)
-            }
-        }
+        postings: Cow<'a, PostingList>,
+    ) -> Cow<'a, PostingList> {
+        mask_cow(postings, &self.ids)
     }
 
-    #[inline]
+    #[cfg(test)]
     pub(in crate::series::index) fn contains(&self, id: SeriesRef) -> bool {
         self.ids.contains(id)
     }
@@ -199,7 +210,7 @@ impl Postings {
         };
 
         let stale = &self.stale_ids;
-        for (keys_processed, (key, bitmap)) in
+        for (keys_processed, (key, list)) in
             self.label_index.range_mut::<IndexKey, _>(range).enumerate()
         {
             if keys_processed == count {
@@ -208,10 +219,10 @@ impl Postings {
                 break;
             }
 
-            // Remove stale IDs from the bitmap
-            let should_remove = if !bitmap.is_empty() {
-                stale.mask(bitmap);
-                bitmap.is_empty()
+            // Remove stale IDs from the list
+            let should_remove = if !list.is_empty() {
+                stale.drain(list);
+                list.is_empty()
             } else {
                 true
             };
@@ -306,26 +317,55 @@ mod tests {
     }
 
     #[test]
+    fn a_list_is_live_until_its_last_id_is_stale() {
+        // An array, and a list long enough to be a bitmap.
+        for n in [3u64, 200] {
+            let mut postings = Postings::default();
+            for id in 1..=n {
+                postings.add_posting_for_label_value(id, "job", "web");
+            }
+            let key = IndexKey::for_label_value("job", "web");
+            let live = |postings: &Postings| {
+                let list = postings.label_index.get::<IndexKey>(&key).unwrap();
+                postings.stale_ids.has_live(list)
+            };
+            assert!(live(&postings), "{n} ids, none stale");
+            postings.mark_ids_as_stale(&(2..=n).collect::<Vec<_>>());
+            assert!(live(&postings), "{n} ids, the first left");
+            postings.mark_id_as_stale(1);
+            assert!(!live(&postings), "{n} ids, all stale");
+        }
+    }
+
+    #[test]
     fn mask_cow_leaves_borrowed_untouched_when_nothing_is_marked() {
         let mut postings = Postings::default();
         postings.add_posting_for_label_value(1, "job", "web");
         postings.add_posting_for_label_value(2, "job", "web");
 
-        let raw = postings
-            .label_index
-            .get::<IndexKey>(&IndexKey::for_label_value("job", "web"))
-            .expect("posting list should exist");
+        let web = IndexKey::for_label_value("job", "web");
+        let stored = |postings: &Postings| {
+            let list = postings.label_index.get::<IndexKey>(&web);
+            list.expect("posting list should exist").clone()
+        };
 
-        let out = postings.stale_ids.mask_cow(Cow::Borrowed(raw));
+        let raw = stored(&postings);
+        let out = postings.stale_ids.mask_cow(Cow::Borrowed(&raw));
         assert!(matches!(out, Cow::Borrowed(_)), "no marks: stays borrowed");
 
+        // A mark on a series of another list leaves this one as it is.
+        postings.mark_id_as_stale(99);
+        let out = postings.stale_ids.mask_cow(Cow::Borrowed(&raw));
+        assert!(matches!(out, Cow::Borrowed(_)), "none of its ids marked");
+        assert_eq!(out.iter().collect::<Vec<_>>(), [1, 2]);
+
         postings.mark_id_as_stale(1);
-        let raw = postings
-            .label_index
-            .get::<IndexKey>(&IndexKey::for_label_value("job", "web"))
-            .expect("posting list should exist");
-        let out = postings.stale_ids.mask_cow(Cow::Borrowed(raw));
-        assert!(matches!(out, Cow::Owned(_)), "marks present: must copy");
+        let raw = stored(&postings);
+        let out = postings.stale_ids.mask_cow(Cow::Borrowed(&raw));
+        assert!(
+            matches!(out, Cow::Owned(_)),
+            "one of its ids marked: must copy"
+        );
         assert!(!out.contains(1));
         assert!(out.contains(2));
     }

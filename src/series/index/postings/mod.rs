@@ -5,9 +5,11 @@
 //!
 //! * [`mutation`] — indexing and un-indexing series, one at a time or in bulk.
 //! * [`directory`] — the `SeriesRef -> key` forward map.
-//! * [`terms`] — term-dictionary lookups: label key/prefix scans down to posting bitmaps.
-//! * [`predicate`] — translating a single `LabelFilter` into a bitmap.
-//! * [`planner`] — boolean set algebra assembling filters and selectors into one bitmap.
+//! * [`posting_list`] — a set of series ids, stored or computed: a sorted array while short, a
+//!   bitmap past that, with the set functions and operators of a bitmap either way.
+//! * [`terms`] — term-dictionary lookups: label key/prefix scans down to posting lists.
+//! * [`predicate`] — translating a single `LabelFilter` into a posting list.
+//! * [`planner`] — boolean set algebra assembling filters and selectors into one posting list.
 //! * [`label_groups`] — planning one AND-list, folding filters on one label into one read.
 //! * [`stale`] — tombstoned ids: marking, masking them out of reads, incremental draining.
 //! * [`hidden`] — ids of series in a slot still being imported, masked out of reads until it completes.
@@ -24,6 +26,7 @@ mod label_groups;
 mod maintenance;
 mod mutation;
 mod planner;
+mod posting_list;
 mod predicate;
 pub(in crate::series::index) mod serialization;
 mod stale;
@@ -33,6 +36,7 @@ mod terms;
 mod test_support;
 
 pub(in crate::series::index) use hidden::HiddenSet;
+pub use posting_list::PostingList;
 pub(in crate::series::index) use stale::StaleSet;
 
 use super::index_key::IndexKey;
@@ -40,14 +44,11 @@ use crate::series::SeriesRef;
 use blart::TreeMap;
 use croaring::Bitmap64;
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
-
-pub(super) static EMPTY_BITMAP: LazyLock<PostingsBitmap> = LazyLock::new(PostingsBitmap::new);
 
 pub type PostingsBitmap = Bitmap64;
 // label
 // label=value
-pub type PostingsIndex = TreeMap<IndexKey, PostingsBitmap>;
+pub type PostingsIndex = TreeMap<IndexKey, PostingList>;
 
 /// A series' key name. One allocation is shared by the series (`TimeSeries::key`) and its
 /// directory entry (`Postings::id_to_key`): whichever side learns the name second clones the
@@ -93,7 +94,7 @@ pub struct Postings {
     /// Invariant: this set never contains stale or hidden ids — [`Postings::mark_ids_as_stale`]
     /// removes them here as it marks them, and hidden ids join it only when their import completes.
     /// Read paths may therefore use it without masking.
-    pub(crate) all_postings: PostingsBitmap,
+    pub(crate) all_postings: PostingList,
 }
 
 impl Default for Postings {
@@ -103,7 +104,7 @@ impl Default for Postings {
             id_to_key: BTreeMap::new(),
             stale_ids: StaleSet::default(),
             hidden_ids: HiddenSet::default(),
-            all_postings: PostingsBitmap::default(),
+            all_postings: PostingList::default(),
         }
     }
 }

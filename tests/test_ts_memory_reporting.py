@@ -302,20 +302,26 @@ class TestMemoryReporting(ValkeyTimeSeriesTestCaseBase):
     def test_info_reports_the_roaring_heap(self):
         """`ts_index_roaring_bytes` is CRoaring's heap, counted by its allocator."""
         client = self.server.get_new_client()
-        before = self._info_ints(client)["ts_index_roaring_bytes"]
+        roaring = lambda: self._info_ints(client)["ts_index_roaring_bytes"]
+        before = roaring()
 
+        # A short posting list is an array of ids, not a bitmap: 200 lists of one id each cost
+        # CRoaring less than 200 empty bitmaps (232 bytes each) would.
         for i in range(200):
-            client.execute_command("TS.CREATE", f"mem:roar{i}", "LABELS", "uniq", f"series_{i}")
+            client.execute_command("TS.CREATE", f"mem:short{i}", "LABELS", "uniq", f"series_{i}")
+        short = roaring()
+        assert short - before < 200 * 232, (before, short)
 
-        # Every series has a bitmap of its own, and an empty one is already 232 bytes.
-        filled = self._info_ints(client)["ts_index_roaring_bytes"]
-        assert filled - before >= 200 * 232, (before, filled)
+        # A list of 200 ids is a bitmap: 50 of them.
+        shared = [part for n in range(50) for part in (f"shared{n}", "all")]
+        for i in range(200):
+            client.execute_command("TS.CREATE", f"mem:long{i}", "LABELS", *shared)
+        filled = roaring()
+        assert filled - short >= 50 * 232, (short, filled)
 
         # A flush frees the flushed index's bitmaps (a small one on the spot).
         client.execute_command("FLUSHALL", "SYNC")
-        wait_for_true(
-            lambda: self._info_ints(client)["ts_index_roaring_bytes"] <= filled - 200 * 232
-        )
+        wait_for_true(lambda: roaring() <= filled - 50 * 232)
 
     def test_info_reports_string_interning(self):
         client = self.server.get_new_client()

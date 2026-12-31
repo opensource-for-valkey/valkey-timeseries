@@ -743,7 +743,8 @@ fn discard_preloaded_indexes() {
 mod tests {
     use super::*;
     use crate::series::index::IndexKey;
-    use crate::series::index::postings::PostingsBitmap;
+    use crate::series::index::postings::{PostingList, PostingsBitmap};
+    use proptest::prelude::*;
 
     fn sample_postings() -> Postings {
         let mut postings = Postings::default();
@@ -753,11 +754,17 @@ mod tests {
         bmp_b.add_many(&[2, 3]);
         postings
             .label_index
-            .try_insert(IndexKey::for_label_value("region", "us-east-1"), bmp_a)
+            .try_insert(
+                IndexKey::for_label_value("region", "us-east-1"),
+                PostingList::from_bitmap(bmp_a),
+            )
             .unwrap();
         postings
             .label_index
-            .try_insert(IndexKey::for_label_value("service", "api"), bmp_b)
+            .try_insert(
+                IndexKey::for_label_value("service", "api"),
+                PostingList::from_bitmap(bmp_b),
+            )
             .unwrap();
         for (id, key) in [(1u64, "ts:one"), (2, "ts:two"), (3, "ts:three")] {
             postings
@@ -766,6 +773,31 @@ mod tests {
             postings.all_postings.add(id);
         }
         postings
+    }
+
+    /// The body stores each list in the form it has; loading picks the smaller one again.
+    #[test]
+    fn a_loaded_list_has_the_form_that_suits_its_length() {
+        let sparse = |n: u64| -> Vec<u64> { (1..=n).map(|i| i * 70_000).collect() };
+        let mut postings = Postings::default();
+        for (value, ids) in [("short", sparse(20)), ("long", sparse(200))] {
+            for &id in &ids {
+                postings.add_posting_for_label_value(id, "pod", value);
+                postings.all_postings.add(id);
+                (postings.id_to_key).insert(id, format!("ts:{id}").into_bytes().into());
+            }
+        }
+
+        let mut body = Vec::new();
+        serialization::serialize(&mut body, &postings).unwrap();
+        let loaded = serialization::deserialize_standalone(&mut body.as_slice()).unwrap();
+        assert_postings_eq(&loaded, &postings);
+        let is_array = |value: &str| {
+            let key = IndexKey::for_label_value("pod", value);
+            loaded.label_index.get(&key).unwrap().is_array()
+        };
+        assert!(is_array("short"));
+        assert!(!is_array("long"));
     }
 
     fn assert_postings_eq(a: &Postings, b: &Postings) {
@@ -812,7 +844,10 @@ mod tests {
         only_two.add(2);
         postings
             .label_index
-            .try_insert(IndexKey::for_label_value("host", "h2"), only_two)
+            .try_insert(
+                IndexKey::for_label_value("host", "h2"),
+                PostingList::from_bitmap(only_two),
+            )
             .unwrap();
         // Removes id 2 from id_to_key/all_postings, leaves it in the label bitmaps.
         postings.mark_ids_as_stale(&[2]);
@@ -860,7 +895,7 @@ mod tests {
                 .label_index
                 .try_insert(
                     IndexKey::for_label_value("region", &format!("us-east-{i}")),
-                    bitmap,
+                    PostingList::from_bitmap(bitmap),
                 )
                 .unwrap();
             // Every posted id must be a member with a directory entry: the decoder rejects
@@ -893,7 +928,7 @@ mod tests {
             bitmap.add(i as u64 + 1);
             postings
                 .label_index
-                .try_insert(IndexKey::from(*key), bitmap)
+                .try_insert(IndexKey::from(*key), PostingList::from_bitmap(bitmap))
                 .unwrap();
             postings.all_postings.add(i as u64 + 1);
             postings
@@ -990,7 +1025,10 @@ mod tests {
             bitmap.add(id);
             postings
                 .label_index
-                .try_insert(IndexKey::for_label_value(&name, &id.to_string()), bitmap)
+                .try_insert(
+                    IndexKey::for_label_value(&name, &id.to_string()),
+                    PostingList::from_bitmap(bitmap),
+                )
                 .unwrap();
             postings.all_postings.add(id);
             postings
@@ -1272,5 +1310,193 @@ mod tests {
         let payload = build_payload(&[(0, &postings)]);
         let sections = parse_aux_payload(&payload).unwrap();
         assert_postings_eq(&sections[0].1, &postings);
+    }
+
+    /// One series to index: the id's distance from the one before it, the key name, and the
+    /// numbers of two label values.
+    type SeriesSpec = (u64, String, u8, u8);
+    /// A db's epoch (the high bits of its ids) and its series.
+    type DbSpec = (u64, Vec<SeriesSpec>);
+
+    /// Indexes of one to three dbs, in the ascending order the writer uses. Few label values over
+    /// up to 300 ids, so that lists fall on both sides of the array/bitmap cutoff.
+    /// Most dbs are tiny: in a long payload nearly every damaged byte is part of a key name, and
+    /// the counts, forms and deltas go untested.
+    fn arb_dbs() -> impl Strategy<Value = std::collections::BTreeMap<i32, DbSpec>> {
+        let series = (1..4u64, "[a-z:=\u{e9}]{0,8}", 0..3u8, 0..40u8);
+        let few = prop::collection::vec(series.clone(), 0..5);
+        let many = prop::collection::vec(series, 0..300);
+        let db = (0..1u64 << 24, prop_oneof![7 => few, 1 => many]);
+        prop::collection::btree_map(0..1000i32, db, 1..4)
+    }
+
+    fn build_sections(dbs: &std::collections::BTreeMap<i32, DbSpec>) -> Vec<(i32, Postings)> {
+        let build = |(epoch, series): &DbSpec| {
+            let mut postings = Postings::default();
+            let mut id = epoch << 40;
+            for (gap, key, zone, pod) in series {
+                id += gap;
+                postings.add_posting_for_label_value(id, "job", "all");
+                postings.add_posting_for_label_value(id, "zone", &format!("z={zone}"));
+                postings.add_posting_for_label_value(id, "pod", &pod.to_string());
+                postings.all_postings.add(id);
+                postings.id_to_key.insert(id, key.as_bytes().into());
+            }
+            postings
+        };
+        dbs.iter().map(|(db, spec)| (*db, build(spec))).collect()
+    }
+
+    fn encode_sections(sections: &[(i32, Postings)]) -> Vec<u8> {
+        let sections: Vec<_> = sections.iter().map(|(db, p)| (*db, p)).collect();
+        build_payload(&sections)
+    }
+
+    fn assert_sections_eq(a: &[(i32, Postings)], b: &[(i32, Postings)]) {
+        assert_eq!(a.len(), b.len());
+        for ((db_a, a), (db_b, b)) in a.iter().zip(b) {
+            assert_eq!(db_a, db_b);
+            assert_postings_eq(a, b);
+        }
+    }
+
+    /// One edit to a payload. Positions are relative, so an edit applies at any length.
+    #[derive(Clone, Debug)]
+    enum Damage {
+        Set(prop::sample::Index, u8),
+        FlipBit(prop::sample::Index, u8),
+        Insert(prop::sample::Index, Vec<u8>),
+        Remove(prop::sample::Index, usize),
+        /// Copies a run of the payload over another place in it: well-formed pieces, misplaced.
+        Splice(prop::sample::Index, prop::sample::Index, usize),
+        Truncate(prop::sample::Index),
+    }
+
+    impl Damage {
+        fn apply(&self, buf: &mut Vec<u8>) {
+            if buf.is_empty() {
+                return;
+            }
+            let len = buf.len();
+            match self {
+                Damage::Set(at, byte) => buf[at.index(len)] = *byte,
+                Damage::FlipBit(at, bit) => buf[at.index(len)] ^= 1 << bit,
+                Damage::Insert(at, bytes) => {
+                    let at = at.index(len);
+                    buf.splice(at..at, bytes.iter().copied());
+                }
+                Damage::Remove(at, n) => {
+                    let at = at.index(len);
+                    buf.drain(at..(at + n).min(len));
+                }
+                Damage::Splice(from, to, n) => {
+                    let (from, to) = (from.index(len), to.index(len));
+                    let n = (*n).min(len - from.max(to));
+                    buf.copy_within(from..from + n, to);
+                }
+                Damage::Truncate(at) => buf.truncate(at.index(len)),
+            }
+        }
+    }
+
+    fn arb_damage() -> impl Strategy<Value = Damage> {
+        let at = any::<prop::sample::Index>;
+        // Half the bytes are the edges of a varint: zero, one, and the continuation bit.
+        let byte = prop_oneof![
+            any::<u8>(),
+            prop::sample::select(vec![0, 1, 0x7f, 0x80, 0xff])
+        ];
+        prop_oneof![
+            4 => (at(), byte.clone()).prop_map(|(at, byte)| Damage::Set(at, byte)),
+            4 => (at(), 0..8u8).prop_map(|(at, bit)| Damage::FlipBit(at, bit)),
+            2 => (at(), prop::collection::vec(byte, 1..12))
+                .prop_map(|(at, bytes)| Damage::Insert(at, bytes)),
+            2 => (at(), 1..12usize).prop_map(|(at, n)| Damage::Remove(at, n)),
+            2 => (at(), at(), 1..64usize).prop_map(|(a, b, n)| Damage::Splice(a, b, n)),
+            1 => at().prop_map(Damage::Truncate),
+        ]
+    }
+
+    /// What the rest of the index relies on in a payload the decoder accepted.
+    fn check_accepted(sections: &[(i32, Postings)], encoded_len: usize) {
+        assert!(sections.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(label_key_bytes(sections) <= encoded_len * 32);
+        for (_, postings) in sections {
+            // The directory and `all_postings` name the same ids, and never the unassigned 0.
+            let mut members = PostingsBitmap::new();
+            members.extend(postings.id_to_key.keys().copied());
+            assert!(postings.all_postings == members);
+            assert!(!members.contains(0));
+            assert!(postings.stale_ids.is_empty());
+            for (key, list) in postings.label_index.iter() {
+                assert!(!list.is_empty(), "{key} is empty");
+                assert!(list.is_subset(&members), "{key} holds a phantom id");
+                assert!(!key.has_interior_nul());
+            }
+        }
+        // A list whose stored order or counts were wrong would not survive being written again.
+        let again = parse_aux_payload(&encode_sections(sections)).expect("re-encoded payload");
+        assert_sections_eq(&again, sections);
+    }
+
+    /// Every byte of a small payload set to every value. Random damage seldom lands on the one
+    /// byte that matters, such as an id delta becoming zero.
+    #[test]
+    fn every_single_byte_change_is_refused_or_sound() {
+        let payload = build_payload(&[(0, &sample_postings())]);
+        for at in 0..payload.len() {
+            for byte in 0..=u8::MAX {
+                let mut damaged = payload.clone();
+                damaged[at] = byte;
+                if let Ok(sections) = parse_aux_payload(&damaged) {
+                    check_accepted(&sections, damaged.len());
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2048))]
+
+        #[test]
+        fn any_index_round_trips(dbs in arb_dbs()) {
+            let sections = build_sections(&dbs);
+            let loaded = parse_aux_payload(&encode_sections(&sections)).unwrap();
+            assert_sections_eq(&loaded, &sections);
+        }
+
+        /// Arbitrary bytes are refused or decode to a sound index; they never panic. They are
+        /// tried whole, and behind each header that would otherwise refuse nearly all of them.
+        #[test]
+        fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+            let mut envelope = INDEX_AUX_MAGIC.to_vec();
+            envelope.extend([INDEX_AUX_VERSION, 1]);
+            // Up to the end of `all_postings`, which holds ids 1 to 3.
+            let mut body = envelope.clone();
+            body.extend([0, serialization::BODY_VERSION]);
+            serialization::write_bitmap(&mut body, &sample_postings().all_postings.to_bitmap())
+                .unwrap();
+
+            for header in [&[][..], &envelope, &body] {
+                let payload = [header, &bytes].concat();
+                if let Ok(sections) = parse_aux_payload(&payload) {
+                    check_accepted(&sections, payload.len());
+                }
+            }
+        }
+
+        /// The same for a saved index with a few bytes changed, which gets much deeper into the
+        /// decoder than noise does.
+        #[test]
+        fn a_damaged_payload_is_refused_or_sound(
+            dbs in arb_dbs(),
+            damage in prop::collection::vec(arb_damage(), 1..4),
+        ) {
+            let mut payload = encode_sections(&build_sections(&dbs));
+            damage.iter().for_each(|d| d.apply(&mut payload));
+            if let Ok(sections) = parse_aux_payload(&payload) {
+                check_accepted(&sections, payload.len());
+            }
+        }
     }
 }

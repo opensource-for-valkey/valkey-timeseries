@@ -1,12 +1,12 @@
-//! Translating a single `LabelFilter` into a posting bitmap.
+//! Translating a single `LabelFilter` into a posting list.
 //!
 //! Each `PredicateMatch` variant gets a handler that picks the cheapest term-dictionary access for
 //! it — an exact key hit, a prefix scan, or a full scan of one label's values with a predicate.
 //! [`Terms::inverse_postings_for_filter`] serves the planner's negation path, where Prometheus
 //! semantics require "matches the inverse" rather than "does not match".
 
+use super::PostingList;
 use super::terms::{Terms, union_cow};
-use super::{EMPTY_BITMAP, PostingsBitmap};
 use crate::error_consts::INTERNAL_ERROR;
 use crate::labels::filters::{LabelFilter, PredicateMatch, PredicateValue};
 use std::borrow::Cow;
@@ -16,14 +16,14 @@ impl<'a> Terms<'a> {
     pub(super) fn postings_for_filter(
         self,
         filter: &LabelFilter,
-    ) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
+    ) -> ValkeyResult<Cow<'a, PostingList>> {
         let result = match filter.matcher {
             PredicateMatch::Equal(ref value) => handle_equal_match(self, &filter.label, value),
             PredicateMatch::NotEqual(ref value) => {
                 handle_not_equal_match(self, &filter.label, value)
             }
             PredicateMatch::MatchAll => Cow::Borrowed(self.all()),
-            PredicateMatch::MatchNone => Cow::Borrowed(&*EMPTY_BITMAP),
+            PredicateMatch::MatchNone => Cow::Owned(PostingList::new()),
             PredicateMatch::HasLabel => self.postings_for_all_label_values(&filter.label),
             PredicateMatch::LacksLabel => self.postings_without_label(&filter.label),
             PredicateMatch::RegexEqual(_) => handle_regex_equal_match(self, filter)?,
@@ -40,17 +40,14 @@ impl<'a> Terms<'a> {
         Ok(result)
     }
 
-    pub(super) fn inverse_postings_for_filter(
-        self,
-        filter: &LabelFilter,
-    ) -> Cow<'a, PostingsBitmap> {
+    pub(super) fn inverse_postings_for_filter(self, filter: &LabelFilter) -> Cow<'a, PostingList> {
         match &filter.matcher {
             PredicateMatch::NotEqual(pv) => handle_equal_match(self, &filter.label, pv),
             // If the matcher being inverted is ="", we just want all the values.
             PredicateMatch::Equal(PredicateValue::String(s)) if s.is_empty() => {
                 self.postings_for_all_label_values(&filter.label)
             }
-            PredicateMatch::MatchAll => Cow::Borrowed(&*EMPTY_BITMAP),
+            PredicateMatch::MatchAll => Cow::Owned(PostingList::new()),
             PredicateMatch::MatchNone => Cow::Borrowed(self.all()),
             PredicateMatch::HasLabel => self.postings_without_label(&filter.label),
             PredicateMatch::LacksLabel => self.postings_for_all_label_values(&filter.label),
@@ -106,7 +103,7 @@ fn handle_equal_match<'a>(
     ix: Terms<'a>,
     label: &str,
     value: &PredicateValue,
-) -> Cow<'a, PostingsBitmap> {
+) -> Cow<'a, PostingList> {
     match value {
         PredicateValue::String(s) => {
             if s.is_empty() {
@@ -146,7 +143,7 @@ fn handle_equal_match<'a>(
 }
 
 /// Every series except those in `remove`; borrows the full set when there is nothing to remove.
-fn all_except<'a>(ix: Terms<'a>, remove: &PostingsBitmap) -> Cow<'a, PostingsBitmap> {
+fn all_except<'a>(ix: Terms<'a>, remove: &PostingList) -> Cow<'a, PostingList> {
     let all = ix.all();
     if remove.is_empty() {
         Cow::Borrowed(all)
@@ -159,7 +156,7 @@ fn handle_not_equal_match<'a>(
     ix: Terms<'a>,
     label: &str,
     value: &PredicateValue,
-) -> Cow<'a, PostingsBitmap> {
+) -> Cow<'a, PostingList> {
     // the time series has a label named label
     match value {
         PredicateValue::String(s) => {
@@ -181,7 +178,7 @@ fn handle_not_equal_match<'a>(
 fn handle_regex_equal_match<'a>(
     postings: Terms<'a>,
     filter: &LabelFilter,
-) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
+) -> ValkeyResult<Cow<'a, PostingList>> {
     if filter.matches_empty() {
         return Ok(postings.postings_without_label(&filter.label));
     }
@@ -204,7 +201,7 @@ fn handle_regex_equal_match<'a>(
 fn handle_regex_not_equal_match<'a>(
     postings: Terms<'a>,
     filter: &LabelFilter,
-) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
+) -> ValkeyResult<Cow<'a, PostingList>> {
     if filter.matches_empty() {
         return Ok(postings.postings_for_all_label_values(&filter.label));
     }
@@ -226,7 +223,7 @@ fn handle_starts_with<'a>(
     postings: Terms<'a>,
     label: &str,
     prefix: &PredicateValue,
-) -> Cow<'a, PostingsBitmap> {
+) -> Cow<'a, PostingList> {
     postings_by_prefix_value(postings, label, prefix)
 }
 
@@ -234,7 +231,7 @@ fn handle_not_starts_with<'a>(
     postings: Terms<'a>,
     label: &str,
     prefix: &PredicateValue,
-) -> Cow<'a, PostingsBitmap> {
+) -> Cow<'a, PostingList> {
     all_except(postings, &postings_by_prefix_value(postings, label, prefix))
 }
 
@@ -242,13 +239,13 @@ fn postings_by_prefix_value<'a>(
     postings: Terms<'a>,
     label: &str,
     value: &PredicateValue,
-) -> Cow<'a, PostingsBitmap> {
+) -> Cow<'a, PostingList> {
     match value {
-        PredicateValue::Empty => Cow::Borrowed(&*EMPTY_BITMAP),
+        PredicateValue::Empty => Cow::Owned(PostingList::new()),
         PredicateValue::String(prefix) => postings.postings_by_prefix(label, prefix),
         PredicateValue::List(prefixes) => prefixes
             .iter()
-            .fold(Cow::Borrowed(&*EMPTY_BITMAP), |acc, prefix| {
+            .fold(Cow::Owned(PostingList::new()), |acc, prefix| {
                 union_cow(acc, postings.postings_by_prefix(label, prefix))
             }),
     }
@@ -258,7 +255,7 @@ fn handle_contains<'a>(
     postings: Terms<'a>,
     label: &str,
     value: &PredicateValue,
-) -> Cow<'a, PostingsBitmap> {
+) -> Cow<'a, PostingList> {
     let mut state = value;
     postings.postings_for_label_matching(label, &mut state, |candidate, value| {
         value.matches_contains_any(candidate)
@@ -268,7 +265,7 @@ fn handle_contains<'a>(
 fn handle_not_contains<'a>(
     postings: Terms<'a>,
     filter: &LabelFilter,
-) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
+) -> ValkeyResult<Cow<'a, PostingList>> {
     // The caller dispatches on this same enum (`postings_for_filter`), so this arm is only
     // reached for `NotContains` filters; a mismatch means that invariant broke.
     let PredicateMatch::NotContains(value) = &filter.matcher else {
