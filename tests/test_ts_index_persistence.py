@@ -637,6 +637,48 @@ class TestIndexPersistenceAof(ValkeyTimeSeriesTestCaseBase):
         )
         assert client.execute_command("TS.CARD", "FILTER", "service=api") == 8
 
+    def test_a_loaded_key_the_index_missed_keeps_its_id_to_itself(self):
+        """A key the RDB base holds and its saved index does not, under the id right after the
+        index's highest. The repair scan that indexes it runs only after the command tail, so a
+        series the tail creates must not be given the same id."""
+        self.server.args["rdbchecksum"] = "no"
+        self.server.restart(remove_rdb=True, remove_nodes_conf=True, connect_client=True)
+        client = self.server.get_new_client()
+        client.config_set("appendonly", "yes")
+        wait_for_equal(lambda: client.info("persistence")["aof_rewrite_in_progress"], 0, timeout=30)
+        for i in range(3):
+            client.execute_command("TS.CREATE", f"ts:{i}", "LABELS", "name", f"old{i}")
+        self._bgrewriteaof_and_wait(client)
+        client.execute_command("TS.CREATE", "tail", "LABELS", "name", "tail")
+        # Reindexes `ts:2` under the id it was loaded with.
+        client.execute_command("TS.ALTER", "ts:2", "LABELS", "name", "altered")
+
+        self.server.exit(cleanup=False, remove_nodes_conf=False)
+        base = [f for f in os.listdir(self._aof_dir()) if f.endswith(".base.rdb")]
+        assert len(base) == 1, base
+        path = os.path.join(self._aof_dir(), base[0])
+        with open(path, "rb") as f:
+            data = bytearray(f.read())
+        # A module value starts with its type id, then the series id: an integer opcode (2) and
+        # a 64-bit length (0x81, big-endian). `ts:2` was created last, so its id is the highest.
+        at = data.find(b"ts:2") + 4
+        assert data[at] == 0x81 and data[at + 9:at + 11] == b"\x02\x81", data[at:at + 20]
+        series_id = int.from_bytes(data[at + 11:at + 19], "big")
+        data[at + 11:at + 19] = (series_id + 1).to_bytes(8, "big")
+        with open(path, "wb") as f:
+            f.write(bytes(data))
+
+        self.server.args["appendonly"] = "yes"
+        self.server.start(connect_client=True)
+        wait_for_true(lambda: self.server.verify_string_in_logfile("DB loaded from"))
+        client = self.server.get_new_client()
+        assert self.server.verify_string_in_logfile(PRELOADED_LOG)
+        wait_for_log(self.server, RECONCILE_LOG)
+        for name, key in [("altered", b"ts:2"), ("tail", b"tail"), ("old0", b"ts:0"), ("old1", b"ts:1")]:
+            wait_for_equal(
+                lambda: client.execute_command("TS.QUERYINDEX", f"name={name}"), [key], timeout=10
+            )
+
 
 class TestIndexPersistenceReplication(ReplicationTestCase):
     """Full-sync replicas receive the primary's RDB (including aux fields) and should

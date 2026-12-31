@@ -4,7 +4,8 @@ use crate::common::context::{create_key_string, get_current_db, register_server_
 use crate::common::sync::lock;
 use crate::series::index::asm::{reconcile_imports_after_load, register_asm_event_handler};
 use crate::series::index::persistence::{
-    on_loading_ended, on_loading_failed, on_loading_started, should_skip_load_indexing,
+    observe_loaded_key, on_loading_ended, on_loading_failed, on_loading_started,
+    should_skip_load_indexing,
 };
 use crate::series::index::{
     clear_all_timeseries_indexes, clear_timeseries_index, ensure_series_indexed_by_key,
@@ -111,6 +112,7 @@ fn handle_key_loaded(ctx: &Context, key: &[u8]) {
     // `_db` and counted the series; post-load verification in `persistence.rs` catches any
     // aux/keyspace drift. Only `loaded` may take it: a `restore` is never in the aux index.
     if should_skip_load_indexing(db) {
+        observe_loaded_key();
         return;
     }
     // Keep the loaded id. A fresh one would be minted in load (hash-table) order, scattering

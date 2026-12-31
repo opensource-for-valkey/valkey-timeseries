@@ -5,9 +5,10 @@
 //! The generator is one number, the last id issued. It starts unseeded, and whichever comes
 //! first seeds it:
 //!
-//! - **A load.** Every id a whole-RDB load keeps, through the persisted index or
-//!   `index_series_keep_id`, is passed to [`observe_loaded_id`]. A restarted process therefore
-//!   goes on right above the ids it loaded, and so does a replica after a full sync.
+//! - **A load.** Every id a whole-RDB load brings, in the persisted index or in a series, is
+//!   passed to [`observe_loaded_id`]. Both count: the two can disagree until the post-load
+//!   repair, and an id either holds must not be issued again. A restarted process therefore goes
+//!   on right above the ids it loaded, and so does a replica after a full sync.
 //! - **The first mint**, when nothing was loaded: it draws an epoch at random.
 //!
 //! A load only ever **raises** the generator. Lowering it in a running process would issue ids
@@ -28,9 +29,11 @@
 //!
 //! Epoch `0` is never drawn and never resumed, so no generated ID can collide with legacy
 //! dense `AtomicU64`-era IDs (small integers), and no ID is ever `0` (`id == 0` means
-//! "unassigned" elsewhere, and is the generator's unseeded state). Epoch `MAX` is also
-//! excluded so a counter wrap -- which carries into the epoch bits -- cannot land on epoch
-//! `0`. A wrap requires exhausting 2^40 (~1.1 trillion) IDs over a dataset's life.
+//! "unassigned" elsewhere, and is the generator's unseeded state). Epoch `MAX` is not drawn or
+//! resumed either: it is the room a counter wrap, which carries into the epoch bits, has before
+//! it would reach `0`. A wrap requires exhausting 2^40 (~1.1 trillion) IDs over a dataset's
+//! life, or an RDB made to hold an id at the end of an epoch. Ids carried into epoch `MAX` are
+//! as good as any, with 2^40 of them to go; a later load draws an epoch rather than follow them.
 use crate::series::TimeseriesId;
 use rand::{RngExt, rng};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +44,9 @@ pub const COUNTER_BITS: u32 = 40;
 const EPOCH_MASK: u64 = (1 << EPOCH_BITS) - 1;
 #[cfg(test)]
 const COUNTER_MASK: u64 = (1 << COUNTER_BITS) - 1;
+
+/// The first id of epoch `MAX`: a load resumes only after ids below it.
+pub(in crate::series::index) const RESUMABLE_IDS_END: TimeseriesId = EPOCH_MASK << COUNTER_BITS;
 
 /// The generator's state until a load or a first mint seeds it. Also the "unassigned" id.
 const UNSEEDED: u64 = 0;
@@ -99,15 +105,13 @@ impl IdGenerator {
         self.state.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Moves the generator up to `id`, one a load kept, so that the ids issued from here on
+    /// Moves the generator up to `id`, one a load brought, so that the ids issued from here on
     /// follow it. Never moves it down.
     ///
-    /// An id of epoch `0` or `MAX` is ignored. No generator issues one (see the module docs),
-    /// so it is a legacy or a corrupt id, and resuming after it would put the generator in an
-    /// epoch it must stay out of.
+    /// An id of epoch `0` or `MAX` is ignored (see the module docs): it is a legacy id, or near
+    /// enough to the end of the id space that an RDB could make the generator wrap to `0`.
     pub fn observe(&self, id: TimeseriesId) {
-        let epoch = id >> COUNTER_BITS;
-        if epoch != 0 && epoch != EPOCH_MASK {
+        if id >> COUNTER_BITS != 0 && id < RESUMABLE_IDS_END {
             self.state.fetch_max(id, Ordering::Relaxed);
         }
     }
@@ -145,7 +149,7 @@ pub fn next_timeseries_id() -> TimeseriesId {
     generate()
 }
 
-/// Tells the default generator of an id a load kept: see [`IdGenerator::observe`].
+/// Tells the default generator of an id a load brought: see [`IdGenerator::observe`].
 pub(in crate::series::index) fn observe_loaded_id(id: TimeseriesId) {
     DEFAULT_GENERATOR.observe(id);
 }
@@ -342,6 +346,18 @@ mod tests {
         let seeded = IdGenerator::with_parts(9, 1000);
         seeded.observe(u64::MAX);
         assert_eq!(seeded.next_id(), (9 << COUNTER_BITS) | 1001);
+    }
+
+    /// The highest id a load can move the generator to. What follows is in epoch `MAX`, where
+    /// no load could put it directly: still above everything loaded, and never `0`.
+    #[test]
+    fn test_resuming_after_the_last_resumable_id_stays_unique() {
+        let generator = IdGenerator::new();
+        let last = RESUMABLE_IDS_END - 1;
+        generator.observe(last);
+        assert_eq!(generator.next_id(), last + 1);
+        assert_eq!(generator.next_id(), last + 2);
+        assert_eq!(u64::MAX - last, 1 << COUNTER_BITS, "ids left before 0");
     }
 
     #[test]
