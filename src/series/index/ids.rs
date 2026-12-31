@@ -27,13 +27,12 @@
 //! - **No counter to persist.** The position is read off the loaded ids, so a crash, a copied
 //!   RDB file or a replica promotion cannot leave a saved counter out of step with them.
 //!
-//! Epoch `0` is never drawn and never resumed, so no generated ID can collide with legacy
-//! dense `AtomicU64`-era IDs (small integers), and no ID is ever `0` (`id == 0` means
-//! "unassigned" elsewhere, and is the generator's unseeded state). Epoch `MAX` is not drawn or
-//! resumed either: it is the room a counter wrap, which carries into the epoch bits, has before
-//! it would reach `0`. A wrap requires exhausting 2^40 (~1.1 trillion) IDs over a dataset's
-//! life, or an RDB made to hold an id at the end of an epoch. Ids carried into epoch `MAX` are
-//! as good as any, with 2^40 of them to go; a later load draws an epoch rather than follow them.
+//! Epochs `0` and `MAX` hold no generated ID, and a load does not resume in them. Epoch `0` is
+//! left to legacy dense `AtomicU64`-era IDs (small integers) and to `id == 0`, which means
+//! "unassigned" elsewhere and is the generator's unseeded state. Epoch `MAX` keeps the generator
+//! away from the end of the id space, where it would wrap to `0`. A generator that reaches it
+//! draws a new epoch, as a first mint does. That takes up to 2^40 (~1.1 trillion) IDs over a
+//! dataset's life, or an RDB made to hold an id near the end of the epoch below.
 use crate::series::TimeseriesId;
 use rand::{RngExt, rng};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,7 +44,8 @@ const EPOCH_MASK: u64 = (1 << EPOCH_BITS) - 1;
 #[cfg(test)]
 const COUNTER_MASK: u64 = (1 << COUNTER_BITS) - 1;
 
-/// The first id of epoch `MAX`: a load resumes only after ids below it.
+/// The first id of epoch `MAX`. Every id issued is below it, and so is every id a load resumes
+/// after: were the two to differ, a restart could issue an id again.
 pub(in crate::series::index) const RESUMABLE_IDS_END: TimeseriesId = EPOCH_MASK << COUNTER_BITS;
 
 /// The generator's state until a load or a first mint seeds it. Also the "unassigned" id.
@@ -53,11 +53,11 @@ const UNSEEDED: u64 = 0;
 
 /// Generates unique timeseries IDs.
 ///
-/// The packed `[epoch | counter]` state lives in a single atomic so ID
-/// generation is one wait-free `fetch_add`; a counter wrap carries into the
+/// The packed `[epoch | counter]` state lives in a single atomic, so ID
+/// generation is one compare-exchange; a counter wrap carries into the
 /// epoch bits, so there is no epoch/counter tearing under contention.
 pub struct IdGenerator {
-    /// The last issued ID, or [`UNSEEDED`]; `fetch_add(1)` issues the next one.
+    /// The last issued ID, or [`UNSEEDED`].
     state: AtomicU64,
 }
 
@@ -92,24 +92,31 @@ impl IdGenerator {
     }
 
     pub fn next_id(&self) -> TimeseriesId {
-        if self.state.load(Ordering::Relaxed) == UNSEEDED {
-            // Nothing was loaded: draw an epoch. Losing the exchange means another thread
-            // seeded the generator meanwhile, by a draw of its own or from a load.
-            let _ = self.state.compare_exchange(
-                UNSEEDED,
-                mint_epoch() << COUNTER_BITS,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+        let mut last = self.state.load(Ordering::Relaxed);
+        loop {
+            let next = if last == UNSEEDED || last >= RESUMABLE_IDS_END - 1 {
+                // Nothing was loaded, or the ids below epoch `MAX` are used up: draw an epoch.
+                (mint_epoch() << COUNTER_BITS) + 1
+            } else {
+                last + 1
+            };
+            // Losing the exchange means another thread issued an id or a load raised the
+            // generator meanwhile: go on from there, and drop the epoch if one was drawn.
+            match self
+                .state
+                .compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return next,
+                Err(seen) => last = seen,
+            }
         }
-        self.state.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Moves the generator up to `id`, one a load brought, so that the ids issued from here on
     /// follow it. Never moves it down.
     ///
-    /// An id of epoch `0` or `MAX` is ignored (see the module docs): it is a legacy id, or near
-    /// enough to the end of the id space that an RDB could make the generator wrap to `0`.
+    /// An id of epoch `0` or `MAX` is ignored: no generator issues one there (see the module
+    /// docs), so going on from below it cannot meet it.
     pub fn observe(&self, id: TimeseriesId) {
         if id >> COUNTER_BITS != 0 && id < RESUMABLE_IDS_END {
             self.state.fetch_max(id, Ordering::Relaxed);
@@ -164,9 +171,8 @@ pub fn extract_counter(id: TimeseriesId) -> u64 {
     id & COUNTER_MASK
 }
 
-/// Draw the epoch of a generator no load has seeded. `0` is reserved (legacy dense IDs and
-/// the unassigned sentinel); `MAX` is excluded so a counter-wrap carry
-/// cannot produce epoch `0`.
+/// Draw an epoch. `0` is reserved (legacy dense IDs and the unassigned sentinel), and so is
+/// `MAX` (see the module docs).
 fn mint_epoch() -> u64 {
     let mut rng = rng();
     loop {
@@ -223,7 +229,7 @@ mod tests {
         for _ in 0..64 {
             let epoch = mint_epoch();
             assert_ne!(epoch, 0, "epoch 0 is reserved for legacy IDs");
-            assert_ne!(epoch, EPOCH_MASK, "epoch MAX would carry into 0");
+            assert_ne!(epoch, EPOCH_MASK, "epoch MAX is reserved");
             assert!(epoch <= EPOCH_MASK);
         }
     }
@@ -348,16 +354,24 @@ mod tests {
         assert_eq!(seeded.next_id(), (9 << COUNTER_BITS) | 1001);
     }
 
-    /// The highest id a load can move the generator to. What follows is in epoch `MAX`, where
-    /// no load could put it directly: still above everything loaded, and never `0`.
+    /// Ids issued after the last one below epoch `MAX` must be ids the next load resumes after.
+    /// If they were in epoch `MAX`, that load would ignore them, go back to the last id below,
+    /// and issue them a second time.
     #[test]
-    fn test_resuming_after_the_last_resumable_id_stays_unique() {
-        let generator = IdGenerator::new();
-        let last = RESUMABLE_IDS_END - 1;
-        generator.observe(last);
-        assert_eq!(generator.next_id(), last + 1);
-        assert_eq!(generator.next_id(), last + 2);
-        assert_eq!(u64::MAX - last, 1 << COUNTER_BITS, "ids left before 0");
+    fn test_ids_stay_unique_across_a_restart_at_the_last_resumable_id() {
+        let mut held = vec![RESUMABLE_IDS_END - 2];
+        for _process in 0..3 {
+            let generator = IdGenerator::new();
+            held.iter().for_each(|&id| generator.observe(id));
+            for _ in 0..3 {
+                let id = generator.next_id();
+                assert!(!held.contains(&id), "{id:#x} is issued twice");
+                held.push(id);
+            }
+        }
+        for id in held {
+            assert!(id >> COUNTER_BITS != 0 && id < RESUMABLE_IDS_END, "{id:#x}");
+        }
     }
 
     #[test]
