@@ -295,6 +295,11 @@ pub(crate) fn load_index_from_rdb(rdb: *mut RedisModuleIO) -> c_int {
             let preloaded = PRELOADED_DBS.pin();
             for (db, postings) in sections {
                 let series_count = postings.id_to_key.len();
+                // Keys the preloaded index covers skip `index_series_keep_id`, which does this
+                // for the others.
+                if let Some((&highest, _)) = postings.id_to_key.last_key_value() {
+                    super::ids::observe_loaded_id(highest);
+                }
                 let index = get_db_index(db);
                 *index.write_inner() = postings;
                 preloaded.insert(db);

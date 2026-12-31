@@ -189,6 +189,45 @@ class TestIndexPersistenceBasic(ValkeyTimeSeriesTestCaseBase):
         for key in keys:
             assert client.execute_command("EXISTS", key) == 1
 
+    @pytest.mark.parametrize("preloaded", [True, False])
+    def test_ids_go_on_after_a_restart(self, preloaded):
+        """Series created after a restart take the ids right after the loaded ones, whether the
+        index was preloaded or rebuilt key by key. Ids are not visible, but their spread is: a
+        list that gains one id per restart gains a container each time if every process draws
+        ids from a range of its own."""
+        def restart():
+            # Off, the save leaves the index out, so the load rebuilds it.
+            self.client.config_set("ts.ts-index-persist", "yes" if preloaded else "no")
+            self.client.execute_command("SAVE")
+            self.server.restart(remove_rdb=False, remove_nodes_conf=False, connect_client=True)
+            self.client = self.server.get_new_client()
+            wait_for_equal(lambda: self.server.is_rdb_done_loading(), True)
+
+        def postings_bytes():
+            self.client.config_set("ts.debug-mode", "yes")
+            flat = self.client.execute_command("TS._DEBUG", "INDEXMEMORY")
+            return dict(zip(flat[::2], flat[1::2]))[b"postingsBytes"]
+
+        def create(i):
+            # `all` is longer than a list kept as an array, so what it costs is its containers.
+            self.client.execute_command("TS.CREATE", f"ts:{i}", "LABELS", "all", "yes", "n", str(i))
+
+        for i in range(300):
+            create(i)
+        restart()
+        assert self.server.verify_string_in_logfile(PRELOADED_LOG) == preloaded
+        before = postings_bytes()
+
+        restarts = 4
+        for i in range(restarts):
+            create(300 + i)
+            restart()
+        assert self.client.execute_command("TS.CARD", "FILTER", "all=yes") == 300 + restarts
+
+        # A series costs 8 bytes in the list of its own label and at most 6 in `all`. A
+        # container of its own there would be 48 more, before its share of the tree over them.
+        assert postings_bytes() - before <= restarts * 14
+
     def test_deleted_series_do_not_reappear_after_restart(self):
         """Deleted series are gone from id_to_key at save time, so they cannot leak back in."""
         client = self.server.get_new_client()

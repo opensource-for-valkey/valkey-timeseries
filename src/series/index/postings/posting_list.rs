@@ -15,9 +15,9 @@
 //! forms. A saved list is written in the form it has ([`PostingList::write`]), and a loaded one
 //! takes the smaller.
 //!
-//! The ids stay whole 64-bit values rather than offsets from a base: each process mints under an
-//! epoch of its own (`ids.rs`), so a list that gained a series after a restart spans more than an
-//! offset could.
+//! The ids stay whole 64-bit values rather than offsets from a base: a dataset may hold ids of
+//! several epochs (`ids.rs`), such as one saved by a build that drew an epoch at every start, so
+//! a list can span more than an offset could.
 
 use super::PostingsBitmap;
 use super::serialization::{DecodeResult, EncodeResult, read_bitmap, write_bitmap};
