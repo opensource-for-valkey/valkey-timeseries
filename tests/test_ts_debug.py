@@ -52,6 +52,12 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
         self.client.execute_command("TS.ADD", "after", 1000, 1.5)
         assert self.client.execute_command("TS.RANGE", "after", "-", "+") == [[1000, b"1.5"]]
 
+    def test_a_failed_allocation_is_logged_with_its_size(self):
+        self.set_debug_mode()
+        with pytest.raises(ResponseError):
+            self.client.execute_command("TS._DEBUG", "TRY_ALLOC", 2**54)
+        wait_for_true(lambda: self.server.verify_string_in_logfile(f"failed to allocate {2**54} bytes"))
+
     @pytest.mark.parametrize("args", [
         (), (0,), (-1,), (2**64 - 1,), (2**20 + 1,), (2**50 - 1,),
         (64, "ALIGN"), (64, "ALIGN", 0), (64, "ALIGN", 3), (64, "ALIGN", 8, "ALIGN", 8), (64, "BOGUS"),

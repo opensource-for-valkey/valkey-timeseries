@@ -43,7 +43,14 @@ impl Backend for ServerBackend {
             return unsafe { System.alloc(layout) };
         }
         match unsafe { raw::ValkeyModule_TryAlloc } {
-            Some(try_alloc) => unsafe { try_alloc(rounded_size(layout)).cast() },
+            Some(try_alloc) => {
+                let size = rounded_size(layout);
+                let block = unsafe { try_alloc(size) };
+                if block.is_null() {
+                    log_failed_allocation(size);
+                }
+                block.cast()
+            }
             None => allocator_unavailable(),
         }
     }
@@ -54,7 +61,14 @@ impl Backend for ServerBackend {
             return unsafe { System.alloc_zeroed(layout) };
         }
         match unsafe { raw::ValkeyModule_TryCalloc } {
-            Some(try_calloc) => unsafe { try_calloc(1, rounded_size(layout)).cast() },
+            Some(try_calloc) => {
+                let size = rounded_size(layout);
+                let block = unsafe { try_calloc(1, size) };
+                if block.is_null() {
+                    log_failed_allocation(size);
+                }
+                block.cast()
+            }
             None => allocator_unavailable(),
         }
     }
@@ -76,6 +90,27 @@ impl Backend for ServerBackend {
 #[inline]
 fn rounded_size(layout: Layout) -> usize {
     layout.pad_to_align().size()
+}
+
+/// Names a refused allocation in the server log. When the caller is infallible an abort follows,
+/// and Rust reports its size only on stderr, which a server with a `logfile` may not keep.
+///
+/// Must not allocate: `ValkeyModule_Log` formats into a stack buffer, and takes a null context
+/// from any thread.
+#[cold]
+#[inline(never)]
+fn log_failed_allocation(size: usize) {
+    if let Some(log) = unsafe { raw::ValkeyModule_Log } {
+        // SAFETY: static strings, and `size` is the one argument the format names.
+        unsafe {
+            log(
+                ptr::null_mut(),
+                c"warning".as_ptr(),
+                c"valkey-timeseries: failed to allocate %zu bytes".as_ptr(),
+                size,
+            )
+        };
+    }
 }
 
 /// Aborts without allocating: the module was called before the server handed over its API, so
