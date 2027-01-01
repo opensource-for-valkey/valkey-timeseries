@@ -98,10 +98,7 @@ fn regex_predicate(
     is_equal: bool,
 ) -> PredicateMatch {
     let mut hints = regex_hints(inner, prefix.as_deref());
-    // `!~` tests every value of the label, so it has no use for these.
-    if is_equal {
-        hints.scan_prefixes = scan_prefixes(inner, prefix.as_deref());
-    }
+    hints.scan_prefixes = scan_prefixes(inner, prefix.as_deref());
     // `test` covers the entire string, prefix included; `expr` is kept for display.
     let matcher = Box::new(RegexMatcher::with_hints(
         test,
@@ -776,8 +773,8 @@ pub(crate) struct RegexHints {
     /// A literal the value must end with.
     pub(crate) suffix: Option<String>,
     /// Prefixes of which every matching value has one, when that says more than the literal
-    /// prefix alone; see [`scan_prefixes`]. Only `=~` reads the index by them, so
-    /// [`regex_predicate`] fills them in for it and [`regex_hints`] leaves them empty.
+    /// prefix alone; see [`scan_prefixes`]. [`regex_predicate`] fills them in;
+    /// [`regex_hints`] leaves them empty.
     pub(crate) scan_prefixes: Vec<String>,
 }
 
@@ -1643,9 +1640,11 @@ mod test {
         ] {
             assert_eq!(prefixes(pattern), expected, "{pattern}");
         }
-        // `!~` reads no ranges, so it does not carry any.
+        // `!~` subtracts what the pattern matches, so it reads the same ranges.
         match parse_regex_matcher("(api|web)-[0-9]+", false).unwrap() {
-            PredicateMatch::RegexNotEqual(matcher) => assert!(matcher.prefixes().is_empty()),
+            PredicateMatch::RegexNotEqual(matcher) => {
+                assert_eq!(matcher.prefixes(), ["api-", "web-"])
+            }
             other => panic!("should stay a regex: {other:?}"),
         }
         // Too many to look up one by one.

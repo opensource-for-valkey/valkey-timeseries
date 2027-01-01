@@ -8,7 +8,7 @@
 use super::PostingList;
 use super::terms::{Terms, ValueSource, union_cow};
 use crate::error_consts::INTERNAL_ERROR;
-use crate::labels::filters::{LabelFilter, PredicateMatch, PredicateValue};
+use crate::labels::filters::{LabelFilter, PredicateMatch, PredicateValue, RegexMatcher};
 use std::borrow::Cow;
 use valkey_module::{ValkeyError, ValkeyResult};
 
@@ -69,6 +69,7 @@ impl<'a> Terms<'a> {
                 })
             }
             PredicateMatch::NotContains(needle) => handle_contains(self, &filter.label, needle),
+            PredicateMatch::RegexNotEqual(re) => handle_regex_match(self, &filter.label, re),
             _ => {
                 let mut state = filter;
                 self.postings_for_label_matching(&filter.label, &mut state, |s, state| {
@@ -79,8 +80,10 @@ impl<'a> Terms<'a> {
     }
 }
 
-/// Whether [`Terms::inverse_postings_for_filter`] answers `filter` by testing every value of its
-/// label, rather than by key lookups, a prefix range or an unfiltered union. Keep in step with it.
+/// Whether [`Terms::inverse_postings_for_filter`] answers `filter` by testing values of its label
+/// one by one, rather than by key lookups, a prefix range or an unfiltered union. Such filters
+/// share one read; [`super::label_groups::subtracting_source`] says of which values. Keep in step
+/// with it.
 pub(super) fn inverse_walks_all_values(filter: &LabelFilter) -> bool {
     match &filter.matcher {
         PredicateMatch::NotEqual(_)
@@ -188,11 +191,20 @@ fn handle_regex_equal_match<'a>(
         debug_assert!(false, "unexpected matcher type in handle_regex_equal_match");
         return Err(ValkeyError::Str(INTERNAL_ERROR));
     };
+    Ok(handle_regex_match(postings, &filter.label, re))
+}
+
+/// The series whose value the pattern matches, reading only the ranges its prefixes cover.
+fn handle_regex_match<'a>(
+    postings: Terms<'a>,
+    label: &str,
+    re: &RegexMatcher,
+) -> Cow<'a, PostingList> {
     let source = match re.prefixes() {
         [] => ValueSource::All,
         prefixes => ValueSource::Prefixes(prefixes.iter().map(String::as_str).collect()),
     };
-    Ok(postings.postings_for_values_where(&filter.label, &source, |v| re.is_match(v)))
+    postings.postings_for_values_where(label, &source, |v| re.is_match(v))
 }
 
 fn handle_regex_not_equal_match<'a>(
@@ -387,7 +399,8 @@ mod tests {
     }
 
     /// Every short pattern against every short value, alone and sharing its label with a second
-    /// filter: reading only some ranges of the index must select what testing every value does.
+    /// filter: reading only some ranges of the index must select what testing every value does,
+    /// for `=~` and for `!~`, which also keeps the series without the label.
     #[test]
     fn regex_prefix_ranges_select_what_a_full_scan_does() {
         fn sequences(tokens: &[&str], max: usize) -> Vec<String> {
@@ -412,6 +425,15 @@ mod tests {
         for (id, value) in values.iter().enumerate().skip(1) {
             postings.add_posting_for_label_value(id as u64, "l", value);
         }
+        // Stands in for the empty value, which is not indexed.
+        postings.add_posting_for_label_value(0, "other", "x");
+        // Narrowed to several ranges, to one that overlaps many patterns', and not at all.
+        let also_negated = ["(ab|é)[ab]+", "a[ab]+", ".*A[^b]*"].map(|pattern| {
+            (
+                LabelFilter::create(MatchOp::RegexNotEqual, "l", pattern).unwrap(),
+                regex::Regex::new(&format!("^(?s:{pattern})$")).unwrap(),
+            )
+        });
         let excluded = LabelFilter::create(MatchOp::RegexNotEqual, "l", ".*AbA?.*").unwrap();
         let tokens = [
             "a",
@@ -431,17 +453,38 @@ mod tests {
         for pattern in sequences(&tokens, 3).iter().skip(1) {
             let filter = LabelFilter::create(MatchOp::RegexEqual, "l", pattern.as_str()).unwrap();
             let regex = regex::Regex::new(&format!("^(?s:{pattern})$")).unwrap();
+            let ids = |filters: Vec<LabelFilter>| -> Vec<u64> {
+                let selector = SeriesSelector::with_filters(filters);
+                let found = postings.terms().postings_for_selector(&selector).unwrap();
+                found.iter().collect()
+            };
+            let negated =
+                LabelFilter::create(MatchOp::RegexNotEqual, "l", pattern.as_str()).unwrap();
+            let rejected = |keep: &dyn Fn(&str) -> bool| -> Vec<u64> {
+                let values = values.iter().enumerate();
+                values
+                    .filter(|(_, v)| !regex.is_match(v) && keep(v))
+                    .map(|(id, _)| id as u64)
+                    .collect()
+            };
+            assert_eq!(
+                ids(vec![negated.clone()]),
+                rejected(&|_| true),
+                "not {pattern}"
+            );
+            for (other, other_regex) in &also_negated {
+                assert_eq!(
+                    ids(vec![negated.clone(), other.clone()]),
+                    rejected(&|v| !other_regex.is_match(v)),
+                    "not {pattern}, not {other_regex}"
+                );
+            }
             if regex.is_match("") {
                 continue;
             }
             if let PredicateMatch::RegexEqual(re) = &filter.matcher {
                 narrowed += usize::from(re.prefixes().len() > 1);
             }
-            let ids = |filters: Vec<LabelFilter>| -> Vec<u64> {
-                let selector = SeriesSelector::with_filters(filters);
-                let found = postings.terms().postings_for_selector(&selector).unwrap();
-                found.iter().collect()
-            };
             let expected = |keep: &dyn Fn(&str) -> bool| -> Vec<u64> {
                 let matching = values.iter().enumerate().skip(1);
                 matching
