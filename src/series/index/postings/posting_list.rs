@@ -405,24 +405,25 @@ impl PostingList {
     /// once, and appended; a bitmap is built only when they outgrow an array.
     pub fn fast_or<'a>(lists: impl IntoIterator<Item = &'a Self>) -> Cow<'a, Self> {
         // One loop with one call to the iterator: a union may be over every value of a label, and
-        // the filter that picks them is inlined into it. Ids are copied only once a second array
-        // turns up.
+        // the filter that picks them is inlined into it. The iterator drives it, so a walk of
+        // several ranges is a loop over each, not a check per list of which range it is in. Ids
+        // are copied only once a second array turns up.
         let mut gathered: Vec<SeriesRef> = Vec::new();
         let mut array: Option<(&'a Self, &'a [SeriesRef])> = None;
         let mut bitmaps: Option<Cow<'a, Self>> = None;
         // Merges into the owned union, and whether its runs are dealt with.
         let (mut merges, mut settled) = (0u32, false);
-        for list in lists {
+        lists.into_iter().for_each(|list| {
             match &list.0 {
                 Repr::Array(ids) => {
                     if ids.is_empty() {
-                        continue;
+                        return;
                     }
                     // One test for each list after the second: a walk can gather a million.
                     if gathered.is_empty() {
                         let Some((_, first)) = array else {
                             array = Some((list, ids));
-                            continue;
+                            return;
                         };
                         gathered.extend_from_slice(first);
                     }
@@ -430,7 +431,7 @@ impl PostingList {
                 }
                 Repr::Bitmap(bitmap) => {
                     if !bitmap.is_empty() {
-                        bitmaps = Some(match bitmaps {
+                        bitmaps = Some(match bitmaps.take() {
                             None => Cow::Borrowed(list),
                             Some(Cow::Borrowed(one)) => Cow::Owned(one.or(list)),
                             Some(Cow::Owned(mut acc)) => {
@@ -448,7 +449,7 @@ impl PostingList {
                     }
                 }
             }
-        }
+        });
         let Some((only, first)) = array else {
             return bitmaps.unwrap_or_default();
         };
