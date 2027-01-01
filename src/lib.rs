@@ -218,7 +218,7 @@ fn __shutdown_event_handler(ctx: &Context, _event: u64) {
 #[cfg(not(all(test, doctest)))]
 macro_rules! get_allocator {
     () => {
-        // Not `ValkeyAlloc` directly: it ignores `Layout::align()`, returning
+        // Not `ValkeyAlloc`: it stops the server when memory runs out, and returns
         // misaligned memory for align > 16 (see `common::alloc`).
         $crate::common::alloc::AlignedValkeyAlloc
     };
