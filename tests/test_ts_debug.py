@@ -61,6 +61,7 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
     @pytest.mark.parametrize("args", [
         (), (0,), (-1,), (2**64 - 1,), (2**20 + 1,), (2**50 - 1,),
         (64, "ALIGN"), (64, "ALIGN", 0), (64, "ALIGN", 3), (64, "ALIGN", 8, "ALIGN", 8), (64, "BOGUS"),
+        (64, "ALIGN", 8192), (1, "ALIGN", 2**36),  # the server is asked for <bytes> + <n>
     ])
     def test_try_alloc_rejects_bad_requests(self, args):
         self.set_debug_mode()

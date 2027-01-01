@@ -95,8 +95,9 @@ fn rounded_size(layout: Layout) -> usize {
 /// Names a refused allocation in the server log. When the caller is infallible an abort follows,
 /// and Rust reports its size only on stderr, which a server with a `logfile` may not keep.
 ///
-/// Must not allocate: `ValkeyModule_Log` formats into a stack buffer, and takes a null context
-/// from any thread.
+/// Must not allocate through the module. `ValkeyModule_Log` formats into a stack buffer, and takes
+/// a null context from any thread; only with `log-format json` does the server itself allocate a
+/// little to write the line.
 #[cold]
 #[inline(never)]
 fn log_failed_allocation(size: usize) {

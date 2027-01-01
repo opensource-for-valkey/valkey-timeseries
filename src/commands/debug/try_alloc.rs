@@ -14,6 +14,9 @@ const MAX_GRANTED: usize = 1 << 20;
 const MIN_REFUSED: usize = 1 << 50;
 
 const DEFAULT_ALIGN: usize = 8;
+/// The largest alignment: the server is asked for the size plus the alignment, so an unbounded
+/// one would get around [`MAX_GRANTED`].
+const MAX_ALIGN: usize = 4096;
 
 /// Allocates `bytes` through the global allocator and frees them, replying `OK`, or an error
 /// naming the size when the allocator refused. `ZEROED` asks for zeroed memory, which takes a
@@ -39,6 +42,11 @@ pub(super) fn try_alloc(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyR
     }
     let layout = Layout::from_size_align(bytes, align)
         .map_err(|_| ValkeyError::Str("TSDB: TRY_ALLOC got an invalid size or alignment"))?;
+    if align > MAX_ALIGN {
+        return Err(ValkeyError::String(format!(
+            "TSDB: TRY_ALLOC takes an alignment of at most {MAX_ALIGN}"
+        )));
+    }
     if bytes > MAX_GRANTED && bytes < MIN_REFUSED {
         return Err(ValkeyError::String(format!(
             "TSDB: TRY_ALLOC takes at most {MAX_GRANTED} bytes, or at least {MIN_REFUSED} to test a refusal"

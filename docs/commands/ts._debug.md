@@ -51,7 +51,7 @@ TS._DEBUG <subcommand> [arguments]
 | `LIST_CONFIGS`    | List module configuration parameters and current values |
 | `PANIC_NEXT_ANALYSIS_JOB` | Make the next background analysis job (`TS.OUTLIERS` on a large range) panic, to test that its client still gets an error reply |
 | `FAIL_NEXT_COMPACTION` | Make the next compaction rule application fail, to test dirty-rule recovery. Replies `OK` |
-| `TRY_ALLOC`       | `TS._DEBUG TRY_ALLOC <bytes> [ALIGN <n>] [ZEROED]`. Ask the module's allocator for `<bytes>` and free them, to test what happens when memory runs out. Replies `OK`, or an error naming the size when the allocator refused. `ALIGN` (default 8) must be a power of two, and `ZEROED` asks for zeroed memory. Takes at most 1048576 bytes, or at least 1125899906842624 to test a refusal |
+| `TRY_ALLOC`       | `TS._DEBUG TRY_ALLOC <bytes> [ALIGN <n>] [ZEROED]`. Ask the module's allocator for `<bytes>` and free them, to test what happens when memory runs out. Replies `OK`, or an error naming the size when the allocator refused. `ALIGN` (default 8) must be a power of two of at most 4096, and `ZEROED` asks for zeroed memory. Takes at most 1048576 bytes, or at least 1125899906842624 to test a refusal |
 
 ### Reply protocol
 
