@@ -314,7 +314,9 @@ mod tests {
         let mut response = shard(3, &["host"], &keys(&["host=a", "host=b", "host=c"]));
         // A sparse sketch: table only, coupon count at byte 8.
         response.pairs_sketch[8..12].copy_from_slice(&200_000u32.to_le_bytes());
-        assert!(refusal(response).contains("200000 coupons"));
+        // `CpcWrapper` checks the count too, in its own words, so match only the number.
+        let error = refusal(response);
+        assert!(error.contains("200000"), "{error}");
     }
 
     #[test]

@@ -16,13 +16,13 @@ allocator-api2 = "0.4"
 arc-swap = "1.9"
 blart = "0.7"
 bon = { version = "3.10.3", optional = true }
-croaring = "2.9.0"
+croaring = "2.10.0"
 # `TS.LABELSTATS TOTALS`: shards send a CPC sketch of their label-value pairs (`series::index`).
-datasketches = { version = "0.7.1", default-features = false, features = ["cpc"] }
+datasketches = { version = "0.8.0", default-features = false, features = ["cpc"] }
 enum_dispatch = "0.3.13"
 get-size2 = { version = "0.12", features = ["derive"] }
 hashify = { version = "0.3" }
-itertools = "0.15.0"
+itertools = "0.16.0"
 # `mmap` for the RDB save counters, which the BGSAVE fork child must share with the server
 # (`common::metrics::rdb`).
 libc = "0.2"
