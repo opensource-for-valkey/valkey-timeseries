@@ -230,7 +230,7 @@ impl<'a> Terms<'a> {
     {
         match source {
             ValueSource::Values(values) => self.union_of_values(name, values, keep),
-            // The usual case, walked directly: chaining ranges costs about 10 % per value.
+            // The usual case, walked directly: chaining ranges costs a little more per value.
             ValueSource::Prefixes(prefixes) if let [prefix] = prefixes.as_slice() => {
                 let search_prefix = KeyBuffer::for_label_value_prefix(name, prefix);
                 let start_pos = name.len() + 1;

@@ -15,8 +15,9 @@
 //!   read visits an equality's values when a member has one, else the range of a prefix a member
 //!   requires, else every value.
 //! * **Subtracting**: every filter on the label accepts `""`, so each only removes the series
-//!   whose value it rejects. The ones that would walk every value (regexes, substring exclusions)
-//!   share one walk that removes a value any of them rejects. The rest keep their key lookups and
+//!   whose value it rejects. The ones that test values one by one (regexes, substring exclusions)
+//!   share one walk that removes a value any of them rejects: of the ranges their prefixes cover
+//!   when every one of them has prefixes, else of every value. The rest keep their key lookups and
 //!   range walks, which are cheaper than a full walk.
 
 use super::predicate::inverse_walks_all_values;
@@ -249,6 +250,21 @@ pub(super) fn value_source<'f>(members: &[&'f LabelFilter]) -> GroupSource<'f> {
     }
 }
 
+/// The values a subtracting group's read visits: those some member may reject. That is every value
+/// unless each member has prefixes to look under.
+pub(super) fn subtracting_source<'f>(members: &[&'f LabelFilter]) -> ValueSource<'f> {
+    let mut prefixes = SmallVec::new();
+    for member in members {
+        match &member.matcher {
+            PredicateMatch::RegexNotEqual(re) if !re.prefixes().is_empty() => {
+                prefixes.extend(re.prefixes().iter().map(String::as_str));
+            }
+            _ => return ValueSource::All,
+        }
+    }
+    ValueSource::Prefixes(prefixes)
+}
+
 /// Lists longer than this are tested through a set or sorted prefixes built once per read,
 /// instead of a scan of the list per value.
 const SCANNED_LIST_MAX: usize = 16;
@@ -401,6 +417,27 @@ mod tests {
             f(MatchOp::RegexNotEqual, "pod", ".*y"),
         ];
         assert_eq!(shape(&filters), vec![(true, true, 2), (false, true, 1)]);
+    }
+
+    #[test]
+    fn a_subtracting_group_reads_ranges_only_if_all_its_members_do() {
+        let source = |filters: &[LabelFilter]| {
+            let members: Vec<&LabelFilter> = filters.iter().collect();
+            match subtracting_source(&members) {
+                ValueSource::Prefixes(p) => format!("{p:?}"),
+                ValueSource::Values(_) => panic!("a subtracting group never reads named values"),
+                ValueSource::All => "all".to_string(),
+            }
+        };
+        let several = || f(MatchOp::RegexNotEqual, "pod", "(api|web)-[0-9]+");
+        let one = || f(MatchOp::RegexNotEqual, "pod", "db-[0-9]+");
+        assert_eq!(source(&[several(), one()]), r#"["api-", "web-", "db-"]"#);
+        for unlimited in [
+            f(MatchOp::RegexNotEqual, "pod", ".*x"),
+            f(MatchOp::NotContains, "pod", "x"),
+        ] {
+            assert_eq!(source(&[several(), unlimited]), "all");
+        }
     }
 
     #[test]

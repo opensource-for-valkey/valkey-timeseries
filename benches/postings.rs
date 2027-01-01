@@ -685,6 +685,44 @@ const PREFIXES_CASES: &[(&str, &str)] = &[
     ),
 ];
 
+/// `!~` filters over the same values: each subtracts the series its pattern matches, which lie in
+/// the ranges its prefixes cover.
+const NEGATED_CASES: &[(&str, &[&str])] = &[
+    (
+        "selective",
+        &[r#"pod!~"(checkout-api|auth-gateway)-00[0-9a-f]+-.+""#],
+    ),
+    ("one_prefix", &[r#"pod!~"checkout-api-[0-9a-f]+-.+""#]),
+    ("half", &[r#"pod!~"(checkout|billing)-.+""#]),
+    (
+        "every_value",
+        &[r#"pod!~"(auth|billing|checkout|search)-.+""#],
+    ),
+    ("no_match", &[r#"pod!~"(nope|nada)-[0-9]+""#]),
+    (
+        "two_selective",
+        &[
+            r#"pod!~"(checkout-api|auth-gateway)-00[0-9a-f]+-.+""#,
+            r#"pod!~"billing-worker-01[0-9a-f]+-.+""#,
+        ],
+    ),
+    (
+        "two_every_value",
+        &[
+            r#"pod!~"(auth|billing)-.+""#,
+            r#"pod!~"(checkout|search)-.+""#,
+        ],
+    ),
+    // The suffix gives no prefix, so the shared read tests every value.
+    (
+        "selective_and_suffix",
+        &[
+            r#"pod!~"(checkout-api|auth-gateway)-00[0-9a-f]+-.+""#,
+            r#"pod!~".*-canary""#,
+        ],
+    ),
+];
+
 /// `size` series, each with a long `pod` value of its own under one of four services.
 fn pod_index(size: u64) -> TimeSeriesIndex {
     let index = TimeSeriesIndex::new();
@@ -725,6 +763,22 @@ fn bench_regex_prefixes(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_negated_regexes(c: &mut Criterion) {
+    let mut group = c.benchmark_group("postings_negated_regex");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3));
+
+    for size in [10_000, 100_000] {
+        let index = pod_index(size);
+        let postings = index.get_postings();
+        for &(case, filters) in NEGATED_CASES {
+            bench_filters(&mut group, &postings, case, size, filters);
+        }
+    }
+    group.finish();
+}
+
 fn bench_wildcard_regexes(c: &mut Criterion) {
     let mut group = c.benchmark_group("postings_wildcard_regex");
     group
@@ -755,6 +809,7 @@ criterion_group!(
     bench_bitmap_chain,
     bench_list_pairs,
     bench_wildcard_regexes,
-    bench_regex_prefixes
+    bench_regex_prefixes,
+    bench_negated_regexes
 );
 criterion_main!(benches);

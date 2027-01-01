@@ -7,9 +7,11 @@
 //! without running a predicate over label values. Filters sharing a label are first folded into
 //! one read of its values; see [`super::label_groups`].
 
-use super::label_groups::{MemberTests, Planned, Step, member_tests, plan, value_source};
+use super::label_groups::{
+    MemberTests, Planned, Step, member_tests, plan, subtracting_source, value_source,
+};
 use super::posting_list::intersection;
-use super::terms::{Terms, ValueSource, union_cow};
+use super::terms::{Terms, union_cow};
 use super::{PostingList, Postings};
 use crate::labels::filters::{FilterList, LabelFilter, PredicateMatch, SeriesSelector};
 use smallvec::SmallVec;
@@ -84,14 +86,15 @@ impl<'a> Terms<'a> {
                 // Every series carrying the label with a value some member rejects.
                 Step::Group(members) => {
                     let label = &members[0].label;
+                    let values = &subtracting_source(&members);
                     not_its.push(match member_tests(&members, None) {
                         MemberTests::Filters(tests) => {
-                            self.postings_for_values_where(label, &ValueSource::All, |value| {
+                            self.postings_for_values_where(label, values, |value| {
                                 tests.iter().any(|t| !t.matches(value))
                             })
                         }
                         MemberTests::Mixed(tests) => {
-                            self.postings_for_values_where(label, &ValueSource::All, |value| {
+                            self.postings_for_values_where(label, values, |value| {
                                 tests.iter().any(|t| !t.passes(value))
                             })
                         }

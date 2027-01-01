@@ -526,7 +526,8 @@ impl PredicateMatch {
             PredicateMatch::HasLabel => 60,
             PredicateMatch::LacksLabel => 60,
             PredicateMatch::RegexEqual(re) => re.cost(!re.prefixes().is_empty()),
-            // Tests every value whatever it starts with; a known prefix only makes that cheaper.
+            // Several prefixes do not rank it higher: filters that subtract all run, and in a
+            // group only the cost of testing one value counts, which one known prefix lowers.
             PredicateMatch::RegexNotEqual(re) => re.cost(re.prefix.is_some()) + 5,
             PredicateMatch::StartsWith(value) => 10 + value.cost(),
             PredicateMatch::NotStartsWith(value) => 10 + value.cost(),
@@ -999,7 +1000,7 @@ mod tests {
         assert!(!matcher.is_match("abcx"));
     }
 
-    /// `=~` reads only its prefixes' ranges, so several rank like one. `!~` reads every value.
+    /// `=~` reads only its prefixes' ranges, so several rank like one. `!~` ranks by its test.
     #[test]
     fn several_prefixes_cost_as_much_as_one() {
         let cost = |op, pattern| LabelFilter::create(op, "l", pattern).unwrap().cost();
