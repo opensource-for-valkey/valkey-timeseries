@@ -2470,6 +2470,27 @@ mod tests {
         assert!(!series.get_range(second, i64::MAX).unwrap().is_empty());
     }
 
+    /// A count the allocator refuses memory for fails the read the same way. This is the error
+    /// `TS.OUTLIERS` maps to its range-read reply.
+    #[test]
+    fn test_get_range_reports_a_refused_allocation() {
+        let mut series = multi_chunk_series(3);
+        let TimeSeriesChunk::Chimp(chunk) = &mut series.chunks[0] else {
+            unreachable!()
+        };
+        // 2^54 bytes: within `Vec`'s capacity limit, so the request reaches the allocator.
+        *chunk.encoder.header_mut_for_test().0 = 1 << 50;
+
+        let first_chunk_end = series.chunks[0].last_timestamp();
+        for (end, path) in [(first_chunk_end, "one chunk"), (i64::MAX, "every chunk")] {
+            let error = series.get_range(0, end).expect_err(path).to_string();
+            assert!(
+                error.contains("allocator returned an error"),
+                "{path}: {error}"
+            );
+        }
+    }
+
     /// Reads across many chunks come back in timestamp order without a re-sort: chunks are
     /// disjoint and ascending, and the pool's `collect` keeps input order.
     #[test]

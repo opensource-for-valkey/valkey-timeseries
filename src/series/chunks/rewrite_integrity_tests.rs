@@ -5,6 +5,7 @@
 //! leaves the chunk as it was, like `upsert_sample` and `split` already did.
 
 use crate::common::Sample;
+use crate::error::{TsdbError, TsdbResult};
 use crate::series::chunks::*;
 use crate::series::{DuplicatePolicy, SampleAddResult};
 
@@ -253,4 +254,120 @@ fn a_capacity_merge_carries_no_sample_below_the_floor() {
         .map(|s| s.timestamp)
         .collect();
     assert_eq!(kept, [0, 5000, 6000, 7000, 8000, 9000, 10000]);
+}
+
+/// A sample count that reaches the allocator and is refused there: 2^54 bytes is within `Vec`'s
+/// capacity limit, unlike the counts the other tests forge, and more than the allocator grants.
+const REFUSED_COUNT: u64 = 1 << 50;
+
+/// A read or merge the allocator refuses memory for is an error, and changes nothing.
+fn an_allocator_refusal_is_an_error<C: SampleCodec>(
+    set_count: impl Fn(&mut C, u64),
+    wrap: impl Fn(XorChunk<C>) -> TimeSeriesChunk,
+) {
+    let name = C::ENCODING.name();
+    let mut chunk = XorChunk::<C>::with_max_size(8192);
+    chunk.set_data(&samples(200)).unwrap();
+    set_count(&mut chunk.encoder, REFUSED_COUNT);
+
+    let refused = |r: TsdbResult<Vec<Sample>>| match r {
+        Err(TsdbError::DecodingError(msg)) => {
+            assert!(msg.contains("allocator returned an error"), "{name}: {msg}")
+        }
+        other => panic!("{name}: {:?}", other.map(|s| s.len())),
+    };
+    refused(chunk.get_range(i64::MIN, i64::MAX));
+    refused(chunk.decode_all());
+
+    let mut dest = TimeSeriesChunk::new(C::ENCODING, 65536);
+    dest.set_data(&[Sample::new(0, 0.5)]).unwrap();
+    let mut src = wrap(chunk);
+    let (dest_before, src_before) = (dest.clone(), src.clone());
+    // A floor inside the source skips the early "no room" return, which a forged count always
+    // takes.
+    let result = merge_by_capacity(&mut dest, &mut src, 1001, None);
+    assert!(
+        matches!(result, Err(TsdbError::DecodingError(_))),
+        "{name}: {result:?}"
+    );
+    assert_eq!((dest, src), (dest_before, src_before), "{name}");
+}
+
+#[test]
+fn chimp_allocator_refusal_is_an_error() {
+    an_allocator_refusal_is_an_error::<ChimpCompressor>(
+        |e, count| *e.header_mut_for_test().0 = count,
+        TimeSeriesChunk::Chimp,
+    );
+}
+
+#[test]
+fn gorilla_allocator_refusal_is_an_error() {
+    an_allocator_refusal_is_an_error::<GorillaEncoder>(
+        |e, count| e.num_samples = count as usize,
+        TimeSeriesChunk::Gorilla,
+    );
+}
+
+/// Like `defrag_stays_consistent_when_a_merge_fails`, with an intact chunk the allocator refuses
+/// memory for: nothing is lost, so the whole series reads back once the count is right again.
+fn defrag_stays_consistent_when_the_allocator_refuses<C: SampleCodec>(
+    set_count: impl Fn(&mut TimeSeriesChunk, u64),
+) {
+    let name = C::ENCODING.name();
+    let head = [Sample::new(10, 1.0), Sample::new(20, 2.0)];
+    let middle = [Sample::new(100, 3.0), Sample::new(200, 4.0)];
+    let tail = samples(200);
+    // Only room for more than a quarter of the forged count gets past the early return to the
+    // decode. The buffer grows with its data, so this allocates nothing large.
+    let mut first = TimeSeriesChunk::new(C::ENCODING, 1 << 60);
+    first.set_data(&head).unwrap();
+    let mut second = TimeSeriesChunk::new(C::ENCODING, 4096);
+    second.set_data(&middle).unwrap();
+    let mut third = TimeSeriesChunk::new(C::ENCODING, 8192);
+    third.set_data(&tail).unwrap();
+    set_count(&mut third, REFUSED_COUNT);
+
+    let mut series =
+        crate::series::TimeSeries::from_chunks(vec![first, second, third.clone()]).unwrap();
+    series.retention = std::time::Duration::ZERO;
+
+    // `second` drains into `first`, then `third` cannot be decoded.
+    let result = crate::series::defrag_series(&mut series);
+    assert!(result.is_err(), "{name}: defrag reported {result:?}");
+    assert_eq!(series.chunks.len(), 2, "{name}: the emptied chunk was kept");
+    assert!(series.chunks.iter().all(|c| !c.is_empty()), "{name}");
+    assert_eq!(series.chunks[0].len(), 4, "{name}");
+    assert_eq!(series.chunks[1], third, "{name}: the chunk was changed");
+    assert_eq!(
+        series.total_samples,
+        series.chunks.iter().map(|c| c.len()).sum::<usize>(),
+        "{name}"
+    );
+    assert_eq!(series.first_timestamp, 10, "{name}");
+
+    set_count(&mut series.chunks[1], tail.len() as u64);
+    let stored: Vec<Sample> = series.iter().collect();
+    let expected: Vec<Sample> = head.into_iter().chain(middle).chain(tail).collect();
+    assert_eq!(stored, expected, "{name}");
+}
+
+#[test]
+fn chimp_defrag_stays_consistent_when_the_allocator_refuses() {
+    defrag_stays_consistent_when_the_allocator_refuses::<ChimpCompressor>(|chunk, count| {
+        let TimeSeriesChunk::Chimp(chunk) = chunk else {
+            unreachable!()
+        };
+        *chunk.encoder.header_mut_for_test().0 = count;
+    });
+}
+
+#[test]
+fn gorilla_defrag_stays_consistent_when_the_allocator_refuses() {
+    defrag_stays_consistent_when_the_allocator_refuses::<GorillaEncoder>(|chunk, count| {
+        let TimeSeriesChunk::Gorilla(chunk) = chunk else {
+            unreachable!()
+        };
+        chunk.encoder.num_samples = count as usize;
+    });
 }

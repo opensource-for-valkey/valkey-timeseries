@@ -13,6 +13,7 @@ mod metrics_fanout_command;
 mod string_pool_stats;
 mod string_pool_stats_fanout_command;
 mod target;
+mod try_alloc;
 mod ts_debug;
 
 use crate::config::is_debug_mode_enabled;

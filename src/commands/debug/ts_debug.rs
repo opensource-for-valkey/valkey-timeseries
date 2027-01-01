@@ -3,6 +3,7 @@ use super::ensure_debug_enabled;
 use super::index_memory::index_memory;
 use super::metrics::metrics_cmd;
 use super::string_pool_stats::string_pool_stats;
+use super::try_alloc::try_alloc;
 use crate::commands::CommandArgIterator;
 use crate::commands::analysis_runner::panic_next_analysis_job;
 use crate::commands::command_parser::parse_query_index_command_args;
@@ -274,6 +275,10 @@ fn help_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
             "TS._DEBUG FAIL_NEXT_COMPACTION",
             "Make the next compaction rule application fail (tests dirty-rule recovery)",
         ),
+        (
+            "TS._DEBUG TRY_ALLOC <bytes> [ALIGN <n>] [ZEROED]",
+            "Ask the module's allocator for <bytes> and free them, or report that it refused (tests allocation failure)",
+        ),
     ];
 
     reply_with_map(ctx, HELP_TEXT.len());
@@ -313,6 +318,7 @@ pub fn ts_debug_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         "FANOUT_SHARE_DELAY" => fanout_share_delay(ctx, &mut itr),
         "HELP" => help_cmd(ctx, &mut itr),
         "LIST_CONFIGS" => list_configs_cmd(ctx, &mut itr),
+        "TRY_ALLOC" => try_alloc(ctx, &mut itr),
         "PANIC_NEXT_ANALYSIS_JOB" => {
             itr.done()?;
             panic_next_analysis_job();

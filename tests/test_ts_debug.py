@@ -35,10 +35,39 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
         assert b'TS._DEBUG INFLIGHT' in commands
         assert b'TS._DEBUG REFRESH_CLUSTERMAP' in commands
         assert b'TS._DEBUG PEER_REQUESTS [VERBOSE]' in commands
+        assert b'TS._DEBUG TRY_ALLOC <bytes> [ALIGN <n>] [ZEROED]' in commands
         # Every advertised subcommand is implemented: HELP once listed a SHOW_INFO that wasn't,
         # and LIST_CONFIGS arguments it rejects.
         assert not any(b'SHOW_INFO' in cmd for cmd in commands)
         assert not any(b'HIDDEN' in cmd for cmd in commands)
+
+    @pytest.mark.parametrize("options", [(), ("ZEROED",), ("ALIGN", 128), ("ALIGN", 128, "ZEROED")])
+    def test_a_failed_allocation_does_not_stop_the_server(self, options):
+        """The module's allocator answers null when memory runs out; it used to stop the server."""
+        self.set_debug_mode()
+        with pytest.raises(ResponseError, match=f"cannot allocate {2**54} bytes"):
+            self.client.execute_command("TS._DEBUG", "TRY_ALLOC", 2**54, *options)
+        assert self.client.ping()
+        assert self.client.execute_command("TS._DEBUG", "TRY_ALLOC", 4096, *options) in (b"OK", "OK", True)
+        self.client.execute_command("TS.ADD", "after", 1000, 1.5)
+        assert self.client.execute_command("TS.RANGE", "after", "-", "+") == [[1000, b"1.5"]]
+
+    def test_a_failed_allocation_is_logged_with_its_size(self):
+        self.set_debug_mode()
+        with pytest.raises(ResponseError):
+            self.client.execute_command("TS._DEBUG", "TRY_ALLOC", 2**54)
+        wait_for_true(lambda: self.server.verify_string_in_logfile(f"failed to allocate {2**54} bytes"))
+
+    @pytest.mark.parametrize("args", [
+        (), (0,), (-1,), (2**64 - 1,), (2**20 + 1,), (2**50 - 1,),
+        (64, "ALIGN"), (64, "ALIGN", 0), (64, "ALIGN", 3), (64, "ALIGN", 8, "ALIGN", 8), (64, "BOGUS"),
+        (64, "ALIGN", 8192), (1, "ALIGN", 2**36),  # the server is asked for <bytes> + <n>
+    ])
+    def test_try_alloc_rejects_bad_requests(self, args):
+        self.set_debug_mode()
+        with pytest.raises(ResponseError):
+            self.client.execute_command("TS._DEBUG", "TRY_ALLOC", *args)
+        assert self.client.ping()
 
     def test_debug_help_no_extra_args(self):
         """Test TS._DEBUG HELP rejects extra arguments"""
