@@ -10,6 +10,8 @@ description = "A Timeseries data type for Valkey"
 
 [dependencies]
 ahash = { version = "0.8", features = ["std"] }
+# Only for `croaring::configure_custom_alloc`, which takes this crate's `Allocator`, not std's.
+# Keep the version in step with croaring's.
 allocator-api2 = "0.4"
 arc-swap = "1.9"
 blart = "0.7"
