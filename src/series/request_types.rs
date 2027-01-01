@@ -10,7 +10,7 @@ use crate::labels::filters::SeriesSelector;
 use crate::series::chunks::{ChunkOps, TimeSeriesChunk};
 use crate::series::{DateRange, TimestampRange, ValueFilter};
 use get_size2::GetSize;
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use std::fmt::Display;
 use std::hash::Hash;
 use valkey_module::{RedisModuleIO, ValkeyError, ValkeyResult, ValkeyString};
@@ -213,7 +213,7 @@ pub const MAX_AGGREGATIONS: usize = 16;
 #[derive(Debug, Clone, PartialEq)]
 pub struct AggregationOptions {
     /// 1..=MAX_AGGREGATIONS entries; index = output column order.
-    pub aggregations: SmallVec<[AggregatorConfig; 2]>,
+    pub aggregations: SmallVec<AggregatorConfig, 2>,
     pub bucket_duration: u64,
     pub timestamp_output: BucketTimestamp,
     pub alignment: BucketAlignment,
@@ -278,7 +278,7 @@ impl From<TimestampRange> for MetaDateRangeFilter {
 impl Default for AggregationOptions {
     fn default() -> Self {
         Self {
-            aggregations: smallvec![AggregatorConfig::default()],
+            aggregations: SmallVec::from([AggregatorConfig::default()]),
             bucket_duration: 60_000, // default 1 minute
             timestamp_output: BucketTimestamp::Start,
             alignment: BucketAlignment::Default,
@@ -304,7 +304,7 @@ impl AggregationOptions {
     }
 
     /// One stateful aggregator per list entry, in output column order.
-    pub fn create_aggregators(&self) -> SmallVec<[Aggregator; 2]> {
+    pub fn create_aggregators(&self) -> SmallVec<Aggregator, 2> {
         self.aggregations
             .iter()
             .map(|config| config.create_aggregator())

@@ -8,7 +8,7 @@ use valkey_module::VALKEYMODULE_NODE_ID_LEN;
 /// Inline-capacity buffer for a master's slot ranges: a settled cluster has
 /// one contiguous range per shard, so four covers all but heavily fragmented
 /// topologies without a heap allocation per line.
-pub(super) type SlotRangeBuf = SmallVec<[(u16, u16); 4]>;
+pub(super) type SlotRangeBuf = SmallVec<(u16, u16), 4>;
 
 /// A single parsed line of `CLUSTER NODES` output.
 pub(super) struct ParsedNodeLine {

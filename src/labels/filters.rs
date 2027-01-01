@@ -47,7 +47,7 @@ impl Display for MatchOp {
     }
 }
 
-pub type ValueList = SmallVec<[String; 4]>;
+pub type ValueList = SmallVec<String, 4>;
 
 #[derive(Clone, Debug)]
 pub enum PredicateValue {
@@ -216,7 +216,7 @@ pub struct RegexMatcher {
     regex: CompiledRegex,
     prefix: Option<String>,
     suffix: Option<String>,
-    required_literals: SmallVec<[String; 2]>,
+    required_literals: SmallVec<String, 2>,
     /// The pattern as the user wrote it; the fan-out codec sends this, and a shard recompiles it.
     value: String,
 }
@@ -739,7 +739,7 @@ fn group_metric_name(filters: &[LabelFilter]) -> Option<&str> {
 /// We try to minimize allocations by reserving stack space for 3 LabelFilter, which seems reasonable for the common
 /// case. e.g. http_requests_total{job="api",method="GET"}
 #[derive(Debug, Default, Clone, PartialEq)]
-pub struct FilterList(SmallVec<[LabelFilter; 3]>);
+pub struct FilterList(SmallVec<LabelFilter, 3>);
 
 impl FilterList {
     pub fn new(matchers: Vec<LabelFilter>) -> Self {

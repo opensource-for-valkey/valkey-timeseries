@@ -69,7 +69,7 @@ impl EmptyBucketRun {
 #[derive(Debug)]
 struct LastCarry {
     /// Which output columns are `last`. They all see the same samples, so one held value serves.
-    columns: SmallVec<[bool; 2]>,
+    columns: SmallVec<bool, 2>,
     held: f64,
     seed: f64,
     lookback: f64,
@@ -85,7 +85,7 @@ impl LastCarry {
         if !options.report_empty {
             return None;
         }
-        let columns: SmallVec<[bool; 2]> = options
+        let columns: SmallVec<bool, 2> = options
             .aggregations
             .iter()
             .map(|a| matches!(a.aggregation_type(), AggregationType::Last))
@@ -159,7 +159,7 @@ impl LastCarry {
 /// so a query performs a single scan with N accumulator updates per sample.
 #[derive(Debug)]
 struct AggregationHelper {
-    aggregators: SmallVec<[Aggregator; 2]>,
+    aggregators: SmallVec<Aggregator, 2>,
     /// Bit `i`: did aggregator `i` accept at least one sample from the current bucket? Drives
     /// whether the bucket is emitted — see `complete_bucket`. A clause holds at most
     /// `MAX_AGGREGATIONS` (16) aggregators, so the bits fit.
@@ -813,7 +813,7 @@ mod tests {
 
     fn create_options(aggregator: AggregationType) -> AggregationOptions {
         AggregationOptions {
-            aggregations: smallvec::smallvec![aggregator.into()],
+            aggregations: smallvec::SmallVec::from([aggregator.into()]),
             bucket_duration: 10,
             timestamp_output: BucketTimestamp::Start,
             alignment: BucketAlignment::Start,
@@ -880,10 +880,10 @@ mod tests {
     #[test]
     fn test_empty_at_duration_one_multi_output() {
         let options = AggregationOptions {
-            aggregations: smallvec::smallvec![
+            aggregations: smallvec::SmallVec::from([
                 AggregationType::Sum.into(),
-                AggregationType::Max.into()
-            ],
+                AggregationType::Max.into(),
+            ]),
             ..sum_options(1, true)
         };
         let samples = [Sample::new(0, 1.0), Sample::new(2, 2.0)];
@@ -1002,7 +1002,7 @@ mod tests {
     // bucket start, and only the reported timestamp clamps the start to 0.
     fn align_250_options(bucket_ts: BucketTimestamp, report_empty: bool) -> AggregationOptions {
         AggregationOptions {
-            aggregations: smallvec::smallvec![AggregationType::Sum.into()],
+            aggregations: smallvec::SmallVec::from([AggregationType::Sum.into()]),
             bucket_duration: 1000,
             timestamp_output: bucket_ts,
             alignment: BucketAlignment::Timestamp(250),
@@ -1297,7 +1297,7 @@ mod tests {
         let samples = vec![Sample::new(0, 1.0), Sample::new(i64::MAX, 2.0)];
 
         let options = AggregationOptions {
-            aggregations: smallvec::smallvec![AggregationType::Sum.into()],
+            aggregations: smallvec::SmallVec::from([AggregationType::Sum.into()]),
             bucket_duration,
             timestamp_output: BucketTimestamp::Start,
             alignment: BucketAlignment::Start,
@@ -1518,7 +1518,7 @@ mod tests {
         ];
 
         let options = AggregationOptions {
-            aggregations: smallvec::smallvec![AggregationType::Range.into()],
+            aggregations: smallvec::SmallVec::from([AggregationType::Range.into()]),
             bucket_duration: 10,
             timestamp_output: BucketTimestamp::Start,
             alignment: BucketAlignment::Start,
@@ -1598,7 +1598,7 @@ mod tests {
                 for input in &inputs {
                     // as few multi clauses as the MAX_AGGREGATIONS cap allows
                     for group in all_types.chunks(MAX_AGGREGATIONS) {
-                        let aggregations: SmallVec<[AggregatorConfig; 2]> =
+                        let aggregations: SmallVec<AggregatorConfig, 2> =
                             group.iter().map(|&ty| ty.into()).collect();
                         let multi_options = AggregationOptions {
                             aggregations,
@@ -1616,7 +1616,7 @@ mod tests {
 
                         for (column, &ty) in group.iter().enumerate() {
                             let single_options = AggregationOptions {
-                                aggregations: smallvec::smallvec![ty.into()],
+                                aggregations: smallvec::SmallVec::from([ty.into()]),
                                 bucket_duration: 10,
                                 timestamp_output,
                                 alignment: BucketAlignment::Start,

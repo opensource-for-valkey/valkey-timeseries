@@ -22,7 +22,7 @@
 use super::predicate::inverse_walks_all_values;
 use super::terms::{ValueSource, minimal_prefixes};
 use crate::labels::filters::{LabelFilter, PredicateMatch, PredicateValue};
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use std::collections::HashSet;
 
 /// One unit of the planner's work.
@@ -42,7 +42,7 @@ pub(super) struct Planned<'f> {
 }
 
 /// The steps for `filters`, unordered. One step per filter unless two filters share a label.
-pub(super) fn plan(filters: &[LabelFilter]) -> SmallVec<[Planned<'_>; 4]> {
+pub(super) fn plan(filters: &[LabelFilter]) -> SmallVec<Planned<'_>, 4> {
     let single = |i: usize| Planned {
         step: Step::Filter(&filters[i]),
         subtracting: filters[i].matches_empty(),
@@ -59,7 +59,7 @@ pub(super) fn plan(filters: &[LabelFilter]) -> SmallVec<[Planned<'_>; 4]> {
     // The groupable filters ordered by label, then position, so the filters on one label are
     // adjacent: one sort instead of comparing every pair, which a selector with many labels
     // would make quadratic.
-    let mut by_label: SmallVec<[usize; 8]> = (0..filters.len())
+    let mut by_label: SmallVec<usize, 8> = (0..filters.len())
         .filter(|&i| groupable(&filters[i]))
         .collect();
     by_label.sort_unstable_by(|&a, &b| filters[a].label.cmp(&filters[b].label).then(a.cmp(&b)));
@@ -71,15 +71,16 @@ pub(super) fn plan(filters: &[LabelFilter]) -> SmallVec<[Planned<'_>; 4]> {
         return (0..filters.len()).map(single).collect();
     }
 
-    let empties: SmallVec<[bool; 8]> = filters.iter().map(LabelFilter::matches_empty).collect();
-    let mut grouped: SmallVec<[bool; 8]> = smallvec![false; filters.len()];
+    let empties: SmallVec<bool, 8> = filters.iter().map(LabelFilter::matches_empty).collect();
+    let mut grouped: SmallVec<bool, 8> = SmallVec::new();
+    grouped.resize(filters.len(), false);
     // Each group with the position of the first filter on its label, where it is planned.
-    let mut groups: SmallVec<[(usize, Planned<'_>); 2]> = SmallVec::new();
+    let mut groups: SmallVec<(usize, Planned<'_>), 2> = SmallVec::new();
     for same in by_label.chunk_by(|&a, &b| filters[a].label == filters[b].label) {
         if same.len() < 2 {
             continue;
         }
-        let (members, subtracting): (SmallVec<[usize; 4]>, bool) =
+        let (members, subtracting): (SmallVec<usize, 4>, bool) =
             if same.iter().any(|&k| !empties[k]) {
                 (same.into(), false)
             } else {
@@ -195,10 +196,10 @@ pub(super) fn value_source<'f>(members: &[&'f LabelFilter]) -> GroupSource<'f> {
         .enumerate()
         .filter_map(|(k, f)| {
             // A regex's literal prefix is only necessary, so its values still need the regex.
-            let (prefixes, implied): (SmallVec<[&str; 2]>, _) = match &f.matcher {
-                PredicateMatch::RegexEqual(re) => (smallvec![re.prefix()?], None),
+            let (prefixes, implied): (SmallVec<&str, 2>, _) = match &f.matcher {
+                PredicateMatch::RegexEqual(re) => (SmallVec::from([re.prefix()?]), None),
                 PredicateMatch::StartsWith(PredicateValue::String(prefix)) => {
-                    (smallvec![prefix.as_str()], Some(k))
+                    (SmallVec::from([prefix.as_str()]), Some(k))
                 }
                 PredicateMatch::StartsWith(PredicateValue::List(list)) => {
                     (list.iter().map(String::as_str).collect(), Some(k))
@@ -235,7 +236,7 @@ const SCANNED_LIST_MAX: usize = 16;
 /// The per-value tests of a group's read. Usually every member is tested as written, and the
 /// read runs exactly those filters; only a long list gets a test of its own.
 pub(super) enum MemberTests<'f> {
-    Filters(SmallVec<[&'f LabelFilter; 4]>),
+    Filters(SmallVec<&'f LabelFilter, 4>),
     /// Boxed: only a group with a long list builds it.
     Mixed(Box<[MemberTest<'f>]>),
 }
@@ -291,7 +292,7 @@ pub(super) fn member_tests<'f>(
     members: &[&'f LabelFilter],
     implied: Option<usize>,
 ) -> MemberTests<'f> {
-    let tested: SmallVec<[&LabelFilter; 4]> = members
+    let tested: SmallVec<&LabelFilter, 4> = members
         .iter()
         .enumerate()
         .filter(|&(k, _)| implied != Some(k))

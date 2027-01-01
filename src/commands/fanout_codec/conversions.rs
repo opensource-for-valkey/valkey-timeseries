@@ -449,8 +449,8 @@ impl TryFrom<FanoutAggregationOptions> for AggregationOptions {
             .aggregators
             .into_iter()
             .map(AggregatorConfig::try_from)
-            .collect::<Result<SmallVec<[AggregatorConfig; 2]>, _>>()?;
-        let mut seen: SmallVec<[AggregationType; 2]> = SmallVec::new();
+            .collect::<Result<SmallVec<AggregatorConfig, 2>, _>>()?;
+        let mut seen: SmallVec<AggregationType, 2> = SmallVec::new();
         for config in aggregations.iter() {
             if seen.contains(&config.aggregation_type()) {
                 return Err(ValkeyError::Str(error_consts::DUPLICATE_AGGREGATION));
@@ -751,16 +751,14 @@ mod tests {
     #[test]
     fn test_aggregation_options_to_fanout_full() {
         let options = AggregationOptions {
-            aggregations: smallvec::smallvec![
-                AggregatorConfig::new(
-                    AggregationType::CountIf,
-                    Some(ValueComparisonFilter {
-                        operator: ComparisonOperator::GreaterThan,
-                        value: 10.0,
-                    }),
-                )
-                .unwrap()
-            ],
+            aggregations: smallvec::SmallVec::from([AggregatorConfig::new(
+                AggregationType::CountIf,
+                Some(ValueComparisonFilter {
+                    operator: ComparisonOperator::GreaterThan,
+                    value: 10.0,
+                }),
+            )
+            .unwrap()]),
             bucket_duration: 1000,
             timestamp_output: BucketTimestamp::Start,
             alignment: BucketAlignment::Timestamp(555),
@@ -797,11 +795,11 @@ mod tests {
     fn test_aggregation_options_multi_round_trip() {
         // multi list survives the round trip in column order
         let options = AggregationOptions {
-            aggregations: smallvec::smallvec![
+            aggregations: smallvec::SmallVec::from([
                 AggregationType::Avg.into(),
                 AggregationType::Max.into(),
                 AggregationType::Count.into(),
-            ],
+            ]),
             bucket_duration: 500,
             timestamp_output: BucketTimestamp::Start,
             alignment: BucketAlignment::Default,
@@ -1041,7 +1039,7 @@ mod tests {
             date_range: TimestampRange::from_timestamps(100, 200).unwrap(),
             count: Some(5),
             aggregation: Some(AggregationOptions {
-                aggregations: smallvec::smallvec![aggregation],
+                aggregations: smallvec::SmallVec::from([aggregation]),
                 bucket_duration: 10,
                 timestamp_output: BucketTimestamp::End,
                 alignment: BucketAlignment::Timestamp(123),

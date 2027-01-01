@@ -1917,10 +1917,10 @@ mod tests {
             range: RangeOptions {
                 date_range: crate::series::TimestampRange::from_timestamps(0, 1000).unwrap(),
                 aggregation: Some(AggregationOptions {
-                    aggregations: smallvec::smallvec![
+                    aggregations: smallvec::SmallVec::from([
                         AggregationType::Avg.into(),
                         AggregationType::Max.into(),
-                    ],
+                    ]),
                     bucket_duration,
                     timestamp_output: Default::default(),
                     alignment: Default::default(),
@@ -2168,7 +2168,7 @@ mod tests {
             range: RangeOptions {
                 date_range: crate::series::TimestampRange::from_timestamps(0, 1000).unwrap(),
                 aggregation: Some(AggregationOptions {
-                    aggregations: smallvec::smallvec![AggregationType::Sum.into()],
+                    aggregations: smallvec::SmallVec::from([AggregationType::Sum.into()]),
                     bucket_duration,
                     timestamp_output: Default::default(),
                     alignment: Default::default(),
@@ -2330,10 +2330,10 @@ mod tests {
     /// Multi-aggregation options for the snapshot equivalence tests: two columns, EMPTY on.
     fn multi_aggregation() -> AggregationOptions {
         AggregationOptions {
-            aggregations: smallvec::smallvec![
+            aggregations: smallvec::SmallVec::from([
                 AggregationType::Min.into(),
-                AggregationType::Last.into()
-            ],
+                AggregationType::Last.into(),
+            ]),
             bucket_duration: 250,
             timestamp_output: Default::default(),
             alignment: Default::default(),
@@ -2419,7 +2419,7 @@ mod tests {
     fn test_snapshot_decode_matches_live_path() {
         let (s1, s2) = (multi_chunk_series(0.0), multi_chunk_series(100.0));
         let aggregation = |report_empty| AggregationOptions {
-            aggregations: smallvec::smallvec![AggregationType::Sum.into()],
+            aggregations: smallvec::SmallVec::from([AggregationType::Sum.into()]),
             bucket_duration: 250,
             timestamp_output: Default::default(),
             alignment: Default::default(),
@@ -2496,7 +2496,7 @@ mod tests {
         // `last` under EMPTY carries values across gaps, and which way depends on the
         // reply's order, which a shard learns from `reply_reverse`.
         let aggregation = |aggregation: AggregationType| AggregationOptions {
-            aggregations: smallvec::smallvec![aggregation.into()],
+            aggregations: smallvec::SmallVec::from([aggregation.into()]),
             bucket_duration: 250,
             timestamp_output: Default::default(),
             alignment: Default::default(),
@@ -2680,10 +2680,10 @@ mod tests {
                                 count,
                                 value_filter,
                                 aggregation: Some(AggregationOptions {
-                                    aggregations: smallvec::smallvec![
+                                    aggregations: smallvec::SmallVec::from([
                                         AggregationType::Min.into(),
                                         AggregationType::Last.into(),
-                                    ],
+                                    ]),
                                     bucket_duration: 250,
                                     timestamp_output: Default::default(),
                                     alignment: Default::default(),
@@ -3027,7 +3027,7 @@ mod tests {
         assert!(copied(&raw, Some(SampleLimit::Head(3))) < whole / 4);
 
         let aggregated = options(Some(AggregationOptions {
-            aggregations: smallvec::smallvec![AggregationType::Avg.into()],
+            aggregations: smallvec::SmallVec::from([AggregationType::Avg.into()]),
             bucket_duration: 50,
             timestamp_output: Default::default(),
             alignment: Default::default(),
@@ -3040,7 +3040,7 @@ mod tests {
     /// read floor), EMPTY with `last`, and multi-column.
     fn limit_test_aggregations() -> Vec<Option<AggregationOptions>> {
         let single = |kind: AggregationType, bucket_duration, report_empty| AggregationOptions {
-            aggregations: smallvec::smallvec![kind.into()],
+            aggregations: smallvec::SmallVec::from([kind.into()]),
             bucket_duration,
             timestamp_output: Default::default(),
             alignment: Default::default(),
@@ -3049,10 +3049,10 @@ mod tests {
         let mut multi_counter = multi_aggregation();
         multi_counter.report_empty = false;
         multi_counter.bucket_duration = 50;
-        multi_counter.aggregations = smallvec::smallvec![
+        multi_counter.aggregations = smallvec::SmallVec::from([
             AggregationType::Increase.into(),
-            AggregationType::Max.into()
-        ];
+            AggregationType::Max.into(),
+        ]);
         vec![
             None,
             Some(single(AggregationType::Avg, 50, false)),

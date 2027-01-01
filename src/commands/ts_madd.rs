@@ -33,7 +33,7 @@ struct SeriesSamples<'a> {
     series: Option<SeriesGuardMut<'a>>,
     err: SampleAddResult,
     /// Indices into the command's `all_inputs`, in argument order.
-    samples: SmallVec<[usize; 4]>,
+    samples: SmallVec<usize, 4>,
 }
 
 /// Everything parsed from the arguments, in argument order, plus the per-key
@@ -153,7 +153,7 @@ fn handle_update(
     // Sample counts before the merge, so blocked `TS.READ` readers are woken only for series
     // that actually gained a sample. Collected here because the mutable borrows taken by
     // `PerSeriesSamples` below run until the merge returns.
-    let mut counts_before: SmallVec<[(&ValkeyString, usize); 8]> = SmallVec::new();
+    let mut counts_before: SmallVec<(&ValkeyString, usize), 8> = SmallVec::new();
 
     for (key, samples) in input_map.iter_mut() {
         let res = samples.err;
@@ -186,7 +186,7 @@ fn handle_update(
     }
 
     // Merge results overwrite the OK entries with final add results
-    let merged: SmallVec<[(usize, SampleAddResult); 8]> =
+    let merged: SmallVec<(usize, SampleAddResult), 8> =
         multi_series_merge_samples(per_series_samples, Some(ctx));
     for (index, res) in merged {
         if let Some(slot) = results.get_mut(index) {
@@ -227,7 +227,7 @@ fn handle_update_sequentially(
     all_inputs: &[ParsedInput],
     results: &mut [SampleAddResult],
 ) {
-    let mut counts_before: SmallVec<[(&ValkeyString, usize); 8]> = SmallVec::new();
+    let mut counts_before: SmallVec<(&ValkeyString, usize), 8> = SmallVec::new();
     for (key, samples) in input_map.iter_mut() {
         if let Some(series) = samples.series.take() {
             counts_before.push((*key, series.total_samples));
@@ -380,7 +380,7 @@ fn handle_replication(ctx: &Context, inputs: &[ParsedInput], rewrote_args: bool)
         // sent it instead of re-marshalling every argument.
         ctx.replicate_verbatim();
     } else {
-        let mut replication_args: SmallVec<[_; 24]> = SmallVec::new();
+        let mut replication_args: SmallVec<_, 24> = SmallVec::new();
         for input in inputs.iter().filter(|i| i.res.is_ok()) {
             replication_args.push(input.key);
             replication_args.push(input.raw_timestamp);

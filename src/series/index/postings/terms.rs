@@ -297,7 +297,7 @@ impl<'a> Terms<'a> {
         // Look every bitmap up before intersecting any: a new series nearly always carries one
         // unseen value, which this answers with key lookups alone.
         let labels = labels.into_iter();
-        let mut bitmaps: SmallVec<[&'a PostingsBitmap; 8]> =
+        let mut bitmaps: SmallVec<&'a PostingsBitmap, 8> =
             SmallVec::with_capacity(labels.size_hint().0);
         for label in labels {
             let key = KeyBuffer::for_label_value(label.name(), label.value());
@@ -391,8 +391,8 @@ impl<'a> Terms<'a> {
 /// without comparing every pair.
 pub(super) fn minimal_prefixes<'p>(
     prefixes: impl Iterator<Item = &'p str>,
-) -> SmallVec<[&'p str; 8]> {
-    let mut sorted: SmallVec<[&str; 8]> = prefixes.collect();
+) -> SmallVec<&'p str, 8> {
+    let mut sorted: SmallVec<&str, 8> = prefixes.collect();
     sorted.sort_unstable();
     sorted.dedup_by(|p, kept| p.starts_with(*kept));
     sorted
@@ -403,7 +403,7 @@ pub(super) enum ValueSource<'f> {
     /// Exactly these values: one key lookup each, no walk.
     Values(&'f [String]),
     /// The values starting with any of these prefixes: a walk of each prefix's range.
-    Prefixes(SmallVec<[&'f str; 2]>),
+    Prefixes(SmallVec<&'f str, 2>),
     /// Every value of the label.
     All,
 }
@@ -615,7 +615,7 @@ mod tests {
         postings.add_posting_for_label_value(500, "host", "w0");
         postings.mark_ids_as_stale(&[80]);
         let terms = postings.terms();
-        let source = ValueSource::Prefixes(smallvec::smallvec!["z", "x", "x1"]);
+        let source = ValueSource::Prefixes(smallvec::SmallVec::from(["z", "x", "x1"]));
         let got = terms.postings_for_values_where("host", &source, |v| !v.ends_with('5'));
         // x0..x9 -> 100..91, z0..z9 -> 80..71; drop *5 (95, 75) and stale 80
         let mut want: Vec<u64> = (71..=100).filter(|id| !(81..=90).contains(id)).collect();

@@ -1,6 +1,6 @@
 use crate::common::{MultiSample, SampleValue};
 use crate::iterators::k_way_merge::{MergeHeap, seeded_heap};
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use std::collections::BinaryHeap;
 use std::collections::binary_heap::PeekMut;
 
@@ -70,7 +70,8 @@ impl<T: Iterator<Item = MultiSample>> Iterator for PivotIter<T> {
         }
 
         let timestamp = self.heap.peek()?.0.item.timestamp;
-        let mut values: SmallVec<[SampleValue; 4]> = smallvec![f64::NAN; self.total_columns];
+        let mut values: SmallVec<SampleValue, 4> = SmallVec::new();
+        values.resize(self.total_columns, f64::NAN);
 
         // Every source at this timestamp joins the same row. A refill replaces the top in place,
         // so a source that repeats a timestamp (which a series cannot do, but a pipeline feeding

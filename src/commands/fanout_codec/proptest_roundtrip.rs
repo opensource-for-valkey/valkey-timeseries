@@ -309,7 +309,7 @@ fn any_aggregation_options() -> impl Strategy<Value = AggregationOptions> {
     )
         .prop_map(
             |(configs, bucket_duration, timestamp_output, alignment, report_empty)| {
-                let mut aggregations: SmallVec<[AggregatorConfig; 2]> = SmallVec::new();
+                let mut aggregations: SmallVec<AggregatorConfig, 2> = SmallVec::new();
                 for config in configs {
                     if !aggregations.iter().any(|seen: &AggregatorConfig| {
                         seen.aggregation_type() == config.aggregation_type()

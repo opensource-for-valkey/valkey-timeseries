@@ -525,8 +525,8 @@ fn parse_aggregation_list_element(part: &str) -> ValkeyResult<AggregationListEle
 /// `countif>5,sumif<=2`. Order is preserved (it defines the output
 /// column order), duplicate aggregator *types* are rejected regardless of any
 /// inline condition, and the list is capped at [`MAX_AGGREGATIONS`].
-fn parse_aggregation_list(agg_str: &str) -> ValkeyResult<SmallVec<[AggregationListElement; 2]>> {
-    let mut elements: SmallVec<[AggregationListElement; 2]> = SmallVec::new();
+fn parse_aggregation_list(agg_str: &str) -> ValkeyResult<SmallVec<AggregationListElement, 2>> {
+    let mut elements: SmallVec<AggregationListElement, 2> = SmallVec::new();
     for part in agg_str.split(',') {
         if part.is_empty() {
             return Err(ValkeyError::Str(error_consts::INVALID_AGGREGATION_LIST));
@@ -611,8 +611,8 @@ fn parse_aggregation_modifiers(
 /// left without one and a condition attached to an aggregator that doesn't
 /// accept one.
 fn build_aggregator_configs(
-    elements: SmallVec<[AggregationListElement; 2]>,
-) -> ValkeyResult<SmallVec<[AggregatorConfig; 2]>> {
+    elements: SmallVec<AggregationListElement, 2>,
+) -> ValkeyResult<SmallVec<AggregatorConfig, 2>> {
     elements
         .into_iter()
         .map(|(ty, condition)| AggregatorConfig::new(ty, condition))
@@ -817,7 +817,7 @@ fn parse_align_for_aggregation(args: &mut CommandArgIterator) -> ValkeyResult<Ag
 #[derive(Default)]
 struct RepeatedOptions {
     strict: bool,
-    seen: SmallVec<[CommandArgToken; 8]>,
+    seen: SmallVec<CommandArgToken, 8>,
 }
 
 impl RepeatedOptions {

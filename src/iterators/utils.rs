@@ -1175,7 +1175,7 @@ const TIMESTAMP_FILTER_INLINE_THRESHOLD: usize = 16;
 // very common case of a very small number of timestamps
 enum TimestampFilter {
     Set(TimestampSet),
-    List(SmallVec<[Timestamp; TIMESTAMP_FILTER_INLINE_THRESHOLD]>),
+    List(SmallVec<Timestamp, TIMESTAMP_FILTER_INLINE_THRESHOLD>),
 }
 
 impl TimestampFilter {
@@ -1183,7 +1183,7 @@ impl TimestampFilter {
         if timestamps.len() > TIMESTAMP_FILTER_INLINE_THRESHOLD {
             Self::Set(timestamps.iter().copied().collect())
         } else {
-            Self::List(SmallVec::from_slice(timestamps))
+            Self::List(SmallVec::from(timestamps))
         }
     }
 
@@ -1226,7 +1226,7 @@ mod tests {
 
     fn sum_empty_buckets(bucket_duration: u64) -> AggregationOptions {
         AggregationOptions {
-            aggregations: smallvec::smallvec![AggregationType::Sum.into()],
+            aggregations: smallvec::SmallVec::from([AggregationType::Sum.into()]),
             bucket_duration,
             report_empty: true,
             ..Default::default()
@@ -1348,7 +1348,7 @@ mod tests {
             date_range: TimestampRange::from_timestamps(start, 10_000).unwrap(),
             value_filter,
             aggregation: Some(AggregationOptions {
-                aggregations: smallvec::smallvec![aggregation.into()],
+                aggregations: smallvec::SmallVec::from([aggregation.into()]),
                 bucket_duration: 100,
                 ..Default::default()
             }),
@@ -1441,7 +1441,7 @@ mod tests {
                                     value_filter,
                                     timestamp_filter: timestamp_filter.clone(),
                                     aggregation: aggregation.map(|aggregator| AggregationOptions {
-                                        aggregations: smallvec::smallvec![aggregator.into()],
+                                        aggregations: smallvec::SmallVec::from([aggregator.into()]),
                                         bucket_duration: 100,
                                         report_empty,
                                         ..Default::default()
@@ -1514,7 +1514,7 @@ mod tests {
             date_range: TimestampRange::from_timestamps(0, span).unwrap(),
             count: Some(count),
             aggregation: Some(AggregationOptions {
-                aggregations: smallvec::smallvec![aggregator.into()],
+                aggregations: smallvec::SmallVec::from([aggregator.into()]),
                 bucket_duration: 1,
                 report_empty: true,
                 ..Default::default()
@@ -1648,7 +1648,9 @@ mod tests {
                                         .unwrap(),
                                     value_filter,
                                     aggregation: Some(AggregationOptions {
-                                        aggregations: smallvec::smallvec![config(aggregator)],
+                                        aggregations: smallvec::SmallVec::from([config(
+                                            aggregator,
+                                        )]),
                                         bucket_duration,
                                         alignment,
                                         timestamp_output: BucketTimestamp::End,
@@ -1698,7 +1700,7 @@ mod tests {
         let latest = Sample::new(3000, 9.0);
         let filter = Some(vec![1000, 2000, 3000]);
         let aggregation = Some(AggregationOptions {
-            aggregations: smallvec::smallvec![AggregationType::Sum.into()],
+            aggregations: smallvec::SmallVec::from([AggregationType::Sum.into()]),
             bucket_duration: 1000,
             ..Default::default()
         });
@@ -1756,7 +1758,7 @@ mod tests {
         let options = RangeOptions {
             date_range: TimestampRange::from_timestamps(0, 5000).unwrap(),
             aggregation: Some(AggregationOptions {
-                aggregations: smallvec::smallvec![AggregationType::Sum.into()],
+                aggregations: smallvec::SmallVec::from([AggregationType::Sum.into()]),
                 bucket_duration: 1000,
                 ..Default::default()
             }),
@@ -1785,7 +1787,7 @@ mod tests {
         let options = RangeOptions {
             date_range: TimestampRange::from_timestamps(start, end).unwrap(),
             aggregation: Some(AggregationOptions {
-                aggregations: smallvec::smallvec![AggregationType::Last.into()],
+                aggregations: smallvec::SmallVec::from([AggregationType::Last.into()]),
                 bucket_duration: 10,
                 report_empty: true,
                 ..Default::default()

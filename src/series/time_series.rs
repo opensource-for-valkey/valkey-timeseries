@@ -847,7 +847,7 @@ impl TimeSeries {
 
         struct ChunkMeta<'a> {
             chunk: &'a TimeSeriesChunk,
-            timestamps: SmallVec<[Timestamp; 6]>,
+            timestamps: SmallVec<Timestamp, 6>,
         }
 
         // Ascending timestamps visit the chunks in order, so the groups come out in chunk

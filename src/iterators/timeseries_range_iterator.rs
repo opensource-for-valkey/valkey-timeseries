@@ -319,7 +319,7 @@ mod tests {
             date_range: date_range(0, 10000),
             count: None,
             aggregation: Some(AggregationOptions {
-                aggregations: smallvec::smallvec![AggregationType::Avg.into()],
+                aggregations: smallvec::SmallVec::from([AggregationType::Avg.into()]),
                 bucket_duration: 2000,
                 timestamp_output: Default::default(),
                 alignment: Default::default(),
@@ -364,7 +364,7 @@ mod tests {
                 date_range: date_range(0, 4000),
                 count: None,
                 aggregation: Some(AggregationOptions {
-                    aggregations: smallvec::smallvec![aggregation.into()],
+                    aggregations: smallvec::SmallVec::from([aggregation.into()]),
                     bucket_duration: 2000,
                     timestamp_output: Default::default(),
                     alignment: Default::default(),
@@ -412,7 +412,7 @@ mod tests {
             date_range: date_range(0, 4000),
             count: None,
             aggregation: Some(AggregationOptions {
-                aggregations: smallvec::smallvec![AggregationType::Last.into()],
+                aggregations: smallvec::SmallVec::from([AggregationType::Last.into()]),
                 bucket_duration: 2000,
                 timestamp_output: Default::default(),
                 alignment: Default::default(),
@@ -450,7 +450,7 @@ mod tests {
             date_range: date_range(0, 4000),
             count: None,
             aggregation: Some(AggregationOptions {
-                aggregations: smallvec::smallvec![AggregationType::Last.into()],
+                aggregations: smallvec::SmallVec::from([AggregationType::Last.into()]),
                 bucket_duration: 2000,
                 timestamp_output: Default::default(),
                 alignment: Default::default(),
@@ -491,7 +491,7 @@ mod tests {
             date_range: date_range(0, 4000),
             count: None,
             aggregation: Some(AggregationOptions {
-                aggregations: smallvec::smallvec![AggregationType::Last.into()],
+                aggregations: smallvec::SmallVec::from([AggregationType::Last.into()]),
                 bucket_duration: 2000,
                 timestamp_output: Default::default(),
                 alignment: Default::default(),
@@ -525,7 +525,7 @@ mod tests {
             date_range: date_range(0, 2000),
             count: None,
             aggregation: Some(AggregationOptions {
-                aggregations: smallvec::smallvec![AggregationType::Last.into()],
+                aggregations: smallvec::SmallVec::from([AggregationType::Last.into()]),
                 bucket_duration: 2000,
                 timestamp_output: Default::default(),
                 alignment: Default::default(),
@@ -601,7 +601,7 @@ mod tests {
             date_range: date_range(0, 100),
             timestamp_filter: Some(vec![0, 100]),
             aggregation: Some(AggregationOptions {
-                aggregations: smallvec::smallvec![AggregationType::Sum.into()],
+                aggregations: smallvec::SmallVec::from([AggregationType::Sum.into()]),
                 bucket_duration: 10,
                 report_empty: true,
                 ..Default::default()

@@ -47,7 +47,7 @@ rand = { version = "0.10" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 rand_distr = { version = "0.6", optional = true }
-smallvec = "1.16"
+smallvec = "2.0"
 speedate = "0.19"
 thiserror = "2.0"
 valkey-module = "0.2.0"

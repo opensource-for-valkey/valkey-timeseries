@@ -5,7 +5,7 @@ use crate::iterators::{
 use crate::series::TimeSeries;
 use crate::series::request_types::{NRangeOptions, RangeOptions};
 use crate::series::utils::get_timeseries;
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::collections::VecDeque;
 use valkey_module::{AclPermissions, Context, ValkeyResult};
 
@@ -113,7 +113,7 @@ fn create_key_iterator<'a>(
         let samples = create_range_iterator(meta.series, &range, meta.latest, false);
         Box::new(samples.map(|sample| MultiSample {
             timestamp: sample.timestamp,
-            values: smallvec![sample.value],
+            values: SmallVec::from([sample.value]),
         }))
     }
 }
@@ -192,7 +192,7 @@ mod tests {
     /// An `AGGREGATION` clause for one key, over `bucket_duration` ms buckets.
     fn aggregation(
         bucket_duration: u64,
-        aggregations: SmallVec<[AggregatorConfig; 2]>,
+        aggregations: SmallVec<AggregatorConfig, 2>,
     ) -> AggregationOptions {
         AggregationOptions {
             aggregations,
@@ -203,7 +203,7 @@ mod tests {
         }
     }
 
-    fn configs(types: &[AggregationType]) -> SmallVec<[AggregatorConfig; 2]> {
+    fn configs(types: &[AggregationType]) -> SmallVec<AggregatorConfig, 2> {
         types.iter().map(|ty| (*ty).into()).collect()
     }
 
@@ -279,7 +279,7 @@ mod tests {
         let rows = |n: i64| {
             (0..n).map(|ts| MultiSample {
                 timestamp: ts,
-                values: smallvec![ts as f64],
+                values: SmallVec::from([ts as f64]),
             })
         };
         let timestamps =
@@ -393,7 +393,9 @@ mod tests {
         opts.aggregations = vec![
             aggregation(
                 1000,
-                smallvec![AggregatorConfig::new(AggregationType::CountIf, above_five).unwrap()],
+                SmallVec::from([
+                    AggregatorConfig::new(AggregationType::CountIf, above_five).unwrap()
+                ]),
             ),
             aggregation(1000, configs(&[AggregationType::Range])),
         ];

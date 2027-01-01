@@ -267,7 +267,7 @@ mod tests {
         let mut options = create_basic_options();
         options.reducer = Some(JoinReducer::Sum);
         options.aggregation = Some(AggregationOptions {
-            aggregations: smallvec::smallvec![AggregationType::Sum.into()],
+            aggregations: smallvec::SmallVec::from([AggregationType::Sum.into()]),
             bucket_duration: 15,
             timestamp_output: BucketTimestamp::Start,
             alignment: BucketAlignment::Start,
@@ -448,7 +448,7 @@ mod tests {
         let mut options = create_basic_options();
         options.join_type = JoinType::Semi;
         options.aggregation = Some(AggregationOptions {
-            aggregations: smallvec::smallvec![AggregationType::Sum.into()],
+            aggregations: smallvec::SmallVec::from([AggregationType::Sum.into()]),
             bucket_duration: 30,
             timestamp_output: BucketTimestamp::Start,
             alignment: BucketAlignment::Start,
@@ -706,7 +706,7 @@ mod tests {
         let mut options = create_basic_options();
         options.join_type = JoinType::Anti;
         options.aggregation = Some(AggregationOptions {
-            aggregations: smallvec::smallvec![AggregationType::Sum.into()],
+            aggregations: smallvec::SmallVec::from([AggregationType::Sum.into()]),
             bucket_duration: 25, // Bucket size to group timestamps 10 and 30
             timestamp_output: BucketTimestamp::Start,
             alignment: BucketAlignment::Start,
@@ -1105,7 +1105,7 @@ mod tests {
         let (left, right) = create_basic_samples();
         let mut options = create_basic_options();
         options.aggregation = Some(AggregationOptions {
-            aggregations: smallvec::smallvec![AggregationType::Sum.into()],
+            aggregations: smallvec::SmallVec::from([AggregationType::Sum.into()]),
             bucket_duration: 10,
             timestamp_output: BucketTimestamp::Start,
             alignment: BucketAlignment::Default,
@@ -1131,7 +1131,7 @@ mod tests {
         options.reducer = Some(JoinReducer::Sum);
         options.count = Some(2);
         options.aggregation = Some(AggregationOptions {
-            aggregations: smallvec::smallvec![AggregationType::Sum.into()],
+            aggregations: smallvec::SmallVec::from([AggregationType::Sum.into()]),
             bucket_duration: 1,
             timestamp_output: BucketTimestamp::Start,
             alignment: BucketAlignment::Default,
@@ -1324,7 +1324,7 @@ mod tests {
     }
     fn empty_avg_aggregation(bucket_duration: u64) -> AggregationOptions {
         AggregationOptions {
-            aggregations: smallvec::smallvec![AggregationType::Avg.into()],
+            aggregations: smallvec::SmallVec::from([AggregationType::Avg.into()]),
             bucket_duration,
             timestamp_output: BucketTimestamp::Start,
             alignment: BucketAlignment::Start,

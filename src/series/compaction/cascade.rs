@@ -108,7 +108,7 @@ type PendingCompactionWrite = (ValkeyString, Vec<Sample>, Option<Timestamp>, usi
 /// [`VISITED_LINEAR_MAX`] keys, the rest go to a hash set.
 #[derive(Default)]
 struct Visited {
-    linear: SmallVec<[Box<[u8]>; TEMP_VEC_LEN]>,
+    linear: SmallVec<Box<[u8]>, TEMP_VEC_LEN>,
     hashed: HashSet<Box<[u8]>>,
 }
 
@@ -160,7 +160,7 @@ fn process_series_with_compaction(
     // Blocked `TS.READ` readers are woken on a different, wider condition: every
     // destination that materialized a sample, close or not, because a back-fill
     // into a bucket the rule skipped creates a destination sample too.
-    let mut written: SmallVec<[WrittenDestination; TEMP_VEC_LEN]> = SmallVec::new();
+    let mut written: SmallVec<WrittenDestination, TEMP_VEC_LEN> = SmallVec::new();
     let mut visited = Visited::default();
 
     let destinations = get_compaction_series(ctx, series, &visited);
@@ -186,15 +186,15 @@ fn process_series_with_compaction(
 
     match op {
         CompactionOp::RemoveRange { .. } => {
-            let mut pending: SmallVec<[PendingRemoval; TEMP_VEC_LEN]> = SmallVec::new();
+            let mut pending: SmallVec<PendingRemoval, TEMP_VEC_LEN> = SmallVec::new();
             queue_rewritten_outcomes(&mut keys, &outcomes, 1, &mut pending);
             cascade_removals(ctx, &series.key, pending, &mut first_error);
         }
         _ => {
-            let mut pending: SmallVec<[PendingCompactionWrite; TEMP_VEC_LEN]> = SmallVec::new();
+            let mut pending: SmallVec<PendingCompactionWrite, TEMP_VEC_LEN> = SmallVec::new();
             // Buckets a back-fill retracted at any level: they wrote nothing for that level's
             // rules to ingest, so they are resynced below once every level has ingested.
-            let mut retracted: SmallVec<[PendingRemoval; TEMP_VEC_LEN]> = SmallVec::new();
+            let mut retracted: SmallVec<PendingRemoval, TEMP_VEC_LEN> = SmallVec::new();
             queue_rewritten_outcomes(&mut keys, &outcomes, 1, &mut retracted);
             queue_written_outcomes(&mut keys, outcomes, 1, &mut written, &mut pending);
             if !pending.is_empty() {
@@ -224,7 +224,7 @@ fn process_series_with_compaction(
 
                 // A cascaded batch is this level's own committed buckets, which are published
                 // in bucket order — so input order and sorted order coincide.
-                let cascade_order: SmallVec<[Timestamp; TEMP_VEC_LEN]> =
+                let cascade_order: SmallVec<Timestamp, TEMP_VEC_LEN> =
                     samples.iter().map(|s| s.timestamp).collect();
                 let batch_op = CompactionOp::Ingest {
                     samples: &samples,
@@ -272,8 +272,8 @@ fn queue_written_outcomes(
     keys: &mut [Option<ValkeyString>],
     outcomes: Vec<RuleOutcome>,
     depth: usize,
-    written: &mut SmallVec<[WrittenDestination; TEMP_VEC_LEN]>,
-    pending: &mut SmallVec<[PendingCompactionWrite; TEMP_VEC_LEN]>,
+    written: &mut SmallVec<WrittenDestination, TEMP_VEC_LEN>,
+    pending: &mut SmallVec<PendingCompactionWrite, TEMP_VEC_LEN>,
 ) {
     for outcome in outcomes {
         if outcome.written.is_empty() {
@@ -309,7 +309,7 @@ fn queue_written_outcomes(
 fn cascade_removals(
     ctx: &Context,
     source_key: &[u8],
-    mut pending: SmallVec<[PendingRemoval; TEMP_VEC_LEN]>,
+    mut pending: SmallVec<PendingRemoval, TEMP_VEC_LEN>,
     first_error: &mut Option<TsdbError>,
 ) {
     if pending.is_empty() {
@@ -318,11 +318,11 @@ fn cascade_removals(
     let mut visited = Visited::default();
     visited.insert(source_key);
     while let Some(depth) = pending.iter().map(|p| p.depth).min() {
-        let (mut level, rest): (SmallVec<[PendingRemoval; TEMP_VEC_LEN]>, _) =
+        let (mut level, rest): (SmallVec<PendingRemoval, TEMP_VEC_LEN>, _) =
             pending.into_iter().partition(|p| p.depth == depth);
         pending = rest;
         level.sort_unstable_by(|a, b| a.key.as_slice().cmp(b.key.as_slice()));
-        let mut merged: SmallVec<[PendingRemoval; TEMP_VEC_LEN]> = SmallVec::new();
+        let mut merged: SmallVec<PendingRemoval, TEMP_VEC_LEN> = SmallVec::new();
         for removal in level {
             match merged.last_mut() {
                 Some(last) if last.key.as_slice() == removal.key.as_slice() => {
@@ -384,7 +384,7 @@ fn queue_rewritten_outcomes(
     keys: &mut [Option<ValkeyString>],
     outcomes: &[RuleOutcome],
     depth: usize,
-    pending: &mut SmallVec<[PendingRemoval; TEMP_VEC_LEN]>,
+    pending: &mut SmallVec<PendingRemoval, TEMP_VEC_LEN>,
 ) {
     for outcome in outcomes {
         // Cloned, not taken: on the ingest path the same destination may also have written
@@ -407,7 +407,7 @@ struct AppliedRules {
 
 fn apply_rules_on_destinations(
     series: &mut TimeSeries,
-    destinations: SmallVec<[Option<SeriesGuardMut>; TEMP_VEC_LEN]>,
+    destinations: SmallVec<Option<SeriesGuardMut>, TEMP_VEC_LEN>,
     op: CompactionOp,
 ) -> AppliedRules {
     with_rules_taken(series, |series, rules| {
@@ -472,7 +472,7 @@ fn runs_rules_in_parallel(op: &CompactionOp, rule_count: usize) -> bool {
 fn apply_rules_internal(
     series: &TimeSeries,
     rules: &mut [CompactionRule],
-    child_series: SmallVec<[Option<SeriesGuardMut>; TEMP_VEC_LEN]>,
+    child_series: SmallVec<Option<SeriesGuardMut>, TEMP_VEC_LEN>,
     op: CompactionOp,
 ) -> AppliedRules {
     let mut destinations = rules
@@ -554,8 +554,8 @@ fn apply_rules_internal(
 /// The destinations of a series' rules, opened for writing: one slot per rule, in rule order.
 /// A `None` slot is a rule that is kept but not applied this time.
 struct Destinations<'a> {
-    keys: SmallVec<[Option<ValkeyString>; TEMP_VEC_LEN]>,
-    series: SmallVec<[Option<SeriesGuardMut<'a>>; TEMP_VEC_LEN]>,
+    keys: SmallVec<Option<ValkeyString>, TEMP_VEC_LEN>,
+    series: SmallVec<Option<SeriesGuardMut<'a>>, TEMP_VEC_LEN>,
 }
 
 impl Destinations<'_> {
@@ -601,8 +601,8 @@ fn get_compaction_series<'a>(
         return destinations;
     }
 
-    let mut stale: SmallVec<[usize; TEMP_VEC_LEN]> = SmallVec::new();
-    let mut busy: SmallVec<[usize; TEMP_VEC_LEN]> = SmallVec::new();
+    let mut stale: SmallVec<usize, TEMP_VEC_LEN> = SmallVec::new();
+    let mut busy: SmallVec<usize, TEMP_VEC_LEN> = SmallVec::new();
     for (index, rule) in series.rules.iter().enumerate() {
         let resolved = resolve_destination(ctx, &series.key, rule, visited, &destinations);
         let (dest_key, dest) = match resolved {

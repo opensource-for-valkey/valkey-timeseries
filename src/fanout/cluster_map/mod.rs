@@ -82,7 +82,7 @@ pub enum FanoutTarget {
     /// Select all nodes (both primary and replica)
     All,
     /// Randomly select one node per shard owning any of the slots
-    Slots(SmallVec<[u16; 4]>),
+    Slots(SmallVec<u16, 4>),
     /// Select a random node from each of the slots corresponding to the hash tags provided
     HashTags(Vec<String>),
     /// Select the primary node for each slot corresponding to the hash tags provided
@@ -194,7 +194,7 @@ impl ClusterMap {
         slots: impl IntoIterator<Item = u16>,
         primary_only: bool,
     ) -> Arc<HashSet<NodeInfo>> {
-        let mut shards: SmallVec<[&ShardInfo; 4]> = SmallVec::new();
+        let mut shards: SmallVec<&ShardInfo, 4> = SmallVec::new();
         for slot in slots {
             let Some(shard) = self.get_shard_by_slot(slot) else {
                 return Arc::default();

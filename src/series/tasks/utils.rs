@@ -36,7 +36,7 @@ pub(super) fn fetch_series_batch(
     batch_size: usize,
     pred: fn(&TimeSeries) -> bool,
 ) -> SeriesBatch<'_> {
-    let mut stale_ids = SmallVec::<[SeriesRef; 8]>::new();
+    let mut stale_ids = SmallVec::<SeriesRef, 8>::new();
     let mut last_scanned = None;
     let mut exhausted = false;
 

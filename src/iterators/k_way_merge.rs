@@ -475,7 +475,7 @@ mod sample_tests {
 #[cfg(test)]
 mod row_tests {
     use super::*;
-    use smallvec::smallvec;
+    use smallvec::SmallVec;
 
     fn row(ts: i64, values: &[f64]) -> MultiSample {
         MultiSample {
@@ -524,7 +524,7 @@ mod row_tests {
     fn values_preserved() {
         let a = vec![MultiSample {
             timestamp: 5,
-            values: smallvec![1.5, 2.5, 3.5],
+            values: SmallVec::from([1.5, 2.5, 3.5]),
         }];
         let rows: Vec<MultiSample> = KWayMerge::new(vec![a.into_iter()]).collect();
         assert_eq!(rows.len(), 1);

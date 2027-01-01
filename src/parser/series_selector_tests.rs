@@ -822,7 +822,7 @@ mod tests {
                 ("PredicateValue", 112),
                 ("PredicateMatch", 120),
                 ("LabelFilter", 144),
-                ("FilterList", 448),
+                ("FilterList", 440),
                 ("SeriesSelector", 448),
             ]
         );

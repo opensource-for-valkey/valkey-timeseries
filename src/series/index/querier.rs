@@ -46,7 +46,7 @@ use valkey_module::{AclPermissions, Context, ValkeyError, ValkeyResult, ValkeySt
 /// Series IDs found to have no backing key during a query, accumulated under the postings
 /// read lock and flushed once the guard is released. Stale IDs are rare, so the inline
 /// capacity keeps the common (empty) case off the heap.
-pub(super) type StaleIds = SmallVec<[SeriesRef; 8]>;
+pub(super) type StaleIds = SmallVec<SeriesRef, 8>;
 
 /// Series ids paired with the key each resolved to, captured under the postings read lock.
 type ResolvedKeys = Vec<(SeriesRef, ValkeyString)>;

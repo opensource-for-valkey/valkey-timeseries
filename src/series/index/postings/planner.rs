@@ -37,8 +37,8 @@ impl<'a> Terms<'a> {
             }
         }
 
-        let mut its: SmallVec<[_; 4]> = SmallVec::new();
-        let mut not_its: SmallVec<[Cow<PostingsBitmap>; 4]> = SmallVec::new();
+        let mut its: SmallVec<_, 4> = SmallVec::new();
+        let mut not_its: SmallVec<Cow<PostingsBitmap>, 4> = SmallVec::new();
 
         // A filter that accepts "" also selects the series without its label, so it can only
         // remove series (`not_its`, or nothing for `.*`). One that rejects "" needs the label

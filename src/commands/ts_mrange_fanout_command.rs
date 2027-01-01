@@ -479,7 +479,7 @@ fn serialize_request(request: &MRangeOptions) -> MultiRangeRequest {
 }
 
 struct GroupData {
-    keys: SmallVec<[Vec<u8>; 8]>,
+    keys: SmallVec<Vec<u8>, 8>,
     series: Vec<MRangeSeriesResult>,
 }
 
@@ -564,7 +564,7 @@ fn handle_group_partials(
         1
     };
 
-    type BucketStates = SmallVec<[PartialState; 4]>;
+    type BucketStates = SmallVec<PartialState, 4>;
     type MergedGroup = (BTreeMap<i64, BucketStates>, BTreeSet<Vec<u8>>);
     let mut groups: BTreeMap<String, MergedGroup> = BTreeMap::new();
     for partial in partials {
@@ -985,9 +985,11 @@ mod tests {
 
     fn avg_aggregation(bucket_duration: u64) -> AggregationOptions {
         AggregationOptions {
-            aggregations: smallvec::smallvec![
-                AggregatorConfig::new(AggregationType::Avg, None).unwrap()
-            ],
+            aggregations: smallvec::SmallVec::from([AggregatorConfig::new(
+                AggregationType::Avg,
+                None,
+            )
+            .unwrap()]),
             bucket_duration,
             timestamp_output: Default::default(),
             alignment: Default::default(),
@@ -1488,11 +1490,11 @@ mod tests {
 
     fn multi_aggregation(bucket_duration: u64) -> AggregationOptions {
         AggregationOptions {
-            aggregations: smallvec::smallvec![
+            aggregations: smallvec::SmallVec::from([
                 AggregationType::Avg.into(),
                 AggregationType::Max.into(),
                 AggregationType::Count.into(),
-            ],
+            ]),
             bucket_duration,
             timestamp_output: Default::default(),
             alignment: Default::default(),
@@ -1554,10 +1556,10 @@ mod tests {
         let mut options = mrange_options(0, 1000);
         options.with_labels = true;
         options.range.aggregation = Some(AggregationOptions {
-            aggregations: smallvec::smallvec![
+            aggregations: smallvec::SmallVec::from([
                 AggregationType::Avg.into(),
                 AggregationType::Max.into(),
-            ],
+            ]),
             bucket_duration: 100,
             timestamp_output: Default::default(),
             alignment: Default::default(),
@@ -1696,7 +1698,7 @@ mod tests {
             {
                 let mut single = options.clone();
                 single.range.aggregation = Some(AggregationOptions {
-                    aggregations: smallvec::smallvec![ty.into()],
+                    aggregations: smallvec::SmallVec::from([ty.into()]),
                     ..multi_aggregation(100)
                 });
                 let expected = standalone(raw.clone(), &single);

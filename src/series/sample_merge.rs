@@ -5,7 +5,7 @@ use crate::common::{Sample, Timestamp};
 use crate::series::bulk_add::{merge_prepared, merge_samples_into_series, prepare_merge};
 use crate::series::{DuplicatePolicy, SampleAddResult, TimeSeries};
 use orx_parallel::Par;
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use valkey_module::Context;
 
 pub struct IndexedSample {
@@ -17,14 +17,14 @@ pub struct IndexedSample {
 /// A collection of samples for a single timeseries, along with their original indices.
 pub struct PerSeriesSamples<'a> {
     series: &'a mut TimeSeries,
-    samples: SmallVec<[IndexedSample; 6]>,
+    samples: SmallVec<IndexedSample, 6>,
     /// Samples accepted by the merge, ascending by timestamp; consumed by the post-merge
     /// compaction pass.
-    added: SmallVec<[Sample; 8]>,
+    added: SmallVec<Sample, 8>,
     /// The accepted timestamps in the order the caller supplied them (MADD argument order),
     /// which `added` discards by sorting. Batch compaction replays it to classify back-fills
     /// (see `CompactionOp::Ingest`).
-    added_order: SmallVec<[Timestamp; 8]>,
+    added_order: SmallVec<Timestamp, 8>,
     /// The series' last timestamp before the merge: batch compaction uses it to tell
     /// guaranteed-fresh appends apart from samples that may have replaced existing values.
     prev_last: Option<Timestamp>,
@@ -138,9 +138,9 @@ const MADD_SAMPLE_WORK: usize = 16;
 pub fn multi_series_merge_samples(
     groups: Vec<PerSeriesSamples>,
     ctx: Option<&Context>,
-) -> SmallVec<[(usize, SampleAddResult); 8]> {
+) -> SmallVec<(usize, SampleAddResult), 8> {
     if groups.is_empty() {
-        return smallvec![];
+        return SmallVec::new();
     }
     let mut groups = groups;
 
@@ -151,7 +151,7 @@ pub fn multi_series_merge_samples(
     let total_samples: usize = groups.iter().map(|g| g.samples.len()).sum();
     let threads = request_par_threads(groups.len(), total_samples * MADD_SAMPLE_WORK);
     let res = if threads == 1 {
-        let mut acc: SmallVec<[(usize, SampleAddResult); 8]> = SmallVec::new();
+        let mut acc: SmallVec<(usize, SampleAddResult), 8> = SmallVec::new();
         for group in groups.iter_mut() {
             acc.extend(add_samples_internal(group));
         }
@@ -186,7 +186,7 @@ pub fn multi_series_merge_samples(
     res
 }
 
-fn add_samples_internal(input: &mut PerSeriesSamples) -> SmallVec<[(usize, SampleAddResult); 8]> {
+fn add_samples_internal(input: &mut PerSeriesSamples) -> SmallVec<(usize, SampleAddResult), 8> {
     input.prev_last = input.series.last_sample.map(|s| s.timestamp);
 
     if input.samples.len() == 1 {
@@ -200,7 +200,7 @@ fn add_samples_internal(input: &mut PerSeriesSamples) -> SmallVec<[(usize, Sampl
             input.added_order.push(added.timestamp);
         }
 
-        return smallvec![(index, result)];
+        return SmallVec::from([(index, result)]);
     }
 
     // Keep the samples in INPUT order: `normalize_batch`'s retention gate is input-order
@@ -208,7 +208,7 @@ fn add_samples_internal(input: &mut PerSeriesSamples) -> SmallVec<[(usize, Sampl
     // floor established by items at or before it). The merge returns results in the same order
     // as the samples slice, and sorts internally for grouping, so unsorted input is fully
     // supported here.
-    let samples: SmallVec<[Sample; 8]> = input
+    let samples: SmallVec<Sample, 8> = input
         .samples
         .iter()
         .map(|s| Sample::new(s.timestamp, s.value))
@@ -230,7 +230,7 @@ fn add_samples_internal(input: &mut PerSeriesSamples) -> SmallVec<[(usize, Sampl
     // Accepted samples feed batch compaction, which requires them ascending by timestamp.
     // `add_results` is parallel to `samples`, i.e. still in input order, so the order is
     // captured before sorting (batch compaction replays it to classify back-fills).
-    let mut added: SmallVec<[Sample; 8]> = add_results
+    let mut added: SmallVec<Sample, 8> = add_results
         .iter()
         .filter_map(|res| {
             if let SampleAddResult::Ok(s) = res {
@@ -244,7 +244,7 @@ fn add_samples_internal(input: &mut PerSeriesSamples) -> SmallVec<[(usize, Sampl
     added.sort_unstable_by_key(|s| s.timestamp);
     input.added = added;
 
-    let mut result: SmallVec<[(usize, SampleAddResult); 8]> = SmallVec::new();
+    let mut result: SmallVec<(usize, SampleAddResult), 8> = SmallVec::new();
     for item in add_results
         .iter()
         .zip(input.samples.iter())
@@ -266,12 +266,12 @@ fn add_samples_internal(input: &mut PerSeriesSamples) -> SmallVec<[(usize, Sampl
 ///
 /// The adds here defer the retention trim (the caller applies it once, after compaction), so the
 /// read-back still sees a sample that a later item in the same batch pushed outside the window.
-fn add_group_sequentially(input: &mut PerSeriesSamples) -> SmallVec<[(usize, SampleAddResult); 8]> {
-    let mut result: SmallVec<[(usize, SampleAddResult); 8]> = SmallVec::new();
-    let mut touched: SmallVec<[Timestamp; 8]> = SmallVec::new();
+fn add_group_sequentially(input: &mut PerSeriesSamples) -> SmallVec<(usize, SampleAddResult), 8> {
+    let mut result: SmallVec<(usize, SampleAddResult), 8> = SmallVec::new();
+    let mut touched: SmallVec<Timestamp, 8> = SmallVec::new();
 
     // `input.samples` is in original MADD argument order (never sorted on the merge path).
-    let items: SmallVec<[IndexedSample; 6]> = std::mem::take(&mut input.samples);
+    let items: SmallVec<IndexedSample, 6> = std::mem::take(&mut input.samples);
     for item in &items {
         let res = input
             .series
@@ -292,7 +292,7 @@ fn add_group_sequentially(input: &mut PerSeriesSamples) -> SmallVec<[(usize, Sam
 
     touched.sort_unstable();
     touched.dedup();
-    let mut added: SmallVec<[Sample; 8]> = SmallVec::new();
+    let mut added: SmallVec<Sample, 8> = SmallVec::new();
     for ts in touched {
         if let Ok(Some(sample)) = input.series.get_sample(ts) {
             added.push(sample);

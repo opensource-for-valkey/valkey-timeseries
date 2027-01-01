@@ -187,11 +187,11 @@ fn handle_mixed_batch_compaction(
     // That timestamp fixes the retention floor the recalculation must read the source through:
     // applied sequentially, the trim would have run with exactly that window in force.
     let retention = ctx.parent.retention;
-    let mut advanced: SmallVec<[Timestamp; TEMP_VEC_LEN]> = SmallVec::new();
-    let mut backfilled: SmallVec<[(Timestamp, Timestamp); TEMP_VEC_LEN]> = SmallVec::new();
+    let mut advanced: SmallVec<Timestamp, TEMP_VEC_LEN> = SmallVec::new();
+    let mut backfilled: SmallVec<(Timestamp, Timestamp), TEMP_VEC_LEN> = SmallVec::new();
     // Open buckets an in-batch repeat folded into while the retention floor then in force
     // reached inside them, with that floor; see the fold arm below.
-    let mut refolded: SmallVec<[(Timestamp, Timestamp); TEMP_VEC_LEN]> = SmallVec::new();
+    let mut refolded: SmallVec<(Timestamp, Timestamp), TEMP_VEC_LEN> = SmallVec::new();
     let mut high_water = prev_last;
     // The bucket the rule is still accumulating into, tracked through the replay — not just
     // `ctx.rule.bucket_start`, which is the *pre-batch* value and does not see this batch's own
@@ -274,8 +274,8 @@ fn handle_mixed_batch_compaction(
     // Both halves keep `samples`' ascending order: appends stream into the open bucket, and the
     // recalculation loop below relies on same-bucket entries being adjacent. Each upsert carries
     // the retention floor its recalculation must use.
-    let mut appends: SmallVec<[Sample; TEMP_VEC_LEN]> = SmallVec::new();
-    let mut upserts: SmallVec<[(Sample, Timestamp); TEMP_VEC_LEN]> = SmallVec::new();
+    let mut appends: SmallVec<Sample, TEMP_VEC_LEN> = SmallVec::new();
+    let mut upserts: SmallVec<(Sample, Timestamp), TEMP_VEC_LEN> = SmallVec::new();
     for sample in samples {
         match backfill_floor(sample.timestamp) {
             Some(min_ts) => upserts.push((*sample, min_ts)),
@@ -313,7 +313,7 @@ fn handle_mixed_batch_compaction(
     // A refolded bucket joins the same pass: the appends have already streamed into it, so the
     // re-read replaces what they counted, and a later advance that published it from the stale
     // aggregator is overwritten like any other recalculated bucket.
-    let mut buckets: SmallVec<[(Timestamp, Timestamp); TEMP_VEC_LEN]> = upserts
+    let mut buckets: SmallVec<(Timestamp, Timestamp), TEMP_VEC_LEN> = upserts
         .iter()
         .map(|(sample, min_ts)| (ctx.rule.calc_bucket_start(sample.timestamp), *min_ts))
         .chain(refolded)

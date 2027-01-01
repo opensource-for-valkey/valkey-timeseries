@@ -34,7 +34,7 @@ pub struct TimestampFilterIterator<'a> {
     /// A sample `sample_iter` read past the timestamp it was looking for, which a later lookup in
     /// the same chunk may want.
     lookahead: Option<Sample>,
-    timestamps: SmallVec<[Timestamp; 16]>,
+    timestamps: SmallVec<Timestamp, 16>,
     is_reverse: bool,
     /// reusable sample buffer for reverse iteration
     buffer: Cow<'a, [Sample]>,
@@ -58,7 +58,7 @@ impl<'a> TimestampFilterIterator<'a> {
         end: Timestamp,
         is_reverse: bool,
     ) -> Self {
-        let mut timestamps: SmallVec<[Timestamp; 16]> = SmallVec::from(timestamps);
+        let mut timestamps: SmallVec<Timestamp, 16> = SmallVec::from(timestamps);
         timestamps.sort_unstable();
         timestamps.dedup();
         // Expired samples the write path has not trimmed yet are not part of the series.
